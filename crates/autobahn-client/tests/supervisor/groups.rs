@@ -721,6 +721,155 @@ async fn a_refused_explicit_slot_dispatch_keeps_the_stopped_marker() {
     assert_eq!(local_job_count(&s), 1);
 }
 
+/// A scope-refused interrupted-repeat group dispatch — `dispatch(task,
+/// workers, ...)` repeated with identical arguments over an existing group
+/// file — keeps an existing `stopped` marker (AB-3772): the repeat clears
+/// the stop in `start_slot`, after its scope check. Clearing `stopped` in
+/// `dispatch_group` before `dispatch_next` runs erases it.
+#[tokio::test]
+async fn a_refused_interrupted_repeat_group_dispatch_keeps_the_stopped_marker() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    edit_body(&s).await;
+    let o = pass(&attended, &s).await;
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    let before = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert!(before.stopped.is_some());
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    let e = lead
+        .dispatch_group(&other_tracker(&s), "WEB-1", &s.repo, args(&s))
+        .await
+        .unwrap_err();
+    let m = format!("{e:#}");
+    assert!(
+        m.contains("refused") && m.contains("\"account-b\"") && m.contains("\"account-a\""),
+        "{m}"
+    );
+    let after = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(after.stopped, before.stopped);
+    assert!(matches!(
+        pass(&attended, &s).await,
+        Outcome::NeedsLead(w) if w.contains("stopped")
+    ));
+    assert_eq!(local_job_count(&s), 1);
+}
+
+/// Adding a slot to a stopped group whose next planned slot the lead's scope
+/// refuses keeps the `stopped` marker (AB-3982). The added worker is in scope;
+/// the older planned slot is not. Clearing `stopped` in `add_slots` before
+/// `dispatch_next` runs (the old `g.stopped = None;` in its update) erases it.
+#[tokio::test]
+async fn adding_a_slot_whose_next_slot_is_refused_keeps_the_stopped_marker() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    edit_body(&s).await;
+    let o = pass(&attended, &s).await;
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    let before = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert!(before.stopped.is_some());
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    let e = lead
+        .add_slots(
+            &other_tracker(&s),
+            "WEB-1",
+            &v.group,
+            vec!["pi-local".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    let m = format!("{e:#}");
+    assert!(m.contains("refused") && m.contains("\"account-b\""), "{m}");
+    assert_eq!(slots(&s, &v.group).await.len(), 3);
+    let after = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(after.stopped, before.stopped);
+    assert!(matches!(
+        pass(&attended, &s).await,
+        Outcome::NeedsLead(w) if w.contains("stopped")
+    ));
+    assert_eq!(local_job_count(&s), 1);
+}
+
+/// Stops the pass of a two-slot group on its remote: `origin` points
+/// elsewhere, so the next job's remote is not found. Returns the group id.
+/// To recover, the caller adds a remote (`up`) with the group's URL.
+async fn stopped_on_remote(d: &Arc<Dispatcher>, s: &Setup) -> String {
+    let v = start(d, s).await;
+    wait_done(d, &v.jobs[0].id, 60).await;
+    let elsewhere = s.tmp.path().join("elsewhere.git");
+    git(
+        s.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            s.remote.to_str().unwrap(),
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    git(
+        &s.repo,
+        &["remote", "set-url", "origin", elsewhere.to_str().unwrap()],
+    );
+    let o = pass(d, s).await;
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    let f = groups::read(&layout(s), &v.group).unwrap().unwrap();
+    assert!(f.stopped.is_some());
+    v.group
+}
+
+/// Adding a slot to a stopped group whose next slot is allowed clears
+/// `stopped` (AB-3982): `start_slot` clears it after its scope check.
+#[tokio::test]
+async fn adding_a_slot_whose_next_slot_is_allowed_clears_the_stopped_marker() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let g = stopped_on_remote(&d, &s).await;
+    git(
+        &s.repo,
+        &["remote", "add", "up", s.remote.to_str().unwrap()],
+    );
+    let v = d
+        .add_slots(
+            &other_tracker(&s),
+            "WEB-1",
+            &g,
+            vec!["pi-local".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    let f = groups::read(&layout(&s), &g).unwrap().unwrap();
+    assert_eq!(f.stopped, None);
+}
+
+/// An allowed repeat of `dispatch(task, workers, ...)` over a stopped group
+/// clears `stopped` (AB-3982). Passing `clear_stop: false` on that path
+/// leaves the marker.
+#[tokio::test]
+async fn an_allowed_repeat_group_dispatch_clears_the_stopped_marker() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let g = stopped_on_remote(&d, &s).await;
+    git(
+        &s.repo,
+        &["remote", "add", "up", s.remote.to_str().unwrap()],
+    );
+    let v = d
+        .dispatch_group(&other_tracker(&s), "WEB-1", &s.repo, args(&s))
+        .await
+        .unwrap();
+    assert_eq!(v.group, g);
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    let f = groups::read(&layout(&s), &g).unwrap().unwrap();
+    assert_eq!(f.stopped, None);
+}
+
 /// The experiment resume's `Live` backend asks the dispatcher's scope, so
 /// an unattended lead's pass over a parked task whose worker is off its
 /// subscription is out of scope, and an attended one is not (AB-3659).

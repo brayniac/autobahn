@@ -166,7 +166,7 @@ pub struct GroupFile {
     #[serde(default)]
     pub created_at_ms: u64,
     /// Why the resume pass no longer dispatches this group; cleared by the
-    /// lead's `dispatch(task, group)`.
+    /// lead's next dispatch of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<GroupError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -669,8 +669,11 @@ impl Dispatcher {
             self.create_on_server(lead, &f).await.with_context(|| {
                 format!("repeating create_group for {} (its file is kept)", f.id)
             })?;
-            update(&layout, &f.id, |g| g.stopped = None).await?;
-            return self.dispatch_next(lead, &f.id, warnings, false).await;
+            // The repeat clears the resume pass's stop in `start_slot`,
+            // after its scope check and not here (AB-3772, the shape of
+            // AB-3659): a scope-refused repeat leaves a genuine stop
+            // marker in place.
+            return self.dispatch_next(lead, &f.id, warnings, true).await;
         }
         // 1. What refuses a single dispatch, for every worker, before
         // anything is written.
@@ -1145,11 +1148,10 @@ impl Dispatcher {
         }
         update(&layout, group, |g| {
             clear_pending(g, &pending.request);
-            g.stopped = None;
         })
         .await?;
         crate::faults::pause("group_after_add_slots").await?;
-        self.dispatch_next(lead, group, warnings, false).await
+        self.dispatch_next(lead, group, warnings, true).await
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
@@ -1238,8 +1240,10 @@ impl Dispatcher {
         if let Some(why) = self.scope_refusal(worker) {
             bail!("slot {slot} ({worker}): {why}");
         }
-        // The lead's `dispatch(task, group)` clears the resume pass's stop
-        // here, after the scope check and not before it (AB-3659): a
+        // The lead's `dispatch(task, group)`, a repeated
+        // `dispatch(task, workers, ...)`, or a dispatch that adds slots
+        // (`add_slots`) clears the resume pass's stop here, after the
+        // scope check and not before it (AB-3659, AB-3772, AB-3982): a
         // refused slot dispatch leaves a genuine stop marker in place.
         if clear_stop {
             update(&layout, group, |g| g.stopped = None).await?;
