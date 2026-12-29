@@ -109,8 +109,9 @@ Verification: `cargo test --locked -p autobahn-client`.
   edit without a state. A label, priority, assignee, workstream or
   `blocked_on` edit changes neither lease nor scope, and the task asks
   that a label edit not trip the check. `update_task` also writes
-  `forced_over_lease` (with any of the above) and `declined` (always with
-  a `state`); neither is a key of its own. Reopen if `update_task` gains
+  `forced_over_lease` (alone when a forced edit changes nothing) and
+  `declined` (always with a `state`); neither re-scopes the task by
+  itself. Reopen if `update_task` gains
   a field that re-scopes the task.
 - `group_abandoned` is not allowed: the sweep records it after
   `lease_expired` so that a job that wakes reads the abandon as a lost
@@ -122,8 +123,8 @@ Verification: `cargo test --locked -p autobahn-client`.
 
 ## Ruled out
 
-- "Don't write events while a job runs": the CANNON leads followed the
-  skills (apply the owner answer right after dispatch); the task notes
+- "Don't write events while a job runs": the dispatching leads followed
+  the skills (apply the owner answer right after dispatch); the task notes
   this is normal flow, so the reader of events had to change, not the
   writers.
 - Consulting only `lease_holder`/`lease_session_id` and dropping the

@@ -7351,12 +7351,12 @@ claimed from `blocked` stays `blocked` because `claim_task` does not move it
 got there through an event that is not allowed. So no state condition is
 needed; this answers finding 12.
 
-`Touched` covers what takes the lease or the task from the job — every
-case the review's finding 2 listed: a state change by `update_task` (the
-server clears the lease on it) or a re-proposal, an edit of the body,
-title or acceptance (the job's text changed), a group abandon, a release,
-completion or claim by anyone else, and the worker's own actor in another
-session (its claim has another session id). A `progress` note or an
+`Touched` covers what takes the lease or the task from the job: a state
+change by `update_task` (the server clears the lease on it) or a
+re-proposal, an edit of the body, title or acceptance (the job's text
+changed), a group abandon, a release, completion or claim by anyone else,
+and the worker's own actor in another session (its claim has another
+session id). A `progress` note or an
 applied owner answer by another actor leaves the lease in place and is
 allowed, as is a label, priority, assignee, workstream or `blocked_on`
 edit (AB-3841): on the first unattended fleet night, a lead's
@@ -8052,7 +8052,7 @@ that stage 1 answered on main cite the code at 5e4385a.
 | # | Finding | Answer |
 |---|---|---|
 | 1 | Lease ownership: `lease_holder` shows the job's actor until the sweep, so "nobody holds the lease" sent the job's own lease to the side branch | S1: ownership from the history; `Own { swept: false }` covers an expired, unswept lease; rule 2 of the draft is replaced |
-| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event that takes the lease or the task is `Touched` (AB-3841 narrowed this from every event outside an allowlist, which read a lead's `log_progress` or `owner_answer_applied` as a loss); S2 step 3 re-reads the history after the claim |
+| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event that takes the lease or the task is `Touched` (AB-3841 narrowed this from every event outside an allowlist, which read a lead's `log_progress` or `owner_answer_applied` as a loss; an assignee edit alone no longer stops a re-claim, a claim does); S2 step 3 re-reads the history after the claim |
 | 3 | `dispatch`'s wait returned only on `queued`, `running` with `exec_ok`, or `done`, so a fast worker that passed through `finishing` or `uploading` timed out the wait and was canceled | Fixed in stage 1: the wait returns the job for every phase except `dispatching`, `starting`, `running` or `stopping` without `exec_ok`, and `recovering` (`dispatch.rs:1346-1359`) |
 | 4 | The slot check matched slot `n` across all workers, so one worker's job starved another worker's queue | Fixed in stage 1: `try_slots` (`supervisor.rs:1990`) skips a state whose `job.worker` differs (`supervisor.rs:2005`, and again under the lock) |
 | 5 | Recovery did not advance its own phase | S8 |

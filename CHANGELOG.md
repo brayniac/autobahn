@@ -16,9 +16,9 @@ package when that version is new.
   takes the lease or the task (another session's claim or renewal, a
   release, a completion, a handoff, a group abandon, an `update_task` that
   changes the state or the title, body or acceptance) counts now; a label,
-  priority, assignee or workstream edit does not. Whether the lease still
-  names the job is checked on the renewal response's holder and session
-  before any push, as before. A genuine loss — the lease expires and
+  priority, assignee, workstream or `blocked_on` edit does not. Whether the
+  lease still names the job is checked on the renewal response's holder and
+  session before any push, as before. A genuine loss — the lease expires and
   another session claims (AB-3660's session-scoped semantics), or the task
   is re-scoped meanwhile — is still reported.
 - The web lead status page says when `lead.enabled = false` suppresses
