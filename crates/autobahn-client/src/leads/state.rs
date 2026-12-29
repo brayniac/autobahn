@@ -91,6 +91,10 @@ pub struct Ended {
     /// The saved scrollback.
     #[serde(default)]
     pub log: Option<PathBuf>,
+    /// It was killed at an interactive prompt the launch preflight does not
+    /// know (AB-3709).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +126,12 @@ pub struct Deaths {
     /// No launch before this.
     #[serde(default)]
     pub next_ms: Option<i64>,
+    /// The last death was at an interactive prompt the launch preflight
+    /// does not know (AB-3709), which counts as all [`MAX_DEATHS`] at once.
+    ///
+    /// [`MAX_DEATHS`]: super::decide::MAX_DEATHS
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +237,28 @@ impl ProjectDir {
     }
 }
 
+/// The owner task the launch preflight opened about the lead login
+/// (AB-3647), kept until a check passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialsTask {
+    /// `expired` (no launch) or `expiring` (a warning).
+    pub kind: String,
+    pub project: String,
+    pub task: String,
+}
+
+fn credentials_task_path(state_dir: &Path) -> PathBuf {
+    root(state_dir).join("credentials-task.json")
+}
+
+pub fn credentials_task(state_dir: &Path) -> Option<CredentialsTask> {
+    read(&credentials_task_path(state_dir))
+}
+
+pub fn set_credentials_task(state_dir: &Path, t: Option<&CredentialsTask>) -> Result<()> {
+    write_or_remove(&credentials_task_path(state_dir), t)
+}
+
 /// Keys of the project directories under `<state_dir>/leads/`.
 pub fn project_keys(state_dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(root(state_dir)) else {
@@ -314,6 +346,7 @@ mod tests {
         p.set_deaths(&Deaths {
             count: 2,
             next_ms: Some(9),
+            ..Default::default()
         })
         .unwrap();
         p.set_disabled(Some("owner")).unwrap();

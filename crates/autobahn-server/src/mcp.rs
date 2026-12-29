@@ -200,7 +200,9 @@ pub struct UpdateProjectArgs {
     /// in repo.
     pub repos: Option<Vec<String>>,
     /// Automatic-lead settings; each field left out keeps its value.
-    /// enabled (default true): false means no automatic lead on any client.
+    /// enabled (default true): false means no automatic lead on any client:
+    /// lead_demand says needed false and claim_lead refuses a launch
+    /// reservation; hand-run leads are unaffected.
     /// requires (default []): capability tags a client must all have, e.g.
     /// "os:macos", "worker:claude", "label:gpu". allow_merge (default
     /// true): whether an unattended lead may merge.
@@ -288,6 +290,12 @@ pub struct UpdateTaskArgs {
     pub workstream: Option<String>,
     /// Replaces all of the task's labels. An empty list removes them.
     pub labels: Option<Vec<String>>,
+    /// What a blocked task waits on: "person" (a decision or action only a
+    /// person can give) or "external" (a machine or the clock; attention
+    /// leaves it out). Empty string clears it. Only for a blocked task, or
+    /// together with state blocked; not for a held actor. Leaving blocked
+    /// clears it.
+    pub blocked_on: Option<String>,
     /// Edit even though another actor holds the lease. Recorded in the history.
     #[serde(default)]
     pub force: bool,
@@ -1131,6 +1139,7 @@ impl Mcp {
             ("assignee", p.assignee.is_some()),
             ("workstream", p.workstream.is_some()),
             ("labels", p.labels.is_some()),
+            ("blocked_on", p.blocked_on.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -1144,6 +1153,7 @@ impl Mcp {
             assignee: p.assignee,
             workstream: p.workstream,
             labels: p.labels,
+            blocked_on: p.blocked_on,
             force: p.force,
         };
         out(self
@@ -1445,7 +1455,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer; the call moves that client's last_seen, and capable and missing say whether it may lead the project now (the project in its lead_projects, every tag of settings.requires present, seen within 5 minutes) and which required tags it lacks, with capable_note saying why not. settings are the project's lead settings: enabled, requires, allow_merge."
+        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists and settings.enabled is true; with enabled false it is false and the reasons are listed for information only), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer; the call moves that client's last_seen, and capable and missing say whether it may lead the project now (the project in its lead_projects, every tag of settings.requires present, seen within 5 minutes) and which required tags it lacks, with capable_note saying why not. settings are the project's lead settings: enabled, requires, allow_merge."
     )]
     async fn lead_demand(
         &self,
@@ -1822,7 +1832,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox), proposed_memory (a memory waiting for review_memory; more than 5 in one scope are one item), owner_rules_over_cap (a project's standing owner rules are too long to give a worker all of them), stale_owner_memories (a scope's owner memories that a person should check), memory_activated (an owner or user-scoped memory activated in the last 14 days, by either route; import batches are grouped; nothing removes it early); within a kind, oldest first. A task can appear under several kinds. The memory kinds have no task, give the memory ids in memories, and have no project when the memories belong to a customer, a repository or a person."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked whose blocked_on is person or unset; one marked blocked_on external, waiting on a machine or the clock such as a parked experiment, is left out but still shows in project_brief and search_tasks), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox), proposed_memory (a memory waiting for review_memory; more than 5 in one scope are one item), owner_rules_over_cap (a project's standing owner rules are too long to give a worker all of them), stale_owner_memories (a scope's owner memories that a person should check), memory_activated (an owner or user-scoped memory activated in the last 14 days, by either route; import batches are grouped; nothing removes it early); within a kind, oldest first. A task can appear under several kinds. The memory kinds have no task, give the memory ids in memories, and have no project when the memories belong to a customer, a repository or a person."
     )]
     async fn attention(
         &self,

@@ -77,6 +77,8 @@ pub struct Input<'a> {
     pub refusal: Option<&'a str>,
     /// The automatic-work budget's word that the share is spent (AB-2514).
     pub over_budget: Option<&'a str>,
+    /// What the launch preflight found missing (AB-3647).
+    pub preflight: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,15 @@ pub fn decide(i: &Input) -> Verdict {
     if let Some(why) = i.disabled {
         return wait(format!("disabled on this client: {}", why.trim()));
     }
+    // The server's off switch (AB-3708). A new server also refuses the
+    // reservation; this check holds against an older one.
+    if !i.demand.settings.enabled {
+        return wait(
+            "lead.enabled = false in the project's lead settings on the server \
+             (update_project); no automatic lead"
+                .into(),
+        );
+    }
     if i.deaths.count >= MAX_DEATHS {
         return wait(format!(
             "stopped after {} deaths in a row; `autobahn-client leads reset` or the owner's \
@@ -100,6 +111,9 @@ pub fn decide(i: &Input) -> Verdict {
     }
     if let Some(r) = i.refusal {
         return wait(format!("refused: {r}"));
+    }
+    if let Some(p) = i.preflight {
+        return wait(format!("the launch preflight failed: {p}"));
     }
     if let Some(b) = i.over_budget {
         return wait(format!("no budget for automatic work: {b}"));
@@ -198,6 +212,7 @@ mod tests {
         disabled: Option<String>,
         refusal: Option<String>,
         over_budget: Option<String>,
+        preflight: Option<String>,
         now: i64,
     }
 
@@ -215,6 +230,7 @@ mod tests {
                 disabled: None,
                 refusal: None,
                 over_budget: None,
+                preflight: None,
                 now: NOW,
             }
         }
@@ -234,6 +250,7 @@ mod tests {
                 disabled: self.disabled.as_deref(),
                 refusal: self.refusal.as_deref(),
                 over_budget: self.over_budget.as_deref(),
+                preflight: self.preflight.as_deref(),
             })
         }
         fn waits(&self, what: &str) {
@@ -247,6 +264,24 @@ mod tests {
     #[test]
     fn launches_with_old_enough_demand_on_two_passes() {
         assert_eq!(Case::new().run(), Verdict::Launch);
+    }
+
+    #[test]
+    fn lead_enabled_false_on_the_server_waits_and_names_the_setting() {
+        let mut c = Case::new();
+        c.demand.settings.enabled = false;
+        c.waits("lead.enabled = false");
+        c.demand.settings.enabled = true;
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    #[test]
+    fn a_demand_without_settings_counts_as_enabled() {
+        let d: Demand = serde_json::from_str(r#"{"needed": true}"#).unwrap();
+        assert!(d.settings.enabled);
+        let d: Demand =
+            serde_json::from_str(r#"{"settings": {"enabled": false, "requires": []}}"#).unwrap();
+        assert!(!d.settings.enabled);
     }
 
     #[test]
@@ -345,6 +380,7 @@ mod tests {
         c.deaths = Deaths {
             count: 2,
             next_ms: Some(NOW + MIN),
+            ..Default::default()
         };
         c.waits("backing off after 2");
         c.deaths.next_ms = Some(NOW);
@@ -369,6 +405,15 @@ mod tests {
         c.over_budget = Some("the automatic share (50%) is spent".into());
         c.waits("no budget for automatic work");
         c.over_budget = None;
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    #[test]
+    fn a_failed_preflight_stops_launches() {
+        let mut c = Case::new();
+        c.preflight = Some("credentials: expired".into());
+        c.waits("the launch preflight failed: credentials: expired");
+        c.preflight = None;
         assert_eq!(c.run(), Verdict::Launch);
     }
 }

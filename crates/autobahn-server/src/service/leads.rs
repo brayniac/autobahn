@@ -15,7 +15,7 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 
 use super::accounting::check_stream_ids;
-use super::clients::capability;
+use super::clients::{capability, lead_settings};
 use super::projects::{ProjectRef, refuse_merged};
 use super::tasks::MINUTE_MS;
 use super::{EventScope, Service};
@@ -361,6 +361,16 @@ impl Service {
         let p = self.resolve_project(actor, project).await?;
         let mut tx = self.write_tx().await?;
         refuse_merged(&mut tx, &p.id).await?;
+        // The off switch (AB-3708): a launch reservation is the automatic
+        // launch's first step, so lead.enabled = false refuses it. A hand-run
+        // lead claims without reserve and is unaffected.
+        if c.reserve && !lead_settings(&mut tx, &p.id).await?.enabled {
+            return Err(Error::Forbidden(format!(
+                "{} has lead.enabled = false (update_project's lead settings): no \
+                 automatic lead is launched for it, so no launch reservation is taken",
+                p.key
+            )));
+        }
         check_client_capable(&mut tx, actor, &p, client.as_deref(), self.clock.now()).await?;
         let now = self.clock.now();
         let mut row = fetch(&mut tx, &p.id, &scope).await?;

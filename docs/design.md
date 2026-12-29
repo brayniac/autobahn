@@ -1897,8 +1897,10 @@ record.
 
 `lead_demand` (AB-2511) answers "does this project need a lead now?" for
 autobahn-client's leads loop (AB-2513), which calls it once per pass for each
-project it may lead and launches only when `needed` is true and no lease is
-held. It is the server half of section 1 of the project doc
+project it may lead and launches only when there is demand, no lease is
+held and `settings.enabled` is true. `needed` is true when there is at least
+one reason and `lead.enabled` is true ("Project lead settings" below). It
+is the server half of section 1 of the project doc
 `design/lead-sessions-in-tmux`. Like `attention` it is a read over existing
 tables plus `lead_leases`, scoped to one project the caller can see (another
 project answers not found), and it stores nothing. The code is
@@ -2026,6 +2028,24 @@ field left out keeps its value. `get_project`, `update_project` and
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
+
+`lead.enabled = false` is enforced in three places (AB-3708), so an old
+client against a new server and a new client against an old server both
+launch nothing:
+
+- `lead_demand` returns `needed: false` whatever the reasons. The reasons
+  are still listed, for information: the lead status page and a person
+  reading the call see what is waiting.
+- `claim_lead` with `reserve: true` (the launch reservation, an automatic
+  launch's first step) is refused, naming the setting. A claim without
+  `reserve`, a hand-run lead's, is not checked.
+- autobahn-client's leads loop does not launch while the response's
+  `settings.enabled` is false, and logs why ("lead.enabled = false in the
+  project's lead settings on the server"). It reads `lead_demand` every
+  round, so a project turned back on launches again without a restart.
+
+A lead already running when the setting is turned off is not wound down;
+it ends as it would have.
 
 The server does not stop an agent from changing them; that an unattended
 lead does not is the lead skill's rule (design section 5), as for the rest
@@ -3438,9 +3458,11 @@ and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
 unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
 ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
 (AB-10). `scripts/connect-agent codex` writes
-`env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
-config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
-`AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
+`env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED",
+"AUTOBAHN_LEAD_SUBSCRIPTION"]` into the `autobahn-client` table in
+config.toml (AB-70, and AB-3126 for the two lead variables); with it, a
+`codex exec` (0.173.0) started with `AUTOBAHN_WORKER` set was refused
+`pickup` and `checkpoint`. A Codex profile
 whose `autobahn-client` table lacks that key (registered by hand or by an
 older script) needs it, or
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
@@ -8872,14 +8894,15 @@ A round, per enabled project: `lead_demand`; answers to its own questions
 these holds (`leads::decide`): demand on two consecutive rounds, the
 oldest reason at least `start_after_minutes` old, `min_gap_minutes` since
 the last session ended, past the death backoff, under
-`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
+`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, the
+response's `settings.enabled` true (AB-3708), no lead lease
 or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
 path under the platform's limit (104 bytes on macOS, 108 on Linux), the
-automatic-work budget not spent (below), and no
-headless worker that runs without `[isolation]` for the project unless
-`allow_unsandboxed_workers` is true. After a clean suspend only reasons
-whose `since` is at or after the release count. No launch without a
-successful `lead_demand`.
+automatic-work budget not spent (below), the launch preflight passed
+(below), and no headless worker that runs without `[isolation]` for the
+project unless `allow_unsandboxed_workers` is true. After a clean suspend
+only reasons whose `since` is at or after the release count. No launch
+without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -8900,8 +8923,8 @@ died without a handoff at TIME ...".
 Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is
-  saved, the session killed and counted as died (an update, login or trust
-  prompt);
+  saved, the session killed and counted as died (a prompt the preflight
+  did not foresee);
 - a session that released its lease and sits idle at its prompt gets
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
@@ -8949,17 +8972,19 @@ session with no record counts toward `max_concurrent` and is left alone.
 
 Notices (`<state_dir>/leads/notices/`, reported by `autobahn-client
 notices` while they hold): tmux not found, the socket path too long,
-unsandboxed workers, a failed launch, a lead that keeps dying, and the
-automatic-work budget spent or unreadable (below; also written by
-`dispatch`).
+unsandboxed workers, a failed launch, a lead that keeps dying, a failed
+launch preflight or a lead login that has expired or expires soon
+(below), and the automatic-work budget spent or unreadable (below; also
+written by `dispatch`).
 
 `autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`:
 `list` prints the socket, each project's session, launches, deaths, last
 end, owner question and the attach command (`tmux -S <socket> attach -t
 lead-<KEY>`); `stop` asks the service to wind a lead down; `check` reports
 tmux, the socket, the client id and tags, each project's repo and
-unsandboxed workers, and with a token the server's demand, capability and
-lease. `check` does not launch a lead.
+unsandboxed workers, the launch preflight (below; reported, nothing
+written), and with a token the server's demand, capability and lease.
+`check` does not launch a lead.
 
 Not done here: `service uninstall`, which the design has wind every lead
 down first, does not exist (remove leads with `leads stop` or by turning
@@ -8967,6 +8992,114 @@ down first, does not exist (remove leads with `leads stop` or by turning
 which needs the finished experiments the loop does not read (the leads loop
 sends none); a quota message seen in the pane stopping launches for the
 day.
+
+#### The launch preflight (AB-3647, AB-3709)
+
+These things stop an unattended Claude Code lead at an interactive prompt,
+where it sits until the 3-minute convert timeout counts it as a death:
+a repository the CLI has no trust record for, a profile's first-run
+prompts (below), a login that has expired, and an update prompt. The loop
+checks the first three before a launch (`leads::preflight`) and the launch
+environment removes the fourth. A failed preflight is a wait in `decide`,
+so it is never a launch and never a death. The service reads where the
+login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
+`HOME`.
+
+- Repo trust. Claude Code 2.1.358 has no `claude config` command; its own
+  refusal text for an untrusted folder says to set
+  `projects[<path>].hasTrustDialogAccepted: true` in the global config,
+  `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`. The record of a
+  repo trusted by hand at the dialog has that field (with others the CLI
+  keeps for itself). The preflight looks for it on the canonical repo path
+  and the folders above it (a folder under a trusted one is trusted), the
+  home folder aside (the CLI never records its trust), and writes it when
+  missing: read, set, a temporary file with the old file's mode, a rename.
+  A file or entry not of that shape fails the preflight with a notice and
+  is not written. A repo that is the home folder fails.
+- First-run prompts. The preflight writes each key of
+  `preflight::FIRST_RUN_KEYS` that is missing from the same global config,
+  with the same read, set and rename, and keeps an owner's own answer
+  (below). A key that is not a boolean fails the preflight and nothing is
+  written.
+- Credentials. The file the budget reads (the lead subscription's
+  `credentials`, else `<config dir>/.credentials.json`), of which only
+  `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
+  two tokens are present are parsed; the tokens are never held as strings
+  and a parse error's text is not reported, since it can quote the file.
+  With a refresh token the login lasts until `refreshTokenExpiresAt` (the
+  CLI renews the access token, whose expiry is hours away); without one,
+  until `expiresAt`. Missing or expired: no launch, the client notice
+  `credentials`, and one owner task "automatic leads on HOST: the lead
+  login needs signing in" (`blocked`, `needs-owner`, in the first project
+  led with claude) naming the file, the expiry time and what to run
+  (`claude auth login` under the lead's `CLAUDE_CONFIG_DIR`). Within
+  `[leads] credentials_warn_hours` (default 48) of the expiry: launches go
+  on, the notice `credentials-expiring` and the task "... the lead login
+  expires soon", once. The task is recorded in
+  `<state_dir>/leads/credentials-task.json` and moved to done
+  (`update_task`) by the first check that no longer finds its condition.
+  `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
+  the CLI keeps its login in the keychain, which is not read), is "not
+  checked" and blocks nothing.
+- Updates. A launch of `claude` sets `DISABLE_AUTOUPDATER=1`, and
+  `CLAUDE_CONFIG_DIR` when the service has it, so the session uses the
+  login the preflight checked. The owner updates the lead CLI (`claude
+  update`); the service's binary-change restart covers the client's own
+  binary.
+
+A lead CLI other than `claude` (agy, pi) gets every check as "not
+checked": nothing is written, nothing blocks, no updater variable is
+added, and its screen is not read for a prompt (below). `CLAUDE_CONFIG_DIR`
+is still passed through when the service has it set, as for any lead CLI.
+
+##### First-run prompts
+
+A profile no one has started Claude Code in interactively raises prompts
+that the first session answers once; an unattended lead cannot. The list
+below is of Claude Code 2.1.358 (`preflight::CHECKED_CLI_VERSION`). Each
+seeded key was found by starting the CLI in a throwaway profile
+(`CLAUDE_CONFIG_DIR` under `/tmp`, in tmux), answering the prompt and
+diffing the profile's `.claude.json` (key names and booleans only), then
+checked by seeding the key in another fresh profile and seeing no prompt;
+the method, to repeat for the next prompt, is in
+`docs/journal/2026-12-29-lead-first-run-prompts.md`.
+
+| Prompt | When | Settled by |
+| --- | --- | --- |
+| Theme picker, "Choose the text style that looks best with your terminal" | `hasCompletedOnboarding` absent or false | seeded `hasCompletedOnboarding: true` |
+| "Trust this folder?" | no trust record on the repo or a folder above it | seeded `projects[<repo>].hasTrustDialogAccepted: true` |
+| "Claude in Chrome extension detected" | the CLI found the extension in a browser profile (cached as `cachedChromeExtensionInstalled`), the login is a claude.ai subscription, and the server's feature flag `tengu_chrome_auto_enable` (cached in the config) is on | seeded `claudeInChromeDefaultEnabled: false` ("No, keep browser tools off"); an owner's `true` is kept |
+| "Select login method" | no login | the credentials check: no launch, owner task |
+| Update prompt | a newer CLI | `DISABLE_AUTOUPDATER=1` in the launch env |
+
+Seen and not a prompt: the "Auto mode is now Claude Code's default
+permission mode" notice at the top of the first session, which waits for
+nothing. `theme` is not needed: without it the CLI uses its default.
+
+Not seeded. Each is named in the 2.1.358 binary but was not raised in the
+throwaway profile, and each is a decision the owner makes, not a default:
+
+- `--dangerously-skip-permissions` in the lead's command raises a bypass
+  mode warning (`skipDangerousModePermissionPrompt` in settings). The
+  default lead command is `claude`.
+- `ANTHROPIC_API_KEY` in the lead's environment raises an approval of that
+  key (`customApiKeyResponses`).
+- A repository's `.mcp.json` raises an approval of its servers
+  (`enabledMcpjsonServers`, `enableAllProjectMcpServers`).
+- Account notices the server sends, such as the consumer terms choice
+  (`groveChoiceSeenAt` in a profile where it was answered).
+
+The backstop for a prompt not on the list: when a session has not claimed
+its lease at the convert timeout, the loop reads its screen before killing
+it. If the last lines show a Claude Code selection dialog
+(`preflight::stopped_at_prompt`: "enter to confirm", "enter to continue",
+"enter to select", "↑/↓ to navigate" or "Select login method"), the death
+counts as all 3 at once (`Deaths.at_prompt`), since a relaunch would meet
+the same dialog, and the next round asks the owner on the task "automatic
+lead for KEY stopped at a prompt the preflight does not know", with the
+screen, to answer it once by hand in the lead's login and reset
+(recommended) or disable. A prompt drawn any other way is a death like any
+other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
 #### The automatic-work budget (AB-2514)
 
@@ -8997,15 +9130,18 @@ file itself; the client only reads it.
 Readings are cached for five minutes per subscription (`budget::Budget`),
 shared between `dispatch` and the leads loop. A reading whose `resets_at`
 passed is stale (AB-3628; AB-2514 counted it as a fresh, unspent window):
-the budget is unknown, which fails open with a notice, until the provider
-serves the new window, so the weekly rollover frees the budget without a
-successful fetch and never leaves a burn window open. When a read fails,
+the budget is unknown until the provider serves the new window, so a
+burn window is never left open past its reset. When a read fails,
 the last reading of the current window still serves while the allowance
 keeps accruing, so a standing can relax (and the burn window open) with no
-new data: that is the fail-open policy, and the log names the cached
-reading. Without one the budget is unknown: a notice, and no pause (the
-daily session and concurrency caps still bound spend; reopen if an outage
-ever lets automatic work eat the reserve). A budget notice carries the
+new data, and the log names the cached reading. Without one the budget is
+unknown: a notice, and (AB-3693,
+`docs/journal/2026-12-28-keychain-budget-read.md`) the leads loop
+launches no unattended lead on the subscription until a reading is in,
+while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
+on a client that can never read the usage (a macOS login in the keychain,
+before AB-3693) that left the share unenforced for every unattended
+launch. A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -9018,6 +9154,7 @@ pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
 credentials = "~/.claude/.credentials.json"   # the default
+# keychain_service = "Claude Code-credentials"  # macOS; derived by default
 # usage_url = "https://api.anthropic.com/api/oauth/usage"  # the default
 
 [workers.claude]
@@ -9044,10 +9181,21 @@ A `credentials` value starting `~/` is expanded against HOME, so the
 example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
-with), else `~/.claude/.credentials.json`. On a machine whose agent CLI
-holds its credentials elsewhere (macOS can use the keychain), the file
-does not exist and the budget is unknown: automatic work is not paused
-there, and the notice says so. A worker that is subscription-billed but
+with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
+login in the login keychain and writes no file (AB-3693); when the file
+does not exist there, the token is read with `/usr/bin/security
+find-generic-password -s <service> -w`, whose output is used only as the
+request's bearer token and never logged. The service is `Claude
+Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
+profile, the same with `-` and the first 8 hex digits of the SHA-256 of
+the profile directory appended (the directory of a configured
+`credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
+overrides it. The rule was not checked against a Mac's keychain when it
+was written; `security dump-keychain` (without `-d`, which prints no
+secrets) lists the names. Off macOS a missing file is an error and the
+budget is unknown. `leads list` and `leads check` print a budget line for
+every `[subscriptions]` entry, the `[leads]` one first, naming the file or
+keychain item its token was read from. A worker that is subscription-billed but
 names no `[subscriptions]` entry is outside every budget; the key is
 explicit by design (other vendors' workers are subscription-billed too),
 and, once any `[subscriptions]` entry exists, `autobahn-client leads`
@@ -14930,7 +15078,7 @@ kind, so under several kinds at once (for example `review` and
 | `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
-| `blocked` | the task is in state `blocked` | the task's last update |
+| `blocked` | the task is in state `blocked` and its `blocked_on` is `person` or unset (not `external`) | the task's last update |
 | `proposed` | the task is open and proposed (created by a held actor, not yet accepted); `why` names the creator | the task's creation |
 | `proposed_memory` | a memory waits for `review_memory`; more than 5 in one scope are one item | the oldest proposal's creation |
 | `owner_rules_over_cap` | the standing owner rules of a project are too long for a worker to get them all; one item per project | the creation of the newest rule left out |
@@ -14970,8 +15118,23 @@ Limits of what the server knows:
   and does not produce this). Nor does a state change: a task completed
   without a claim and later reopened, or moved to `backlog`, is listed
   again with its old failure.
-- There is no "blocked on a decision" state or tag. Every `blocked` task is
-  listed; the reader decides whether it needs a decision.
+- A `blocked` task carries `blocked_on` (AB-3697, migration 0032): `person`
+  (a decision or action only a person can give), `external` (a machine or the
+  clock: a parked experiment, a backfill, a sampler) or unset. It is set with
+  `update_task` (only on a blocked task or with `state` blocked; a held actor
+  cannot set it, since `external` removes the task from this feed) and shown
+  by `get_task`, `search_tasks` and `project_brief`. `attention` lists a
+  blocked task when it is `person` or unset, so a task nobody marked still
+  appears, as before; an `external` one is left out, with no separate kind.
+  The mark lasts as long as the block: a trigger clears it whenever the
+  state changes to anything but `blocked`. `release_task` to `blocked` with
+  a handoff that has `autobahn-park:` lines, on a task labelled
+  `experiment`, sets `external`, so the client's parked-experiment flow
+  needs no human step, and the resumed dispatch's claim and release clear
+  it. Any other release to `blocked` leaves it unset. `lead_demand`'s
+  `experiment_returned` does not read it. A timed wait (`blocked_until`) was
+  not added: one field covers it, with the owner marking the wait `external`
+  and `lead_demand` or a watcher returning the task.
 - A section is "Open questions" if a `#` heading (up to three spaces of
   indent, one or more `#`, then a space, a tab or the end of the line) has
   that text (case-insensitive, optional trailing colon and closing `#`s). A

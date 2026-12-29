@@ -911,3 +911,87 @@ async fn removing_a_member_stops_their_client_from_leading() {
         a.text
     );
 }
+
+async fn set_enabled(w: &World, key: &str, enabled: bool) {
+    w.svc
+        .update_project(
+            &w.alice,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&LeadSettingsUpdate {
+                enabled: Some(enabled),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lead_enabled_false_suppresses_demand_and_refuses_the_launch_reservation() {
+    let w = world().await;
+    w.svc
+        .register_client(&w.client, "c1", &reg(&[], &["WEB"]))
+        .await
+        .unwrap();
+    let task = review_task(&w).await;
+    let claim = |session: &str, reserve: bool| NewLeadClaim {
+        session: session.into(),
+        client: Some("c1".into()),
+        reserve,
+        ..Default::default()
+    };
+    set_enabled(&w, "WEB", false).await;
+    // Not needed; the reasons are still listed, for information.
+    let d = demand(&w, "c1").await;
+    assert!(!d.needed);
+    assert!(!d.settings.enabled);
+    assert_eq!(d.reasons.len(), 1);
+    assert_eq!(d.reasons[0].task, task);
+    // The automatic launch's reservation is refused, naming the setting.
+    let m = forbidden(
+        w.svc
+            .claim_lead(&w.client, "WEB", &claim("s1", true))
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("lead.enabled = false"), "{m}");
+    assert!(
+        w.svc
+            .lead_lease(&w.alice, "WEB", None)
+            .await
+            .unwrap()
+            .lease
+            .is_none()
+    );
+    // A hand-run lead's claim (no reserve) is unaffected.
+    w.svc
+        .claim_lead(&w.lead, "WEB", &claim("s0", false))
+        .await
+        .unwrap();
+    w.svc
+        .release_lead(
+            &w.lead,
+            "WEB",
+            &NewLeadRelease {
+                session: "s0".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Flipped back on: needed again, and the reservation is taken.
+    set_enabled(&w, "WEB", true).await;
+    let d = demand(&w, "c1").await;
+    assert!(d.needed && d.settings.enabled);
+    let r = w
+        .svc
+        .claim_lead(&w.client, "WEB", &claim("s1", true))
+        .await
+        .unwrap();
+    assert!(r.lease.reserved);
+}

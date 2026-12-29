@@ -31,6 +31,29 @@ pub struct Demand {
     pub missing: Vec<String>,
     #[serde(default)]
     pub capable_note: Option<String>,
+    /// The project's lead settings, re-read every pass, so a project
+    /// flipped back on launches again without a restart.
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// What the loop reads of `lead_demand`'s `settings`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Settings {
+    /// `lead.enabled`: false means no automatic lead on any client
+    /// (AB-3708). A server that sends no settings counts as enabled.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn enabled_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +154,9 @@ pub trait LeadServer {
     /// The open task titled `title` in `project`, else a new one, blocked
     /// and labelled needs-owner. Returns its reference.
     async fn owner_task(&self, project: &str, title: &str, body: &str) -> Result<String>;
+    /// Move an owner task the client opened to done: what it asked for
+    /// holds again.
+    async fn close_owner_task(&self, task: &str) -> Result<()>;
     /// `ask_owner` with `applied_by: "client"`. Returns the question id.
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String>;
     async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()>;
@@ -255,6 +281,14 @@ impl LeadServer for TrackerServer {
             .as_str()
             .map(String::from)
             .context("create_task returned no ref")
+    }
+
+    async fn close_owner_task(&self, task: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call("update_task", json!({"task": task, "state": "done"}))
+            .await?;
+        Ok(())
     }
 
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String> {

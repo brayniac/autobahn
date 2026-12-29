@@ -865,6 +865,7 @@ max_concurrent = 2                  # leads at once on this machine
 labels = ["gpu"]                    # optional: matched against the project's lead.requires
 # tmux = "/opt/homebrew/bin/tmux"   # optional: else tmux on PATH
 # allow_unsandboxed_workers = true  # see below
+# credentials_warn_hours = 48       # warn this long before the lead login expires
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
@@ -882,12 +883,30 @@ The service reads the file again every minute: unlisting a project (or
 turning `[leads]` off) winds its lead down, and other changes apply at the
 next launch. Leads run on the service's own tmux server, so your own tmux
 is never touched; attach with the command `autobahn-client leads` prints
-(`tmux -S <state_dir>/leads/tmux.sock attach -t lead-AB`). The repository
-must have been trusted once by hand in Claude Code, and its update and
-login prompts dealt with: a session that has not claimed the lead lease 3
-minutes after its launch is killed and counted as a death. After 3 deaths
-in a row the client stops, and asks you on a task "automatic lead for AB
-keeps dying" whether to reset or disable.
+(`tmux -S <state_dir>/leads/tmux.sock attach -t lead-AB`).
+
+Before each launch of a `claude` lead the service runs a preflight
+(docs/design.md, "The launch preflight"), in the login of its own
+environment (`CLAUDE_CONFIG_DIR`, else `~/.claude`). It writes the repo's
+trust record into the CLI's config when it is missing, so no trust prompt
+appears, and the answers to a new profile's first-run prompts: onboarding
+done (no theme picker) and, unless you turned them on, browser tools off
+(no "Claude in Chrome extension detected"). It checks that the login's
+credentials file is there and has not expired: if it has, no lead launches
+and a task asks you to sign in again (`claude auth login`), and it closes
+once the login is valid; 48 hours before the expiry (`[leads]
+credentials_warn_hours`) a task warns you once. It launches the CLI with
+`DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
+update the lead CLI yourself (`claude update`). `leads check` shows each
+project's preflight. A failed preflight is not a death. Other lead CLIs
+(agy, pi) are not checked. A `claude` lead that still stops at a prompt
+is killed at the 3-minute timeout below, and the client asks you at once,
+on a task with its screen, to answer the prompt by hand and reset.
+
+A session that has not claimed the lead lease 3 minutes after its launch
+is killed and counted as a death. After 3 deaths in a row the client
+stops, and asks you on a task "automatic lead for AB keeps dying" whether
+to reset or disable.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any
@@ -905,6 +924,7 @@ automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never d
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
 # credentials = "~/.claude/.credentials.json"   # the default
+# keychain_service = "..."     # macOS: the keychain item, when no file exists
 
 [workers.claude]
 subscription = "anthropic"     # billing = "subscription" workers only
@@ -921,9 +941,13 @@ limit lifts to `burn_share`, since unused quota is lost at the reset.
 no lead (a notice says which limit: ahead of pace, share spent, or burn
 window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
-proceeds. An open burn window and an unreadable or stale budget raise
-notices of their own; a budget notice that names its window's reset
-expires there.
+proceeds. While the usage cannot be read (or the reading is stale) the
+service launches no lead either, and a `dispatch` warns and proceeds. On
+macOS, with no credentials file, the token is read from the keychain item
+Claude Code keeps its login in; `leads check` names the file or item each
+subscription's usage was read with. An open burn window and an unreadable
+or stale budget raise notices of their own; a budget notice that names its
+window's reset expires there.
 
 An unattended lead dispatches only workers naming its `[leads]
 subscription` or `billing = "local"` ones; `dispatch` refuses any other

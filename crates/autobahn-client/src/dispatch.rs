@@ -1511,6 +1511,12 @@ impl Dispatcher {
                     }
                 };
                 prepared.warnings.push(format!("{message}; {how}"));
+            } else if let crate::budget::Standing::Unknown { message } = standing {
+                // AB-3693: an unknown budget refuses the leads loop's
+                // unattended launches; a dispatch warns and proceeds.
+                prepared.warnings.push(format!(
+                    "{message}; this job runs anyway, unchecked against the automatic share"
+                ));
             }
         }
         let (prompt_template, prompt_template_version) = match &opts.group {
