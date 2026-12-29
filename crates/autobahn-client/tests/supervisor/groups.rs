@@ -721,6 +721,41 @@ async fn a_refused_explicit_slot_dispatch_keeps_the_stopped_marker() {
     assert_eq!(local_job_count(&s), 1);
 }
 
+/// A scope-refused interrupted-repeat group dispatch — `dispatch(task,
+/// workers, ...)` repeated with identical arguments over an existing group
+/// file — keeps an existing `stopped` marker (AB-3772): the repeat clears
+/// the stop in `start_slot`, after its scope check. Clearing `stopped` in
+/// `dispatch_group` before `dispatch_next` runs erases it.
+#[tokio::test]
+async fn a_refused_interrupted_repeat_group_dispatch_keeps_the_stopped_marker() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    edit_body(&s).await;
+    let o = pass(&attended, &s).await;
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    let before = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert!(before.stopped.is_some());
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    let e = lead
+        .dispatch_group(&other_tracker(&s), "WEB-1", &s.repo, args(&s))
+        .await
+        .unwrap_err();
+    let m = format!("{e:#}");
+    assert!(
+        m.contains("refused") && m.contains("\"account-b\"") && m.contains("\"account-a\""),
+        "{m}"
+    );
+    let after = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(after.stopped, before.stopped);
+    assert!(matches!(
+        pass(&attended, &s).await,
+        Outcome::NeedsLead(w) if w.contains("stopped")
+    ));
+    assert_eq!(local_job_count(&s), 1);
+}
+
 /// The experiment resume's `Live` backend asks the dispatcher's scope, so
 /// an unattended lead's pass over a parked task whose worker is off its
 /// subscription is out of scope, and an attended one is not (AB-3659).
