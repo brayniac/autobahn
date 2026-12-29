@@ -15167,13 +15167,16 @@ owner:
 
 - `review`: yes. A task in review is lead demand; `lead_demand`'s `review`
   reason summons a lead to review it.
-- `open_questions`: yes. The lead that reviews the handoff answers its open
-  questions, passes them to the next worker, or escalates one by labelling
-  the task `needs-owner` and asking an owner question.
+- `open_questions`: left out. For a task in review, the lead that reviews
+  the handoff answers its open questions, passes them to the next worker or
+  escalates them to the owner. For a task in any other state no lead starts
+  because of the question: it stays in the latest handoff until someone
+  picks the task up, and neither `attention` nor the overview badge shows
+  it.
 - `failed_attempt` and `lease_expired`: no. `lead_demand` has no reason for
   them, so no lead starts, and the `lead-resume` skill's
   `references/unattended.md` forbids an unattended lead to dispatch a task
-  that no handoff names.
+  that no handoff names or that its own review filed.
 - `blocked`: already filtered by `blocked_on` (AB-3697); a task blocked on
   a person or with `blocked_on` unset is the owner's.
 - `proposed`: no. `references/unattended.md` forbids an unattended lead to
@@ -16143,8 +16146,9 @@ in this order:
    blocked task counts for neither badge until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
-   claimed from review; it is folded into "open question", since every
-   unlabelled question now reads With lead. The attention service and the
+   claimed from review; it is folded into "open question", since, with
+   `lead.enabled` false, every unlabelled question on a task that is not
+   blocked reads With lead. The attention service and the
    MCP `attention` tool know nothing of the label: with `lead.enabled`
    false they list every question as `open_questions`, and with it true
    none.

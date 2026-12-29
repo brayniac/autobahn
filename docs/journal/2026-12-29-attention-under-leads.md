@@ -29,9 +29,12 @@ No schema change and no parameter. Per kind:
 
 - `review`: left out. A task in review is lead demand: `lead_demand`'s
   `review` reason (`service/lead_demand.rs`) summons a lead to review it.
-- `open_questions`: left out. The lead that reviews the handoff answers its
-  open questions, passes them to the next worker, or escalates one by
-  labelling the task `needs-owner` and asking an owner question.
+- `open_questions`: left out. For a task in review, the lead that reviews
+  the handoff answers its open questions, passes them to the next worker or
+  escalates them to the owner. For a task in any other state no lead starts
+  because of the question: it stays in the latest handoff until someone
+  picks the task up, and neither `attention` nor the overview badge shows
+  it.
 - `failed_attempt`, `lease_expired`, `proposed`: kept; see Decisions.
 - `blocked`: unchanged, filtered by `blocked_on` (AB-3697).
 - The four memory kinds: kept. The project flag cannot scope them; their
@@ -78,12 +81,18 @@ Removing either filter, or adding it to `failed_attempt`, either
 - `failed_attempt` and `lease_expired` keep paging. `lead_demand` has no
   reason for them (`LEAD_DEMAND_KINDS`), so no lead starts, and the
   `lead-resume` skill's `references/unattended.md` forbids an unattended
-  lead to dispatch a task that no handoff names.
+  lead to dispatch a task that no handoff names or that its own review
+  filed.
 - `proposed` keeps paging, though the task said it likely moves. The same
   file forbids an unattended lead to accept what needs an owner, and no
   lead step lists proposals. The web Inbox (`inbox_data`) and the
   overview's Proposed column read this kind, so filtering it would hide
   proposals from the only person who can accept them.
+- `open_questions` is filtered for every task state, as the owner asked,
+  though no lead starts for a question on a task not in review. Reopen if a
+  question left on a ready task is missed. Filtering it only for tasks in
+  review was ruled out: the owner asked not to be paged for every handoff
+  question.
 - A first version (0e83a8d) filtered all five; its review rejected that for
   the reasons above, and ba1f48c narrowed it.
 

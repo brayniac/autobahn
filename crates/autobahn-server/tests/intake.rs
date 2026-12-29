@@ -54,24 +54,6 @@ async fn world_with_clock(clock: Clock) -> World {
     svc.create_project(&alice, "acme", "RES", "Research", "", None)
         .await
         .unwrap();
-    // `lead.enabled` defaults to true, which leaves `proposed` items out of
-    // `attention` (AB-3790). These tests cover the person triaging the
-    // inbox, so leads are off.
-    svc.update_project(
-        &alice,
-        "RES",
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(&autobahn_server::service::clients::LeadSettingsUpdate {
-            enabled: Some(false),
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
     let (_, lead_tok) = svc.create_token("alice", None, "").await.unwrap();
     let (finder, finder_tok) = svc
         .create_token_with_intake("alice", Some("paper-finder"), "", true)

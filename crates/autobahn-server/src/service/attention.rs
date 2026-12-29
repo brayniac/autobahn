@@ -28,11 +28,14 @@ pub const ATTENTION_KINDS: [&str; 10] = [
 /// The kinds `attention` leaves out for a project whose `lead.enabled` is
 /// true (AB-3790): work an unattended lead handles without the owner. A task
 /// in review is lead demand (`lead_demand`'s `review` reason summons a
-/// lead), and the reviewing lead answers a handoff's open questions, passes
-/// them to the next worker, or escalates them to the owner. Every other kind
-/// pages in every project: no lead starts for a failed attempt or an expired
-/// lease, and an unattended lead does not dispatch a task that no handoff
-/// names or accept a proposed task that needs an owner.
+/// lead). For a task in review, the reviewing lead answers a handoff's open
+/// questions, passes them to the next worker or escalates them to the owner;
+/// for a task in any other state no lead starts because of the question, and
+/// it stays in the latest handoff until someone picks the task up. Every
+/// other kind pages in every project: no lead starts for a failed attempt or
+/// an expired lease, and an unattended lead does not dispatch a task that no
+/// handoff names or that its own review filed, or accept a proposed task that
+/// needs an owner.
 pub const LEAD_HANDLED_KINDS: [&str; 2] = ["review", "open_questions"];
 
 /// How far back a catch-up with no start time and no earlier catch-up looks.
@@ -371,7 +374,8 @@ impl Service {
     /// [`LEAD_HANDLED_KINDS`] are left out: the leads service handles them
     /// without the owner. Tasks in review stay in `lead_demand`,
     /// `project_brief` and `search_tasks`; open questions stay in the task's
-    /// latest handoff (`get_task`, `list_handoffs`). With `lead.enabled`
+    /// latest handoff (`get_task`, `list_handoffs`), and for a task not in
+    /// review no lead starts because of them. With `lead.enabled`
     /// false every kind is listed.
     ///
     /// - `review`: tasks in state `review`; since is the task's last update.

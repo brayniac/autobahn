@@ -211,9 +211,10 @@ T2). Whatever the tier, the pull request still needs its recorded
    `update_task` with `labels` replaces the whole list, so pass the task's
    existing labels with `needs-owner` added or removed. The label is what
    makes the web overview show the project as "Needs you"; any other open
-   question shows as "With lead". A blocked task shows as neither, labelled
-   or not, because the owner cannot act on it yet; keep the label on and ask
-   when it is unblocked. A task that waits only on the owner is not blocked:
+   question shows as "With lead" only when the project's `lead.enabled` is
+   false; with it true, the overview does not show it. A blocked task shows
+   as neither, labelled or not, because the owner cannot act on it yet; keep
+   the label on and ask when it is unblocked. A task that waits only on the owner is not blocked:
    leave it ready or in backlog with the label. Do not leave an owner
    question only in a handoff: nobody asks the owner about it until someone
    does.
