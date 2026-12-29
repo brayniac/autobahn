@@ -5,27 +5,29 @@ updated: 2026-12-29
 task: AB-3773
 branch: task/ab-3773
 prs: []
-commits: [b820697, 4637067]
+commits: [b820697, 4637067, 2e91a84]
 ---
 # `release_resumption_uses_a_token_rotated_after_start`: a stopped test proxy frees its port, and a foreign server answers 401
 
 ## Goal
 
 `release_resumption_uses_a_token_rotated_after_start`
-(`crates/autobahn-client/tests/supervisor.rs`) failed once on 2026-12-28, in run 14 of an AB-3651 20x sweep of
+(`crates/autobahn-client/tests/supervisor.rs`) failed once on 2026-12-28, in
+run 14 of an AB-3651 20x sweep of
 `cargo test --locked -q -p autobahn-client --test supervisor` under load
 average 12-42. Its setup helper `keep_a_release` asserted
 `err.contains("unreachable for")` on the job's error and instead got an HTTP
 401 from `get_task`. That the freed port caused it is an inference from the
 matching signature (the foreign listener was not recorded); the positive
-control below reproduces the signature. Name the mechanism with evidence and deflake.
+control below reproduces the signature. Name the mechanism with evidence and
+deflake.
 
 Outcome: reproduced by a positive control. The test's `proxy::Proxy`
 (`crates/autobahn-client/tests/support/proxy.rs`) released its ephemeral port
 while stopped; a concurrent test's server can bind that port and answer the
-supervisor's retried call with a 401 for the unknown token. The proxy now
-holds its port with a bound, non-listening socket while stopped, so
-connections are still refused and the port cannot be taken.
+supervisor's retried call with a 401 for the unknown token. On Linux the
+proxy now holds its port with a bound, non-listening socket while stopped,
+so connections are still refused and no ephemeral bind can take the port.
 
 ## Mechanism
 
@@ -38,7 +40,7 @@ connections are still refused and the port cannot be taken.
    in parallel, so ephemeral binds are frequent, and one can receive the
    freed port.
 3. The supervisor's release path secures the lease (`lease::Secure::run`,
-   `crates/autobahn-client/src/lease.rs:471`), whose `get_task` reconnects
+   `crates/autobahn-client/src/lease.rs:465`), whose `get_task` reconnects
    the MCP client. The initialize request reaches the foreign server and is
    answered `HTTP 401 Unauthorized` (its database knows no token of ours).
 4. The tracker's per-try classification (`classify`,
@@ -84,11 +86,12 @@ release, and no "unreachable for" — on every run
 
 ## What shipped
 
-- `crates/autobahn-client/tests/support/proxy.rs`: `stop()` now binds a
-  `TcpSocket` to the proxy's address with `SO_REUSEADDR` and without
-  `listen()`, and holds it until `restart()` drops it. A connection to a
-  bound, non-listening port is refused (RST), as before, and the port stays
-  owned, so no concurrent test can take it.
+- `crates/autobahn-client/tests/support/proxy.rs`: on Linux, `stop()` now
+  binds a `TcpSocket` to the proxy's address with `SO_REUSEADDR` and without
+  `listen()`, and `restart()` listens on that same socket. A connection to a
+  bound, non-listening port is refused (RST) there, as before, and the port
+  stays owned, so no ephemeral bind can take it. On other systems `stop()`
+  leaves the port free, as before.
 - `crates/autobahn-client/tests/supervisor.rs`: regression test
   `a_stopped_proxy_refuses_connections_and_holds_its_port` (connect refused
   while stopped; a bind without `SO_REUSEADDR` gets `AddrInUse`; restart
@@ -159,8 +162,7 @@ At commit `b820697` on the 32-CPU Linux 7.2.12 machine, while other jobs ran:
   average 70-214 against the original 12-42: the target test and the proxy
   family again passed 20/20; 6 of 20 runs fully green. The failures were
   the leftover-scan family again — in run 5 the reported `left` pids ran
-  another workspace's supervisor binary
-  (another checkout's supervisor test binary), AB-3757's
+  another workspace's supervisor binary, AB-3757's
   foreign-process counting exactly — plus five singleton timing flakes at
   that load (`a_live_supervisor_reclaims_at_its_next_renewal` twice, missed
   its reclaim window by 1.5 s;
@@ -170,6 +172,10 @@ At commit `b820697` on the 32-CPU Linux 7.2.12 machine, while other jobs ran:
   the proxy family and none touching the changed code.
 - `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
   --all-targets -- -D warnings`, `.autobahn/pre-handoff`: pass.
+
+At `b6d5100`, the final code: `--test retry` 10 passed; the 18 proxy tests
+passed twice. A full supervisor run at 2e91a84 had 7 failures under load, none
+in a test that uses the proxy; each passed three times when run alone.
 
 ## Left to do
 
