@@ -963,10 +963,10 @@ pools and each `[subscriptions.<name>]` may set `vendor` and `profile`
 lead. A subscription of a vendor other than claude has no usage reader
 and must set `automatic_share = 1` or `0`. A launch runs under the pool
 whose burn window is open, else the one whose window resets soonest —
-unused quota is lost at the reset — and a spent pool falls through;
-each login is checked in its own profile; the launch log and `leads check` name the
-choice and the reason (docs/design.md, "Routing automatic work across
-subscriptions"). An account's monthly API credit can be a pool of its
+unused quota is lost at the reset — and a spent pool falls through.
+Each login is checked in its own profile; the launch log and `leads
+check` name the choice and the reason (docs/design.md, "Routing automatic
+work across subscriptions"). An account's monthly API credit can be a pool of its
 own: `[subscriptions.<name>.api_credit]` names the grant and the billing
 cycle day, and a `billing = "api"` worker with `api_credit = "<name>"` is
 refused while the credit is exhausted or unreadable, unless the table

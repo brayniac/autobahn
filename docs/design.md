@@ -9286,8 +9286,8 @@ warn for attended**, checked in `dispatch::scope::check`:
   environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the subscription the launch
   chose (AB-3041), not one read at dispatch, so a later edit of
   client.toml or a later launch's choice does not change what a running
-  lead may dispatch. Empty means launched under none, and then only local workers
-  pass.
+  lead may dispatch. Empty means launched under none, and then only local
+  workers pass.
 - An unattended lead's dispatch of any other worker is refused before the
   claim and before a role's tokens are minted, with an error naming the
   worker's subscription and the lead's and ending "nothing was dispatched";
