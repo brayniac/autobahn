@@ -1,6 +1,8 @@
 use autobahn_server::error::Error;
-use autobahn_server::model::{Actor, AgentInfo, CodeRef, NewHandoff, TaskDetail, TaskState};
-use autobahn_server::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
+use autobahn_server::model::{
+    Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, TaskDetail, TaskState,
+};
+use autobahn_server::service::{ClaimOptions, DocScope, NewTask, Service, TaskFilter, TaskPatch};
 
 struct World {
     svc: Service,
@@ -297,6 +299,330 @@ async fn expired_lease_can_be_taken_and_is_swept() {
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 0);
     w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 0);
+}
+
+/// A dispatch-style claim's agent: the lease's session id is the job's id.
+fn job_agent(job: &str) -> AgentInfo {
+    AgentInfo {
+        agent: "pi".into(),
+        model: Some("m".into()),
+        session_id: Some(job.into()),
+        machine: None,
+    }
+}
+
+/// The attempt a job's supervisor records when its worker fails.
+fn failed_attempt(task: &str, job: &str) -> NewAttempt {
+    NewAttempt {
+        task: task.into(),
+        agent: job_agent(job),
+        worker: None,
+        outcome: AttemptOutcome::Failed,
+        error: Some("worker exited with exit status: 3".into()),
+        base_commit: "93d4dfc".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: vec![],
+        prompt_template: None,
+        prompt_template_version: None,
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        usage: None,
+        job_id: Some(job.into()),
+        served_models: None,
+        agent_session_id: None,
+        sibling_refs: None,
+        default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
+        idempotency_key: None,
+    }
+}
+
+const JOB_1: &str = "6b000001-11-1-aaaaaaaa";
+const JOB_2: &str = "6b000002-22-1-bbbbbbbb";
+const JOB_3: &str = "6b000003-33-1-cccccccc";
+
+/// AB-3995: a lease whose holding job has recorded a failed attempt
+/// protects nothing; a claim naming that job breaks it and proceeds.
+#[tokio::test]
+async fn a_claim_naming_a_failed_jobs_lease_breaks_it() {
+    let w = world().await;
+    let r = task(&w, "build it").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&job_agent(JOB_1)))
+        .await
+        .unwrap();
+    let a = w
+        .svc
+        .record_attempt(&w.alice_bot, &failed_attempt(&r, JOB_1))
+        .await
+        .unwrap();
+
+    // Another actor's dispatch claims over the dead lease.
+    let t = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                agent: Some(&job_agent(JOB_2)),
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+    assert_eq!(t.lease_session_id.as_deref(), Some(JOB_2));
+
+    // The history shows the break, naming the broken lease and the failed
+    // attempt, before the new claim.
+    let kinds: Vec<String> = w
+        .svc
+        .get_task(&w.bob, &r)
+        .await
+        .unwrap()
+        .history
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "task_created",
+            "task_claimed",
+            "attempt_recorded",
+            "lease_broken",
+            "task_claimed"
+        ]
+    );
+    let detail = w.svc.get_task(&w.bob, &r).await.unwrap();
+    let broke = detail
+        .history
+        .iter()
+        .find(|e| e.kind == "lease_broken")
+        .unwrap();
+    assert_eq!(broke.data["job"], JOB_1);
+    assert_eq!(broke.data["attempt_id"], a.id);
+    assert_eq!(broke.data["holder"], "alice/claude-code");
+}
+
+/// A holder with no terminal attempt recorded may be alive and mid-upload:
+/// the claim is refused exactly as without `over_failed_job`, for another
+/// actor and for another job of the same actor, and a succeeded attempt
+/// does not qualify either.
+#[tokio::test]
+async fn a_lease_without_a_failed_attempt_is_not_broken() {
+    let w = world().await;
+    let r = task(&w, "build it").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&job_agent(JOB_1)))
+        .await
+        .unwrap();
+
+    // No attempt at all.
+    let err = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("leased by alice/claude-code")),
+        "{err}"
+    );
+    // The lease's own actor, from another job.
+    let agent = job_agent(JOB_2);
+    let err = w
+        .svc
+        .claim_task_with(
+            &w.alice_bot,
+            &r,
+            &ClaimOptions {
+                agent: Some(&agent),
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains(JOB_1)),
+        "{err}"
+    );
+    // A succeeded attempt is not a failed one: the job may still be
+    // releasing into review.
+    let mut a = failed_attempt(&r, JOB_1);
+    a.outcome = AttemptOutcome::Succeeded;
+    a.error = None;
+    w.svc.record_attempt(&w.alice_bot, &a).await.unwrap();
+    let err = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Conflict(_)), "{err}");
+    // Naming a job that does not hold the lease breaks nothing.
+    let err = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                over_failed_job: Some(JOB_3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Conflict(_)), "{err}");
+    let detail = w.svc.get_task(&w.alice, &r).await.unwrap();
+    assert_eq!(
+        detail.task.lease_holder.as_deref(),
+        Some("alice/claude-code")
+    );
+    assert!(detail.history.iter().all(|e| e.kind != "lease_broken"));
+}
+
+/// Two dispatches racing to break one dead lease: the claim verifies and
+/// breaks inside one write transaction, so exactly one wins and one
+/// `lease_broken` event is recorded; the loser gets the usual conflict.
+#[tokio::test]
+async fn two_claims_over_one_dead_lease_break_it_once() {
+    let w = world().await;
+    let r = task(&w, "build it").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&job_agent(JOB_1)))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.alice_bot, &failed_attempt(&r, JOB_1))
+        .await
+        .unwrap();
+
+    let (alice_agent, bob_agent) = (job_agent(JOB_2), job_agent(JOB_3));
+    let alice_claim = w.svc.claim_task_with(
+        &w.alice,
+        &r,
+        &ClaimOptions {
+            agent: Some(&alice_agent),
+            over_failed_job: Some(JOB_1),
+            ..Default::default()
+        },
+    );
+    let bob_claim = w.svc.claim_task_with(
+        &w.bob,
+        &r,
+        &ClaimOptions {
+            agent: Some(&bob_agent),
+            over_failed_job: Some(JOB_1),
+            ..Default::default()
+        },
+    );
+    let (a, b) = tokio::join!(alice_claim, bob_claim);
+    assert_eq!(
+        a.is_ok() as u8 + b.is_ok() as u8,
+        1,
+        "exactly one claim wins: {a:?} / {b:?}"
+    );
+    let err = [a, b].into_iter().find_map(|x| x.err()).unwrap();
+    assert!(matches!(&err, Error::Conflict(_)), "{err}");
+    let detail = w.svc.get_task(&w.alice, &r).await.unwrap();
+    assert_eq!(
+        detail
+            .history
+            .iter()
+            .filter(|e| e.kind == "lease_broken")
+            .count(),
+        1
+    );
+}
+
+/// A canceled job records a failed attempt (its error says canceled), so
+/// its lease is breakable the same way.
+#[tokio::test]
+async fn a_canceled_jobs_lease_is_breakable_the_same_way() {
+    let w = world().await;
+    let r = task(&w, "build it").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&job_agent(JOB_1)))
+        .await
+        .unwrap();
+    let mut a = failed_attempt(&r, JOB_1);
+    a.error = Some("canceled".into());
+    let a = w.svc.record_attempt(&w.alice_bot, &a).await.unwrap();
+    let t = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                agent: Some(&job_agent(JOB_2)),
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+    let detail = w.svc.get_task(&w.bob, &r).await.unwrap();
+    let broke = detail
+        .history
+        .iter()
+        .find(|e| e.kind == "lease_broken")
+        .unwrap();
+    assert_eq!(broke.data["attempt_id"], a.id);
+}
+
+/// An expired lease needs no break: the claim takes it as before, and no
+/// `lease_broken` event is recorded even when `over_failed_job` names it.
+#[tokio::test]
+async fn an_expired_dead_lease_is_taken_without_a_break() {
+    let w = world().await;
+    let r = task(&w, "build it").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&job_agent(JOB_1)))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.alice_bot, &failed_attempt(&r, JOB_1))
+        .await
+        .unwrap();
+    expire_lease(&w, &r).await;
+    let t = w
+        .svc
+        .claim_task_with(
+            &w.bob,
+            &r,
+            &ClaimOptions {
+                agent: Some(&job_agent(JOB_2)),
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+    let detail = w.svc.get_task(&w.bob, &r).await.unwrap();
+    assert!(detail.history.iter().all(|e| e.kind != "lease_broken"));
 }
 
 /// A task in `review` after a worker (alice) claimed it and released it to

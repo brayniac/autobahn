@@ -8357,3 +8357,200 @@ async fn an_unattended_lead_is_refused_a_worker_on_another_subscription() {
         job.warnings
     );
 }
+
+/// A dispatch-style claim's agent: the lease's session id is the job's id.
+fn dead_job_agent(job: &str) -> autobahn_server::model::AgentInfo {
+    autobahn_server::model::AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen3-coder".into()),
+        session_id: Some(job.into()),
+        machine: None,
+    }
+}
+
+/// The attempt a job's supervisor uploads when its worker fails.
+fn dead_job_attempt(s: &Setup, job: &str) -> autobahn_server::model::NewAttempt {
+    autobahn_server::model::NewAttempt {
+        task: "WEB-1".into(),
+        agent: dead_job_agent(job),
+        worker: Some("pi-local".into()),
+        outcome: autobahn_server::model::AttemptOutcome::Failed,
+        error: Some("worker exited with exit status: 3".into()),
+        base_commit: git(&s.repo, &["rev-parse", "HEAD"]),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: vec![],
+        prompt_template: None,
+        prompt_template_version: None,
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        usage: None,
+        job_id: Some(job.into()),
+        served_models: None,
+        agent_session_id: None,
+        sibling_refs: None,
+        default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
+        idempotency_key: None,
+    }
+}
+
+/// Leave WEB-1 leased by job `job` of `s.admin`, with a failed attempt
+/// recorded and the release skipped — what AB-3995's stalled tasks looked
+/// like. Returns the attempt id.
+async fn stage_dead_lease(s: &Setup, job: &str) -> String {
+    s.svc
+        .claim_task(&s.admin, "WEB-1", Some(60), Some(&dead_job_agent(job)))
+        .await
+        .unwrap();
+    // The failure handoff the job wrote before its skipped release.
+    s.svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_server::model::NewHandoff {
+                body: "## Goal\nCreate feature.txt.\n## Left to do\nfinish the failure handoff work\n"
+                    .into(),
+                code: None,
+                agent: Some(dead_job_agent(job)),
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .record_attempt(&s.admin, &dead_job_attempt(s, job))
+        .await
+        .unwrap()
+        .id
+}
+
+/// AB-3995: a lease whose holding job recorded a failed attempt protects
+/// nothing. A new dispatch breaks it and runs at once, from the failure
+/// handoff; the history shows the break naming the lease and the attempt.
+#[tokio::test]
+async fn a_dispatch_breaks_the_lease_of_a_job_with_a_failed_attempt() {
+    let s = setup().await;
+    let dead = "6b000001-77-1-deadbeef";
+    let attempt = stage_dead_lease(&s, dead).await;
+
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("took the lease over from failed job")
+                && w.contains(dead)
+                && w.contains(&attempt)),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // The new job ran from the failure handoff.
+    let prompt =
+        std::fs::read_to_string(job.log.parent().unwrap().join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains("finish the failure handoff work"),
+        "{prompt}"
+    );
+
+    // The history shows the lease broken, naming the dead job and its
+    // failed attempt, before the new claim.
+    let detail = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    let kinds: Vec<&str> = detail.history.iter().map(|e| e.kind.as_str()).collect();
+    let broke = kinds.iter().position(|k| *k == "lease_broken").unwrap();
+    let reclaim = kinds.iter().rposition(|k| *k == "task_claimed").unwrap();
+    assert!(broke < reclaim, "{kinds:?}");
+    let e = &detail.history[broke];
+    assert_eq!(e.data["job"], dead);
+    assert_eq!(e.data["attempt_id"], attempt);
+    // The job released it into review as usual.
+    assert_eq!(detail.task.state, "review");
+    assert_eq!(detail.task.lease_holder, None);
+}
+
+/// A holder with no terminal attempt may be alive and mid-upload: the
+/// dispatch is refused exactly as before, and a succeeded attempt (a job
+/// still releasing into review) does not make the lease breakable either.
+#[tokio::test]
+async fn a_dispatch_leaves_the_lease_of_a_job_without_a_failed_attempt() {
+    let s = setup().await;
+    let dead = "6b000001-77-1-deadbeef";
+    s.svc
+        .claim_task(&s.admin, "WEB-1", Some(60), Some(&dead_job_agent(dead)))
+        .await
+        .unwrap();
+
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is leased by root; it can be dispatched once released"),
+        "{err:#}"
+    );
+    assert!(d.jobs().await.is_empty());
+
+    // A succeeded attempt does not qualify: only a failed one does.
+    let mut attempt = dead_job_attempt(&s, dead);
+    attempt.outcome = autobahn_server::model::AttemptOutcome::Succeeded;
+    attempt.error = None;
+    s.svc.record_attempt(&s.admin, &attempt).await.unwrap();
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("can be dispatched once released"),
+        "{err:#}"
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("root"));
+}
+
+/// Two dispatches racing for one dead lease: exactly one wins; the other
+/// gets the normal "already has a job" refusal from the task lock.
+#[tokio::test]
+async fn concurrent_dispatches_break_a_dead_lease_exactly_once() {
+    let s = setup().await;
+    let dead = "6b000001-77-1-deadbeef";
+    stage_dead_lease(&s, dead).await;
+
+    let slow = script(&s, "slow.sh", "exec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let d2 = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let (a, b) = tokio::join!(
+        d.dispatch("WEB-1", "pi-local", &s.repo),
+        d2.dispatch("WEB-1", "pi-local", &s.repo)
+    );
+    assert_eq!(
+        a.is_ok() as u8 + b.is_ok() as u8,
+        1,
+        "exactly one dispatch wins: {a:?} / {b:?}"
+    );
+    let err = match (&a, &b) {
+        (Err(e), _) => e,
+        (_, Err(e)) => e,
+        _ => unreachable!(),
+    };
+    assert!(
+        format!("{err:#}").contains("already has a"),
+        "{err:#}"
+    );
+    let detail = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(
+        detail
+            .history
+            .iter()
+            .filter(|e| e.kind == "lease_broken")
+            .count(),
+        1
+    );
+    // Both dispatchers share the state directory, so either cancels the
+    // winner's job.
+    let winner = a.or(b).unwrap();
+    d.cancel(&winner.id).await.unwrap();
+}

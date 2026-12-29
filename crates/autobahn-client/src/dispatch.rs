@@ -553,6 +553,45 @@ struct Claim {
     latest_handoff: Option<Handoff>,
 }
 
+/// A lease a dispatch may claim over (AB-3995): the holding job has
+/// recorded a failed attempt at the task, so the lease protects nothing.
+struct DeadLease {
+    /// The job in the lease's session id.
+    job: String,
+    /// The job's failed attempt, for the takeover note.
+    attempt: String,
+}
+
+/// The dead lease on the task `t` (a `get_task` response's `task`), if its
+/// holder is a dispatched job whose newest attempt at the task has outcome
+/// `failed` — a canceled worker's attempt is `failed` too. None for any
+/// other lease: a holder without a recorded terminal outcome may be alive
+/// and mid-upload (a release retries for up to 15 minutes), so only the
+/// server's 60-minute expiry ends its lease. The claim re-verifies on the
+/// server, atomically, so a stale read here breaks nothing.
+async fn dead_lease(tracker: &Tracker, task: &str, t: &Value) -> Result<Option<DeadLease>> {
+    let Some(job) = t["lease_session_id"]
+        .as_str()
+        .filter(|s| autobahn_types::is_job_id(s))
+    else {
+        return Ok(None);
+    };
+    let attempts: Value = tracker.call("list_attempts", json!({ "task": task })).await?;
+    // Newest first; the job's newest attempt decides.
+    let newest = attempts["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["job_id"].as_str() == Some(job));
+    Ok(newest
+        .filter(|a| a["outcome"].as_str() == Some("failed"))
+        .and_then(|a| a["id"].as_str())
+        .map(|attempt| DeadLease {
+            job: job.to_string(),
+            attempt: attempt.to_string(),
+        }))
+}
+
 /// Where a job starts and what it pushes to ([`Dispatcher::choose_base`]).
 pub(crate) struct Base {
     /// A commit, or `HEAD`.
@@ -1276,9 +1315,21 @@ impl Dispatcher {
         let current: Value = tracker
             .call("get_task", json!({ "task": task, "detail": "full" }))
             .await?;
-        if let Some(holder) = current["task"]["lease_holder"].as_str() {
-            bail!("{task} is leased by {holder}; it can be dispatched once released");
-        }
+        // A lease whose holding job has recorded a failed attempt protects
+        // nothing: the job is over, and only its skipped release kept the
+        // lease (AB-3995). The claim below breaks it, naming the job, and
+        // the server verifies the attempt again inside the claim. Any other
+        // lease still protects work — its holder may be alive and
+        // mid-upload — so the dispatch is refused as before.
+        let over = match current["task"]["lease_holder"].as_str() {
+            None => None,
+            Some(holder) => match dead_lease(&tracker, task, &current["task"]).await? {
+                Some(d) => Some(d),
+                None => {
+                    bail!("{task} is leased by {holder}; it can be dispatched once released")
+                }
+            },
+        };
         if let Some(g) = &opts.group {
             let now = crate::groups::task_text_sha256(&current["task"]);
             if now != g.file.task_text_sha256 {
@@ -1408,6 +1459,9 @@ impl Dispatcher {
             claim_args["group"] = json!(g.file.id);
             claim_args["slot"] = json!(g.slot);
         }
+        if let Some(d) = &over {
+            claim_args["over_failed_job"] = json!(d.job);
+        }
         let claim: Claim = match tracker.call("claim_task", claim_args).await {
             Ok(c) => c,
             Err(e) => {
@@ -1417,6 +1471,13 @@ impl Dispatcher {
         };
         if cfg!(debug_assertions) && self.dispatch_hooks.stop_after_claim {
             bail!("dispatch stopped after its claim (test hook)");
+        }
+        if let Some(d) = &over {
+            tracing::info!(
+                "job {id}: took the lease of {task} over from failed job {} (attempt {})",
+                d.job,
+                d.attempt
+            );
         }
         crate::faults::pause("dispatch_after_claim").await?;
         let release_prior = |e: &anyhow::Error| {
@@ -1488,6 +1549,14 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        if let Some(d) = &over {
+            // In the job's record too, not only the client's log: whoever
+            // reads the job learns the lease was not free.
+            prepared.warnings.push(format!(
+                "took the lease over from failed job {} (attempt {})",
+                d.job, d.attempt
+            ));
+        }
         if let scope::Scope::Warn(m) = scope::check(cfg, &self.parent_env, worker, &w) {
             prepared.warnings.push(m);
         }

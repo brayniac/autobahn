@@ -7,6 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+- A dispatch now breaks the lease of a job that has already recorded a
+  failed attempt, instead of waiting out the 60-minute expiry (AB-3995).
+  In one night four tasks sat un-redispatchable for up to an hour because
+  a failed job's supervisor skipped its release (AB-3841's misdiagnosed
+  lease loss) and the lease had to rot; a lease whose holder has formally
+  declared failure protects nothing. `claim_task` gains `over_failed_job`:
+  inside the claim's transaction it verifies that the named job holds the
+  live lease and that its newest attempt at the task is `failed` (a
+  canceled worker's attempt is `failed` too), records a `lease_broken`
+  event naming the holder, the job and the attempt, and claims — so two
+  racing dispatches cannot both break one lease. The client's `dispatch`
+  sends it when the lease's session id is a job id whose newest attempt
+  at the task failed, and notes the takeover in the job's warnings and
+  the client log; any other lease — its holder may be alive and
+  mid-upload — is refused exactly as before. Lease durations are
+  unchanged (the 60-minute expiry stays the backstop for a hard-killed
+  supervisor), and lead leases are untouched.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

@@ -1836,6 +1836,25 @@ after the lease ended applies to it too: that rule reads the session id from
 the last `task_claimed` event, which was recorded before the migration as
 well. A handoff that does not name the job that claimed is then refused.
 
+A job lease whose holder has recorded a failed attempt protects nothing: the
+job is over, and only a skipped release kept the lease (AB-3995; AB-3841's
+misdiagnosed lease losses left four tasks waiting out the 60-minute expiry
+in one night). `claim_task` with `over_failed_job: <job id>` breaks such a
+lease and claims in one transaction: it verifies, under the write lock, that
+the named job holds the live lease and that its newest attempt at the task
+has outcome `failed` (a canceled worker's attempt is `failed` too), records
+a `lease_broken` event with the holder, the job and the attempt id, and then
+claims as if the lease were free. When the verification fails — the named
+job does not hold the lease, or its newest attempt did not fail, or there is
+none — nothing is broken and the usual refusal stands, so a holder that is
+alive and mid-upload keeps its lease. Two racing claims cannot both break
+one lease: the loser's transaction sees the winner's lease. The client's
+`dispatch` passes the field when `get_task` shows the lease's session id is
+a job id and `list_attempts` shows that job's newest attempt failed; any
+other lease still refuses the dispatch with "is leased by". Lease durations
+are unchanged: the 60-minute expiry stays the backstop for a supervisor that
+died without recording anything. Lead leases are untouched.
+
 ## Lead leases
 
 A lead lease (migration 0028, `crates/autobahn-server/src/service/leads.rs`)
@@ -2967,7 +2986,9 @@ Policy, checked before anything is claimed:
   `AWS_*`, `AZURE_*` and Google credential variables. The list errs toward
   dropping.
 - The task must have no lease, and no job for it may be running in this
-  state directory ("Job supervisors", subsection 5).
+  state directory ("Job supervisors", subsection 5). One exception: a lease
+  whose holding job has recorded a failed attempt is broken by the claim,
+  which verifies the attempt on the server ("Task leases", AB-3995).
 
 Dispatching one task to several workers from one base commit with one prompt is
 designed in "Attempt groups". The server records groups (AB-535, AB-536) and

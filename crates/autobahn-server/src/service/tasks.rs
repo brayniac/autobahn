@@ -84,6 +84,13 @@ pub struct ClaimOptions<'a> {
     /// (docs/memory.md Section 9). It stays on until the lease is released:
     /// a later claim by the same actor cannot turn it off.
     pub suppress_memories: bool,
+    /// Break the live lease of this dispatched job before claiming: its
+    /// supervisor has recorded a failed attempt at the task, so the lease
+    /// protects nothing (AB-3995). Verified inside the claim's transaction;
+    /// when the named job does not hold the lease, or its newest attempt at
+    /// the task is not `failed`, nothing is broken and the claim proceeds
+    /// as if the option were not given, so the normal refusal stands.
+    pub over_failed_job: Option<&'a str>,
 }
 
 /// The group slot a dispatched job claims (docs/design.md, "Attempt
@@ -1010,6 +1017,7 @@ impl Service {
             agent,
             group,
             suppress_memories: false,
+            over_failed_job: None,
         };
         self.claim_task_with(actor, reference, &options).await
     }
@@ -1026,6 +1034,7 @@ impl Service {
             agent,
             group,
             suppress_memories,
+            over_failed_job,
         } = *options;
         actor.refuse_job_worker("claim_task")?;
         actor.check_job_id(agent.and_then(|a| a.session_id.as_deref()))?;
@@ -1082,7 +1091,58 @@ impl Service {
             }
         };
         let now = self.clock.now();
-        if before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+        // A live lease whose holding job has recorded a failed attempt at
+        // this task protects nothing: the job is over, and only its skipped
+        // release kept the lease (AB-3995). A claim that names that job
+        // breaks the lease and goes on. The check, the break and the claim
+        // share one write transaction, so two dispatches cannot both break
+        // one lease: the loser's claim sees the winner's lease and is
+        // refused below. The attempt needs no "after the claim" comparison:
+        // a job id names one dispatch, which records its one attempt only
+        // after its claim. A canceled worker's attempt is `failed` too.
+        let broken = match over_failed_job {
+            Some(job)
+                if before.lease_job() == Some(job)
+                    && before.lease_expires_at.is_some_and(|e| e > now) =>
+            {
+                let newest: Option<(String, String)> = sqlx::query_as(
+                    "SELECT id, outcome FROM attempts WHERE task_id = ? AND job_id = ? \
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                )
+                .bind(&id)
+                .bind(job)
+                .fetch_optional(&mut *tx)
+                .await?;
+                newest
+                    .filter(|(_, outcome)| outcome == "failed")
+                    .map(|(attempt, _)| attempt)
+            }
+            _ => None,
+        };
+        if let Some(attempt_id) = &broken {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE tasks SET updated_at = MAX(updated_at, ?1){LEASE_CLEARED} WHERE id = ?2"
+            )))
+            .bind(now)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            self.record(
+                &mut tx,
+                Some(actor),
+                scope(&before),
+                "lease_broken",
+                json!({
+                    "holder": before.lease_holder,
+                    "job": over_failed_job,
+                    "attempt_id": attempt_id,
+                    "agent": agent_json(agent),
+                }),
+            )
+            .await?;
+        }
+        if broken.is_none()
+            && before.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && before.lease_expires_at.is_some_and(|e| e > now)
             && before.lease_job().is_some_and(|j| lease_session != Some(j))
         {
@@ -1118,8 +1178,10 @@ impl Service {
         }
         let task = fetch_task(&mut tx, &id).await?;
         // Reclaiming your own lease after it expired is a new claim, not a
-        // renewal: work after the gap is a separate stretch.
-        let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+        // renewal: work after the gap is a separate stretch. A claim over a
+        // broken lease is a new claim even for the lease's own actor.
+        let renewed = broken.is_none()
+            && before.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && before.lease_expires_at.is_some_and(|e| e > now);
         let mut data = json!({ "lease_minutes": minutes, "from_state": before.state, "agent": agent_json(agent) });
         if let Some(gc) = group {
