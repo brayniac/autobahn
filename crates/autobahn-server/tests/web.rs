@@ -818,6 +818,17 @@ async fn task_page_renders_markdown_and_escapes_raw_html() {
     for bad in ["<script", "<img", "<iframe", "javascript:", "<b>fails"] {
         assert!(!body.contains(bad), "{bad} present: {body}");
     }
+    // Every time on the page is an age in a <time> element whose datetime
+    // holds the instant (rule L5), History included: no bare instant is
+    // printed as a cell, a line or a heading.
+    let history = &body[body.find("<h2>History</h2>").unwrap()..];
+    assert!(
+        history.contains("<tr><td><time datetime=\""),
+        "History row without a <time>: {history}"
+    );
+    for bad in ["Z</td>", "Z</p>", "Z</h3>"] {
+        assert!(!body.contains(bad), "bare instant {bad:?}: {body}");
+    }
 }
 
 /// The activity items of a page or endpoint's data, in order.

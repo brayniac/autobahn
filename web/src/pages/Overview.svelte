@@ -16,10 +16,11 @@
   const OFFERED_DAYS = [7, 30, 90, 365];
 
   // A count links to the filtered board that lists exactly what it counts
-  // (layout rule L4, docs/web-ui-redesign.md).
+  // (layout rule L4, docs/web-ui-redesign.md). Proposed and Research flags
+  // stay text: the board's ?proposed=true lists both kinds together, so
+  // neither count is what it shows (W2 merges them into one linked count).
   const stateHref = (key: string, state: string) =>
     `${projectHref(key)}?state=${state}`;
-  const proposedHref = (key: string) => `${projectHref(key)}?proposed=true`;
 
   // Current snapshot rendered on the page: follows the initial prop and
   // updates in place on each successful poll of `/overview.json`.
@@ -212,16 +213,8 @@
                     {r.blocked}
                   </a>{:else}{r.blocked}{/if}
               </td>
-              <td class="n">
-                {#if r.proposed > 0}<a href={proposedHref(r.key)}>
-                    {r.proposed}
-                  </a>{:else}{r.proposed}{/if}
-              </td>
-              <td class="n">
-                {#if r.research_flags > 0}<a href={proposedHref(r.key)}>
-                    {r.research_flags}
-                  </a>{:else}{r.research_flags}{/if}
-              </td>
+              <td class="n">{r.proposed}</td>
+              <td class="n">{r.research_flags}</td>
               <td class="n">{r.attention}</td>
               <td title={r.last_activity_at ?? undefined}>
                 {r.last_activity}

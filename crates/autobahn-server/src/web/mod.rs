@@ -466,8 +466,8 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 /// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
 /// of rows reads the same whatever the count.
 ///
-/// The overview is the only caller; another page that shows a relative time
-/// should call this rather than repeat the thresholds.
+/// Every page that shows a relative time calls this, directly or through
+/// [`stamp`], rather than repeat the thresholds.
 pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
     // A negative age — a clock that jumped backwards — reads as "just now"
     // through the first branch below.
@@ -516,7 +516,8 @@ fn stamp_rfc(now: i64, at: &str) -> Stamp {
 
 /// A [`Stamp`] for a moment that may be ahead of now (a lease expiry):
 /// "in 20 min" / "in 2 h", wording as `lease_view`'s `expires_in`; a past
-/// moment reads as [`rel_age`].
+/// moment reads as [`rel_age`], so the caller says "expired" for it (see
+/// [`LeaseExpiry`]).
 fn stamp_until(now: i64, ms: i64) -> Stamp {
     let left = ms - now;
     let age = if left <= 0 {
@@ -534,6 +535,28 @@ fn stamp_until(now: i64, ms: i64) -> Stamp {
         age,
         at: ts::fmt(ms),
     }
+}
+
+/// When a lease ends, for the task page: `past` once the expiry has gone by
+/// and the sweeper has not yet ended the lease, so the page reads "expired
+/// 3 h ago" and not "expires 3 h ago".
+struct LeaseExpiry {
+    past: bool,
+    stamp: Stamp,
+}
+
+fn lease_expiry(now: i64, ms: i64) -> LeaseExpiry {
+    LeaseExpiry {
+        past: ms <= now,
+        stamp: stamp_until(now, ms),
+    }
+}
+
+/// One row of the task page's History: the event with its time as a
+/// [`Stamp`].
+struct HistoryView {
+    at: Stamp,
+    event: EventView,
 }
 
 /// A duration as people read one: "45 s", "32 min", "2 h 05 min".
@@ -1862,10 +1885,10 @@ struct TaskPage {
     held_creator: bool,
     created: Stamp,
     updated: Stamp,
-    lease_expires: Option<Stamp>,
+    lease_expires: Option<LeaseExpiry>,
     body_html: String,
     acceptance_html: String,
-    history: Vec<EventView>,
+    history: Vec<HistoryView>,
     questions: Vec<QuestionView>,
     handoffs: Vec<HandoffView>,
     attempts: Vec<AttemptView>,
@@ -2076,10 +2099,17 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
         held_creator: held.contains(&t.created_by),
         created: stamp(now, t.created_at),
         updated: stamp(now, t.updated_at),
-        lease_expires: t.lease_expires_at.map(|at| stamp_until(now, at)),
+        lease_expires: t.lease_expires_at.map(|at| lease_expiry(now, at)),
         body_html: markdown::render(&t.body),
         acceptance_html: markdown::render(&t.acceptance),
-        history: detail.history.into_iter().map(Into::into).collect(),
+        history: detail
+            .history
+            .into_iter()
+            .map(|e| HistoryView {
+                at: stamp(now, e.at),
+                event: e.into(),
+            })
+            .collect(),
         questions: detail
             .questions
             .into_iter()
@@ -2342,6 +2372,80 @@ mod rel_age_tests {
         // A clock that jumped backwards reads as "just now", not as a
         // negative age.
         assert_eq!(rel_age(NOW - HOUR, NOW), "just now");
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::{fmt_duration, lease_expiry, stamp_rfc, stamp_until};
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    /// 2023-11-14T22:13:20Z.
+    const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn stamp_until_reads_ahead_and_falls_back_to_the_age() {
+        let cases: [(i64, &str); 11] = [
+            (-3 * HOUR, "3 h ago"),
+            (-MINUTE, "1 min ago"),
+            (0, "just now"),
+            (1, "in under a minute"),
+            (MINUTE - 1, "in under a minute"),
+            (MINUTE, "in 1 min"),
+            (HOUR - 1, "in 59 min"),
+            (HOUR, "in 1 h"),
+            (48 * HOUR - 1, "in 47 h"),
+            (48 * HOUR, "in 2 d"),
+            (10 * DAY + HOUR, "in 10 d"),
+        ];
+        for (offset, want) in cases {
+            let s = stamp_until(NOW, NOW + offset);
+            assert_eq!(s.age, want, "offset {offset} ms");
+            assert_eq!(s.at, crate::model::ts::fmt(NOW + offset), "offset {offset} ms");
+        }
+    }
+
+    #[test]
+    fn a_lease_past_its_expiry_is_past() {
+        let cases: [(i64, bool); 4] = [(-HOUR, true), (0, true), (1, false), (HOUR, false)];
+        for (offset, past) in cases {
+            assert_eq!(lease_expiry(NOW, NOW + offset).past, past, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn stamp_rfc_parses_or_keeps_the_text() {
+        let cases: [(&str, &str, &str); 4] = [
+            ("2023-11-14T21:13:20Z", "1 h ago", "2023-11-14T21:13:20Z"),
+            // An offset is read as the instant it names.
+            ("2023-11-14T23:13:20+02:00", "1 h ago", "2023-11-14T21:13:20Z"),
+            ("2023-11-11T22:13:20Z", "3 d ago", "2023-11-11T22:13:20Z"),
+            ("not a time", "not a time", "not a time"),
+        ];
+        for (input, age, at) in cases {
+            let s = stamp_rfc(NOW, input);
+            assert_eq!((s.age.as_str(), s.at.as_str()), (age, at), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn fmt_duration_humanizes() {
+        let cases: [(u64, &str); 9] = [
+            (0, "0 s"),
+            (999, "0 s"),
+            (45_000, "45 s"),
+            (59_999, "59 s"),
+            (60_000, "1 min"),
+            (1_920_000, "32 min"),
+            (3_599_999, "59 min"),
+            (3_600_000, "1 h 00 min"),
+            (7_500_000, "2 h 05 min"),
+        ];
+        for (ms, want) in cases {
+            assert_eq!(fmt_duration(ms), want, "{ms} ms");
+        }
     }
 }
 

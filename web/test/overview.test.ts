@@ -200,8 +200,10 @@ describe("Overview", () => {
       "/p/WEB?state=in_progress",
       "/p/WEB?state=review",
       "/p/WEB?state=blocked",
-      "/p/WEB?proposed=true",
-      "/p/WEB?proposed=true",
+      // Proposed and Research flags: ?proposed=true lists both kinds, so
+      // neither count would be what its link shows.
+      undefined,
+      undefined,
     ]);
     // Attention has no filtered view yet; it stays text.
     expect(cells[7].querySelector("a")).toBeNull();

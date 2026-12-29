@@ -23,11 +23,23 @@ Every judgement below was made against rendered pages, not source alone:
    4 answered owner questions, a held lead lease with recorded lead usage, a
    failed push notification, docs and 45 days of event history; plus MILO
    (small, "Needs you") and ZEPH (quiet). The example is committed
-   (`crates/autobahn-server/examples/seed_ui_fixture.rs`).
+   (`crates/autobahn-server/examples/seed_ui_fixture.rs`). Two seeded
+   states do not survive `serve`'s startup, which sweeps expired leases and
+   re-runs the lead-alert check: a ninth claimed task, whose 30-minute
+   lease has run out, is served as ready with a `lease_expired` event; and
+   the lead alert the seed raises (for NOVA, before any client registered)
+   is cleared because the seeded lead lease is held, so the served inbox
+   shows "No alerts.".
 2. `autobahn-server --db ui-fixture.db serve` and reading every routed page
    (`crates/autobahn-server/src/web/mod.rs` `router()`): `/`, `/inbox`,
    `/inbox/token`, `/activity`, `/p/{key}`, `/p/{key}/about`, `/t/{ref}`,
-   `/d/{project}/{path}`, `/usage`, and the error page. The askama pages
+   `/d/{project}/{path}`, `/usage`, and the error page. Each page's `.json`
+   twin (and `/heatmaps.json`, `/p/{key}/usage.json`) is its data, read
+   with the page. `/api/oidc/login`, `/api/oidc/callback` and `/api/logout`
+   (AB-3948, #316) are routed only with `serve --config` and render no
+   page (two redirects and a logout); the fixture runs without sign-in, so
+   the inbox and token pages were read in token mode, and their sign-in
+   modes from `Inbox.svelte` and `InboxToken.svelte`. The askama pages
    (`/t/{ref}`, errors) were read as served HTML; the Svelte pages were
    rendered with `@testing-library/svelte` against the JSON the server
    embeds, which is byte-identical to what the browser renders.
@@ -49,13 +61,14 @@ the fixes are specified precisely in `docs/web-ui-redesign.md` (cited as
 Most findings below are instances of three patterns, so they are named once:
 
 - **P1 — method prose on data pages.** Fixed explanatory paragraphs render
-  on every load: the overview ends in ~175 words explaining heatmaps and
-  cost accounting; the inbox opens every section with 15-37 words of
-  instructions (~175 words total); `/usage` opens with the same two
-  accounting paragraphs the overview ends with. The text never changes, so
-  after the first read it is pure noise the eye must skip — the literal "a
-  lot of nothing". Fix: redesign §3 rule L3 (method prose collapses into a
-  `<details>`; instructions appear only at the point of action).
+  on every load: the overview ends in ~145 words explaining heatmaps and
+  cost accounting; the inbox opens its sections with 17-37 words of
+  instructions each (157 words over six intros); `/usage` opens with the
+  same two accounting paragraphs the overview ends with. The text never
+  changes, so after the first read it is pure noise the eye must skip —
+  the literal "a lot of nothing". Fix: redesign §3 rule L3 (method prose
+  collapses into a `<details>`; instructions appear only at the point of
+  action).
 - **P2 — counts and states the reader cannot act on.** Numbers and labels
   that answer "what next?" are plain text: the overview's per-state counts,
   its badge whose reason is hover-only, the board's column counts (the
@@ -66,8 +79,8 @@ Most findings below are instances of three patterns, so they are named once:
   handoff headings — `ts::fmt` in `src/web/mod.rs`), and raw event JSON as
   the main Detail/Data cell on `/activity`, `/p/{key}` Recent activity and
   `/t/{ref}` History. The server already proves it can do better: handoff
-  events render a title and "Left to do", and `rel_age` exists with a doc
-  comment saying other pages should call it. Fix: redesign §3 rules L5-L6.
+  events render a title and "Left to do", and `rel_age` exists for
+  exactly this. Fix: redesign §3 rules L5-L6.
 
 ## `/` — projects overview
 
@@ -76,12 +89,12 @@ moving?"** The projects table answers it in its first two columns; the rest
 of the page does not.
 
 1. **The bottom half of the landing page is three year-wide heatmaps plus
-   ~175 words of method prose.** Rendered: after a 3-row projects table,
+   ~145 words of method prose.** Rendered: after a 3-row projects table,
    "Activity, completions and spend" shows three 365-day heatmaps (each
    ~900px wide, mostly empty squares), then "Each square is one UTC day over
-   the last 365 days. Activity: events recorded about the project ... (63
-   words)", "Across every project listed above. cost_usd is notional ... (39
-   words)", "Not counted: lead sessions before server 0.1.20 ... (46
+   the last 365 days. Activity: events recorded about the project ... (56
+   words)", "Across every project listed above. cost_usd is notional ... (43
+   words)", "Not counted: lead sessions before server 0.1.20 ... (44
    words)", "Data as JSON: /overview.json?days=30.". Why it fails: the
    owner's question is answered by the table; everything below is
    retrospective analytics with its methodology inlined (P1), and on a young
@@ -95,14 +108,19 @@ of the page does not.
    action on "Review 12" is to see the 12; the reader must click the
    project, scroll to the board, find the column (P2). The fix: each count
    links to the filtered view that shows exactly those tasks
-   (`/p/NOVA?state=review`, `?proposed=true`; redesign §4.1). Prototyped in
-   this change (`web/src/pages/Overview.svelte`).
+   (`/p/NOVA?state=review`; redesign §4.1, rule L4). Proposed and Research
+   flags have no such view: the board's `?proposed=true` lists both kinds
+   together (25 on NOVA, against cells of 18 and 7), so the redesign
+   replaces the two columns with one Inbox count of both that links there.
+   The per-state links are prototyped in this change
+   (`web/src/pages/Overview.svelte`); the two columns stay text until W2.
 3. **The badge hides its reason behind hover.** Rendered: `Needs you` with
    `title="4 owner decisions, 18 proposed"`. Why it fails: the reason is the
    actionable part and hover does not exist on touch; "Needs you" alone
    forces a click to find out what needs you (P2). The fix: show the reason
    inline beside the badge — `Needs you — 4 owner decisions, 18 proposed` —
-   and link it to the inbox filtered to the project (redesign §4.1).
+   and link it to the inbox (which has no project filter and needs none;
+   redesign §4.1, §5).
 4. **Eleven columns flatten the hierarchy.** Why it fails: Backlog, Ready
    and Blocked counts have equal visual weight with Attention and Review,
    but the owner reads left-to-right for "do I act?"; the two-second answer
@@ -110,9 +128,9 @@ of the page does not.
    fix: order and group columns by the page's question — Needs you
    (badge+reason), moving now (in progress/review), then a single "open"
    count; the full per-state split stays on the project page (redesign
-   §4.1). AB-3996's fleet `/pipeline` page will replace this table's
-   reading; this fix must not fight it, so the overview change is limited to
-   links and column order.
+   §4.1). The fleet `/pipeline` page (`docs/pipeline.md` task 4) may
+   replace this table's reading (owner question Q2); this fix must not
+   fight it, so the overview change is limited to links and columns.
 5. **"Recent memory activations" outranks nothing above it.** Rendered: a
    six-column table with its own 17-word intro, shown whenever an activation
    happened in 14 days. Why it fails: it is an audit log, not an owner
@@ -131,7 +149,7 @@ The page's question: **"What must I decide or unblock, right now?"** The
 open questions answer it; the other five sections are a different page's
 material interleaved with it.
 
-1. **~175 words of standing instructions.** Every section opens with muted
+1. **157 words of standing instructions.** Every section opens with muted
    prose that never changes: "Owner questions from leads, newest first.
    Answering needs an answer token in this browser: set it on the token
    page." (20 words), "Projects that need a lead while no client that can
@@ -139,26 +157,38 @@ material interleaved with it.
    requires, or turn its automatic lead off. An alert clears itself." (34),
    the Leads ordering explanation (37), "Push notifications that failed
    after their last retry in the last week. The questions are still open
-   above; check the server's --notify-command or --notify-url." (25),
+   above; check the server's --notify-command or --notify-url." (24),
    "Proposed tasks, newest first, research flags counted below. Accept one
    with the accept_task MCP tool; decline it by setting its state to
-   canceled with update_task." (26), "Open research flags per project. List
+   canceled with update_task." (25), "Open research flags per project. List
    them with search_tasks and proposed true, or on the project's board."
-   (17). Why it fails: this is the archetype of the owner's complaint (P1);
+   (17). The Alerts intro renders only while an alert is open (on the
+   served fixture the section reads "No alerts.", see §Method); the
+   Unstructured section's 15-word intro is AB-3986's to replace. With
+   sign-in configured the questions intro drops its token sentence (14
+   words). Why it fails: this is the archetype of the owner's complaint (P1);
    the reader scans past the same six paragraphs on every visit to reach
    the data. The fix: delete them. Where the content is an instruction for
    an action the page cannot do (accept_task, update_task), one short line
    at the point of need or in the empty state; where it explains ordering,
    the ordering should be visible instead (grouped headings), not described
    (redesign §4.3).
-2. **The token requirement surfaces as prose, not as state.** Rendered: the
-   questions intro names the token page; QuestionCard's submit then fails
-   with "No answer token in this browser: set one on the token page." Why it
-   fails: the one precondition for the page's main action is discoverable
-   only by reading a sentence or by failing (missing affordance). The fix:
-   when no token is stored, show one status line with the link ("Answering
-   is off: no answer token — set one") above the first question and disable
-   the forms; when a token exists, say nothing (redesign §4.3).
+2. **Whether answering works surfaces as prose or as a failure, not as
+   state.** Answering has three modes since sign-in (AB-3948, #316): signed
+   in (the session cookie answers; any stored token is deleted), sign-in
+   configured but signed out, and token mode (no `--config`; a token in
+   `localStorage` answers). Rendered in token mode: the questions intro
+   names the token page, and QuestionCard's submit fails with "No answer
+   token in this browser: set one on the token page." when none is stored.
+   Signed out, the page shows "Sign in to answer." and the submit fails
+   with "Not signed in: sign in to answer.". Signed in, it shows "Signed in
+   as … Sign out" — the one mode that already states itself. Why it fails:
+   in the two modes where answering cannot work, the forms look usable
+   and the precondition is found by reading or by failing (missing
+   affordance). The fix: one state line per mode above the first question,
+   with the forms disabled exactly when answering cannot work (signed out;
+   token mode without a token) and never for a signed-in owner, whatever
+   `localStorage` holds (redesign §4.3's mode table).
 3. **Five sections of unlike content share one page with no order of
    urgency.** Rendered order: Questions, Alerts, Leads, Failed
    notifications, Proposed tasks, Research flags — the lead-ops status
@@ -197,9 +227,11 @@ material interleaved with it.
 ## `/p/{key}` — project page
 
 The page's question: **"Where does this project's work stand?"** AB-3996
-(docs/pipeline.md, in review) answers it with the pipeline view and is the
-accepted direction; this audit therefore marks what the pipeline view must
-not repeat, and what to fix in the sections that remain around it.
+(`docs/pipeline.md`, merged in #310) answers it with the stage view, which
+the owner chose as the default project page on 2026-12-29 (AB-4045 builds
+it; the board stays under `?view=board`); this audit therefore marks what
+the stage view must not repeat, and what to fix in the sections that
+remain around it.
 
 1. **The page is six stacked pages.** Rendered order: Lead (status row,
    settings line, clients table), Board (6 columns x 20 cards), Workstreams,
@@ -211,7 +243,7 @@ not repeat, and what to fix in the sections that remain around it.
    different, rarer question, and they push each other off-screen. The fix:
    the pipeline view (AB-3996) becomes the page; Lead compresses to one
    status line linking to `/leads`; Usage compresses to one line (30-day
-   total + sparkline) linking to `/usage?project=KEY`; Recent activity
+   total) linking to `/usage?project=KEY`; Recent activity
    compresses to the last 5 humanized events linking to
    `/activity?project=KEY`; Workstreams and Docs stay as the small tables
    they already are (redesign §4.2).
@@ -231,10 +263,9 @@ not repeat, and what to fix in the sections that remain around it.
    owner scans to unblock things, and the one fact needed (on whom?) is
    absent; the parked experiment reads as stuck when it is measuring
    (AB-3996's motivating symptom). The fix is AB-3996's `stage_detail`
-   ("waiting on experiment exp-7000", "question #q1 open 32 h"); this audit
-   adds: the board's Blocked cards should show `blocked_on` and the open
-   question marker even before the pipeline lands if the pipeline slips
-   (redesign §4.2 defers to pipeline.md).
+   ("waiting on experiment exp-7000", "question #q1 open 32 h"), shown by
+   the stage view; the redesign defers it to AB-4045 (redesign §4.2) and
+   files nothing for the board's cards.
 4. **Clients table renders operational plumbing for a healthy state.**
    Rendered: `mac-studio · lead, os:macos, worker:claude · (facts empty) · 9
    min ago · stale`. Why it fails: tags and facts are matching inputs for
@@ -255,11 +286,14 @@ not repeat, and what to fix in the sections that remain around it.
    requires knowing to click a workstream chip on a card; the active filter
    then renders as `Workstream: payments ✕` — a link whose text is the
    *clear* action. Filtering by state requires hand-editing `?state=` or
-   the "+N more" link. Why it fails: discoverable in one direction only
-   (P2); the research pages already show the house pattern (a visible
-   filter form). The fix: a small filter row above the board — workstream
-   select, state select, proposed toggle — submitting as a plain GET, as
-   `Research.svelte` does (redesign §4.2).
+   the "+N more" link; and `?proposed=true` combined with `?ws=` or
+   `?state=` renders no columns and no note. Why it fails: discoverable in
+   one direction only (P2), and one combination fails silently; the
+   research pages already show the house pattern (a visible filter form).
+   The fix: a small filter row above the board — workstream select and
+   state select submitting as a plain GET, as `Research.svelte` does, with
+   an `Inbox only` link for `?proposed=true` — and a note for the
+   combination the board cannot show (redesign §4.2 items 2-3).
 
 ## `/t/{ref}` — task page
 
@@ -273,13 +307,15 @@ attempts), but every fact wears its machine form.
    question "asked by dana/claude-code, 2026-12-28T01:34:01Z". Why it fails:
    P3 — the reader subtracts dates in their head on every row; `rel_age`
    exists and its doc comment says other pages should call it
-   (`src/web/mod.rs`). The fix: relative ages with the absolute in `title`,
-   everywhere a time renders (redesign §3 rule L5). Prototyped in this
-   change (`templates/web/task.html`).
-2. **History is raw event JSON.** Rendered: `2026-12-26T20:44:01Z · dana/pi
-   · task_released · {"state":"review","note":null,"handoff_id":null,
-   "forced_over":null}`. Why it fails: P3 — the data column is the
-   machine's audit payload; the reader wants "released to review". The
+   (`src/web/mod.rs`). The fix: relative ages in `<time datetime>` with
+   the absolute in `title`, everywhere a time renders (redesign §3 rule
+   L5). Prototyped in this change for every time on the page, History's
+   When column included (`templates/web/task.html`).
+2. **History is raw event JSON.** Rendered (before this change's ages):
+   `2026-12-26T20:44:01Z · dana/pi · task_released ·
+   {"state":"review","note":null,"handoff_id":null,"forced_over":null}`.
+   Why it fails: P3 — the data column is the machine's audit payload; the
+   reader wants "released to review". The
    server already humanizes handoff events on `/activity` (title + left to
    do). The fix: one shared event-summary function (kind + the one or two
    payload fields that matter per kind), raw JSON in a `<details>` or title
@@ -325,8 +361,8 @@ The page's question: **"What just happened across the fleet?"**
    dispatched task contributes `task_created` and `task_claimed` seconds
    apart. Why it fails: volume; the feed's unit is "something happened to a
    task", not "a row per SQL insert". The fix (cheap version): collapse
-   same-task adjacent events into one row with two verbs (redesign §4.6;
-   optional).
+   same-task adjacent events into one row with two verbs. The redesign
+   leaves this unspecified until the summaries of finding 1 land (§4.6).
 
 ## `/usage` — spend
 
@@ -334,7 +370,7 @@ The page's question: **"What did the fleet cost, where?"** This page is
 genuinely analytic, so tables and charts are right; the failures are P1 and
 ordering.
 
-1. **It opens with 85 words of accounting method.** Rendered: `COST_NOTE`
+1. **It opens with 83 words of accounting method.** Rendered: `COST_NOTE`
    then `NOT_COVERED` (`src/web/usage.rs`) before any number. Why it fails:
    P1 — the first screen of the money page is caveats. The fix: numbers
    first; one `<details> How these numbers are counted` holding both notes
@@ -358,11 +394,15 @@ and the H1 link (drop it; redesign §4.8).
 
 ## `/inbox/token` — answer token
 
-Right-sized for its job (a form with its one instruction). One finding: the
-instruction paragraph (56 words) frontloads `autobahn-admin token-create
-<you> --answer` — the only part the person at the browser cannot do. Split
-it: the state line and form first; "How to issue a token" as the collapsed
-detail (redesign §4.3).
+Right-sized for its job. It has the inbox's three modes (`/inbox` finding
+2): signed in, it says so with a Sign out button and a 22-word paragraph
+saying no token is needed; signed out, "Not signed in." and a Sign in
+link; in token mode, a form with its instruction. One finding, in token
+mode: the instruction paragraph (50 words) frontloads `autobahn-admin
+token-create <you> --answer` — the only part the person at the browser
+cannot do. Split it: the state line and form first; "How to issue a
+token" as the collapsed detail; the signed-in paragraph shrinks to one
+line (redesign §4.3 item 6).
 
 ## `/research*` — research portal pages
 

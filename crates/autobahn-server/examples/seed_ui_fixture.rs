@@ -658,7 +658,10 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     // Eight tasks in progress right now with live leases (claimed in the
-    // last 40 minutes), one claimed hours ago whose lease has expired.
+    // last 40 minutes), and one claimed earlier on a 30-minute lease that
+    // has run out. The database holds it as in progress with an expired
+    // lease, but `serve` sweeps expired leases at startup, so the served
+    // pages show it as ready with a `lease_expired` event in its history.
     let stale = svc
         .create_task(
             &dana,
@@ -698,8 +701,12 @@ async fn main() -> anyhow::Result<()> {
             .await?;
     }
 
-    // MILO needs a lead and has no client that can lead it: raise the
-    // alert the inbox shows.
+    // Turn MILO's automatic lead on and run the alert check 90 minutes
+    // ago, before any client has registered. MILO has no lead demand, so
+    // the alert raised is NOVA's ("no client can lead NOVA"), with its push
+    // notification. `serve` runs the check again at startup and clears it,
+    // because the lead lease seeded below is held; the served inbox shows
+    // no alert row, and the alert stays in `lead_alerts` as cleared.
     clock.set(now - 90 * MINUTE);
     svc.update_project(
         &dana,
@@ -717,9 +724,9 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     svc.check_lead_alerts(30).await?;
 
-    // Fail one queued push notification so the inbox's failed table has a
-    // row; the rest stay pending, as they are on a server with no
-    // --notify-url.
+    // Fail the first due push notification (on this fixture, an owner
+    // question's) so the inbox's failed table has a row; the rest stay
+    // pending, as they are on a server with no --notify-url.
     if let Some(n) = svc.due_notifications(1).await?.into_iter().next() {
         for _ in 0..6 {
             svc.record_notification_attempt(&n.id, &[], Some("connect timeout (10 s)"))
