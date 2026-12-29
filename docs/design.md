@@ -6746,8 +6746,9 @@ never by its arguments:
   found: ones that SIGKILL did not end within the rounds (at least 5 s, for
   example a process in uninterruptible sleep, which is also in the "killed"
   warning) and ones it could not be sent to (for example EPERM for another
-  user's process). One that exited after the last scan read it is not listed
-  (AB-195).
+  user's process). One that exited after the last scan read it, or was
+  exiting then, is not listed: the start time is read again, and once more
+  100 ms later if any are left (AB-195, AB-3757).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 

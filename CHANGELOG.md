@@ -87,6 +87,19 @@ package when that version is new.
   the client forks meanwhile holds a copy until it starts its program; the
   revocation now tries again for up to 1 s, as the kept-release resume does
   (AB-3651).
+- autobahn-client: the job-end sweep no longer reports a process that was
+  mid-exit as left running (AB-3757). A scoped sweep (tests, and a debug
+  build's sweep-scope hook) skipped such a process at the signal — its cwd
+  link is already unreadable during an `exit_group` — while its stat state
+  was not yet Z, so the start-time re-read still counted it; a non-empty
+  `left` is now confirmed by a second read after one kill-round gap
+  (100 ms). An unscoped sweep self-corrected with an extra round, so
+  production job ends only gain the more truthful report. The leftover-scan
+  tests also stop counting a concurrent run's processes from another
+  checkout: their fixed job ids made both runs' sleepers carry the same
+  `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
+  (real job ids are unique per dispatch); each test id is now unique per
+  run.
 - With a project's `lead.enabled` true, `attention` leaves out `review`
   and `open_questions` (AB-3790): a task in review is lead demand, and the
   reviewing lead triages the open questions of its handoff. For a task in
