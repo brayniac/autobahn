@@ -2003,6 +2003,7 @@ mod tests {
                 api_credit: None,
                 sandbox: None,
                 host: Default::default(),
+                leads_tmux: None,
             };
             std::fs::write(
                 ctl.join(jobfiles::SPEC_FILE),
@@ -2166,6 +2167,7 @@ mod tests {
             api_credit: None,
             sandbox: None,
             host: Default::default(),
+            leads_tmux: None,
         };
 
         // Only the first `show-ref` fails; if `remove_worktree` treats that as

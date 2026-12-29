@@ -3442,9 +3442,8 @@ async fn the_host_floor_defers_a_launch_until_memory_frees() {
     assert!(!w.mux.exists("AB"));
     let n = read_notices(w.tmp.path());
     assert!(
-        n.iter().any(
-            |n| n.kind == "host" && n.message.contains("min_available_mib: 4096 MiB available")
-        ),
+        n.iter().any(|n| n.kind == "host-min_available_mib"
+            && n.message.contains("min_available_mib: 4096 MiB available")),
         "{n:?}"
     );
     lp.meminfo = fake_meminfo(&w, 16384);
@@ -3455,7 +3454,9 @@ async fn the_host_floor_defers_a_launch_until_memory_frees() {
         ["--property=MemoryHigh=2048M", "--property=MemoryMax=3072M"]
     );
     assert!(
-        !read_notices(w.tmp.path()).iter().any(|n| n.kind == "host"),
+        !read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind.starts_with("host")),
         "the host notice clears"
     );
 }
@@ -3481,7 +3482,7 @@ async fn the_agent_cap_defers_a_second_lead() {
     let n = read_notices(w.tmp.path());
     assert!(
         n.iter()
-            .any(|n| n.kind == "host" && n.message.contains("max_agent_jobs")),
+            .any(|n| n.kind == "host-max_agent_jobs" && n.message.contains("max_agent_jobs")),
         "{n:?}"
     );
 }
@@ -3551,4 +3552,106 @@ async fn leads_check_prints_the_host_gate_and_reading() {
         text.contains("host: 16384 MiB available (floor 8192 MiB)") && !text.contains("wait"),
         "{text}"
     );
+}
+
+/// B2 of the AB-4231 review: while the floor holds, a new reading updates
+/// the notice's text in place and keeps its `since_ms`, so the sessions
+/// are not told again at each reading; a change of gate is a new notice.
+#[tokio::test]
+async fn the_host_notice_keeps_its_since_while_the_reading_moves() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nmax_agent_jobs = 1\n{AB}"
+    ));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let floor = |w: &World| {
+        read_notices(w.tmp.path())
+            .into_iter()
+            .find(|n| n.kind == "host-min_available_mib")
+    };
+    let first = floor(&w).unwrap();
+    w.clock.advance(MIN);
+    lp.meminfo = fake_meminfo(&w, 4000);
+    lp.round(&c).await;
+    let second = floor(&w).unwrap();
+    assert!(second.message.contains("4000 MiB available"), "{second:?}");
+    assert_eq!(second.since_ms, first.since_ms);
+    // The cap holds instead: the floor's notice goes, the cap's comes.
+    let _job = crate::host::fake_running_job(w.tmp.path(), "j1");
+    lp.meminfo = fake_meminfo(&w, 16384);
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(floor(&w).is_none());
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "host-max_agent_jobs"),
+        "{:?}",
+        read_notices(w.tmp.path())
+    );
+    assert!(!w.mux.exists("AB"));
+}
+
+/// B3 of the AB-4231 review: at exactly the floor, one round used to
+/// launch every lead on one reading. Now a launch starts the settle time,
+/// and the next lead waits for it to pass and for a fresh reading.
+#[tokio::test]
+async fn a_launch_at_the_floor_holds_the_next_for_the_settle_time() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 8192);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nadmission_settle_secs = 2\n\
+         {AB}[leads.projects.CD]\nrepo = \"/src/cd\"\n"
+    ));
+    w.demand("AB", 20 * MIN);
+    w.demand("CD", 20 * MIN);
+    // Launches, not live sessions: the fake clock's minutes end a session
+    // that never claims its lease.
+    let up = |w: &World| w.mux.launches().len();
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(up(&w), 1, "one launch per settle time");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    // The first lead's memory shows now: under the floor, so still one.
+    lp.meminfo = fake_meminfo(&w, 8000);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    assert_eq!(up(&w), 1);
+    lp.meminfo = fake_meminfo(&w, 8192);
+    lp.round(&c).await;
+    assert_eq!(up(&w), 2);
+}
+
+/// M3 and M7 of the AB-4231 review: a round counts the jobs running on
+/// the state directory against the cap, and does not launch while another
+/// admission holds `locks/host.lock`.
+#[tokio::test]
+async fn a_round_counts_jobs_and_waits_for_the_host_lock() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    let c = cfg(&format!("[host]\nmax_agent_jobs = 1\n{AB}"));
+    w.demand("AB", 20 * MIN);
+    let job = crate::host::fake_running_job(w.tmp.path(), "j1");
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "a running job fills the cap of one");
+    drop(job);
+    let lock = crate::host::try_lock(w.tmp.path()).unwrap().unwrap();
+    for _ in 0..2 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "another admission holds the lock");
+    drop(lock);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
 }

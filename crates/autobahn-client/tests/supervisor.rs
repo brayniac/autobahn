@@ -10200,4 +10200,169 @@ async fn job_scopes_carry_the_host_memory_bounds() {
     let calls = std::fs::read_to_string(&log).unwrap();
     assert_eq!(calls.lines().count(), 2, "{calls}");
     assert!(calls.lines().all(|l| l.ends_with("-- true")), "{calls}");
+    // M1 of the review: lead bounds alone still give a job its own scope,
+    // with no memory bounds of its own, so a lead's jobs leave its scope.
+    std::fs::remove_file(&log).unwrap();
+    let mut b = D::new(quick(&s));
+    b.hooks.systemd_run = Some(fake_systemd_run(&s, false));
+    b.host.lead_memory_max_mib = Some(4096);
+    let d = b.build(&s);
+    let j = d.dispatch("WEB-4", "pi-local", &s.repo).await.unwrap();
+    let done = wait_done(&d, &j.id, 60).await;
+    assert_eq!(done.end.as_deref(), Some("succeeded"), "{done:?}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let run = calls.lines().nth(1).unwrap();
+    assert!(run.contains("--property=OOMPolicy=continue"), "{run}");
+    assert!(!run.contains("MemoryMax"), "{run}");
+}
+
+/// B2 and M8 of the AB-4231 review: a job the floor holds logs the hold
+/// once while the reading moves, not once per poll, and `job_status` names
+/// the gate though the worker has no `max_jobs` (no slots to show).
+#[tokio::test]
+async fn a_held_job_logs_once_per_gate_and_its_status_names_the_gate() {
+    let s = setup().await;
+    let meminfo = s.tmp.path().join("meminfo");
+    write_meminfo(&meminfo, 4096);
+    let mut b = D::new(gated(&s));
+    b.hooks.meminfo = Some(meminfo.clone());
+    b.host.min_available_mib = Some(8192);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_log(&s, &a.id, "held by the host gate: min_available_mib", 30).await;
+    let q = d.job(&a.id).await.unwrap().queue.unwrap();
+    assert_eq!(q.slots, 0);
+    assert!(
+        q.held_by
+            .as_deref()
+            .is_some_and(|h| h.contains("min_available_mib: 4096 MiB available")),
+        "{q:?}"
+    );
+    // New readings under the same gate: polls every second, no new line.
+    for avail in [4000, 3900, 3800] {
+        write_meminfo(&meminfo, avail);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    let log = std::fs::read_to_string(ctl(&s, &a.id).join("supervisor.log")).unwrap();
+    assert_eq!(log.matches("held by the host gate").count(), 1, "{log}");
+    write_meminfo(&meminfo, 16384);
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    assert!(state(&s, &a.id).get("host_hold").is_none());
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
+}
+
+/// B3 of the AB-4231 review: at exactly the floor, a burst of dispatches
+/// used to start together on one reading. Now each admission starts the
+/// settle time, and the next job leaves the queue only after it.
+#[tokio::test]
+async fn a_burst_at_the_floor_starts_one_job_per_settle_time() {
+    let s = setup().await;
+    let meminfo = s.tmp.path().join("meminfo");
+    write_meminfo(&meminfo, 8192);
+    let mut b = D::new(gated(&s));
+    b.hooks.meminfo = Some(meminfo.clone());
+    b.host.min_available_mib = Some(8192);
+    b.host.admission_settle_secs = Some(3);
+    let d = b.build(&s);
+    let mut ids = Vec::new();
+    for t in ["WEB-1", "WEB-2", "WEB-3"] {
+        ids.push(d.dispatch(t, "pi-local", &s.repo).await.unwrap().id);
+    }
+    let started = |id: &str| job_dir(&s, id).join("started");
+    wait_file(&started(&ids[0]), 30).await;
+    wait_log(
+        &s,
+        &ids[1],
+        "held by the host gate: admission_settle_secs",
+        30,
+    )
+    .await;
+    assert!(!started(&ids[1]).exists() && !started(&ids[2]).exists());
+    wait_file(&started(&ids[1]), 30).await;
+    wait_file(&started(&ids[2]), 30).await;
+    let at = |id: &str| std::fs::metadata(started(id)).unwrap().modified().unwrap();
+    for w in ids.windows(2) {
+        let gap = at(&w[1]).duration_since(at(&w[0])).unwrap();
+        assert!(gap >= Duration::from_millis(1500), "{gap:?}");
+    }
+    for id in &ids {
+        std::fs::write(job_dir(&s, id).join("go"), "").unwrap();
+    }
+    for id in &ids {
+        wait_done(&d, id, 60).await;
+    }
+}
+
+/// A surviving mutant of the AB-4231 review (the lock released early): a
+/// job leaving the queue holds
+/// `locks/host.lock` until it is `starting`, so no other admission decides
+/// on a count without it.
+#[tokio::test]
+async fn a_job_leaving_the_queue_holds_the_host_lock() {
+    let s = setup().await;
+    let pause = s.tmp.path().join("leave");
+    let mut b = D::new(gated(&s));
+    b.hooks.meminfo = Some(PathBuf::from("/nonexistent/meminfo"));
+    b.hooks.leave_queue_pause = Some(pause.clone());
+    b.host.max_agent_jobs = Some(2);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&s.tmp.path().join("leave.paused"), 30).await;
+    let state_dir = s.tmp.path().join("state");
+    assert!(
+        autobahn_client::host::try_lock(&state_dir)
+            .unwrap()
+            .is_none(),
+        "the host lock is held while the job leaves the queue"
+    );
+    std::fs::write(&pause, "").unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    assert!(
+        autobahn_client::host::try_lock(&state_dir)
+            .unwrap()
+            .is_some()
+    );
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
+}
+
+/// M2 and M5 of the AB-4231 review: a live lead session on the state
+/// directory's tmux server counts toward `max_agent_jobs` for a dispatch;
+/// once its pane is gone it does not.
+#[tokio::test]
+async fn a_live_lead_session_counts_toward_the_agent_cap() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("no tmux here; skipped");
+        return;
+    }
+    let s = setup().await;
+    let socket = s.tmp.path().join("state/leads/tmux.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(args)
+            .status()
+            .unwrap()
+    };
+    assert!(tmux(&["new-session", "-d", "-s", "lead-AB", "sleep 600"]).success());
+    let mut b = D::new(gated(&s));
+    b.hooks.meminfo = Some(PathBuf::from("/nonexistent/meminfo"));
+    b.host.max_agent_jobs = Some(1);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_log(
+        &s,
+        &a.id,
+        "held by the host gate: max_agent_jobs: 1 agent session(s) and job(s) running",
+        30,
+    )
+    .await;
+    assert!(!job_dir(&s, &a.id).join("started").exists());
+    tmux(&["kill-server"]);
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
 }

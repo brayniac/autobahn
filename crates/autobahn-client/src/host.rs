@@ -280,6 +280,54 @@ pub fn check_line(host: &HostConfig, r: &Reading) -> String {
     }
 }
 
+/// A job in `running` whose owner is alive while the returned lock is held,
+/// for tests of the agent count.
+#[cfg(test)]
+pub(crate) fn fake_running_job(state_dir: &Path, id: &str) -> std::fs::File {
+    use crate::config::Billing;
+    use crate::dispatch::{Job, JobState};
+    let layout = Layout::new(state_dir);
+    let ctl = layout.ctl(id);
+    std::fs::create_dir_all(&ctl).unwrap();
+    let job = Job {
+        id: id.into(),
+        task: "AB-1".into(),
+        worker: "w".into(),
+        agent: "claude".into(),
+        model: None,
+        billing: Billing::Local,
+        state: JobState::Running,
+        branch: String::new(),
+        base: String::new(),
+        base_commit: String::new(),
+        warnings: Vec::new(),
+        worktree: state_dir.join("wt"),
+        cleaned_up: false,
+        repo: state_dir.join("repo"),
+        log: state_dir.join("log"),
+        exit_code: None,
+        error: None,
+        code: None,
+        handoff: None,
+        attempt: None,
+        phase: None,
+        end: None,
+        queue: None,
+        deadline_ms: None,
+        max_deadline_ms: None,
+        last_progress_ms: None,
+        last_progress: None,
+        stopped_after_result: false,
+        group: None,
+        group_slot: None,
+        role: None,
+    };
+    let mut st = jobfiles::State::new(job, "ready".into(), "w".into());
+    st.phase = Phase::Running;
+    jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    procs::try_lock(&ctl.join(LOCK_FILE)).unwrap().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +408,17 @@ mod tests {
         let h = host("min_available_mib = 8192");
         rd.available_mib = None;
         assert_eq!(blocked(&h, &rd), None);
+    }
+
+    #[test]
+    fn running_jobs_count_live_owners_only() {
+        let d = tempfile::tempdir().unwrap();
+        let a = fake_running_job(d.path(), "a");
+        let _b = fake_running_job(d.path(), "b");
+        assert_eq!(running_jobs(d.path(), None), 2);
+        assert_eq!(running_jobs(d.path(), Some("a")), 1);
+        drop(a);
+        assert_eq!(running_jobs(d.path(), None), 1);
     }
 
     #[test]

@@ -29,9 +29,10 @@ logins are (AB-4231).
   Zero, a floor above `MemTotal` and a max under its high are refused at
   parse (`host_values_that_cannot_gate_are_refused`).
 - `host.rs`: `MemAvailable`/`MemTotal` from a meminfo file, the agent count
-  (lead sessions on record not ended, plus jobs past the queue with a live
-  owner), `blocked` naming the gate and the reading, and the `leads check`
-  line.
+  (live lead panes on the state directory's tmux server, plus jobs past
+  the queue with a live owner), the settle time from
+  `locks/host-admitted`, `blocked` naming the gate and the reading, and
+  the `leads check` line.
 - `supervisor.rs`: a job whose spec gates goes through the queue stage
   even without `max_jobs`; the first of its worker's queue checks the gate
   under `locks/host.lock`, held until `starting`, so two queued jobs cannot
@@ -40,14 +41,52 @@ logins are (AB-4231).
   wraps `run-job` in `systemd-run --user --scope` with
   `OOMPolicy=continue` and the job bounds, after a probe, else runs it
   bare with a warning.
-- `leads/`: the round computes the gate once (with its own sessions and
-  launches counted) and defers a launch it holds, after the budget check;
-  a client-wide `host` notice while it holds; `leads check` prints the
-  reading; the AB-3891 wrapper takes the lead bounds as a third argument
+- `leads/`: each launch reads the gate fresh under `locks/host.lock`
+  (with the round's own sessions and launches counted) and defers a launch
+  it holds, after the budget check; a client-wide notice per gate while it
+  holds; `leads check` prints the reading; the AB-3891 wrapper takes the lead bounds as a third argument
   used in the probe and the exec.
 
 Docs: README ("Headless workers", "Automatic lead sessions"),
 `docs/design.md` ("The host gate", under per-worker concurrency).
+
+## Review fixes
+
+A T2 review rejected the first version (215cfca) on 2026-12-29. The fixes:
+
+- A replaced binary: the job scope ran `read_link("/proc/self/exe")`,
+  which reads `<path> (deleted)` after an upgrade, so every scoped start
+  from a running client failed. It now runs `/proc/<pid>/exe` of the
+  starting process (`scope_program`, `supervisor.rs`), and a recovery whose
+  start process exits non-zero is logged. Test:
+  `a_client_whose_binary_was_deleted_still_starts_scoped_jobs`
+  (`tests/interrupt.rs`).
+- Repeated lines: a held job logs when the gate that holds changes, not
+  when the reading moves (`GateLog`), and the leads notice is one kind per
+  gate with `keep_since`. Tests:
+  `a_held_job_logs_once_per_gate_and_its_status_names_the_gate`,
+  `the_host_notice_keeps_its_since_while_the_reading_moves`.
+- A burst passed the floor: see the settle time under Decisions. Tests:
+  `a_burst_at_the_floor_starts_one_job_per_settle_time`,
+  `a_launch_at_the_floor_holds_the_next_for_the_settle_time`,
+  `an_admission_holds_the_floor_for_the_settle_time`.
+- Lead launches take `locks/host.lock` and read the gate fresh per launch
+  (`Loop::host_admission`), so a dispatch cannot pass between the count
+  and the launch. Test: `a_round_counts_jobs_and_waits_for_the_host_lock`.
+- Leads count from live `lead-*` panes on the state directory's tmux
+  server, not from records, which a stopped leads service never ends
+  (`running_leads`). Test: `a_live_lead_session_counts_toward_the_agent_cap`.
+- With only lead bounds set, a job gets an unbounded scope of its own, so a
+  lead's jobs leave the lead's scope (`job_scope`).
+- `job_status` names the gate in the queue's `held_by` (`State::host_hold`).
+- A held job on an OS without MemAvailable logs that the floor does not
+  gate, as the leads service does.
+- A floor equal to MemTotal is refused; a cap not above `[leads]
+  max_concurrent` is warned about (`HostConfig::cap_warning`).
+- Tests for mutants that survived: `Config::parse` runs the `[host]` check
+  (`host_values_that_cannot_gate_are_refused`), and the host lock is held
+  while a job leaves the queue (`a_job_leaving_the_queue_holds_the_host_lock`,
+  with a `leave_queue_pause` debug hook).
 
 ## Decisions
 
@@ -62,8 +101,18 @@ Docs: README ("Headless workers", "Automatic lead sessions"),
   logs it once; failing closed would stop every launch for good.
 - Job scope unit names carry a nanosecond suffix: a recovery may start
   while the dead job's worker still holds the old scope's name.
-- `/proc/self/exe` is resolved before `systemd-run`, which execs the
-  command and would otherwise run itself.
+- `/proc/self/exe` becomes `/proc/<pid>/exe` of the starting process
+  before `systemd-run`, which execs the command and would otherwise run
+  itself; a resolved path would break once the binary is replaced. The
+  starting process waits for the intermediate, so the pid is alive at the
+  exec.
+- A burst is held by a settle time after each admission
+  (`admission_settle_secs`, default 30, only with the floor set), not by a
+  reservation per recent admission: a reservation needs an estimate of an
+  agent's memory, which ranges from hundreds of MiB to many GiB, while the
+  settle time reads the last admission's own effect. The cost is one start
+  per settle time near the floor. Reopen if bursts on hosts with room to
+  spare are held for long.
 
 ## Ruled out
 
@@ -89,6 +138,5 @@ props assertions
 
 - The gate is per client state directory; two clients on one host do not
   see each other's jobs.
-- A dispatch's gate counts lead sessions from the state directory's lead
-  records; a foreign tmux session the leads loop sees (and counts for its
-  own launches) is invisible to it.
+- The settle time holds a burst even with memory to spare (see
+  Decisions).

@@ -180,6 +180,11 @@ pub struct Hooks {
     /// builds only.
     #[serde(default)]
     pub systemd_run: Option<PathBuf>,
+    /// A queued job leaving the queue creates `<path>.paused` and waits for
+    /// `<path>` before its lease check, with `locks/host.lock` held when the
+    /// host gate queued it (AB-4231). Debug builds only.
+    #[serde(default)]
+    pub leave_queue_pause: Option<PathBuf>,
 }
 
 impl Hooks {
@@ -2636,6 +2641,11 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
 /// (AB-4231), which takes no slot.
 async fn leave_queue(sup: &mut Sup, slot: Option<(u32, File)>) -> Result<SlotTry> {
     let worker = sup.spec.worker.clone();
+    if cfg!(debug_assertions)
+        && let Some(p) = sup.hooks.leave_queue_pause.clone()
+    {
+        crate::faults::wait_for_release(&p, &format!("job {} leaving the queue", sup.id)).await?;
+    }
     let Some(tracker) = sup.tracker.clone() else {
         drop(slot);
         sup.save(|s| {

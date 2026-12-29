@@ -9,17 +9,20 @@ package when that version is new.
 
 - autobahn-client: an optional `[host]` table bounds the agent load of a
   shared host (AB-4231). `min_available_mib` (a floor of `MemAvailable`
-  from `/proc/meminfo`) and `max_agent_jobs` (lead sessions plus jobs on
-  this client, across workers) queue a dispatch, attended or from a lead,
-  behind the gate as behind `max_jobs`, with a supervisor log line naming
-  the gate and the reading, and defer a lead launch (the round retries,
-  with a `host` notice); `leads check` prints a `host:` line with the
-  reading. `lead_memory_high_mib`/`lead_memory_max_mib` and
+  from `/proc/meminfo`) and `max_agent_jobs` (live lead sessions plus jobs
+  on this client, across workers) queue a dispatch, attended or from a
+  lead, behind the gate as behind `max_jobs`, with a supervisor log line
+  naming the gate and the reading and the reason in `job_status`, and
+  defer a lead launch (the round retries, with a notice per gate); `leads
+  check` prints a `host:` line with the reading. With the floor set, each
+  admission holds the next for `admission_settle_secs` (default 30), so a
+  burst cannot pass the floor on one stale reading.
+  `lead_memory_high_mib`/`lead_memory_max_mib` and
   `job_memory_high_mib`/`job_memory_max_mib` set `MemoryHigh=` and
   `MemoryMax=` on each lead's scope and on a new per-job `systemd-run
   --user --scope` with `OOMPolicy=continue`; where the scope cannot be
   started the lead or the job runs bare, as before. On macOS only the cap
-  gates. A zero, a floor above `MemTotal` or a max under its high is
+  gates. A zero, a floor at or above `MemTotal` or a max under its high is
   refused when client.toml is read; clients from before this refuse a
   client.toml with `[host]`. Without `[host]` nothing changes (README,
   "Headless workers").
