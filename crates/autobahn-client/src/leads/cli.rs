@@ -194,12 +194,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
             Some(c) => {
                 let _ = writeln!(
                     s,
-                    "  session {} since {}{}{}",
+                    "  session {} since {}{}{}{}",
                     c.session,
                     rfc3339(c.started_ms),
                     c.wind_down
                         .as_ref()
                         .map(|w| format!(", winding down ({})", w.reason))
+                        .unwrap_or_default(),
+                    c.suspend_nudge_ms
+                        .map(|t| format!(
+                            ", released its lease with no suspend handoff, nudged at {}",
+                            rfc3339(t)
+                        ))
                         .unwrap_or_default(),
                     if c.ended.is_some() {
                         ", ended, not yet classified"
