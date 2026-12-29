@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{
-    Billing, Config, GatewayConfig, RoleConfig, SweepConfig, WorkerConfig,
+    Billing, Config, GatewayConfig, HostConfig, RoleConfig, SweepConfig, WorkerConfig,
 };
 use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
 use autobahn_client::supervisor::Hooks;
@@ -472,6 +472,7 @@ struct D {
     roles: BTreeMap<String, RoleConfig>,
     own_token: Option<String>,
     gateway: GatewayConfig,
+    host: HostConfig,
 }
 
 impl D {
@@ -491,6 +492,7 @@ impl D {
             roles: BTreeMap::new(),
             own_token: None,
             gateway: GatewayConfig::default(),
+            host: HostConfig::default(),
         }
     }
 
@@ -499,6 +501,7 @@ impl D {
             sweep: self.sweep,
             roles: self.roles,
             gateway: self.gateway,
+            host: self.host,
             ..Config::default()
         };
         for (n, w) in self.workers {
@@ -10025,4 +10028,176 @@ async fn a_service_with_a_bad_config_waits_until_its_env_file_changes() {
     text.push_str("EXTRA=1\n");
     std::fs::write(&env, text).unwrap();
     assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
+}
+
+/// Write a meminfo file at `p` with `avail_mib` MiB available (AB-4231).
+fn write_meminfo(p: &Path, avail_mib: u64) {
+    std::fs::write(
+        p,
+        format!(
+            "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+            128 * 1024 * 1024,
+            avail_mib * 1024
+        ),
+    )
+    .unwrap();
+}
+
+/// Wait until job `id`'s supervisor log contains `what`.
+async fn wait_log(s: &Setup, id: &str, what: &str, secs: u64) {
+    let p = ctl(s, id).join("supervisor.log");
+    let t = std::time::Instant::now();
+    loop {
+        if std::fs::read_to_string(&p).is_ok_and(|l| l.contains(what)) {
+            return;
+        }
+        if t.elapsed() >= Duration::from_secs(secs) {
+            panic!(
+                "{} lacks {what:?} after {secs} s{}",
+                p.display(),
+                job_report(&s.tmp.path().join("state"), id)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// AB-4231: under `[host] min_available_mib` a dispatch queues, with a log
+/// line naming the gate, though its worker has no `max_jobs`; once the
+/// reading is over the floor the queue drains and the job runs.
+#[tokio::test]
+async fn the_host_floor_queues_a_dispatch_until_memory_frees() {
+    let s = setup().await;
+    let meminfo = s.tmp.path().join("meminfo");
+    write_meminfo(&meminfo, 4096);
+    let mut b = D::new(gated(&s));
+    b.hooks.meminfo = Some(meminfo.clone());
+    b.host.min_available_mib = Some(8192);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(a.phase.as_deref(), Some("queued"), "{a:?}");
+    wait_log(
+        &s,
+        &a.id,
+        "held by the host gate: min_available_mib: 4096 MiB available, under the floor of 8192 MiB",
+        30,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!job_dir(&s, &a.id).join("started").exists());
+    assert_eq!(state(&s, &a.id)["phase"], "queued");
+    write_meminfo(&meminfo, 16384);
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
+}
+
+/// AB-4231: `[host] max_agent_jobs` caps jobs across workers: at the cap a
+/// job of another worker queues, naming the gate, and runs when the first
+/// ends.
+#[tokio::test]
+async fn the_agent_cap_queues_a_dispatch_across_workers() {
+    let s = setup().await;
+    let wa = gated(&s);
+    let wb = wa.clone();
+    let mut b = D::new(wa);
+    b.workers.push(("pi-b".into(), wb));
+    b.hooks.meminfo = Some(PathBuf::from("/nonexistent/meminfo"));
+    b.host.max_agent_jobs = Some(1);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let q = d.dispatch("WEB-2", "pi-b", &s.repo).await.unwrap();
+    assert_eq!(q.phase.as_deref(), Some("queued"), "{q:?}");
+    wait_log(
+        &s,
+        &q.id,
+        "held by the host gate: max_agent_jobs: 1 agent session(s) and job(s) running, at the cap of 1",
+        30,
+    )
+    .await;
+    assert!(!job_dir(&s, &q.id).join("started").exists());
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
+    wait_file(&job_dir(&s, &q.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &q.id).join("go"), "").unwrap();
+    wait_done(&d, &q.id, 60).await;
+}
+
+/// A fake `systemd-run` that records its arguments in `<tmp>/scope-args`
+/// (one call per line) and execs the command after `--`; with `fail` set,
+/// it refuses every call, as a host without a user manager does.
+fn fake_systemd_run(s: &Setup, fail: bool) -> PathBuf {
+    let log = s.tmp.path().join("scope-args");
+    let body = format!(
+        "#!/bin/sh\necho \"$*\" >> {log:?}\n{}\
+         while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        if fail {
+            "echo 'Failed to connect to bus' >&2; exit 1\n"
+        } else {
+            ""
+        }
+    );
+    let p = s.tmp.path().join("fake-systemd-run");
+    std::fs::write(&p, body).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// AB-4231: a job's supervisor starts in a scope of its own carrying the
+/// `[host]` job memory bounds; without bounds no scope is started, and a
+/// `systemd-run` that refuses leaves the job running unscoped, as before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn job_scopes_carry_the_host_memory_bounds() {
+    let s = setup().await;
+    let log = s.tmp.path().join("scope-args");
+    // Bounds set: the probe and the run, both with the properties.
+    let mut b = D::new(quick(&s));
+    b.hooks.systemd_run = Some(fake_systemd_run(&s, false));
+    b.host.job_memory_high_mib = Some(1024);
+    b.host.job_memory_max_mib = Some(2048);
+    let d = b.build(&s);
+    let j = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let done = wait_done(&d, &j.id, 60).await;
+    assert_eq!(done.end.as_deref(), Some("succeeded"), "{done:?}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    assert!(lines[0].contains("--unit=probe-1-autobahn-job-") && lines[0].ends_with("-- true"));
+    let run = lines[1];
+    for want in [
+        "--user",
+        "--scope",
+        "--property=OOMPolicy=continue",
+        "--property=MemoryHigh=1024M",
+        "--property=MemoryMax=2048M",
+        "--expand-environment=no",
+        &format!("--unit=autobahn-job-{}-", j.id),
+        "run-job",
+    ] {
+        assert!(run.contains(want), "{run} lacks {want}");
+    }
+    assert!(!run.contains("/proc/self/exe"), "{run}");
+    // No bounds: no scope.
+    std::fs::remove_file(&log).unwrap();
+    let mut b = D::new(quick(&s));
+    b.hooks.systemd_run = Some(fake_systemd_run(&s, false));
+    let d = b.build(&s);
+    let j = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    let done = wait_done(&d, &j.id, 60).await;
+    assert_eq!(done.end.as_deref(), Some("succeeded"), "{done:?}");
+    assert!(!log.exists());
+    // A refusing systemd-run: both probes fail, the job runs bare.
+    let mut b = D::new(quick(&s));
+    b.hooks.systemd_run = Some(fake_systemd_run(&s, true));
+    b.host.job_memory_max_mib = Some(2048);
+    let d = b.build(&s);
+    let j = d.dispatch("WEB-3", "pi-local", &s.repo).await.unwrap();
+    let done = wait_done(&d, &j.id, 60).await;
+    assert_eq!(done.end.as_deref(), Some("succeeded"), "{done:?}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert!(calls.lines().all(|l| l.ends_with("-- true")), "{calls}");
 }
