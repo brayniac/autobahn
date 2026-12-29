@@ -465,8 +465,8 @@ pub fn read_ledger(state_dir: &std::path::Path, name: &str) -> Result<Vec<Ledger
 /// gc passes write at once: each write holds the ledger's `flock` from the
 /// read to the rename, and the rename replaces the file whole, so a reader
 /// without the lock sees the old ledger or the new one. Entries older than
-/// two cycles are dropped, and such an entry is not written. A ledger that cannot be parsed is an error and
-/// is left as it is, not overwritten.
+/// two cycles are dropped, and such an entry is not written. A ledger that
+/// cannot be parsed is an error and is left as it is, not overwritten.
 pub fn record_ledger(
     state_dir: &std::path::Path,
     name: &str,
