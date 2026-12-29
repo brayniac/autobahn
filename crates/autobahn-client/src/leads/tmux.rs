@@ -55,6 +55,9 @@ pub struct Launch {
     pub session: String,
     pub dir: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Variables removed from the command's environment, whatever the
+    /// tmux server's own environment holds (AB-4113).
+    pub unset: Vec<String>,
     pub argv: Vec<String>,
     /// The systemd scope to run the pane's command in, where the launch can
     /// start one (see [`wrapper_argv`]).
@@ -213,10 +216,22 @@ impl Mux for Tmux {
             c.arg("-e").arg(format!("{k}={v}"));
         }
         c.arg("--");
+        // `-e` can only set a variable: an empty value is still set, and
+        // left out, the server's own value is inherited. `env -u` removes
+        // it for the command, in the lead's scope and without one.
+        let mut argv = Vec::new();
+        if !l.unset.is_empty() {
+            argv.push("env".to_string());
+            for v in &l.unset {
+                argv.extend(["-u".to_string(), v.clone()]);
+            }
+            argv.push("--".to_string());
+        }
+        argv.extend(l.argv.iter().cloned());
         if wrap {
-            c.args(wrapper_argv(&self.systemd_run, &l.unit, &l.argv));
+            c.args(wrapper_argv(&self.systemd_run, &l.unit, &argv));
         } else {
-            c.args(&l.argv);
+            c.args(&argv);
         }
         let out = c
             .output()
@@ -655,6 +670,7 @@ mod tests {
                     session: session.into(),
                     dir: self.dir.path().into(),
                     env: vec![],
+                    unset: vec![],
                     argv: vec!["sh".into(), "-c".into(), cmd.into()],
                     unit: unit.clone(),
                 })

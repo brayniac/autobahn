@@ -9312,11 +9312,35 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
   checked" and blocks nothing.
+- Lead tools (AB-4113). A lead claims its lease with the MCP servers
+  `autobahn` and `autobahn-client` and works from the skills plugin; a
+  profile without them starts a lead that cannot claim, which the
+  3-minute timeout kills as a death. The preflight looks for the server
+  names (`preflight::LEAD_MCP_SERVERS`) at user scope (the global
+  config's `mcpServers`), for the repo (its entry under the global
+  config's `projects`, local scope) or in the repo's `.mcp.json` (project
+  scope), and for the plugin enabled under `enabledPlugins` as
+  `autobahn-skills@<marketplace>` or `au@<marketplace>` in the profile's
+  `settings.json` or the repo's `.claude/settings.json` or
+  `.claude/settings.local.json`. These are where Claude Code 2.1.358
+  wrote them for `claude mcp add --scope user|local|project` and `claude
+  plugin install autobahn-skills@autobahn` under a scratch HOME. Only
+  names are read: each server definition and every other settings key is
+  skipped unparsed (`serde::de::IgnoredAny`), since they hold tokens, and
+  a file not of that shape fails without its parse error. A missing one
+  fails the preflight, naming the login, the file and the server or
+  plugin. A lead command with `--mcp-config` or `--plugin-dir` brings its
+  own and is not checked for them. A project server in `.mcp.json` that
+  the owner has not approved still asks at launch, which the screen check
+  below catches.
 - Updates. A launch of `claude` sets `DISABLE_AUTOUPDATER=1`, and
-  `CLAUDE_CONFIG_DIR` when the service has it, so the session uses the
-  login the preflight checked. The owner updates the lead CLI (`claude
-  update`); the service's binary-change restart covers the client's own
-  binary.
+  `CLAUDE_CONFIG_DIR` when the login the preflight checked has one, so the
+  session uses that login. When it has none (the default profile), the
+  launch removes `CLAUDE_CONFIG_DIR` from the session's environment
+  (`env -u`; `tmux new-session -e` can only set a variable), so a value
+  in the leads' tmux server's own environment is not inherited. The owner
+  updates the lead CLI (`claude update`); the service's binary-change
+  restart covers the client's own binary.
 
 A lead CLI other than `claude` (agy, pi) gets every check as "not
 checked": nothing is written, nothing blocks, no updater variable is
@@ -9615,9 +9639,35 @@ name each login that is expired or expiring, and an expired login stops
 only the launches routed to it while a cached usage reading still routes
 there; once the reading fails it is unknown and falls through, and since
 no lead then runs under it, nothing refreshes its access token. The
-session records the
-`CLAUDE_CONFIG_DIR` it was launched with, so a dead lead's usage is read
-there and an owner question about a prompt names that login.
+session records the `CLAUDE_CONFIG_DIR` it was launched with, so a dead
+lead's usage is read there and an owner question about a prompt names
+that login.
+
+A `profile` that is Claude Code's default directory (`~/.claude`,
+compared after `~/` expansion and canonicalization) is the default login
+(AB-4113): its launch removes `CLAUDE_CONFIG_DIR` instead of setting it,
+its preflight reads `~/.claude.json`, and its record has no profile, so
+its usage is read from `~/.claude` and its keychain item (macOS) has no
+hash. Claude Code reads its global config from
+`$CLAUDE_CONFIG_DIR/.claude.json` whenever the variable is set, so
+`CLAUDE_CONFIG_DIR=~/.claude` reads `~/.claude/.claude.json`, which lacks
+the user-scope MCP servers registered with the variable unset; an empty
+value reads as unset (both seen with 2.1.358 under a scratch HOME).
+Leads launched under the default login's subscription with the variable
+set started without their tools and died at the claim timeout, three in
+a row stopping a project.
+
+A second profile needs what the default one has: a login (`claude auth
+login`), the MCP servers `autobahn` and `autobahn-client` (`claude mcp
+add --scope user`) and the plugin (`claude plugin install
+autobahn-skills@autobahn`), each run with `CLAUDE_CONFIG_DIR` set to the
+profile. Before routing, the loop runs the preflight's lead-tools check
+in each listed claude login for the project; a subscription whose login
+lacks them falls through like a spent pool, with the reason in the
+launch's `subscription_reason`, the round's wait and `leads check`, and
+the per-project notice `lead-tools` names each such login, its file and
+what is missing. With no login left that has them, nothing launches and
+nothing dies.
 
 Each round the leads loop evaluates every listed subscription's standing
 and, for each lead command, chooses among the subscriptions that apply to

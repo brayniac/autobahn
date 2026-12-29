@@ -33,6 +33,20 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
+- autobahn-client: a lead whose subscription's `profile` is `~/.claude`
+  launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
+  AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
+  instead of `~/.claude.json`, so the lead started without the `autobahn`
+  MCP servers, could not claim its lease and died at the 3-minute timeout,
+  three in a row stopping the project. The launch now removes the variable
+  (also from the leads' tmux server's environment), and the preflight,
+  the usage reading and the owner texts treat that profile as the default
+  login. The preflight also checks, by name only, that the lead's login
+  has the MCP servers `autobahn` and `autobahn-client` and the plugin
+  `autobahn-skills@autobahn`; a subscription whose login lacks one is
+  skipped by the routing (the `lead-tools` notice and `leads check` name
+  the file and what is missing), and with none left nothing launches. A
+  second profile needs a login, both servers and the plugin set up in it.
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
