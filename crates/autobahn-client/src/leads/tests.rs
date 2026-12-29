@@ -777,10 +777,7 @@ async fn a_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace() {
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(!w.mux.exists("AB"), "{did:?}");
-    assert!(
-        did.iter().any(|l| l.contains("handoffs/lead-*")),
-        "{did:?}"
-    );
+    assert!(did.iter().any(|l| l.contains("handoffs/lead-*")), "{did:?}");
     assert!(!w.pd("AB").last_end().unwrap().clean);
     assert_eq!(w.pd("AB").deaths().count, 1);
 }
@@ -803,7 +800,11 @@ async fn a_release_that_names_no_doc_but_wrote_one_is_exited_and_clean() {
     lp.round(&c).await;
     w.clock.advance(MIN);
     lp.round(&c).await;
-    assert_eq!(w.mux.typed("AB"), [EXIT_COMMAND], "no nudge: the doc exists");
+    assert_eq!(
+        w.mux.typed("AB"),
+        [EXIT_COMMAND],
+        "no nudge: the doc exists"
+    );
     w.mux.with("AB", |p| p.dead = Some(Some(0)));
     lp.round(&c).await;
     assert!(w.pd("AB").last_end().unwrap().clean);

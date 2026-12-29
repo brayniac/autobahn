@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the leads loop no longer exits an unattended lead that
+  released its lead lease without a suspend handoff (AB-3818). On the
+  first unattended fleet night, seven leads called `release_lead` without
+  running lead-suspend and were `/exit`ed with work in flight; the state
+  only the handoff doc carries (jobs running and what to check in their
+  reviews, held task leases, answers not yet applied) died with the CLI.
+  Before typing `/exit` into a released session, the client now checks
+  that the release named a `handoff_path`, or that a
+  `handoffs/lead-YYYY-MM-DD` doc version was written during the session
+  (`list_docs`, so the check works against a deployed 0.1.36 server). If
+  neither, it types "Suspend now with the lead-suspend skill." instead,
+  and kills the session `suspend_grace_minutes` after the nudge if the
+  doc never appears, the journal line and `leads list` naming the missing
+  doc. The end classification reads the doc as ground truth too (a
+  repeated `release_lead` keeps the stored release), so a lead that
+  suspends only when nudged, or that forgot only the `handoff_path`
+  argument, still ends clean.
+- Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
+  the lead lease before the suspend doc is written is an error the client
+  enforces (AB-3818), and that in-flight dispatched jobs belong in the
+  doc's "Jobs running" section, never excuse skipping the doc.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child

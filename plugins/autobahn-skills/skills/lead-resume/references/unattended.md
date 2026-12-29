@@ -101,11 +101,25 @@ at most 10 minutes for a job expected to finish within that time, with
 `wait_job` (calls of under 120 s each in Claude Code), because a relaunch
 costs a full resume.
 
+Releasing the lead lease before the suspend handoff doc is written is an
+error: everything that travels only in the doc — the jobs in flight and
+what to check in their reviews, tasks this session holds, answers not yet
+applied — dies with the CLI, and the next lead re-derives it. "Waiting on
+dispatched jobs" is not a reason to skip the doc; it is exactly the state
+the doc's "Jobs running" section exists for. `release_lead` is
+`lead-suspend`'s last step, after the doc and `record_lead_usage`, never
+before. The client enforces this (AB-3818): a released session whose
+suspend doc it cannot find is not exited — it is told to suspend, and
+killed `suspend_grace_minutes` later if the doc never appears, which
+counts as a death.
+
 After `lead-suspend`, end your turn. Claude Code gives an agent no way to
 run a built-in command such as `/exit`, and an interactive session does not
-end with the turn. The client sees the released lease, waits until the
-session sits idle at its prompt, and exits the CLI (`/exit`) for you; it
-kills a session still running `suspend_grace_minutes` later. A session that
-never suspends is wound down when it sits idle at its prompt for
+end with the turn. The client sees the released lease, checks a
+`handoffs/lead-*` doc version was written during the session, waits until
+the session sits idle at its prompt, and exits the CLI (`/exit`) for you;
+it kills a session still running `suspend_grace_minutes` later. A session
+that never suspends is wound down when it sits idle at its prompt for
 `idle_minutes`: the client types "Suspend now with the lead-suspend skill."
-Do that when you see it.
+Do that when you see it — also after you already released the lease: it
+means the client found no suspend handoff doc for this session.
