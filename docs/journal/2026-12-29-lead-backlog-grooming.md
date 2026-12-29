@@ -14,13 +14,12 @@ A lead that finishes its reviews and the handoff's listed dispatches went
 to the research inbox and suspended; `backlog` tasks are invisible to the
 loop, so workable items sat parked until the owner hand-promoted them
 (AB-3729, owner decision of 2026-12-28). No reason counts an
-unproposed task for being in `backlog`:
-`lead_demand`'s `ready_dispatch` reason takes a task from the newest
-handoff's "Next dispatches" only when its state is `ready`
-(`crates/autobahn-server/src/service/lead_demand.rs:384`), and no other
-reason reads task states below `ready`. Give the lead skills a grooming
-step that promotes `backlog` tasks nothing gates, and parks the rest with
-their gate named.
+unproposed task for being in `backlog`: `lead_demand`'s `ready_dispatch`
+reason takes a task from the newest handoff's "Next dispatches" only when
+its state is `ready`
+(`crates/autobahn-server/src/service/lead_demand.rs:384`). Give the lead
+skills a grooming step that promotes `backlog` tasks nothing gates, and
+parks the rest with their gate named.
 
 ## What shipped
 
@@ -32,15 +31,13 @@ their gate named.
   still stands; per task, a gate checklist (an unmerged dependency
   named in the body or project summary, an owner gate such as spend,
   hardware or the `needs-owner` label (a question or an action), phase
-  ordering, an explicit
-  decision to defer), citing what was checked. An ungated task is promoted
+  ordering, an explicit decision to defer), citing what was checked. An ungated task is promoted
   with a `log_progress` note saying why it is workable now, then
   `update_task` with `state: "ready"`, and carried into the suspend
   handoff's "Next dispatches" with a worker suggestion. A gated task stays
   parked, listed under "Backlog, gated". At most five promotions or 20
   tasks checked and three gate questions per session; never a `proposed`
-  task; an undecidable gate goes to the owner
-  instead. The tool table gains `log_progress`.
+  task; an undecidable gate goes to the owner instead. The tool table gains `log_progress`.
 - `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`:
   a "Grooming the backlog" section — same checklist, cap and proposed
   exclusion; an ambiguous gate gets an `ask_owner` question instead of a
@@ -97,10 +94,9 @@ their gate named.
   promotion does not start a lead; the next lead dispatches it from the
   handoff.
 
-
 ## Verification
 
 `cargo test -p autobahn-client --test skill` compiles the skills in and
 passes (tool table, body under 24,000 bytes — lead-resume's body is
-23,541 — frontmatter, lease/unattended strings). `.autobahn/pre-handoff`
+23,682 — frontmatter, lease/unattended strings). `.autobahn/pre-handoff`
 is clean.

@@ -349,6 +349,7 @@ workable now and what was checked, then `update_task` with
 a worker suggestion. The listing alone does not start the next lead: after
 a clean suspend the client ignores reasons older than the suspend. List a
 gated task in "Backlog, gated" with its gate.
+
 Stop after five promotions or 20 tasks checked; the next session goes on
 from there. Never promote a `proposed` task: accepting one is
 `accept_task`, which needs `can_accept`. If you cannot decide a gate, ask
@@ -400,8 +401,8 @@ steps above where they differ. In short:
   work, nothing outward beyond PRs on the project's repository;
 - when the backlog is groomed and only running jobs, open owner questions
   or blocked tasks remain, suspend with `lead-suspend` (at most one wait of
-  up to 10 minutes first),
-  then end your turn; the client exits the CLI (`/exit`).
+  up to 10 minutes first), then end your turn; the client exits the CLI
+  (`/exit`).
 
 If the owner attaches to the session and says they are there, treat the
 rest of the session as attended.

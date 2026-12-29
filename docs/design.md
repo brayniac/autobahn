@@ -15159,6 +15159,46 @@ counts, and renders recent activations in its own section (reading `user`-scoped
 activations through a separate query that never selects `description` or
 `body`).
 
+In a project whose `lead.enabled` is true (the flag that allows automatic
+lead launches, AB-3708), `attention` leaves out `review` and
+`open_questions` (AB-3790, `LEAD_HANDLED_KINDS` in `service/attention.rs`).
+The test for each kind is whether an unattended lead handles it without the
+owner:
+
+- `review`: yes. A task in review is lead demand; `lead_demand`'s `review`
+  reason summons a lead to review it.
+- `open_questions`: left out. For a task in review, the lead that reviews
+  the handoff answers its open questions, passes them to the next worker or
+  escalates them to the owner. For a task in any other state no lead starts
+  because of the question: it stays in the latest handoff until someone
+  picks the task up, and neither `attention` nor the overview badge shows
+  it.
+- `failed_attempt` and `lease_expired`: no. `lead_demand` has no reason for
+  them, so no lead starts, and the `lead-resume` skill's
+  `references/unattended.md` lets an unattended lead dispatch only a task
+  that a handoff names or its own review filed.
+- `blocked`: already filtered by `blocked_on` (AB-3697); a task blocked on
+  a person or with `blocked_on` unset is the owner's.
+- `proposed`: no. `references/unattended.md` forbids an unattended lead to
+  accept what needs an owner, and no lead step lists proposals. The web
+  Inbox and the overview's Proposed column read this kind.
+- The four memory kinds: no. The lead flag does not scope them; their items
+  can belong to a customer, a repository or a person.
+
+The left-out items are not paged, but are still reachable: a task in review
+through `lead_demand`, `project_brief` and `search_tasks`, a handoff's open
+questions through the task's latest handoff (`get_task`, `list_handoffs`).
+With `lead.enabled` false — the person is the only reviewer and triager —
+every kind is listed, as before. `lead.enabled` is true unless it is set, so
+the filter applies by default; a project that no lead runs should set it to
+false (`update_project`).
+
+Owner questions (`ask_owner`) and tasks labelled `needs-owner` are not
+`attention` kinds, with leads on or off. They reach the owner through the
+web Inbox, which lists open owner questions and labelled tasks with no open
+question, and the overview's "Needs you" badge, which counts labelled
+tasks.
+
 Limits of what the server knows:
 
 - Attempts are stored as `succeeded` or `failed` only. The server has no job
@@ -16089,9 +16129,16 @@ in this order:
    "N proposed", in that order. `blocked` is not one of them; it is a later
    rule. A research flag is not a `proposed` item (AB-545), so open flags do
    not set this badge.
-3. With lead (indigo): no kind above, and at least one item of kind
-   `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
-   order in the reason. An `open_questions` item is a handoff's Open
+3. With lead (indigo): no kind above, and at least one task in state
+   `review` or one attention item of kind `failed_attempt`,
+   `open_questions` or `lease_expired`, in that order in the reason. Tasks
+   in review come from the project brief's task counts, not the feed:
+   `attention` leaves `review` out in a project with `lead.enabled` true
+   (AB-3790), and a queued review is still the lead's work. The counts leave
+   out open proposed tasks, which are always in `backlog`, so they count the
+   same tasks the `review` kind lists. In such a project `attention` lists
+   no `open_questions` items either, so an open handoff question there does
+   not count toward With lead. An `open_questions` item is a handoff's Open
    questions section on a task that is neither labelled nor blocked: most
    are for the next worker or the lead, and the lead labels the ones that
    are the owner's. An `open_questions` item on a labelled task is not
@@ -16099,10 +16146,12 @@ in this order:
    blocked task counts for neither badge until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
-   claimed from review; it is folded into "open question", since every
-   unlabelled question now reads With lead. The attention service and the
-   MCP `attention` tool are unchanged: they list every question as
-   `open_questions` and know nothing of the label.
+   claimed from review; it is folded into "open question", since, with
+   `lead.enabled` false, every unlabelled question on a task that is not
+   blocked reads With lead. The attention service and the
+   MCP `attention` tool know nothing of the label: with `lead.enabled`
+   false they list every question as `open_questions`, and with it true
+   none.
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
@@ -16113,9 +16162,12 @@ in this order:
 Needs you and With lead count the attention list the page already reads,
 plus the tasks labelled `needs-owner` that are not done, canceled or
 blocked, from `Service::open_tasks_labelled` (one query for the page, not one
-per project); the other rules use the task counts from `project_brief`. The
-row's attention column and `/overview.json` count the same items as the
-badge, so a labelled task with an open question counts once. The overview's last
+per project). With lead also counts tasks in review from `project_brief`'s
+task counts, which the other rules read alone. The row's attention column
+and `/overview.json`'s `attention` count the same feed items and owner
+decisions as the badge, so a labelled task with an open question counts
+once; they do not count the tasks in review, which in a project with
+`lead.enabled` true are in the Review column only. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",
 "N h ago", "N d ago", "N mo ago", and "never" for a project
 with no events), computed against the server's clock at render time; the

@@ -120,9 +120,8 @@ backlog is groomed (this session's pass is done or has reached a limit),
 suspend with `lead-suspend`: a job that finishes comes back as review
 demand and the client starts a new lead for it. The one wait allowed is a
 single wait of at most 10 minutes for a job expected to finish within that
-time, with
-`wait_job` (calls of under 120 s each in Claude Code), because a relaunch
-costs a full resume.
+time, with `wait_job` (calls of under 120 s each in Claude Code), because a
+relaunch costs a full resume.
 
 Releasing the lead lease before the suspend handoff doc is written is an
 error: everything that travels only in the doc — the jobs in flight and

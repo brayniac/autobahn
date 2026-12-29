@@ -5,8 +5,9 @@ use autobahn_server::error::Error;
 use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, TaskState,
 };
+use autobahn_server::service::clients::LeadSettingsUpdate;
 use autobahn_server::service::{
-    AttentionItem, CatchUpQuery, DocScope, NewTask, Service, TaskPatch,
+    AttentionItem, CatchUpQuery, DocScope, LEAD_HANDLED_KINDS, NewTask, Service, TaskPatch,
 };
 
 const START: i64 = 1_700_000_000_000;
@@ -40,12 +41,36 @@ async fn world() -> W {
     svc.create_project(&carol, "globex", "ops", "Ops", "", None)
         .await
         .unwrap();
+    // `lead.enabled` defaults to true, which leaves the lead-handled kinds
+    // out of `attention` (AB-3790). The per-kind tests cover the behavior
+    // with no leads; the lead-enabled filter has its own tests below.
+    set_leads(&svc, &alice, "web", false).await;
+    set_leads(&svc, &alice, "api", false).await;
+    set_leads(&svc, &carol, "ops", false).await;
     W {
         clock,
         svc,
         alice,
         carol,
     }
+}
+
+async fn set_leads(svc: &Service, who: &Actor, key: &str, enabled: bool) {
+    svc.update_project(
+        who,
+        key,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&LeadSettingsUpdate {
+            enabled: Some(enabled),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 async fn task_in(w: &W, who: &Actor, project: &str, title: &str) -> String {
@@ -867,11 +892,15 @@ async fn catch_up_includes_doc_and_project_events() {
         .unwrap();
     let c = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
     let kinds: Vec<_> = c.events.iter().map(|e| e.kind.as_str()).collect();
+    // The two early project_updated events are world() turning the
+    // projects' lead placement off.
     assert_eq!(
         kinds,
         [
             "project_created",
             "project_created",
+            "project_updated",
+            "project_updated",
             "doc_written",
             "project_updated"
         ]
@@ -879,7 +908,14 @@ async fn catch_up_includes_doc_and_project_events() {
     let projects: Vec<_> = c.events.iter().map(|e| e.project.as_deref()).collect();
     assert_eq!(
         projects,
-        [Some("WEB"), Some("API"), Some("WEB"), Some("API")]
+        [
+            Some("WEB"),
+            Some("API"),
+            Some("WEB"),
+            Some("API"),
+            Some("WEB"),
+            Some("API")
+        ]
     );
 }
 
@@ -1201,4 +1237,216 @@ async fn parking_an_experiment_marks_the_wait_external_and_claiming_clears_it() 
         w.svc.get_task(&w.alice, &r).await.unwrap().task.blocked_on,
         None
     );
+}
+
+/// Fixtures in WEB, one task per task kind: review, failed_attempt,
+/// open_questions, two lease_expired (one swept back to ready, one not yet
+/// swept), proposed, and two blocked (`blocked_on` person and unset).
+async fn every_task_kind_fixtures(w: &W) {
+    let review = task(w, "review me").await;
+    set_state(w, &w.alice, &review, TaskState::Review).await;
+
+    let failed = task(w, "failed").await;
+    w.svc
+        .claim_task(&w.alice, &failed, None, None)
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.alice, &failed, None, None, None, false)
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(
+            &w.alice,
+            &failed_attempt(&failed, AttemptOutcome::Failed, Some("boom")),
+        )
+        .await
+        .unwrap();
+
+    let questions = task(w, "questions").await;
+    w.svc
+        .claim_task(&w.alice, &questions, None, None)
+        .await
+        .unwrap();
+    w.svc
+        .write_handoff(
+            &w.alice,
+            &questions,
+            &handoff("## Open questions\n- Ship it?"),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.alice, &questions, None, None, None, false)
+        .await
+        .unwrap();
+
+    // Swept: the sweep sends it back to ready.
+    let swept = task(w, "expired, swept").await;
+    w.svc
+        .claim_task(&w.alice, &swept, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    let t = w.svc.get_task(&w.alice, &swept).await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    // Not yet swept: still in progress with a lease past its expiry.
+    let unswept = task(w, "expired, unswept").await;
+    w.svc
+        .claim_task(&w.alice, &unswept, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+
+    let held = w.svc.set_actor_intake("alice", None, "held").await.unwrap();
+    w.svc
+        .create_task(
+            &held,
+            NewTask {
+                project: "WEB".into(),
+                title: "proposed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Owner-actionable: blocked on a person, and blocked with it unset.
+    let person = task(w, "blocked on person").await;
+    let unset = task(w, "blocked unset").await;
+    for r in [&person, &unset] {
+        set_state(w, &w.alice, r, TaskState::Blocked).await;
+    }
+    blocked_on(w, &person, "person").await.unwrap();
+}
+
+/// How many items of each task kind `items` has, in `ATTENTION_KINDS` order
+/// up to `proposed`.
+fn task_kind_counts(items: &[AttentionItem]) -> Vec<(&'static str, usize)> {
+    [
+        "review",
+        "failed_attempt",
+        "open_questions",
+        "lease_expired",
+        "blocked",
+        "proposed",
+    ]
+    .into_iter()
+    .map(|k| (k, of_kind(items, k).len()))
+    .collect()
+}
+
+#[tokio::test]
+async fn lead_enabled_leaves_out_review_and_open_questions_only() {
+    let w = world().await;
+    set_leads(&w.svc, &w.alice, "web", true).await;
+    every_task_kind_fixtures(&w).await;
+    assert_eq!(LEAD_HANDLED_KINDS, ["review", "open_questions"]);
+
+    // With leads enabled, review and open_questions are the lead's; the
+    // failed attempt, both expired leases, both blocked tasks and the
+    // proposal still page.
+    let on = [
+        ("review", 0),
+        ("failed_attempt", 1),
+        ("open_questions", 0),
+        ("lease_expired", 2),
+        ("blocked", 2),
+        ("proposed", 1),
+    ];
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(task_kind_counts(&items), on, "{items:?}");
+
+    // With leads disabled, every kind pages: the person is the only
+    // reviewer and triager there.
+    set_leads(&w.svc, &w.alice, "web", false).await;
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(
+        task_kind_counts(&items),
+        [
+            ("review", 1),
+            ("failed_attempt", 1),
+            ("open_questions", 1),
+            ("lease_expired", 2),
+            ("blocked", 2),
+            ("proposed", 1),
+        ],
+        "{items:?}"
+    );
+
+    // And back on: left out again.
+    set_leads(&w.svc, &w.alice, "web", true).await;
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(task_kind_counts(&items), on, "{items:?}");
+}
+
+#[tokio::test]
+async fn lead_enabled_filters_per_project() {
+    let w = world().await;
+    // Leads run in WEB; API is the person's own.
+    set_leads(&w.svc, &w.alice, "web", true).await;
+    let web = task(&w, "web review").await;
+    set_state(&w, &w.alice, &web, TaskState::Review).await;
+    let api = task_in(&w, &w.alice, "API", "api review").await;
+    set_state(&w, &w.alice, &api, TaskState::Review).await;
+
+    let items = attention(&w, &w.alice).await;
+    let review: Vec<_> = of_kind(&items, "review")
+        .iter()
+        .map(|i| i.task.clone())
+        .collect();
+    assert_eq!(review, std::slice::from_ref(&api), "{items:?}");
+    // Scoped to the lead-enabled project, its review does not page.
+    assert!(
+        w.svc
+            .attention(&w.alice, Some("WEB"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let only = w.svc.attention(&w.alice, Some("API")).await.unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].task, api);
+}
+
+#[tokio::test]
+async fn open_questions_lists_an_owner_question_with_leads_enabled() {
+    use autobahn_server::service::questions::{NewQuestion, QuestionOption};
+
+    let w = world().await;
+    set_leads(&w.svc, &w.alice, "web", true).await;
+    let r = task(&w, "needs the owner").await;
+    w.svc
+        .ask_owner(
+            &w.alice,
+            &r,
+            &NewQuestion {
+                question: "Ship it?".into(),
+                context: None,
+                options: vec![
+                    QuestionOption {
+                        id: "yes".into(),
+                        label: "Yes".into(),
+                        detail: None,
+                    },
+                    QuestionOption {
+                        id: "no".into(),
+                        label: "No".into(),
+                        detail: None,
+                    },
+                ],
+                recommendation: "yes".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // An owner question is not an attention kind; it reaches the owner
+    // through `open_questions` (the web Inbox), which lead.enabled does not
+    // filter: the lead asked, so the owner must answer. tests/web.rs checks
+    // the Inbox itself.
+    let qs = w.svc.open_questions(&w.alice).await.unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].task, r);
 }
