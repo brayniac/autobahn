@@ -7,18 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
-- With a project's `lead.enabled` true, `attention` pages only for
-  owner-actionable items (AB-3790): `review`, `failed_attempt`,
-  `open_questions`, `lease_expired` and `proposed` are left out, since the
-  leads service reviews, re-dispatches and triages those and escalates the
-  owner's with `ask_owner` or the `needs-owner` label. Open owner
-  questions, a `blocked` task waiting on a person (AB-3697) and the memory
-  kinds page as before, and the left-out items still show in
-  `project_brief`, `search_tasks` and `lead_demand`. With `lead.enabled`
-  false, every kind pages, as before. The web overview's "Needs you" badge
-  and Attention column count the filtered feed; the "With lead" badge now
-  counts tasks in state `review` from the task counts, so it still shows a
-  queued review under leads.
+- With a project's `lead.enabled` true, `attention` leaves out `review`
+  and `open_questions` (AB-3790): a task in review is lead demand, and the
+  reviewing lead triages a handoff's open questions. They stay reachable in
+  `lead_demand`, `project_brief`, `search_tasks` and the task's latest
+  handoff. Every other kind is listed as before, since no unattended lead
+  handles it: `failed_attempt`, `lease_expired`, `blocked` on a person or
+  unset (AB-3697), `proposed` and the memory kinds. With `lead.enabled`
+  false every kind is listed. `lead.enabled` is true unless set, so a
+  project that no lead runs should set it to false. The web overview's
+  "With lead" badge now counts tasks in review from the task counts, so a
+  queued review still reads "With lead"; under leads an open handoff
+  question no longer counts toward it, nor toward the Attention column.
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.

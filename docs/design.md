@@ -15068,8 +15068,9 @@ false (`update_project`).
 
 Owner questions (`ask_owner`) and tasks labelled `needs-owner` are not
 `attention` kinds, with leads on or off. They reach the owner through the
-web Inbox (owner questions) and the overview's "Needs you" badge (labelled
-tasks).
+web Inbox, which lists open owner questions and labelled tasks with no open
+question, and the overview's "Needs you" badge, which counts labelled
+tasks.
 
 Limits of what the server knows:
 

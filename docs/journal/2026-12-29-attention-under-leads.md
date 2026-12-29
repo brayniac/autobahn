@@ -6,87 +6,101 @@ task: AB-3790
 branch: task/ab-3790
 prs: []
 ---
-# With leads enabled, `attention` pages only owner-actionable items
+# With leads enabled, `attention` leaves out the lead's review and triage
 
 ## Goal
 
-In a project run by unattended leads, `attention` (and so the web
-overview's badge and Attention column) paged the owner for the machine's
-own queue: tasks in review the lead reviews, handoff open questions the
-lead triages, failed runs the lead re-dispatches. Observed on a lead-run
-project: a "Needs you" count of 10 with an empty owner inbox, none of the
-10 needing the owner. With a project's `lead.enabled` true (the flag
-AB-3708 made authoritative for launches), leave the lead's queue out of
-the feed; with it false, change nothing.
+In a project run by unattended leads, `attention` paged the owner for the
+machine's own queue. Observed on a lead-run project: the web overview
+counted 10 attention items while the owner's inbox was empty, and none of
+the 10 needed the owner — 3 `review`, 4 `open_questions` and 3 `blocked`
+(the blocked ones are AB-3697's, covered once `blocked_on` is set). The task
+asked that with a project's `lead.enabled` true (the flag AB-3708 made
+authoritative for launches) `attention` leave out `review` and
+`open_questions`, decide every other kind by the test "would an unattended
+lead handle this without the owner?", and noted that `proposed` likely
+moves too. With `lead.enabled` false nothing changes.
 
 ## What shipped
 
-One rule, applied per kind by the test "would an unattended lead handle
-this without the owner?" (`LEAD_HANDLED_KINDS` in
-`crates/autobahn-server/src/service/attention.rs`):
+`LEAD_HANDLED_KINDS` in `crates/autobahn-server/src/service/attention.rs`
+is `review` and `open_questions`; each has `NOT p.lead_enabled` in its SQL.
+No schema change and no parameter. Per kind:
 
-- Left out under `lead.enabled`: `review` (lead demand — `lead_demand`'s
-  `review` reason summons a lead), `failed_attempt` and `lease_expired`
-  (the lead re-dispatches; the web badge already classed both as "With
-  lead" work), `open_questions` (the reviewing lead answers, passes on, or
-  escalates with the `needs-owner` label or `ask_owner`), and `proposed`
-  (a lead is a trusted actor and accepts or declines).
-- Paging in every project: `blocked` with `blocked_on` `person` or unset
-  (AB-3697), and the four memory kinds — `review_memory` and the owner
-  rule and audit notices are the person's, and their items can belong to a
-  customer, a repository or a person, which a project flag cannot scope.
-- Open owner questions are not an `attention` kind; the owner-question
-  flow (`ask_owner`, the web inbox's `open_questions`) is untouched.
+- `review`: left out. A task in review is lead demand: `lead_demand`'s
+  `review` reason (`service/lead_demand.rs`) summons a lead to review it.
+- `open_questions`: left out. The lead that reviews the handoff answers its
+  open questions, passes them to the next worker, or escalates one by
+  labelling the task `needs-owner` and asking an owner question.
+- `failed_attempt`, `lease_expired`, `proposed`: kept; see Decisions.
+- `blocked`: unchanged, filtered by `blocked_on` (AB-3697).
+- The four memory kinds: kept. The project flag cannot scope them; their
+  items can belong to a customer, a repository or a person.
 
-The filter is `NOT p.lead_enabled` in each of the five kinds' SQL
-(`service/attention.rs`), no schema change and no parameter. The web UI
-renders the server's counts (`r.attention`, `r.badge` in
-`web/src/pages/Overview.svelte`), so no UI change. The suppressed items
-stay reachable in `project_brief`, `search_tasks`, `list_handoffs` and
-`lead_demand`.
+The left-out items stay reachable: a task in review in `lead_demand`,
+`project_brief` and `search_tasks`; open questions in the task's latest
+handoff (`get_task`, `list_handoffs`). Owner questions (`ask_owner`) and
+tasks labelled `needs-owner` are not `attention` kinds, with leads on or
+off; they reach the owner through the web Inbox and the overview's "Needs
+you" badge.
 
-The overview badge's "With lead" now counts tasks in state `review` from
-the brief's counts instead of the feed (`status_badge`,
-`crates/autobahn-server/src/web/mod.rs`): the feed no longer carries
-review items under leads, but a queued review is still the lead's work and
-the badge should keep saying so. The sources differ only for an open
-proposed task in state `review`, which counts leave out; a proposed task
-reads "Needs you" first, so the badge is the same.
+The web overview's "With lead" badge now counts tasks in state `review`
+from `project_brief`'s task counts, not the feed (`status_badge` in
+`crates/autobahn-server/src/web/mod.rs`), so a queued review still reads
+"With lead" under leads. The two sources count the same tasks: the counts
+leave out open proposed tasks, and an open proposed task is always in
+`backlog`. Under leads an open handoff question no longer counts toward
+"With lead" or the Attention column. The UI renders the server's values
+(`r.badge`, `r.attention` in `web/src/pages/Overview.svelte`) and computes
+no count of its own, so it needs no change.
 
-Docs: `docs/design.md` ("Attention and catch-up") and the `attention` tool
-description in `crates/autobahn-server/src/mcp.rs` state the rule.
+Docs: `docs/design.md` ("Attention and catch-up", and the overview badge
+rules) and the `attention` tool description in
+`crates/autobahn-server/src/mcp.rs`.
 
 Tests: `crates/autobahn-server/tests/attention.rs`
-(`lead_enabled_leaves_the_lead_handled_kinds_out`,
-`lead_enabled_filters_per_project`,
-`an_open_owner_question_pages_with_leads_enabled`); the per-kind tests set
-`lead.enabled = false` in `world()`, since the flag defaults to true
-(migration 0031). Verification: `cargo test --locked --workspace`.
+(`lead_enabled_leaves_out_review_and_open_questions_only`, with a swept
+and an unswept expired lease; `lead_enabled_filters_per_project`;
+`open_questions_lists_an_owner_question_with_leads_enabled`) and
+`tests/web.rs` (`overview_badges_name_the_rule_behind_them`: LEADSON reads
+"With lead" from its review with attention 0, LEADPROP's proposal reads
+"Needs you" and is in `/inbox.json`). The per-kind fixtures set
+`lead.enabled = false`, since it defaults to true (migration 0031).
+Removing either filter, or adding it to `failed_attempt`, either
+`lease_expired` query or `proposed`, fails a test.
 
 ## Decisions
 
-- Keyed off `lead.enabled` alone, which defaults to true: AB-3708 made it
-  the one authoritative switch, and the server cannot see whether any
-  client actually lists the project in `[leads.projects]`. A project
-  watched by a person alone should set `lead.enabled = false`, which also
-  stops surprise launches.
-- `failed_attempt` and `lease_expired` move too, though the task text only
-  named `review` and `open_questions`: both are re-dispatch work, and the
-  web badge already counted them as "With lead". `lead_demand` does not
-  list them as reasons, so they wait for the next lead session rather than
-  summon one; they still show in `project_brief`.
+- Keyed off `lead.enabled` alone, which is true unless set: AB-3708 made it
+  the one authoritative switch, and the server cannot see whether a client
+  lists the project in `[leads.projects]`. A project that no lead runs
+  should set it to false, which also stops surprise launches.
+- `failed_attempt` and `lease_expired` keep paging. `lead_demand` has no
+  reason for them (`LEAD_DEMAND_KINDS`), so no lead starts, and the
+  `lead-resume` skill's `references/unattended.md` forbids an unattended
+  lead to dispatch a task that no handoff names.
+- `proposed` keeps paging, though the task said it likely moves. The same
+  file forbids an unattended lead to accept what needs an owner, and no
+  lead step lists proposals. The web Inbox (`inbox_data`) and the
+  overview's Proposed column read this kind, so filtering it would hide
+  proposals from the only person who can accept them.
+- A first version (0e83a8d) filtered all five; its review rejected that for
+  the reasons above, and ba1f48c narrowed it.
 
 ## Ruled out
 
-- A parameter on `attention` (or a separate non-paging kind) to show the
-  suppressed items: the task asked to prefer the existing surfaces
-  (`project_brief`, `search_tasks`, the lead's flows), and AB-3697 made
-  the same call for `blocked external`. Reopen if someone asks where the
-  suppressed items went and the existing surfaces do not answer it.
+- Filtering `failed_attempt` and `lease_expired`. Reopen when `lead_demand`
+  has a reason for them and an unattended lead may dispatch such a task
+  (AB-3694).
+- Filtering `proposed`. Reopen if the owner asks for it; the Inbox and the
+  Proposed column would then need another source.
+- A parameter on `attention` (or a non-paging kind) to show the left-out
+  items: the task preferred the existing surfaces, and AB-3697 made the
+  same call for `blocked` external. Reopen if someone asks where the items
+  went and those surfaces do not answer it.
 - Filtering in the web layer only: the MCP `attention` tool and
-  `/api/attention` page agents and people alike, and the web inbox's
-  proposed list reads the same feed; one rule in the service keeps them
-  agreeing.
+  `/api/attention` page agents and people alike; one rule in the service
+  keeps them agreeing.
 
 ## Left to do
 
