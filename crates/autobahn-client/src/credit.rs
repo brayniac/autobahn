@@ -101,19 +101,21 @@ pub struct CostReading {
     pub refreshed_at_ms: Option<i64>,
 }
 
-/// One job of a worker backed by the credit, from the client's own records
-/// on this machine (AB-3275, "Measured spend, covering the lag").
+/// One ended job of a worker backed by the credit, from the client's own
+/// records on this machine: the credit's ledger, or the job's directory
+/// while gc has not removed it (AB-3275, "Measured spend, covering the
+/// lag"). A running job is not one: it has reported no cost yet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JobCost {
-    /// When it ended, or its state's last update while it runs. A job is
-    /// counted whole at this time, so one that ran across
-    /// `data_refreshed_at` is counted after it too: the double count stops
-    /// the guard early, the safe side.
+    /// When it ended. A job is counted whole at this time, so one that ran
+    /// across `data_refreshed_at` is counted after it too: the double
+    /// count stops the guard early, the safe side.
     pub at_ms: i64,
     /// The cost its agent reported (`total_cost_usd` for claude); `None` for
-    /// a job that has not reported one (still running, or killed).
+    /// a job that reported none (killed before its result).
     pub cost_usd: Option<f64>,
-    /// Its output carried the API's "credit balance is too low" error.
+    /// Its agent ended on the API's "credit balance is too low" error
+    /// ([`is_terminal_too_low`]), or it failed with that error.
     pub too_low: bool,
 }
 
@@ -177,7 +179,9 @@ impl CreditBudget {
     }
 
     /// What the credit of subscription `name` says at `now_ms`, given the
-    /// client's own records of the credit-backed jobs (`jobs`, any cycle).
+    /// client's own records of the ended credit-backed jobs (`jobs`, any
+    /// cycle; `dispatch::credit_jobs` reads them from the credit's ledger,
+    /// which outlives gc, and the job directories it lacks).
     ///
     /// The spend is the cost endpoint's total plus the recorded cost of the
     /// jobs since its `data_refreshed_at`, which the endpoint has not seen
@@ -539,6 +543,7 @@ mod tests {
     use super::*;
 
     const MIN: i64 = 60_000;
+    const DAY: i64 = 24 * 60 * MIN;
 
     fn ms(s: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -952,5 +957,88 @@ mod tests {
             matches!(&st, CreditStanding::Unknown { message } if message.contains("FAKE_CREDIT_MISSING")),
             "{st:?}"
         );
+    }
+
+    fn entry(job: &str, ended_at_ms: i64, cost: f64) -> LedgerEntry {
+        LedgerEntry {
+            job: job.into(),
+            ended_at_ms,
+            cost_usd: Some(cost),
+            too_low: false,
+        }
+    }
+
+    /// A repeated write of a job's entry leaves one entry; an entry older
+    /// than two cycles is dropped.
+    #[test]
+    fn a_ledger_write_is_safe_to_repeat_and_drops_old_entries() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read_ledger(d.path(), "a").unwrap(), vec![]);
+        record_ledger(d.path(), "a", entry("old", NOW - 70 * DAY, 1.0), NOW - 70 * DAY).unwrap();
+        record_ledger(d.path(), "a", entry("j1", NOW, 2.0), NOW).unwrap();
+        record_ledger(d.path(), "a", entry("j1", NOW, 2.0), NOW).unwrap();
+        assert_eq!(read_ledger(d.path(), "a").unwrap(), vec![entry("j1", NOW, 2.0)]);
+        // Another credit's ledger is its own.
+        assert_eq!(read_ledger(d.path(), "b").unwrap(), vec![]);
+    }
+
+    /// Several writers at once each keep their entry.
+    #[test]
+    fn concurrent_ledger_writes_keep_every_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let threads: Vec<_> = (0..16)
+            .map(|n| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    record_ledger(&dir, "a", entry(&format!("j{n}"), NOW, 1.0), NOW).unwrap()
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(read_ledger(&dir, "a").unwrap().len(), 16);
+    }
+
+    /// A ledger that cannot be parsed is an error to read and to write, and
+    /// a write leaves it as it was.
+    #[test]
+    fn an_unparseable_ledger_is_an_error_and_is_not_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = ledger_path(d.path(), "a");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "{").unwrap();
+        assert!(read_ledger(d.path(), "a").is_err());
+        assert!(record_ledger(d.path(), "a", entry("j", NOW, 1.0), NOW).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{");
+    }
+
+    /// Only the agent's own terminal error is the credit error: a result
+    /// event with is_error, or a message Claude Code wrote for an API
+    /// error. A user message, a tool_result, a model's reply, a successful
+    /// result that mentions it, and a line that is not JSON never are.
+    #[test]
+    fn only_the_agents_terminal_error_is_the_credit_error() {
+        let yes = [
+            r#"{"type":"result","is_error":true,"result":"Credit balance is too low"}"#,
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Credit balance is too low"}]}}"#,
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Your credit balance is too low to access the Anthropic API."}]}}"#,
+        ];
+        let no = [
+            r#"{"type":"result","is_error":false,"result":"I fixed the credit balance is too low check"}"#,
+            r#"{"type":"result","is_error":true,"result":"rate limited"}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"credit balance is too low"}]}}"#,
+            r#"{"type":"user","message":{"content":"Credit balance too low"}}"#,
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"credit balance is too low"}]}}"#,
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"tool_use","input":{"q":"credit balance is too low"}}]}}"#,
+            "Credit balance too low · Add funds",
+        ];
+        for l in yes {
+            assert!(is_terminal_too_low(l), "{l}");
+        }
+        for l in no {
+            assert!(!is_terminal_too_low(l), "{l}");
+        }
     }
 }
