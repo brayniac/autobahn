@@ -91,9 +91,47 @@ pub enum CreditStanding {
     Unknown { message: String },
 }
 
+/// One reading of the cost endpoint: the cycle's spend it reports, and its
+/// `data_refreshed_at`, after which its data is missing or partial (AB-3275).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostReading {
+    pub spent_usd: f64,
+    /// `None` when the response's `data_refreshed_at` is null or absent: no
+    /// data covers the range, so it is no reading and the guard refuses.
+    pub refreshed_at_ms: Option<i64>,
+}
+
+/// One job of a worker backed by the credit, from the client's own records
+/// on this machine (AB-3275, "Measured spend, covering the lag").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JobCost {
+    /// When it ended, or its state's last update while it runs. A job is
+    /// counted whole at this time, so one that ran across
+    /// `data_refreshed_at` is counted after it too: the double count stops
+    /// the guard early, the safe side.
+    pub at_ms: i64,
+    /// The cost its agent reported (`total_cost_usd` for claude); `None` for
+    /// a job that has not reported one (still running, or killed).
+    pub cost_usd: Option<f64>,
+    /// Its output carried the API's "credit balance is too low" error.
+    pub too_low: bool,
+}
+
+/// What the API says when a request finds no credit left ("Your credit
+/// balance is too low to access the Anthropic API"), and what `claude -p`
+/// shows for it ("Credit balance too low · Add funds"), lower-cased
+/// (AB-3275).
+const TOO_LOW: [&str; 2] = ["credit balance is too low", "credit balance too low"];
+
+/// Whether `text` carries the API's credit-exhausted error.
+pub fn says_too_low(text: &str) -> bool {
+    let t = text.to_lowercase();
+    TOO_LOW.iter().any(|m| t.contains(m))
+}
+
 /// What a [`FakeCredit`] holds: a function from the subscription's name and
-/// credit table to the cycle's spend in USD.
-pub type CreditFn = Arc<dyn Fn(&str, &ApiCreditConfig) -> Result<f64> + Send + Sync>;
+/// credit table to a reading of the cost endpoint.
+pub type CreditFn = Arc<dyn Fn(&str, &ApiCreditConfig) -> Result<CostReading> + Send + Sync>;
 
 /// A test's stand-in for the cost endpoint.
 #[derive(Clone)]
@@ -106,7 +144,7 @@ impl std::fmt::Debug for FakeCredit {
 }
 
 struct Cached {
-    spent_usd: f64,
+    reading: CostReading,
     fetched_ms: i64,
     cycle_start_ms: i64,
 }
@@ -138,16 +176,38 @@ impl CreditBudget {
         }))
     }
 
-    /// What the credit of subscription `name` says at `now_ms`.
+    /// What the credit of subscription `name` says at `now_ms`, given the
+    /// client's own records of the credit-backed jobs (`jobs`, any cycle).
+    ///
+    /// The spend is the cost endpoint's total plus the recorded cost of the
+    /// jobs since its `data_refreshed_at`, which the endpoint has not seen
+    /// yet, or the recorded cost of the whole cycle when that is more
+    /// (AB-3275: earlier data can be partial too). A job of this cycle that
+    /// got the API's "credit balance is too low" error makes the credit
+    /// exhausted until the cycle ends, whatever the reading says.
     pub async fn standing(
         &self,
         name: &str,
         credit: &ApiCreditConfig,
+        jobs: &[JobCost],
         now_ms: i64,
     ) -> CreditStanding {
         let (start, end) = cycle(credit.cycle_day, now_ms);
-        let spent = match self.spent(name, credit, start, now_ms).await {
-            Ok(s) => s,
+        let this_cycle = || jobs.iter().filter(|j| j.at_ms >= start);
+        if let Some(j) = this_cycle().filter(|j| j.too_low).max_by_key(|j| j.at_ms) {
+            return CreditStanding::Exhausted {
+                message: format!(
+                    "the monthly API credit of subscription {name} is exhausted: a job on its \
+                     key got the API's \"credit balance is too low\" error at {}; the cycle \
+                     ends {}",
+                    crate::leads::rfc3339(j.at_ms),
+                    crate::leads::rfc3339(end)
+                ),
+                expires_at_ms: end,
+            };
+        }
+        let reading = match self.reading(name, credit, start, now_ms).await {
+            Ok(r) => r,
             Err(e) => {
                 return CreditStanding::Unknown {
                     message: format!(
@@ -156,6 +216,18 @@ impl CreditBudget {
                 };
             }
         };
+        let Some(refreshed) = reading.refreshed_at_ms else {
+            return CreditStanding::Unknown {
+                message: format!(
+                    "the API credit of subscription {name} could not be read: the cost \
+                     endpoint reports no data_refreshed_at, so no data covers the cycle yet"
+                ),
+            };
+        };
+        let cost = |j: &JobCost| j.cost_usd.unwrap_or(0.0);
+        let since: f64 = this_cycle().filter(|j| j.at_ms >= refreshed).map(cost).sum();
+        let whole: f64 = this_cycle().map(cost).sum();
+        let spent = (reading.spent_usd + since).max(whole);
         let grant = credit.grant_usd;
         let remaining = grant - spent;
         let reserve = credit.reserve_usd();
@@ -183,17 +255,17 @@ impl CreditBudget {
         }
     }
 
-    /// The cycle's spend in USD: the cache while it is fresh
-    /// (`poll_minutes`) and of this cycle, else a fetch. A failed fetch
-    /// reuses this cycle's last reading up to `stale_minutes` of age, then
-    /// errors (the guard fails closed).
-    async fn spent(
+    /// The cost endpoint's reading of the cycle: the cache while it is
+    /// fresh (`poll_minutes`) and of this cycle, else a fetch. A failed
+    /// fetch reuses this cycle's last reading up to `stale_minutes` of age,
+    /// then errors (the guard fails closed).
+    async fn reading(
         &self,
         name: &str,
         credit: &ApiCreditConfig,
         cycle_start_ms: i64,
         now_ms: i64,
-    ) -> Result<f64> {
+    ) -> Result<CostReading> {
         let poll_ms = credit.poll_minutes().saturating_mul(60_000) as i64;
         {
             let cache = self.0.cache.lock().unwrap();
@@ -201,7 +273,7 @@ impl CreditBudget {
                 && c.cycle_start_ms == cycle_start_ms
                 && now_ms - c.fetched_ms < poll_ms
             {
-                return Ok(c.spent_usd);
+                return Ok(c.reading);
             }
         }
         let fetched = match &self.0.fake {
@@ -210,16 +282,16 @@ impl CreditBudget {
         };
         let mut cache = self.0.cache.lock().unwrap();
         match fetched {
-            Ok(spent_usd) => {
+            Ok(reading) => {
                 cache.insert(
                     name.to_string(),
                     Cached {
-                        spent_usd,
+                        reading,
                         fetched_ms: now_ms,
                         cycle_start_ms,
                     },
                 );
-                Ok(spent_usd)
+                Ok(reading)
             }
             Err(e) => match cache.get(name) {
                 Some(c)
@@ -232,7 +304,7 @@ impl CreditBudget {
                          still serves",
                         crate::leads::rfc3339(c.fetched_ms)
                     );
-                    Ok(c.spent_usd)
+                    Ok(c.reading)
                 }
                 _ => Err(e),
             },
@@ -246,8 +318,10 @@ impl CreditBudget {
 /// (`check_subscriptions` requires one), so other organization spend is not
 /// charged to this pool. No `time_bucket_width` is sent, so the range comes
 /// back as one total row per group; a paginated response is an error rather
-/// than an undercount (AB-3275).
-async fn fetch(credit: &ApiCreditConfig, start_ms: i64, now_ms: i64) -> Result<f64> {
+/// than an undercount (AB-3275). Redirects are not followed: the request
+/// carries the Admin API key in a header, which a redirect to another host
+/// would send there.
+async fn fetch(credit: &ApiCreditConfig, start_ms: i64, now_ms: i64) -> Result<CostReading> {
     let Some(var) = credit.admin_key_env.as_deref() else {
         bail!("no admin_key_env on the api_credit table, so the spend cannot be read");
     };
@@ -272,7 +346,11 @@ async fn fetch(credit: &ApiCreditConfig, start_ms: i64, now_ms: i64) -> Result<f
             q.append_pair("workspace_ids[]", id);
         }
     }
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building the HTTP client")?;
+    let resp = client
         .get(url.clone())
         .header("x-api-key", key)
         .header("anthropic-version", API_VERSION)
@@ -290,10 +368,11 @@ async fn fetch(credit: &ApiCreditConfig, start_ms: i64, now_ms: i64) -> Result<f
     parse_cost(&v).with_context(|| format!("GET {base}"))
 }
 
-/// The total spend of a cost response, in USD. Each row's `cost.amount` is
-/// a decimal string in cents (AB-3275). `has_more` is an error: summing one
-/// page of several would undercount, and the guard must not.
-fn parse_cost(v: &Value) -> Result<f64> {
+/// The total spend of a cost response, in USD, and its `data_refreshed_at`
+/// (null or absent is `None`). Each row's `cost.amount` is a decimal string
+/// in cents (AB-3275). `has_more` is an error: summing one page of several
+/// would undercount, and the guard must not.
+fn parse_cost(v: &Value) -> Result<CostReading> {
     if v["has_more"].as_bool() == Some(true) {
         bail!(
             "the cost response is paginated (has_more); refusing to undercount the cycle's spend"
@@ -315,7 +394,19 @@ fn parse_cost(v: &Value) -> Result<f64> {
             .with_context(|| format!("a cost row has no readable cost.amount: {row}"))?;
         cents += a;
     }
-    Ok(cents / 100.0)
+    let refreshed_at_ms = match &v["data_refreshed_at"] {
+        Value::Null => None,
+        Value::String(t) => Some(
+            chrono::DateTime::parse_from_rfc3339(t)
+                .with_context(|| format!("data_refreshed_at {t:?} is not RFC 3339"))?
+                .timestamp_millis(),
+        ),
+        other => bail!("data_refreshed_at is not a string: {other}"),
+    };
+    Ok(CostReading {
+        spent_usd: cents / 100.0,
+        refreshed_at_ms,
+    })
 }
 
 #[cfg(test)]
@@ -368,16 +459,26 @@ mod tests {
         toml::from_str(&format!("grant_usd = 100\ncycle_day = 14\n{extra}")).unwrap()
     }
 
-    fn serving(spent_usd: f64) -> CreditBudget {
-        CreditBudget::with_fake(Some(FakeCredit(Arc::new(move |_, _| Ok(spent_usd)))))
+    /// A reading of `spent_usd` whose data is fresh up to `REFRESHED`.
+    fn read(spent_usd: f64) -> CostReading {
+        CostReading {
+            spent_usd,
+            refreshed_at_ms: Some(REFRESHED),
+        }
     }
 
-    const NOW: i64 = 1_798_000_000_000; // 2026-12-27T07:06:40Z
+    fn serving(spent_usd: f64) -> CreditBudget {
+        CreditBudget::with_fake(Some(FakeCredit(Arc::new(move |_, _| Ok(read(spent_usd))))))
+    }
+
+    const NOW: i64 = 1_798_000_000_000; // 2026-12-23T04:26:40Z
+    /// The reading's `data_refreshed_at`: six hours before `NOW`.
+    const REFRESHED: i64 = NOW - 360 * MIN;
 
     #[tokio::test]
     async fn under_at_the_reserve_and_exhausted() {
         let c = credit("reserve_usd = 10\n");
-        match serving(50.0).standing("a", &c, NOW).await {
+        match serving(50.0).standing("a", &c, &[], NOW).await {
             CreditStanding::Under {
                 remaining_usd,
                 burn_open,
@@ -392,7 +493,7 @@ mod tests {
         }
         // At the reserve, and past the grant: exhausted, named in dollars.
         for (spent, left) in [(90.0, "$10.00"), (105.0, "$-5.00")] {
-            match serving(spent).standing("a", &c, NOW).await {
+            match serving(spent).standing("a", &c, &[], NOW).await {
                 CreditStanding::Exhausted { message, .. } => {
                     assert!(message.contains(left), "{message}");
                     assert!(message.contains("reserve"), "{message}");
@@ -401,7 +502,7 @@ mod tests {
             }
         }
         // Without a reserve the floor is 0 and the message says exhausted.
-        match serving(100.0).standing("a", &credit(""), NOW).await {
+        match serving(100.0).standing("a", &credit(""), &[], NOW).await {
             CreditStanding::Exhausted { message, .. } => {
                 assert!(message.contains("is exhausted"), "{message}")
             }
@@ -413,7 +514,7 @@ mod tests {
     async fn the_burn_window_opens_before_the_cycles_end() {
         let c = credit("");
         let end = ms("2027-01-14T00:00:00Z");
-        let open = serving(10.0).standing("a", &c, end - 24 * 60 * MIN).await;
+        let open = serving(10.0).standing("a", &c, &[], end - 24 * 60 * MIN).await;
         assert!(
             matches!(
                 open,
@@ -425,7 +526,7 @@ mod tests {
             "{open:?}"
         );
         let before = serving(10.0)
-            .standing("a", &c, end - 24 * 60 * MIN - 1)
+            .standing("a", &c, &[], end - 24 * 60 * MIN - 1)
             .await;
         assert!(
             matches!(
@@ -439,7 +540,7 @@ mod tests {
         );
         // 0 disables the window.
         let off = serving(10.0)
-            .standing("a", &credit("burn_window_hours = 0\n"), end - MIN)
+            .standing("a", &credit("burn_window_hours = 0\n"), &[], end - MIN)
             .await;
         assert!(
             matches!(
@@ -463,21 +564,21 @@ mod tests {
             if *f.lock().unwrap() {
                 bail!("unreachable");
             }
-            Ok(20.0)
+            Ok(read(20.0))
         }))));
         let c = credit("poll_minutes = 30\nstale_minutes = 120\n");
         assert!(matches!(
-            b.standing("a", &c, NOW).await,
+            b.standing("a", &c, &[], NOW).await,
             CreditStanding::Under { .. }
         ));
         *fail.lock().unwrap() = true;
         // Within stale_minutes the cached reading serves.
         assert!(matches!(
-            b.standing("a", &c, NOW + 119 * MIN).await,
+            b.standing("a", &c, &[], NOW + 119 * MIN).await,
             CreditStanding::Under { .. }
         ));
         // Past it, unknown — the guard refuses rather than guesses.
-        let st = b.standing("a", &c, NOW + 121 * MIN).await;
+        let st = b.standing("a", &c, &[], NOW + 121 * MIN).await;
         assert!(
             matches!(&st, CreditStanding::Unknown { message } if message.contains("could not be read")),
             "{st:?}"
@@ -485,7 +586,7 @@ mod tests {
         // A new cycle never reuses the old cycle's spend.
         let next_cycle = ms("2027-01-14T00:30:00Z");
         assert!(matches!(
-            b.standing("a", &c, next_cycle).await,
+            b.standing("a", &c, &[], next_cycle).await,
             CreditStanding::Unknown { .. }
         ));
     }
@@ -496,14 +597,142 @@ mod tests {
         let n = calls.clone();
         let b = CreditBudget::with_fake(Some(FakeCredit(Arc::new(move |_, _| {
             *n.lock().unwrap() += 1;
-            Ok(1.0)
+            Ok(read(1.0))
         }))));
         let c = credit("poll_minutes = 30\n");
-        b.standing("a", &c, NOW).await;
-        b.standing("a", &c, NOW + 29 * MIN).await;
+        b.standing("a", &c, &[], NOW).await;
+        b.standing("a", &c, &[], NOW + 29 * MIN).await;
         assert_eq!(*calls.lock().unwrap(), 1);
-        b.standing("a", &c, NOW + 30 * MIN).await;
+        b.standing("a", &c, &[], NOW + 30 * MIN).await;
         assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    fn job(at_ms: i64, cost: f64) -> JobCost {
+        JobCost {
+            at_ms,
+            cost_usd: Some(cost),
+            too_low: false,
+        }
+    }
+
+    fn remaining(st: &CreditStanding) -> f64 {
+        match st {
+            CreditStanding::Under { remaining_usd, .. } => *remaining_usd,
+            other => panic!("expected Under, got {other:?}"),
+        }
+    }
+
+    /// AB-3275's arithmetic: the endpoint's total plus the client's
+    /// recorded cost since `data_refreshed_at`, with the recorded cost of
+    /// the whole cycle as the floor.
+    #[tokio::test]
+    async fn the_clients_own_records_cover_the_lag_and_floor_the_spend() {
+        let c = credit("");
+        let cycle_start = ms("2026-12-14T00:00:00Z");
+        // Before the refresh the endpoint has counted the job; after it,
+        // not yet; the previous cycle's never counts.
+        let jobs = [
+            job(REFRESHED - MIN, 7.0),
+            job(REFRESHED, 5.0),
+            job(NOW - MIN, 3.0),
+            job(cycle_start - MIN, 50.0),
+        ];
+        let st = serving(40.0).standing("a", &c, &jobs, NOW).await;
+        assert_eq!(remaining(&st), 100.0 - 40.0 - 5.0 - 3.0);
+        // The endpoint's data can be partial before the refresh too: the
+        // whole cycle's records are the floor.
+        let st = serving(1.0).standing("a", &c, &jobs, NOW).await;
+        assert_eq!(remaining(&st), 100.0 - (7.0 + 5.0 + 3.0));
+        // A job with no reported cost adds nothing.
+        let unpriced = [JobCost {
+            at_ms: NOW,
+            cost_usd: None,
+            too_low: false,
+        }];
+        let st = serving(40.0).standing("a", &c, &unpriced, NOW).await;
+        assert_eq!(remaining(&st), 60.0);
+    }
+
+    /// The API's "credit balance is too low" error, seen in a job of this
+    /// cycle, is exhaustion whatever the reading says; one from the last
+    /// cycle is not.
+    #[tokio::test]
+    async fn a_jobs_credit_too_low_error_is_exhaustion() {
+        assert!(says_too_low(
+            "Your credit balance is too low to access the Anthropic API."
+        ));
+        assert!(says_too_low("Credit balance too low · Add funds: ..."));
+        assert!(!says_too_low("rate limited"));
+        let c = credit("");
+        let too_low = |at_ms| JobCost {
+            at_ms,
+            cost_usd: None,
+            too_low: true,
+        };
+        let st = serving(0.0).standing("a", &c, &[too_low(NOW - MIN)], NOW).await;
+        assert!(
+            matches!(&st, CreditStanding::Exhausted { message, .. }
+                if message.contains("credit balance is too low")),
+            "{st:?}"
+        );
+        let last_cycle = ms("2026-12-13T23:00:00Z");
+        let st = serving(0.0).standing("a", &c, &[too_low(last_cycle)], NOW).await;
+        assert_eq!(remaining(&st), 100.0);
+    }
+
+    /// A null or absent `data_refreshed_at` is no reading: unknown, so the
+    /// guard refuses.
+    #[tokio::test]
+    async fn no_data_refreshed_at_is_no_reading() {
+        let b = CreditBudget::with_fake(Some(FakeCredit(Arc::new(|_, _| {
+            Ok(CostReading {
+                spent_usd: 0.0,
+                refreshed_at_ms: None,
+            })
+        }))));
+        let st = b.standing("a", &credit(""), &[], NOW).await;
+        assert!(
+            matches!(&st, CreditStanding::Unknown { message } if message.contains("data_refreshed_at")),
+            "{st:?}"
+        );
+    }
+
+    /// The request carries the Admin API key, so a redirect is a failure,
+    /// never followed to where it points.
+    #[tokio::test]
+    async fn a_redirect_from_the_cost_endpoint_is_not_followed() {
+        use axum::http::StatusCode;
+        let followed = Arc::new(Mutex::new(false));
+        let f = followed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/cost",
+                axum::routing::get(|| async {
+                    (StatusCode::FOUND, [("location", "/elsewhere")], "")
+                }),
+            )
+            .route(
+                "/elsewhere",
+                axum::routing::get(move || async move {
+                    *f.lock().unwrap() = true;
+                    r#"{"data": [], "has_more": false, "data_refreshed_at": null}"#
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        // SAFETY: test-only env mutation; no other test uses this variable.
+        unsafe { std::env::set_var("FAKE_CREDIT_REDIRECT_KEY", "fake-admin-key") };
+        let c = credit(&format!(
+            "admin_key_env = \"FAKE_CREDIT_REDIRECT_KEY\"\napi_key_id = \"apikey_1\"\n\
+             cost_url = \"http://{addr}/cost\"\n"
+        ));
+        let st = CreditBudget::new().standing("a", &c, &[], NOW).await;
+        assert!(
+            matches!(&st, CreditStanding::Unknown { message } if message.contains("302")),
+            "{st:?}"
+        );
+        assert!(!*followed.lock().unwrap(), "the redirect was followed");
     }
 
     #[test]
@@ -513,9 +742,26 @@ mod tests {
                 {"cost": {"amount": "1234.5", "currency": "USD"}},
                 {"cost": {"amount": "100", "currency": "USD"}}
             ],
-            "has_more": false
+            "has_more": false,
+            "data_refreshed_at": "2026-12-22T22:26:40Z"
         });
-        assert_eq!(parse_cost(&v).unwrap(), 13.345);
+        assert_eq!(
+            parse_cost(&v).unwrap(),
+            CostReading {
+                spent_usd: 13.345,
+                refreshed_at_ms: Some(REFRESHED)
+            }
+        );
+        // Null or absent: no data covers the range, so no reading.
+        for refreshed in [serde_json::json!(null), serde_json::json!("absent")] {
+            let mut v = serde_json::json!({"data": [], "has_more": false});
+            if refreshed.is_null() {
+                v["data_refreshed_at"] = refreshed;
+            }
+            assert_eq!(parse_cost(&v).unwrap().refreshed_at_ms, None);
+        }
+        let bad_time = serde_json::json!({"data": [], "data_refreshed_at": "yesterday"});
+        assert!(parse_cost(&bad_time).is_err());
         let paged: Value = serde_json::json!({"data": [], "has_more": true});
         let e = parse_cost(&paged).unwrap_err().to_string();
         assert!(e.contains("undercount"), "{e}");
@@ -544,7 +790,9 @@ mod tests {
                     }
                     (
                         StatusCode::OK,
-                        r#"{"data": [{"cost": {"amount": "8800.0"}}], "has_more": false}"#.into(),
+                        r#"{"data": [{"cost": {"amount": "8800.0"}}], "has_more": false,
+                            "data_refreshed_at": "2026-12-27T01:06:40Z"}"#
+                            .into(),
                     )
                 },
             ),
@@ -562,13 +810,13 @@ mod tests {
         ));
         let b = CreditBudget::new();
         let now = chrono::Utc::now().timestamp_millis();
-        match b.standing("a", &c, now).await {
+        match b.standing("a", &c, &[], now).await {
             CreditStanding::Under { remaining_usd, .. } => assert_eq!(remaining_usd, 12.0),
             other => panic!("expected Under, got {other:?}"),
         }
         // Without the key variable the guard cannot read and fails closed.
         let missing = credit("admin_key_env = \"FAKE_CREDIT_MISSING\"\napi_key_id = \"k\"\n");
-        let st = CreditBudget::new().standing("a", &missing, now).await;
+        let st = CreditBudget::new().standing("a", &missing, &[], now).await;
         assert!(
             matches!(&st, CreditStanding::Unknown { message } if message.contains("FAKE_CREDIT_MISSING")),
             "{st:?}"

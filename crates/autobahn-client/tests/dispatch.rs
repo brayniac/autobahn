@@ -8275,6 +8275,77 @@ async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
+/// A writer the test's log lines go to.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// AB-3041, AB-3275: a job on the credit's key that got the API's "credit
+/// balance is too low" error exhausts the credit for the rest of the
+/// cycle, though the (lagging) cost reading shows credit left: the
+/// client's own records of its jobs decide.
+#[tokio::test]
+async fn a_credit_too_low_error_in_a_job_refuses_the_next_dispatch() {
+    use autobahn_client::config::{ApiCreditConfig, SubscriptionConfig};
+    use autobahn_client::credit::{CostReading, FakeCredit};
+
+    let s = setup().await;
+    let too_low = script(
+        &s,
+        "too-low.sh",
+        &format!("echo 'Credit balance too low · Add funds' >&2\n{GOOD}"),
+    );
+    let mut w = worker(&too_low);
+    w.billing = Billing::Api;
+    w.api_credit = Some("anthropic".into());
+    let mut cfg = Config {
+        allow_api_billing: true,
+        ..Default::default()
+    };
+    cfg.workers.insert("api".into(), w);
+    cfg.subscriptions.insert(
+        "anthropic".into(),
+        SubscriptionConfig {
+            api_credit: Some(ApiCreditConfig {
+                grant_usd: 100.0,
+                cycle_day: 14,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut o = opts(None);
+    o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| {
+        Ok(CostReading {
+            spent_usd: 10.0,
+            refreshed_at_ms: Some(now),
+        })
+    })));
+    let d = dispatcher_cfg(&s, cfg, o);
+    let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("credit balance is too low"), "{msg}");
+}
+
 /// AB-3041: the API-credit guard. A `billing = "api"` worker whose
 /// `api_credit` pool is exhausted or unreadable is refused before the
 /// claim, with the error naming the explicit override; with
@@ -8283,10 +8354,15 @@ async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
 #[tokio::test]
 async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
     use autobahn_client::config::{ApiCreditConfig, SubscriptionConfig};
-    use autobahn_client::credit::FakeCredit;
+    use autobahn_client::credit::{CostReading, FakeCredit};
 
     let s = setup().await;
     let good = script(&s, "good.sh", GOOD);
+    let now = chrono::Utc::now().timestamp_millis();
+    let reading = move |spent_usd: f64| CostReading {
+        spent_usd,
+        refreshed_at_ms: Some(now),
+    };
     let mut w = worker(&good);
     w.billing = Billing::Api;
     w.api_credit = Some("anthropic".into());
@@ -8312,7 +8388,9 @@ async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
     };
     let with_spend = |spent_usd: f64| {
         let mut o = opts(None);
-        o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| Ok(spent_usd))));
+        o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| {
+            Ok(reading(spent_usd))
+        })));
         o
     };
 
@@ -8347,9 +8425,29 @@ async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
     );
 
     // The explicit override: the job runs, and the override is a warning
-    // on the job (and in the dispatch log).
+    // on the job and a line in the dispatch log.
     let d = dispatcher_cfg(&s, cfg(true), with_spend(100.0));
-    let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+    let buf = LogBuf::default();
+    let log = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish(),
+    );
+    let job = {
+        use tracing::instrument::WithSubscriber;
+        d.dispatch("WEB-1", "api", &s.repo)
+            .with_subscriber(log)
+            .await
+            .unwrap()
+    };
+    let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("dispatching WEB-1 to worker api")
+            && logged.contains("allow_over_credit is set"),
+        "{logged}"
+    );
     assert!(
         job.warnings.iter().any(|w| w.contains("is exhausted")
             && w.contains("allow_over_credit is set")

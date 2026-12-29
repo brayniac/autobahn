@@ -1206,7 +1206,17 @@ impl Dispatcher {
             None => None,
             Some((sub_name, _, credit)) => {
                 let now = chrono::Utc::now().timestamp_millis();
-                match self.credit.standing(sub_name, credit, now).await {
+                // Every worker whose key spends this credit, not only this
+                // one: the credit is the account's.
+                let backed: std::collections::HashSet<&str> = cfg
+                    .workers
+                    .iter()
+                    .filter(|(_, o)| cfg.credit_of(o).is_some_and(|(n, _, _)| n == sub_name))
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                let (cycle_start, _) = crate::credit::cycle(credit.cycle_day, now);
+                let jobs = credit_jobs(&self.state_dir, &backed, cycle_start);
+                match self.credit.standing(sub_name, credit, &jobs, now).await {
                     crate::credit::CreditStanding::Under { .. } => None,
                     crate::credit::CreditStanding::Exhausted { message, .. }
                     | crate::credit::CreditStanding::Unknown { message } => {
@@ -4163,6 +4173,56 @@ pub(crate) fn attach_trajectory(
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
+}
+
+/// The client's own records of the jobs of `workers` on this machine that
+/// ended at or after `since_ms` or are still running, for the API-credit
+/// guard (AB-3041; AB-3275, "Measured spend, covering the lag"): each job's
+/// time, the cost its agent reported in the trajectory, and whether its
+/// trajectory, log or error carries the API's "credit balance is too low"
+/// error. A job whose state or spec cannot be read is left out.
+pub(crate) fn credit_jobs(
+    state_dir: &Path,
+    workers: &std::collections::HashSet<&str>,
+    since_ms: i64,
+) -> Vec<crate::credit::JobCost> {
+    let layout = Layout::new(state_dir);
+    let mut out = Vec::new();
+    for id in layout.job_ids() {
+        let ctl = layout.ctl(&id);
+        let Ok(st) = jobfiles::read_state(&ctl) else {
+            continue;
+        };
+        if !workers.contains(st.job.worker.as_str()) {
+            continue;
+        }
+        let at_ms = st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64;
+        if at_ms < since_ms {
+            continue;
+        }
+        let Ok(spec) = jobfiles::read_spec(&ctl) else {
+            continue;
+        };
+        let dir = spec.job_dir.join(TRAJECTORY_DIR);
+        let format = spec.worker_config.trajectory_format.as_deref();
+        let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
+        let mut too_low = st
+            .job
+            .error
+            .as_deref()
+            .is_some_and(crate::credit::says_too_low);
+        let mut scan = |l: &str| too_low |= crate::credit::says_too_low(l);
+        feed_trajectory_files(&dir, None, &mut scan);
+        if let Ok(f) = std::fs::File::open(&st.job.log) {
+            feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, &mut scan);
+        }
+        out.push(crate::credit::JobCost {
+            at_ms,
+            cost_usd,
+            too_low,
+        });
+    }
+    out
 }
 
 /// The first valid `conversation_id` of an Antigravity stream's `init` events
