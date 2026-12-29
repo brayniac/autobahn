@@ -47,6 +47,11 @@ pub const REGISTER_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub const LOG_LIMIT: usize = 16 << 20;
 /// Lines of the last log put in the owner question.
 const EXCERPT_LINES: usize = 40;
+/// Passes between repeats of the line saying server demand is fully
+/// filtered client-side (AB-3981): about hourly at the service's 60 s
+/// pass. Without the line, such a project stalls in silence (the verdict
+/// is "no demand", logged only while the debounce counter is nonzero).
+pub const FILTERED_DEMAND_LOG_EVERY: u32 = 60;
 
 /// The resume prompt, compiled in (design section 3).
 pub fn prompt(key: &str, session: &str, died_at_ms: Option<i64>) -> String {
@@ -483,6 +488,9 @@ pub struct Loop<S, M, C> {
     pub display: String,
     pub timing: Timing,
     debounce: HashMap<String, u32>,
+    /// Consecutive passes per project on which the server reported demand
+    /// but every reason was filtered (AB-3981), for the periodic log line.
+    filtered: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
     tmux_ok: Option<bool>,
@@ -536,6 +544,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             display,
             timing,
             debounce: HashMap::new(),
+            filtered: HashMap::new(),
             screens: HashMap::new(),
             registered: None,
             tmux_ok: None,
@@ -701,6 +710,25 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             let last = pd.last_end();
             let passes = next_count(self.debounce.get(k).copied().unwrap_or(0), d, last.as_ref());
             self.debounce.insert(k.clone(), passes);
+            // Server demand with every reason filtered waits as "no
+            // demand" and the verdict is never logged (passes stays 0), so
+            // a stall of this shape says so itself, about once an hour
+            // (AB-3981).
+            if passes == 0 && !d.reasons.is_empty() {
+                let c = self.filtered.entry(k.clone()).or_insert(0);
+                if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
+                    let from = last.as_ref().map_or(now, |e| e.filter_from());
+                    did.push(format!(
+                        "{k}: no launch: all {} server demand reason(s) predate the last \
+                         clean-ended session's launch at {}",
+                        d.reasons.len(),
+                        rfc3339(from)
+                    ));
+                }
+                *c = c.saturating_add(1);
+            } else {
+                self.filtered.remove(k);
+            }
             let unsandboxed = registry::unsandboxed_refusal(cfg, k);
             set_notice(
                 &self.state_dir,
@@ -1507,13 +1535,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         };
         if clean {
             let _ = pd.set_deaths(&Deaths::default());
-            // The release's own time: reasons newer than it count again.
+            // The end is the release's own time, or the second after a
+            // handoff doc written later (a lead that suspended when
+            // nudged): min_gap_minutes counts from the session's last act.
+            // Demand is filtered against `started_ms`, not this (AB-3981);
+            // only a record read by a client from before AB-3981 filters
+            // against it.
             let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
-            // A doc written after the release (a lead that suspended when
-            // nudged) ends the session later. The server dates a
-            // `ready_dispatch` reason from the doc version, and a reason of
-            // the end's own second counts, so the end is the second after
-            // the doc: its own dispatches do not launch another lead.
             if let Some(w) = doc_ms {
                 at = at.max(floor_s(w) + 1000);
             }
@@ -1521,6 +1549,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 at_ms: at,
                 clean: true,
                 session: cur.session.clone(),
+                started_ms: Some(cur.started_ms),
             });
             did.push(format!("{key}: session {} ended clean", cur.session));
         } else {
@@ -1550,6 +1579,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 at_ms: ended.at_ms,
                 clean: false,
                 session: cur.session.clone(),
+                started_ms: Some(cur.started_ms),
             });
             let why = match (&ended.killed, ended.status) {
                 (Some(k), _) => k.clone(),

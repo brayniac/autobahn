@@ -7,6 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a demand reason that arose while the previous lead ran
+  no longer stalls the project after that lead's clean end (AB-3981). The
+  leads loop filtered any reason whose `since` predated the last clean
+  end, presuming the lead handled everything pending when it suspended;
+  but a suspend takes minutes, and a reason arriving between the lead's
+  last demand check and its end — an owner's answer, 48 seconds before a
+  clean end, in the reported instance — was filtered on every later pass,
+  silently, while the server kept saying `needed: true`. The filter now
+  compares against the ended session's launch (recorded on `last_end`;
+  records from before this release fall back to the end time), so only
+  demand the lead was launched for is presumed handled. When the server
+  reports demand but every reason is filtered, the loop now logs one line
+  per 60 passes (about hourly) naming the count and the boundary, instead
+  of nothing. A consequence: a suspending lead's own handoff doc's
+  `ready_dispatch` reasons, dated from the doc version, now launch the
+  next lead once `min_gap_minutes` has passed, where before they were
+  inert until something else changed.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

@@ -8949,8 +8949,13 @@ path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed
 (below), and no headless worker that runs without `[isolation]` for the
 project unless `allow_unsandboxed_workers` is true. After a clean suspend
-only reasons whose `since` is at or after the release count. No launch
-without a successful `lead_demand`.
+only reasons whose `since` is at or after that session's launch count
+(AB-3981): the lead is presumed to have handled what it was launched for,
+not a reason that arose while it ran, which can arrive between its last
+demand check and its suspend and go unseen. When the server reports demand
+but every reason is filtered this way, the round logs one line about it
+per 60 passes (about hourly), so the wait is visible in the journal. No
+launch without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9009,8 +9014,11 @@ that release, and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later, so the doc's own
-`ready_dispatch` reasons do not launch another lead. Died: the client
+when the doc was found by `list_docs` and written later
+(`min_gap_minutes` counts from the session's last act); the end records
+the session's launch, which the demand filter compares against (AB-3981),
+so the doc's own `ready_dispatch` reasons launch the next lead, though
+only past `min_gap_minutes`. Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's

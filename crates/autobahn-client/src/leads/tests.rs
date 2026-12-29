@@ -444,6 +444,74 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
 }
 
 #[tokio::test]
+async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // A new reason (an owner answers) while the lead is suspending; the
+    // suspend ends clean a minute later without seeing it (AB-3981).
+    w.demand("AB", 0);
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().started_ms,
+        Some(T0 + MIN),
+        "the clean end records the session's launch"
+    );
+    // Past min_gap_minutes, the unseen reason launches the next lead.
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+#[tokio::test]
+async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    // The classification pass already filters the reason the lead was
+    // launched for, which the server still reports, and says so once.
+    let did = lp.round(&c).await;
+    assert!(
+        did.iter()
+            .any(|l| l.contains("all 1 server demand reason(s) predate")),
+        "{did:?}"
+    );
+    // The next 2 * FILTERED_DEMAND_LOG_EVERY passes repeat it twice.
+    let mut said = 0;
+    for _ in 0..2 * FILTERED_DEMAND_LOG_EVERY {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains("predate")).count();
+    }
+    assert_eq!(said, 2);
+    assert!(!w.mux.exists("AB"), "a filtered reason never launches");
+    // A reason newer than the launch ends the silence.
+    w.demand("AB", 15 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
 async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
     let w = World::new();
     let mut lp = w.lp();
@@ -932,7 +1000,7 @@ async fn a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the
 }
 
 #[tokio::test]
-async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
+async fn a_nudged_leads_own_dispatches_launch_the_next_lead_past_the_gap() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -950,7 +1018,10 @@ async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
     w.mux.with("AB", |p| p.dead = Some(Some(0)));
     lp.round(&c).await;
     assert!(w.pd("AB").last_end().unwrap().clean);
-    // The server dates the doc's "Next dispatches" from its version.
+    // The server dates the doc's "Next dispatches" from its version,
+    // which is after the session's launch, so they count (AB-3981: a
+    // clean end presumes handled only what predates the launch) and the
+    // next lead dispatches them — but only past min_gap_minutes.
     w.server.set("AB", |d| {
         d.needed = true;
         d.reasons = vec![Reason {
@@ -959,10 +1030,14 @@ async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
             since: doc_at,
         }];
     });
-    w.clock.advance(60 * MIN);
+    w.clock.advance(10 * MIN);
     lp.round(&c).await;
     lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 1, "relaunched for its own doc");
+    assert_eq!(w.mux.launches().len(), 1, "relaunched within min_gap");
+    w.clock.advance(50 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 2, "not relaunched for the doc");
 }
 
 #[tokio::test]

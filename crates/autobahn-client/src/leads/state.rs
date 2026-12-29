@@ -144,6 +144,21 @@ pub struct LastEnd {
     pub at_ms: i64,
     pub clean: bool,
     pub session: String,
+    /// When the ended session was launched. A clean end filters demand
+    /// reasons against this, not against `at_ms`, so a reason that arose
+    /// while the session ran is not presumed handled (AB-3981); see
+    /// [`super::decide::effective_reasons`]. A record written before
+    /// AB-3981 lacks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+}
+
+impl LastEnd {
+    /// The demand filter's boundary after a clean end: the ended session's
+    /// launch, or its end for a record written before AB-3981.
+    pub fn filter_from(&self) -> i64 {
+        self.started_ms.unwrap_or(self.at_ms)
+    }
 }
 
 /// The owner question the client asked about a project whose lead keeps
