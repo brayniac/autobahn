@@ -814,6 +814,7 @@ mod tests {
             model: None,
             billing: Billing::Subscription,
             subscription: None,
+            api_credit: None,
             headless: true,
             command: command.iter().map(|s| s.to_string()).collect(),
             token: Some(TOKEN.into()),
