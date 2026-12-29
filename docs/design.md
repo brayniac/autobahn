@@ -1897,8 +1897,10 @@ record.
 
 `lead_demand` (AB-2511) answers "does this project need a lead now?" for
 autobahn-client's leads loop (AB-2513), which calls it once per pass for each
-project it may lead and launches only when `needed` is true and no lease is
-held. It is the server half of section 1 of the project doc
+project it may lead and launches only when there is demand, no lease is
+held and `settings.enabled` is true. `needed` is true when there is at least
+one reason and `lead.enabled` is true ("Project lead settings" below). It
+is the server half of section 1 of the project doc
 `design/lead-sessions-in-tmux`. Like `attention` it is a read over existing
 tables plus `lead_leases`, scoped to one project the caller can see (another
 project answers not found), and it stores nothing. The code is
@@ -2026,6 +2028,24 @@ field left out keeps its value. `get_project`, `update_project` and
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
+
+`lead.enabled = false` is enforced in three places (AB-3708), so an old
+client against a new server and a new client against an old server both
+launch nothing:
+
+- `lead_demand` returns `needed: false` whatever the reasons. The reasons
+  are still listed, for information: the lead status page and a person
+  reading the call see what is waiting.
+- `claim_lead` with `reserve: true` (the launch reservation, an automatic
+  launch's first step) is refused, naming the setting. A claim without
+  `reserve`, a hand-run lead's, is not checked.
+- autobahn-client's leads loop does not launch while the response's
+  `settings.enabled` is false, and logs why ("lead.enabled = false in the
+  project's lead settings on the server"). It reads `lead_demand` every
+  round, so a project turned back on launches again without a restart.
+
+A lead already running when the setting is turned off is not wound down;
+it ends as it would have.
 
 The server does not stop an agent from changing them; that an unattended
 lead does not is the lead skill's rule (design section 5), as for the rest
@@ -8870,7 +8890,8 @@ A round, per enabled project: `lead_demand`; answers to its own questions
 these holds (`leads::decide`): demand on two consecutive rounds, the
 oldest reason at least `start_after_minutes` old, `min_gap_minutes` since
 the last session ended, past the death backoff, under
-`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
+`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, the
+response's `settings.enabled` true (AB-3708), no lead lease
 or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
 path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed
@@ -9050,15 +9071,18 @@ file itself; the client only reads it.
 Readings are cached for five minutes per subscription (`budget::Budget`),
 shared between `dispatch` and the leads loop. A reading whose `resets_at`
 passed is stale (AB-3628; AB-2514 counted it as a fresh, unspent window):
-the budget is unknown, which fails open with a notice, until the provider
-serves the new window, so the weekly rollover frees the budget without a
-successful fetch and never leaves a burn window open. When a read fails,
+the budget is unknown until the provider serves the new window, so a
+burn window is never left open past its reset. When a read fails,
 the last reading of the current window still serves while the allowance
 keeps accruing, so a standing can relax (and the burn window open) with no
-new data: that is the fail-open policy, and the log names the cached
-reading. Without one the budget is unknown: a notice, and no pause (the
-daily session and concurrency caps still bound spend; reopen if an outage
-ever lets automatic work eat the reserve). A budget notice carries the
+new data, and the log names the cached reading. Without one the budget is
+unknown: a notice, and (AB-3693,
+`docs/journal/2026-12-28-keychain-budget-read.md`) the leads loop
+launches no unattended lead on the subscription until a reading is in,
+while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
+on a client that can never read the usage (a macOS login in the keychain,
+before AB-3693) that left the share unenforced for every unattended
+launch. A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -9071,6 +9095,7 @@ pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
 credentials = "~/.claude/.credentials.json"   # the default
+# keychain_service = "Claude Code-credentials"  # macOS; derived by default
 # usage_url = "https://api.anthropic.com/api/oauth/usage"  # the default
 
 [workers.claude]
@@ -9097,10 +9122,21 @@ A `credentials` value starting `~/` is expanded against HOME, so the
 example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
-with), else `~/.claude/.credentials.json`. On a machine whose agent CLI
-holds its credentials elsewhere (macOS can use the keychain), the file
-does not exist and the budget is unknown: automatic work is not paused
-there, and the notice says so. A worker that is subscription-billed but
+with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
+login in the login keychain and writes no file (AB-3693); when the file
+does not exist there, the token is read with `/usr/bin/security
+find-generic-password -s <service> -w`, whose output is used only as the
+request's bearer token and never logged. The service is `Claude
+Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
+profile, the same with `-` and the first 8 hex digits of the SHA-256 of
+the profile directory appended (the directory of a configured
+`credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
+overrides it. The rule was not checked against a Mac's keychain when it
+was written; `security dump-keychain` (without `-d`, which prints no
+secrets) lists the names. Off macOS a missing file is an error and the
+budget is unknown. `leads list` and `leads check` print a budget line for
+every `[subscriptions]` entry, the `[leads]` one first, naming the file or
+keychain item its token was read from. A worker that is subscription-billed but
 names no `[subscriptions]` entry is outside every budget; the key is
 explicit by design (other vendors' workers are subscription-billed too),
 and, once any `[subscriptions]` entry exists, `autobahn-client leads`
@@ -14983,7 +15019,7 @@ kind, so under several kinds at once (for example `review` and
 | `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
-| `blocked` | the task is in state `blocked` | the task's last update |
+| `blocked` | the task is in state `blocked` and its `blocked_on` is `person` or unset (not `external`) | the task's last update |
 | `proposed` | the task is open and proposed (created by a held actor, not yet accepted); `why` names the creator | the task's creation |
 | `proposed_memory` | a memory waits for `review_memory`; more than 5 in one scope are one item | the oldest proposal's creation |
 | `owner_rules_over_cap` | the standing owner rules of a project are too long for a worker to get them all; one item per project | the creation of the newest rule left out |
@@ -15023,8 +15059,23 @@ Limits of what the server knows:
   and does not produce this). Nor does a state change: a task completed
   without a claim and later reopened, or moved to `backlog`, is listed
   again with its old failure.
-- There is no "blocked on a decision" state or tag. Every `blocked` task is
-  listed; the reader decides whether it needs a decision.
+- A `blocked` task carries `blocked_on` (AB-3697, migration 0032): `person`
+  (a decision or action only a person can give), `external` (a machine or the
+  clock: a parked experiment, a backfill, a sampler) or unset. It is set with
+  `update_task` (only on a blocked task or with `state` blocked; a held actor
+  cannot set it, since `external` removes the task from this feed) and shown
+  by `get_task`, `search_tasks` and `project_brief`. `attention` lists a
+  blocked task when it is `person` or unset, so a task nobody marked still
+  appears, as before; an `external` one is left out, with no separate kind.
+  The mark lasts as long as the block: a trigger clears it whenever the
+  state changes to anything but `blocked`. `release_task` to `blocked` with
+  a handoff that has `autobahn-park:` lines, on a task labelled
+  `experiment`, sets `external`, so the client's parked-experiment flow
+  needs no human step, and the resumed dispatch's claim and release clear
+  it. Any other release to `blocked` leaves it unset. `lead_demand`'s
+  `experiment_returned` does not read it. A timed wait (`blocked_until`) was
+  not added: one field covers it, with the owner marking the wait `external`
+  and `lead_demand` or a watcher returning the task.
 - A section is "Open questions" if a `#` heading (up to three spaces of
   indent, one or more `#`, then a space, a tab or the end of the line) has
   that text (case-insensitive, optional trailing colon and closing `#`s). A

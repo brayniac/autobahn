@@ -37,6 +37,12 @@
 //! of the person who registered it calls) and returns `capable` and
 //! `missing` for it against the project's `lead.requires` (AB-2531). Every
 //! response carries the project's lead `settings`.
+//!
+//! With `lead.enabled` false, `needed` is false whatever the reasons, which
+//! are still returned for information (AB-3708). `claim_lead` refuses a
+//! launch reservation for such a project, and autobahn-client does not
+//! launch when `settings.enabled` is false, so an old client or an old
+//! server alone still keeps the switch off.
 
 use std::collections::BTreeMap;
 
@@ -124,7 +130,9 @@ pub struct DemandReason {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LeadDemand {
     pub project: String,
-    /// True when there is at least one reason.
+    /// True when there is at least one reason and the project's
+    /// `lead.enabled` is true. With `lead.enabled` false it is false, and
+    /// the reasons are still listed, for information only (AB-3708).
     pub needed: bool,
     /// In the order of [`LEAD_DEMAND_KINDS`], then oldest since first, then
     /// task reference.
@@ -469,7 +477,7 @@ impl Service {
         });
         Ok(LeadDemand {
             project: p.key,
-            needed: !reasons.is_empty(),
+            needed: settings.enabled && !reasons.is_empty(),
             oldest_since: reasons.iter().map(|r| r.since).min(),
             reasons,
             lead_lease: status.lease,
