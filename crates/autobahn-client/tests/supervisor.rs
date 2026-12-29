@@ -10156,7 +10156,13 @@ async fn a_tmux_that_hangs_does_not_hold_a_queued_cancel() {
     let d = b.build(&s);
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(a.phase.as_deref(), Some("queued"), "{a:?}");
-    wait_log(&s, &a.id, "counting 0 lead session(s) from the lead records", 30).await;
+    wait_log(
+        &s,
+        &a.id,
+        "counting 0 lead session(s) from the lead records",
+        30,
+    )
+    .await;
     wait_log(&s, &a.id, "held by the host gate: min_available_mib", 30).await;
     let t = std::time::Instant::now();
     d.cancel(&a.id).await.unwrap();
