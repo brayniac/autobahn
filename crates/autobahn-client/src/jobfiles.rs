@@ -607,10 +607,21 @@ pub struct Spec {
     /// from before AB-3041.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_credit: Option<String>,
+    /// The `[host]` table at dispatch (AB-4231): the admission gates the
+    /// queue stage holds this job against, and the job scope's memory
+    /// bounds. The default (nothing gated, no bounds) on a spec from
+    /// before it, and left out of the file then, so a client from before
+    /// this field can still read the spec.
+    #[serde(default, skip_serializing_if = "is_default_host")]
+    pub host: crate::config::HostConfig,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
     *p == PushConfig::default()
+}
+
+fn is_default_host(h: &crate::config::HostConfig) -> bool {
+    *h == crate::config::HostConfig::default()
 }
 
 fn is_default_sweep(s: &SweepConfig) -> bool {
@@ -692,6 +703,7 @@ impl Spec {
             gateway: None,
             api_credit: None,
             sandbox: None,
+            host: crate::config::HostConfig::default(),
         }
     }
 
@@ -767,6 +779,13 @@ impl Layout {
 
     pub fn queue_seq(&self, worker: &str) -> PathBuf {
         self.locks().join(format!("queue-{}.seq", hex(worker)))
+    }
+
+    /// Held by a queued job while it checks the host gate and leaves the
+    /// queue (AB-4231), one per state directory across every worker, so two
+    /// queued jobs cannot pass one free admission together.
+    pub fn host_lock(&self) -> PathBuf {
+        self.locks().join("host.lock")
     }
 
     /// The ids of every control directory, skipping names that start with a

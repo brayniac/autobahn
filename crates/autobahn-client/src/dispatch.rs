@@ -1820,6 +1820,7 @@ impl Dispatcher {
             gateway: gateway_job.clone(),
             sandbox: sandbox.map(|s| s.spec),
             api_credit: w.api_credit.clone(),
+            host: self.current().host.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();

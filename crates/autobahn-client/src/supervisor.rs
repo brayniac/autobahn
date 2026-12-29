@@ -172,6 +172,14 @@ pub struct Hooks {
     /// `symlink`, `fifo` or `corrupt`. Debug builds only.
     #[serde(default)]
     pub bundle_tamper: Option<String>,
+    /// The file the host gate reads MemAvailable from, in place of
+    /// /proc/meminfo (AB-4231). Debug builds only.
+    #[serde(default)]
+    pub meminfo: Option<PathBuf>,
+    /// The `systemd-run` the job scope is started with (AB-4231). Debug
+    /// builds only.
+    #[serde(default)]
+    pub systemd_run: Option<PathBuf>,
 }
 
 impl Hooks {
@@ -256,6 +264,22 @@ impl Hooks {
 
     fn sweep_scope(&self) -> Option<PathBuf> {
         self.sweep_scope.clone().filter(|_| cfg!(debug_assertions))
+    }
+
+    /// Where the host gate reads MemAvailable (AB-4231).
+    fn meminfo(&self) -> PathBuf {
+        match &self.meminfo {
+            Some(p) if cfg!(debug_assertions) => p.clone(),
+            _ => PathBuf::from(crate::host::MEMINFO),
+        }
+    }
+
+    /// What starts the job's scope (AB-4231).
+    fn systemd_run(&self) -> PathBuf {
+        match &self.systemd_run {
+            Some(p) if cfg!(debug_assertions) => p.clone(),
+            _ => PathBuf::from("systemd-run"),
+        }
     }
 
     fn watch_open_fails(&self) -> bool {
@@ -649,7 +673,17 @@ pub async fn start_detached(
         .open(ctl.join(SUPERVISOR_LOG))
         .with_context(|| format!("opening {}", ctl.join(SUPERVISOR_LOG).display()))?;
     let placement = procs::FdPlacement::new(fds)?;
-    let mut cmd = tokio::process::Command::new(program);
+    // The job's own scope with the `[host]` memory bounds (AB-4231), when
+    // the spec carries them and `systemd-run` works here; else the bare
+    // command, as before.
+    let mut cmd = match job_scope(&ctl, id, program, &payload.hooks).await {
+        Some((run, args)) => {
+            let mut c = tokio::process::Command::new(run);
+            c.args(args);
+            c
+        }
+        None => tokio::process::Command::new(program),
+    };
     cmd.arg("run-job")
         .arg(id)
         .arg("--state-dir")
@@ -682,6 +716,117 @@ pub async fn start_detached(
             Ok(child.wait().await?)
         }
     }
+}
+
+/// How long the job scope's probe may take before the job runs unscoped.
+const SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The systemd scope job `id`'s supervisor is started in (AB-4231), when
+/// the job's spec carries `[host]` job memory bounds: the `systemd-run
+/// --user --scope` program and arguments, ending with `--` and the resolved
+/// program, to put in front of `run-job`'s own arguments. `systemd-run
+/// --scope` execs the command in place, so the pid, the lock descriptors
+/// placed at 3 and 4, stdio and the exit status are the intermediate's as
+/// without it, and the whole job tree (the supervisor after its fork, the
+/// worker, its builds) stays in the scope. The scope has
+/// `OOMPolicy=continue`, so an OOM kill at `MemoryMax=` takes the kernel's
+/// victim inside the scope, not the scope (AB-3891). The unit name gets a
+/// unique suffix: a recovery may start while the dead job's worker still
+/// holds the old scope's name.
+///
+/// `None` runs the bare command, as before this field: not Linux, no
+/// bounds in the spec, a `program` that cannot be named to `systemd-run`
+/// (`/proc/self/exe` that does not resolve), or a probe showing
+/// `systemd-run` cannot start a scope from this environment — the last two
+/// with a warning in the dispatching process's log.
+async fn job_scope(
+    ctl: &Path,
+    id: &str,
+    program: &Path,
+    hooks: &Hooks,
+) -> Option<(PathBuf, Vec<String>)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let props = jobfiles::read_spec(ctl).ok()?.host.job_properties();
+    if props.is_empty() {
+        return None;
+    }
+    // systemd-run execs the command itself, so by then "/proc/self/exe"
+    // would name systemd-run's own binary.
+    let program = if program == Path::new("/proc/self/exe") {
+        match std::fs::read_link(program) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    "job {id}: no scope with the [host] memory bounds: reading \
+                     /proc/self/exe: {e}; the job runs unscoped"
+                );
+                return None;
+            }
+        }
+    } else {
+        program.to_path_buf()
+    };
+    let run = hooks.systemd_run();
+    let unique = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let base = |unit: String| {
+        let mut v = vec![
+            "--user".to_string(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            format!("--unit={unit}"),
+            "--property=OOMPolicy=continue".into(),
+        ];
+        v.extend(props.iter().cloned());
+        v
+    };
+    // As the lead wrapper (AB-3891): first with `--expand-environment=no`
+    // (a systemd from 254 on would otherwise expand `${...}` in the
+    // arguments), then without it for a systemd-run that refuses the
+    // option. The probe runs with the same properties, so a systemd that
+    // refuses one runs the job bare rather than failing the start.
+    let mut why = String::new();
+    for (i, extra) in [Some("--expand-environment=no"), None].iter().enumerate() {
+        let mut args = base(format!("probe-{}-autobahn-job-{id}-{unique}.scope", i + 1));
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let mut c = tokio::process::Command::new(&run);
+        c.args(&args)
+            .args(["--", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(SCOPE_TIMEOUT, c.output()).await {
+            Ok(Ok(o)) if o.status.success() => {
+                let mut args = base(format!("autobahn-job-{id}-{unique}.scope"));
+                args.extend(extra.iter().map(|s| s.to_string()));
+                args.push("--".into());
+                args.push(program.display().to_string());
+                return Some((run, args));
+            }
+            Ok(Ok(o)) => {
+                why = format!(
+                    "{} ({})",
+                    String::from_utf8_lossy(&o.stderr).trim(),
+                    o.status
+                );
+            }
+            Ok(Err(e)) => why = format!("running {}: {e}", run.display()),
+            Err(_) => why = "the probe timed out".into(),
+        }
+    }
+    tracing::warn!(
+        "job {id}: no scope of its own with the [host] memory bounds: {why}; the job \
+         runs unscoped"
+    );
+    None
 }
 
 /// Act as a finder for job `id`, whose `supervisor.lock` the caller holds
@@ -2176,7 +2321,10 @@ async fn supervise_main(layout: Layout, id: String, payload: Payload) -> Result<
     let mut prep = Prepared::default();
     let mut gate = Gate::default();
 
-    if let Some(max) = max_jobs {
+    // A job of a worker with `max_jobs` waits for a slot; any job under a
+    // `[host]` admission gate (AB-4231) waits for the gate too. Both wait
+    // in `queued`.
+    if max_jobs.is_some() || sup.spec.host.gates() {
         let ticket = take_ticket(&sup.layout, &sup.spec.worker)?;
         sup.save(|s| {
             s.owner = Some(me("supervisor"));
@@ -2184,7 +2332,10 @@ async fn supervise_main(layout: Layout, id: String, payload: Payload) -> Result<
             s.phase = Phase::Queued;
             s.job.phase = Some("queued".into());
         })?;
-        match sig.race(queue_stage(&mut sup, max.max(1))).await {
+        match sig
+            .race(queue_stage(&mut sup, max_jobs.map(|m| m.max(1))))
+            .await
+        {
             Err(name) => return stop(&mut sup, &sig, Stage::Queue, name, &mut gate, &prep).await,
             Ok(Err(e)) => return Err(e),
             Ok(Ok(Next::Ended)) => return Ok(()),
@@ -2243,12 +2394,16 @@ fn take_ticket(layout: &Layout, worker: &str) -> Result<u64> {
     Ok(n)
 }
 
-/// The queue stage (subsection 4).
-async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
+/// The queue stage (subsection 4). `max` is the worker's `max_jobs`;
+/// `None` when only the `[host]` gate (AB-4231) queued the job.
+async fn queue_stage(sup: &mut Sup, max: Option<u32>) -> Result<Next<()>> {
     let worker = sup.spec.worker.clone();
     let mut renew = tokio::time::interval(sup.hooks.renew_every());
     renew.tick().await;
     let mut renewer = Renewer::new(sup);
+    // The last host-gate reason logged, so the log gets one line per
+    // change, not one per second.
+    let mut gate_logged: Option<String> = None;
     loop {
         if let Some(ms) = sup.hooks.queue_poll_offset_ms {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -2276,9 +2431,9 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
         }
         queued.sort();
         let position = queued.iter().position(|(_, i)| *i == sup.id).unwrap_or(0);
-        // 3. The first may try the slots.
+        // 3. The first may try the host gate and the slots.
         if position == 0 {
-            match try_slots(sup, max).await? {
+            match try_admission(sup, max, &mut gate_logged).await? {
                 SlotTry::Took => return Ok(Next::Go(())),
                 SlotTry::Ended => return Ok(Next::Ended),
                 SlotTry::Wait => {}
@@ -2310,9 +2465,14 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            _ = renew.tick() => renewer.renew(
-                format!("queued for worker {worker} (position {})", position + 1),
-            ),
+            _ = renew.tick() => renewer.renew(format!(
+                "queued for worker {worker} (position {}){}",
+                position + 1,
+                gate_logged
+                    .as_deref()
+                    .map(|g| format!("; held by the host gate, {g}"))
+                    .unwrap_or_default(),
+            )),
         }
     }
 }
@@ -2321,6 +2481,56 @@ enum SlotTry {
     Took,
     Wait,
     Ended,
+}
+
+/// The host gate (AB-4231), then the worker's slots. The gate is checked
+/// and the queue left under `locks/host.lock`, one per state directory
+/// across every worker, so two queued jobs cannot pass one free admission
+/// together: the first holds the lock until its phase is `starting`, which
+/// the second's count then sees. `gate_logged` keeps the last reason
+/// logged, one line per change rather than one per second.
+async fn try_admission(
+    sup: &mut Sup,
+    max: Option<u32>,
+    gate_logged: &mut Option<String>,
+) -> Result<SlotTry> {
+    let _host_lock = if sup.spec.host.gates() {
+        let Some(l) = procs::try_lock(&sup.layout.host_lock())? else {
+            // Another queued job is at the gate or leaving the queue.
+            return Ok(SlotTry::Wait);
+        };
+        if let Some(why) = host_blocked(sup) {
+            if gate_logged.as_deref() != Some(why.as_str()) {
+                tracing::info!(
+                    "job {}: waiting in the queue, held by the host gate: {why}",
+                    sup.id
+                );
+                *gate_logged = Some(why);
+            }
+            return Ok(SlotTry::Wait);
+        }
+        *gate_logged = None;
+        Some(l)
+    } else {
+        None
+    };
+    match max {
+        Some(max) => try_slots(sup, max).await,
+        // No `max_jobs`: only the host gate queued this job, and it is
+        // open, so leave the queue without a slot.
+        None => leave_queue(sup, None).await,
+    }
+}
+
+/// Why the host gate holds this job (AB-4231), read fresh each try:
+/// MemAvailable from /proc/meminfo (or the test's file) and the agents
+/// running against this state directory, leads included, minus this job.
+fn host_blocked(sup: &Sup) -> Option<String> {
+    crate::host::blocked(
+        &sup.spec.host,
+        crate::host::available_mib(&sup.hooks.meminfo()),
+        crate::host::running_agents(&sup.layout.state_dir, Some(&sup.id)),
+    )
 }
 
 async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
@@ -2380,86 +2590,95 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                 }
             }
         }
-        let Some(tracker) = sup.tracker.clone() else {
-            drop(slot);
-            sup.save(|s| {
-                finish_done(
-                    s,
-                    End::Failed,
-                    Some("the lease was lost while queued: no token for the worker".into()),
-                )
-            })?;
-            return Ok(SlotTry::Ended);
-        };
-        let st = sup.st();
-        // Short budgets: the queue loop checks the cancel file only between
-        // these calls. A job that gets no answer stays queued and tries
-        // again on the next poll.
-        let budget = QUEUE_CALL_BUDGET.min(tracker.policy().budget);
-        let class = match tracker
-            .call_within::<Value>(
-                "get_task",
-                json!({ "task": st.job.task, "detail": "full" }),
-                budget,
-            )
-            .await
-        {
-            Ok(v) => Ok(lease::classify(&v, &lease::Who::of(&sup.id, &st))),
-            Err(e) if is_refusal(&e) => Err(Some(format!("{e:#}"))),
-            Err(_) => Err(None),
-        };
-        let lost = match class {
-            Ok(lease::Class::Own { swept: false }) => {
-                match tracker
-                    .call_within::<Value>(
-                        "log_progress",
-                        json!({ "task": st.job.task, "note": format!("leaving the queue for worker {worker}") }),
-                        budget,
-                    )
-                    .await
-                {
-                    Ok(t) if lease::holds(&t, &lease::Who::of(&sup.id, &st)) => None,
-                    Ok(t) => Some(format!(
-                        "the lease holder is {} (session {})",
-                        t["lease_holder"].as_str().unwrap_or("nobody"),
-                        t["lease_session_id"].as_str().unwrap_or("none")
-                    )),
-                    Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
-                    Err(_) => {
-                        drop(slot);
-                        return Ok(SlotTry::Wait);
-                    }
-                }
-            }
-            Err(None) => {
-                drop(slot);
-                return Ok(SlotTry::Wait);
-            }
-            Err(Some(r)) => Some(r),
-            Ok(lease::Class::Own { swept: true }) => {
-                Some("the job's lease expired and was cleared".into())
-            }
-            Ok(c) => Some(c.lost().describe()),
-        };
-        if let Some(why) = lost {
-            drop(slot);
-            sup.save(|s| {
-                finish_done(
-                    s,
-                    End::Failed,
-                    Some(format!("the lease was lost while queued: {why}")),
-                )
-            })?;
-            return Ok(SlotTry::Ended);
-        }
-        sup.slot_lock = Some(slot);
-        sup.save(|s| {
-            s.phase = Phase::Starting;
-            s.slot = Some(n);
-        })?;
-        return Ok(SlotTry::Took);
+        return leave_queue(sup, Some((n, slot))).await;
     }
     Ok(SlotTry::Wait)
+}
+
+/// Leave the queue: the lease check, then `starting`. `slot` is the
+/// per-worker slot taken, or `None` when only the host gate queued the job
+/// (AB-4231), which takes no slot.
+async fn leave_queue(sup: &mut Sup, slot: Option<(u32, File)>) -> Result<SlotTry> {
+    let worker = sup.spec.worker.clone();
+    let Some(tracker) = sup.tracker.clone() else {
+        drop(slot);
+        sup.save(|s| {
+            finish_done(
+                s,
+                End::Failed,
+                Some("the lease was lost while queued: no token for the worker".into()),
+            )
+        })?;
+        return Ok(SlotTry::Ended);
+    };
+    let st = sup.st();
+    // Short budgets: the queue loop checks the cancel file only between
+    // these calls. A job that gets no answer stays queued and tries
+    // again on the next poll.
+    let budget = QUEUE_CALL_BUDGET.min(tracker.policy().budget);
+    let class = match tracker
+        .call_within::<Value>(
+            "get_task",
+            json!({ "task": st.job.task, "detail": "full" }),
+            budget,
+        )
+        .await
+    {
+        Ok(v) => Ok(lease::classify(&v, &lease::Who::of(&sup.id, &st))),
+        Err(e) if is_refusal(&e) => Err(Some(format!("{e:#}"))),
+        Err(_) => Err(None),
+    };
+    let lost = match class {
+        Ok(lease::Class::Own { swept: false }) => {
+            match tracker
+                .call_within::<Value>(
+                    "log_progress",
+                    json!({ "task": st.job.task, "note": format!("leaving the queue for worker {worker}") }),
+                    budget,
+                )
+                .await
+            {
+                Ok(t) if lease::holds(&t, &lease::Who::of(&sup.id, &st)) => None,
+                Ok(t) => Some(format!(
+                    "the lease holder is {} (session {})",
+                    t["lease_holder"].as_str().unwrap_or("nobody"),
+                    t["lease_session_id"].as_str().unwrap_or("none")
+                )),
+                Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
+                Err(_) => {
+                    drop(slot);
+                    return Ok(SlotTry::Wait);
+                }
+            }
+        }
+        Err(None) => {
+            drop(slot);
+            return Ok(SlotTry::Wait);
+        }
+        Err(Some(r)) => Some(r),
+        Ok(lease::Class::Own { swept: true }) => {
+            Some("the job's lease expired and was cleared".into())
+        }
+        Ok(c) => Some(c.lost().describe()),
+    };
+    if let Some(why) = lost {
+        drop(slot);
+        sup.save(|s| {
+            finish_done(
+                s,
+                End::Failed,
+                Some(format!("the lease was lost while queued: {why}")),
+            )
+        })?;
+        return Ok(SlotTry::Ended);
+    }
+    let n = slot.as_ref().map(|(n, _)| *n);
+    sup.slot_lock = slot.map(|(_, f)| f);
+    sup.save(|s| {
+        s.phase = Phase::Starting;
+        s.slot = n;
+    })?;
+    Ok(SlotTry::Took)
 }
 
 /// A dead role job that this process cannot recover: its token files are

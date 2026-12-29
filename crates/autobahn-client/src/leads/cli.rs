@@ -476,12 +476,15 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
         key,
         &crate::budget::Budget::new(),
         &super::preflight::LeadEnv::from_process(),
+        Path::new(crate::host::MEMINFO),
     )
     .await
 }
 
-/// [`check`] with the budget that reads the usage and the environment the
-/// preflight checks, which a test fakes.
+/// [`check`] with the budget that reads the usage, the environment the
+/// preflight checks and the meminfo file the host gate reads, which a test
+/// fakes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_with(
     a: &Args,
     cfg: &Config,
@@ -489,6 +492,7 @@ pub(crate) async fn check_with(
     key: Option<&str>,
     budget: &crate::budget::Budget,
     env: &super::preflight::LeadEnv,
+    meminfo: &Path,
 ) -> Result<(String, i32)> {
     let mut s = String::new();
     let mut bad = false;
@@ -545,6 +549,27 @@ pub(crate) async fn check_with(
     }
     if let Some(line) = unbudgeted_line(cfg) {
         s.push_str(&line);
+    }
+    // The host gate and the scope bounds (`[host]`, AB-4231). Over the
+    // floor or the cap is a state, not a fault of the setup: not `bad`.
+    if cfg.host.gates() {
+        let _ = writeln!(
+            s,
+            "host: {}",
+            crate::host::check_line(
+                &cfg.host,
+                crate::host::available_mib(meminfo),
+                crate::host::running_agents(sd, None),
+            )
+        );
+    }
+    for (what, props) in [
+        ("lead", cfg.host.lead_properties()),
+        ("job", cfg.host.job_properties()),
+    ] {
+        if !props.is_empty() {
+            let _ = writeln!(s, "host: {what} scopes get {}", props.join(" "));
+        }
     }
     let projects: Vec<String> = match key {
         Some(k) => vec![k.to_ascii_uppercase()],

@@ -759,6 +759,12 @@ pub struct Loop<S, M, C> {
     /// and a test that is not about the preflight leaves it unset so the
     /// loop does not touch the machine's own CLI config.
     pub preflight: Option<preflight::LeadEnv>,
+    /// Where the host gate reads MemAvailable (AB-4231):
+    /// [`crate::host::MEMINFO`]; a test points it at a file of its own.
+    pub meminfo: PathBuf,
+    /// Whether the round has said that the floor is set but the OS gives no
+    /// MemAvailable reading, once per service run.
+    warned_meminfo: bool,
 }
 
 fn hash(s: &str) -> u64 {
@@ -812,6 +818,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             warned_unknown: HashSet::new(),
             fell_back: HashSet::new(),
             preflight: None,
+            meminfo: PathBuf::from(crate::host::MEMINFO),
+            warned_meminfo: false,
         }
     }
 
@@ -949,6 +957,28 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         let mut running = (recorded.len() + unknown.len()) as u32;
+        // The host gate (AB-4231): one MemAvailable reading and one job
+        // count per round; `running` moves as this round launches. The
+        // notice holds while the gate does, so `leads list` names it.
+        let host_avail = crate::host::available_mib(&self.meminfo);
+        let host_jobs = crate::host::running_jobs(&self.state_dir, None);
+        if cfg.host.min_available_mib.is_some() && host_avail.is_none() && !self.warned_meminfo {
+            self.warned_meminfo = true;
+            tracing::warn!(
+                "leads: [host] min_available_mib is set but {} has no MemAvailable \
+                 reading on this OS; only max_agent_jobs gates",
+                self.meminfo.display()
+            );
+        }
+        set_notice(
+            &self.state_dir,
+            "",
+            "host",
+            crate::host::blocked(&cfg.host, host_avail, running + host_jobs)
+                .map(|why| format!("the host gate holds launches and dispatches: {why}"))
+                .as_deref(),
+            now,
+        );
         let logins = self
             .credentials_preflight(cfg, &enabled, now, &mut did)
             .await;
@@ -1086,6 +1116,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     .as_deref(),
                 now,
             );
+            // The host gate (AB-4231), with this round's launches counted.
+            let host_gate = crate::host::blocked(&cfg.host, host_avail, running + host_jobs);
             let launches = pd.launches();
             let deaths = pd.deaths();
             let disabled = pd.disabled();
@@ -1104,12 +1136,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 disabled: disabled.as_deref(),
                 refusal: refused.as_deref(),
                 over_budget: over_budget.as_deref(),
+                host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
             match v {
                 Verdict::Launch => {
                     if self
-                        .launch(k, p, chosen.as_ref(), last.as_ref(), now, &mut did)
+                        .launch(
+                            k,
+                            p,
+                            chosen.as_ref(),
+                            last.as_ref(),
+                            cfg.host.lead_properties(),
+                            now,
+                            &mut did,
+                        )
                         .await
                     {
                         running += 1;
@@ -2050,6 +2091,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         p: &LeadProject,
         chosen: Option<&Chosen>,
         last: Option<&LastEnd>,
+        props: Vec<String>,
         now: i64,
         did: &mut Vec<String>,
     ) -> bool {
@@ -2116,6 +2158,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             unset,
             argv,
             unit: tmux::scope_unit(key, &session),
+            // The lead scope's memory bounds ([host], AB-4231).
+            props,
         };
         self.debounce.insert(key.to_string(), 0);
         match self.mux.launch(&l) {

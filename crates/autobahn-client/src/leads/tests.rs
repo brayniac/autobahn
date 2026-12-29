@@ -2135,7 +2135,15 @@ async fn leads_check_prints_the_route() {
     );
     let none = cfg(&project.replace("{subs}", ""));
     let (text, _) =
-        super::cli::check_with(&args, &none, sd.path(), Some("AB"), &budget, &login.env)
+        super::cli::check_with(
+            &args,
+            &none,
+            sd.path(),
+            Some("AB"),
+            &budget,
+            &login.env,
+            Path::new("/nonexistent/meminfo"),
+        )
             .await
             .unwrap();
     assert!(
@@ -2147,7 +2155,15 @@ async fn leads_check_prints_the_route() {
         project.replace("{subs}", "subscriptions = [\"a\"]\n")
     ));
     let (text, code) =
-        super::cli::check_with(&args, &unserved, sd.path(), Some("AB"), &budget, &login.env)
+        super::cli::check_with(
+            &args,
+            &unserved,
+            sd.path(),
+            Some("AB"),
+            &budget,
+            &login.env,
+            Path::new("/nonexistent/meminfo"),
+        )
             .await
             .unwrap();
     assert!(

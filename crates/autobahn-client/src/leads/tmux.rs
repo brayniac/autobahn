@@ -62,6 +62,10 @@ pub struct Launch {
     /// The systemd scope to run the pane's command in, where the launch can
     /// start one (see [`wrapper_argv`]).
     pub unit: String,
+    /// Extra `--property=` arguments for the scope, each one word
+    /// (`--property=MemoryHigh=24576M`): the lead scope's memory bounds
+    /// (`[host]`, AB-4231). Empty for none.
+    pub props: Vec<String>,
 }
 
 /// The tmux operations the leads loop uses.
@@ -229,7 +233,7 @@ impl Mux for Tmux {
         }
         argv.extend(l.argv.iter().cloned());
         if wrap {
-            c.args(wrapper_argv(&self.systemd_run, &l.unit, &argv));
+            c.args(wrapper_argv(&self.systemd_run, &l.unit, &l.props, &argv));
         } else {
             c.args(&argv);
         }
@@ -359,7 +363,12 @@ pub fn scope_unit(key: &str, session: &str) -> String {
 const WRAPPER_NAME: &str = "autobahn-lead-scope";
 
 /// The wrapper the pane runs on Linux: `sh -c WRAPPER autobahn-lead-scope
-/// <systemd-run> <unit> <argv>...`.
+/// <systemd-run> <unit> <props> <argv>...`. `<props>` is the scope's extra
+/// `--property=` arguments space-joined (the lead's memory bounds,
+/// `[host]`, AB-4231), or empty; the wrapper word-splits it unquoted, which
+/// is safe because each property is one word of configured digits. The
+/// probe runs with the same properties, so a systemd that refuses one runs
+/// the bare command (with the line naming why) rather than dying.
 ///
 /// tmux puts each pane in a `tmux-spawn-*.scope`, and the user manager's
 /// `DefaultOOMPolicy` is `stop`: an OOM kill of any process in the scope
@@ -391,23 +400,29 @@ end=$(($(date +%s)+s))
 while [ "$(date +%s)" -lt "$end" ] && [ "$(cat /proc/self/cgroup 2>/dev/null)" = "$(cat /proc/$PPID/cgroup 2>/dev/null)" ]; do
   sleep 0.02
 done
-run=$1 u=$2
-shift 2
+run=$1 u=$2 m=$3
+shift 3
 t=
 command -v timeout >/dev/null 2>&1 && t="timeout 10"
 i=0
 for x in --expand-environment=no --quiet; do
   i=$((i+1))
-  if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$i-$u" --property=OOMPolicy=continue "$x" -- true </dev/null 2>&1); then
-    exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue "$x" -- "$@"
+  if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$i-$u" --property=OOMPolicy=continue $m "$x" -- true </dev/null 2>&1); then
+    exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue $m "$x" -- "$@"
   fi
 done
 echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead: $why" >&2
 exec "$@"
 "#;
 
-/// The pane's argv on Linux: [`WRAPPER`] around `argv`.
-pub fn wrapper_argv(systemd_run: &Path, unit: &str, argv: &[String]) -> Vec<String> {
+/// The pane's argv on Linux: [`WRAPPER`] around `argv`, with `props` the
+/// scope's extra `--property=` arguments.
+pub fn wrapper_argv(
+    systemd_run: &Path,
+    unit: &str,
+    props: &[String],
+    argv: &[String],
+) -> Vec<String> {
     let mut v = vec![
         "sh".to_string(),
         "-c".into(),
@@ -415,6 +430,7 @@ pub fn wrapper_argv(systemd_run: &Path, unit: &str, argv: &[String]) -> Vec<Stri
         WRAPPER_NAME.into(),
         systemd_run.display().to_string(),
         unit.into(),
+        props.join(" "),
     ];
     v.extend(argv.iter().cloned());
     v
@@ -572,15 +588,35 @@ mod tests {
         let argv = vec!["claude".to_string(), "go on".to_string()];
         let unit = scope_unit("ab", "u-1");
         assert_eq!(unit, "autobahn-lead-AB-u-1.scope");
-        let v = wrapper_argv(Path::new("systemd-run"), &unit, &argv);
+        let v = wrapper_argv(Path::new("systemd-run"), &unit, &[], &argv);
         assert_eq!(&v[..2], ["sh", "-c"]);
         assert_eq!(v[3], WRAPPER_NAME);
-        assert_eq!(&v[4..], ["systemd-run", &unit, "claude", "go on"]);
+        assert_eq!(&v[4..], ["systemd-run", &unit, "", "claude", "go on"]);
         let w = &v[2];
         assert!(w.contains("--property=OOMPolicy=continue"), "{w}");
         assert!(w.contains("/proc/$PPID/cgroup"), "{w}");
         assert!(w.contains("--expand-environment=no --quiet"), "{w}");
         assert!(w.contains("exec \"$@\""), "{w}");
+        // The memory bounds of the lead's scope (`[host]`, AB-4231) ride in
+        // `$3`, in the probe and the exec: `$m` sits between the policy
+        // property and the `--expand-environment`/`--quiet` extra.
+        let props: Vec<String> = vec![
+            "--property=MemoryHigh=24576M".into(),
+            "--property=MemoryMax=32768M".into(),
+        ];
+        let v = wrapper_argv(Path::new("systemd-run"), &unit, &props, &argv);
+        assert_eq!(&v[4..6], ["systemd-run", &unit]);
+        assert_eq!(
+            v[6],
+            "--property=MemoryHigh=24576M --property=MemoryMax=32768M"
+        );
+        assert_eq!(&v[7..], ["claude", "go on"]);
+        assert_eq!(
+            v[2].matches("--property=OOMPolicy=continue $m \"$x\"").count(),
+            2,
+            "{}",
+            v[2]
+        );
     }
 
     #[test]
@@ -673,6 +709,7 @@ mod tests {
                     unset: vec![],
                     argv: vec!["sh".into(), "-c".into(), cmd.into()],
                     unit: unit.clone(),
+                    props: vec![],
                 })
                 .unwrap();
             unit
