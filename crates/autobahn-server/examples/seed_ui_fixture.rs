@@ -10,11 +10,10 @@
 //!
 //! ```text
 //! cargo run -p autobahn-server --example seed_ui_fixture -- ui-fixture.db
-//! cargo run -p autobahn-server -- --db ui-fixture.db serve \
-//!     --allow-host localhost:7400
+//! cargo run -p autobahn-server -- --db ui-fixture.db serve
 //! ```
 //!
-//! Then open http://localhost:7400/. Re-running refuses an existing file,
+//! Then open http://127.0.0.1:7400/. Re-running refuses an existing file,
 //! so a stale fixture is never half-overwritten: delete the file first.
 
 use autobahn_server::clock::Clock;
