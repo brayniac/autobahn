@@ -241,7 +241,7 @@ remain around it.
    "where does work stand" is answered by the board section alone; lead
    detail, spend analytics, raw events and the doc list each answer a
    different, rarer question, and they push each other off-screen. The fix:
-   the pipeline view (AB-3996) becomes the page; Lead compresses to one
+   the stage view (AB-4045) becomes the page; Lead compresses to one
    status line linking to `/leads`; Usage compresses to one line (30-day
    total) linking to `/usage?project=KEY`; Recent activity
    compresses to the last 5 humanized events linking to
