@@ -172,8 +172,32 @@ repeat is seen erasing a stop through that return in practice.
 
 The review of AB-3772 found the same clear before the check in `add_slots`,
 which checks only the workers being added while `dispatch_next` can start an
-older slot. AB-3982 has that fix, and the missing test that an allowed repeat
-clears the stop.
+older slot.
+
+## Review follow-up (AB-3982)
+
+The fix for that third path, in `task/ab-3982`: `add_slots` no longer runs
+`g.stopped = None` after `add_group_jobs` succeeds (it keeps `clear_pending`)
+and calls `dispatch_next(..., clear_stop: true)`, so `start_slot` clears the
+stop after its scope check of the slot it actually starts. `add_slots` still
+checks only the added workers, which is right for what it adds; the older
+planned slot is checked where it starts. Tests, in
+`crates/autobahn-client/tests/supervisor/groups.rs`:
+
+- `adding_a_slot_whose_next_slot_is_refused_keeps_the_stopped_marker`: an
+  attended group stopped on a changed task text, a planned slot on
+  `account-b`, an unattended lead on `account-a` adds a local worker; the
+  add is refused at the older slot and `stopped` stays. Fails with the old
+  `g.stopped = None;` put back in the `add_slots` closure.
+- `adding_a_slot_whose_next_slot_is_allowed_clears_the_stopped_marker`: a
+  stop from a moved `origin`, a remote with the group's URL added, slots
+  added; the stop is cleared.
+- `an_allowed_repeat_group_dispatch_clears_the_stopped_marker`: the same
+  setup, a repeated `dispatch_group`; the stop is cleared. Fails with
+  `clear_stop: false` on the repeat's `dispatch_next` call.
+
+`dispatch_next`'s already-running early return is unchanged, for the reason
+given under AB-3772.
 
 ## Vendor terms (checked 2026-12-28)
 
