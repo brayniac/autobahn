@@ -2260,8 +2260,10 @@ keywords = ["k"]
         let mut plan = window();
         plan.jobs = 1;
         let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
-        served.join().unwrap();
+        // Before the join: without the resend, the server waits for a
+        // second connection that never comes.
         assert_eq!((r.none, r.failed), (1, 0), "{r:?}");
+        served.join().unwrap();
     }
 
     #[test]
