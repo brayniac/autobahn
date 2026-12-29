@@ -474,6 +474,10 @@ impl Service {
         after_commit(self.get_project(actor, key).await)
     }
 
+    /// Projects never include what is left of a merged project
+    /// (`merged_into` set), even with `include_inactive`: every caller is a
+    /// display surface, and the leftover is only an alias anchor. It can
+    /// still be read by its exact `<KEY>_MERGED` key through `get_project`.
     pub async fn list_projects(
         &self,
         actor: &Actor,
@@ -482,6 +486,7 @@ impl Service {
     ) -> Result<Vec<Project>> {
         let mut qb = QueryBuilder::<Sqlite>::new(PROJECT_SELECT);
         push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" AND p.merged_into IS NULL");
         if let Some(slug) = customer {
             let c = self.resolve_customer(actor, slug).await?;
             qb.push(" AND p.customer_id = ").push_bind(c.id);

@@ -1031,6 +1031,37 @@ async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
     }
 }
 
+/// What is left of a merged project is off the overview with no exclusion
+/// configured, while its old key still resolves to the destination.
+#[tokio::test]
+async fn the_overview_leaves_out_a_merged_project() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+    let body = page(&w, "/").await;
+    let data = overview_data(&body);
+    let keys: Vec<&str> = data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert!(!keys.contains(&"GONE_MERGED"), "{keys:?}");
+    assert!(keys.contains(&"WEB"), "{keys:?}");
+    // The old key still reaches the destination's page.
+    let (status, body) = get_with(&w.base, "/p/GONE", None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("WEB"), "{body}");
+}
+
 /// Web doc pages under a merged key apply its `doc_prefix`, including when a
 /// path exists in both projects, and fall back to the destination's own doc.
 #[tokio::test]

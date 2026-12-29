@@ -226,13 +226,22 @@ meanings.
 
 ### The source project's row
 
-The row stays, so that its settings and history can be read. `projects.key`
+The row stays, so that its settings and history can be read and so that
+`OLD` and `OLD-N` keep resolving through its aliases. `projects.key`
 is unique and required, and `OLD` now names NEW, so the row gets the key
 `OLD_MERGED`. `_` is not allowed in a project key, so no project can be
 created or renamed with that form. `get_project` and `project_usage` accept
 it and show an empty project. Keeping `OLD` as the row's key was ruled out:
 the overview and the usage page list projects and then read each one by key,
 and would count NEW twice.
+
+The row is hidden from every listing: `list_projects` leaves out a project
+whose `merged_into` is set, even with `include_inactive`, and the overview,
+the usage page, the inbox's lead rows, the activity page and the scorecard
+all list projects through it. `check_lead_alerts` skips a merged project and
+clears its open alert. Nothing a merged project held shows under its
+`_MERGED` key anyway: the merge moved its tasks, docs, workstreams, events
+and usage to NEW. Reading the leftover takes its exact key, `OLD_MERGED`.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.

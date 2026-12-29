@@ -480,7 +480,28 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
         0
     );
 
-    // The source.
+    // The source: in no listing, even with include_inactive, while its own
+    // key still reads it and the old key still resolves to the destination.
+    for include_inactive in [false, true] {
+        let keys: Vec<String> = w
+            .svc
+            .list_projects(&w.alice, None, include_inactive)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        assert!(
+            !keys.contains(&"OLD_MERGED".to_string()),
+            "include_inactive={include_inactive}: {keys:?}"
+        );
+        assert!(
+            keys.contains(&"NEW".to_string()),
+            "include_inactive={include_inactive}: {keys:?}"
+        );
+    }
+    let brief = w.svc.project_brief(&w.alice, "OLD").await.unwrap();
+    assert_eq!(brief.project.key, "NEW");
     let p = w.svc.get_project(&w.alice, "OLD_MERGED").await.unwrap();
     assert_eq!((p.status.as_str(), p.open_tasks), ("done", 0));
     assert_eq!(

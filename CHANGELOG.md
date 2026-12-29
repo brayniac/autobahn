@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- A merged-away project (what `project-merge` leaves as `<KEY>_MERGED`) no
+  longer appears in any listing: `list_projects` leaves it out even with
+  `include_inactive`, so the API, the MCP tool, the web overview, the usage
+  and activity pages, the inbox's lead rows and the scorecard never show it
+  (AB-3805). Its old key and refs still resolve to the destination, and
+  `get_project` by its exact `_MERGED` key still reads it.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
