@@ -834,7 +834,13 @@ async fn adding_a_slot_whose_next_slot_is_allowed_clears_the_stopped_marker() {
         &["remote", "add", "up", s.remote.to_str().unwrap()],
     );
     let v = d
-        .add_slots(&other_tracker(&s), "WEB-1", &g, vec!["pi-local".into()], None)
+        .add_slots(
+            &other_tracker(&s),
+            "WEB-1",
+            &g,
+            vec!["pi-local".into()],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(v.jobs.len(), 2, "{v:?}");
