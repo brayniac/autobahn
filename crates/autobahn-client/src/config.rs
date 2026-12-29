@@ -2191,8 +2191,12 @@ mod tests {
         // A claude login is read from CLAUDE_CONFIG_DIR; another variable
         // would launch one login and meter another.
         let e = err("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"HOME\"\n");
-        assert!(e.contains("profile_env = \"HOME\" for vendor \"claude\""), "{e}");
-        parse("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"CLAUDE_CONFIG_DIR\"\n").unwrap();
+        assert!(
+            e.contains("profile_env = \"HOME\" for vendor \"claude\""),
+            "{e}"
+        );
+        parse("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"CLAUDE_CONFIG_DIR\"\n")
+            .unwrap();
     }
 
     /// The API-credit arm's keys (AB-3041; the reading is AB-3275).
@@ -2225,9 +2229,12 @@ mod tests {
         // The reserve is the owner's choice: required, 0 allowed.
         let e = err("[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\n");
         assert!(e.contains("reserve_usd"), "{e}");
-        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = -1\n");
+        let e = err(
+            "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = -1\n",
+        );
         assert!(e.contains("reserve_usd must be at least 0"), "{e}");
-        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 0\ncycle_day = 14\nreserve_usd = 0\n");
+        let e =
+            err("[subscriptions.a.api_credit]\ngrant_usd = 0\ncycle_day = 14\nreserve_usd = 0\n");
         assert!(e.contains("grant_usd must be above 0"), "{e}");
         for d in ["0", "32"] {
             let e = err(&format!(

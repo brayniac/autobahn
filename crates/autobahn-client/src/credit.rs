@@ -496,8 +496,8 @@ pub fn record_ledger(
     let tmp = p.with_extension("tmp");
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
         f.write_all(&serde_json::to_vec_pretty(&entries).expect("entries serialize"))
             .and_then(|()| f.sync_all())
             .with_context(|| format!("writing {}", tmp.display()))?;
@@ -591,7 +591,10 @@ mod tests {
         } else {
             "reserve_usd = 0\n"
         };
-        toml::from_str(&format!("grant_usd = 100\ncycle_day = 14\n{reserve}{extra}")).unwrap()
+        toml::from_str(&format!(
+            "grant_usd = 100\ncycle_day = 14\n{reserve}{extra}"
+        ))
+        .unwrap()
     }
 
     /// A reading of `spent_usd` whose data is fresh up to `REFRESHED`.
@@ -979,10 +982,19 @@ mod tests {
     fn a_ledger_write_is_safe_to_repeat_and_drops_old_entries() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(read_ledger(d.path(), "a").unwrap(), vec![]);
-        record_ledger(d.path(), "a", entry("old", NOW - 70 * DAY, 1.0), NOW - 70 * DAY).unwrap();
+        record_ledger(
+            d.path(),
+            "a",
+            entry("old", NOW - 70 * DAY, 1.0),
+            NOW - 70 * DAY,
+        )
+        .unwrap();
         record_ledger(d.path(), "a", entry("j1", NOW, 2.0), NOW).unwrap();
         record_ledger(d.path(), "a", entry("j1", NOW, 2.0), NOW).unwrap();
-        assert_eq!(read_ledger(d.path(), "a").unwrap(), vec![entry("j1", NOW, 2.0)]);
+        assert_eq!(
+            read_ledger(d.path(), "a").unwrap(),
+            vec![entry("j1", NOW, 2.0)]
+        );
         // Another credit's ledger is its own.
         assert_eq!(read_ledger(d.path(), "b").unwrap(), vec![]);
     }

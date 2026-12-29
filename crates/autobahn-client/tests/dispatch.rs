@@ -8411,7 +8411,10 @@ async fn a_jobs_cost_spends_the_credit_for_every_worker_after_gc() {
     for w in ["api-2", "api-1"] {
         let e = d.dispatch("WEB-2", w, &s.repo).await.unwrap_err();
         let msg = format!("{e:#}");
-        assert!(msg.contains("is exhausted") && msg.contains("$-5.00"), "{msg}");
+        assert!(
+            msg.contains("is exhausted") && msg.contains("$-5.00"),
+            "{msg}"
+        );
     }
 }
 

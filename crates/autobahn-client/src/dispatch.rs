@@ -1215,8 +1215,7 @@ impl Dispatcher {
                     .map(|(n, _)| n.as_str())
                     .collect();
                 let (cycle_start, _) = crate::credit::cycle(credit.cycle_day, now);
-                let standing = match credit_jobs(&self.state_dir, sub_name, &backed, cycle_start)
-                {
+                let standing = match credit_jobs(&self.state_dir, sub_name, &backed, cycle_start) {
                     Ok(jobs) => self.credit.standing(sub_name, credit, &jobs, now).await,
                     Err(e) => crate::credit::CreditStanding::Unknown {
                         message: format!(
@@ -4265,8 +4264,7 @@ pub(crate) fn credit_jobs(
     since_ms: i64,
 ) -> Result<Vec<crate::credit::JobCost>> {
     let ledger = crate::credit::read_ledger(state_dir, name)?;
-    let recorded: std::collections::HashSet<&str> =
-        ledger.iter().map(|e| e.job.as_str()).collect();
+    let recorded: std::collections::HashSet<&str> = ledger.iter().map(|e| e.job.as_str()).collect();
     let mut out: Vec<_> = ledger.iter().map(|e| e.cost()).collect();
     let layout = Layout::new(state_dir);
     for id in layout.job_ids() {

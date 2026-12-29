@@ -1600,7 +1600,10 @@ async fn a_command_no_configured_subscription_serves_is_not_launched() {
          [subscriptions.a]\nvendor = \"claude\"\n";
     for text in [
         base.to_string(),
-        base.replace("vendor = \"claude\"\n", "vendor = \"claude\"\nautomatic_share = 0\n"),
+        base.replace(
+            "vendor = \"claude\"\n",
+            "vendor = \"claude\"\nautomatic_share = 0\n",
+        ),
     ] {
         let w = World::new();
         let mut lp = w.lp();
@@ -1638,9 +1641,10 @@ async fn leads_check_prints_the_route() {
         token: None,
         command: None,
     };
-    let budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
-        |_, _| anyhow::bail!("no reading"),
-    ))));
+    let budget =
+        crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(|_, _| {
+            anyhow::bail!("no reading")
+        }))));
     let project = format!(
         "[leads]\nenabled = true\ntmux = \"/nonexistent/tmux\"\n{{subs}}\
          [leads.projects.AB]\nrepo = {:?}\ncommand = [\"/opt/claude-lead\"]\n",
