@@ -8980,32 +8980,34 @@ scope only the kernel's victim dies, and the lead sees a failed command.
 
 The wrapper first waits until its cgroup is no longer the tmux server's:
 tmux asks systemd for its scope after the fork and does not wait, so a
-scope started at once could lose the pid back to tmux's, and under load
-tmux's scope can come seconds late. It waits at most 30 s where the tmux
-server has libsystemd mapped (`/proc/<server pid>/maps`) and a user bus in
-its environment, so it asks for a scope; else at most 2 s. It exports the
-number of 20 ms steps it waited as `AUTOBAHN_LEAD_SCOPE_WAIT`. It then runs
-`systemd-run --user --scope ... -- true` with the property; this probe runs
-in the pane, so in the tmux server's environment, which is the one the lead
-gets. On success it execs `systemd-run --user --scope --quiet --collect
---unit=<unit> --property=OOMPolicy=continue -- <command>` (with
-`--expand-environment=no` where `systemd-run` is 254 or later), which execs
-the command: the pane's pid and exit status are the command's. Otherwise
-(no `systemd-run`, no user bus in the tmux server's environment, a systemd
-that refuses the property for a scope, or a probe that takes more than
-10 s) it prints "autobahn-client: no scope of its own with
-OOMPolicy=continue for this lead ...: <error>" to the pane, where the
+scope started at once could lose the pid back to tmux's. It waits at most
+10 s where the tmux server has libsystemd mapped (`/proc/<server
+pid>/maps`) and a user bus in its environment, so it asks for a scope;
+else at most 2 s. It exports the number of 20 ms steps it waited as
+`AUTOBAHN_LEAD_SCOPE_WAIT`. It then runs `systemd-run --user --scope ...
+-- true` with the property; this probe runs in the pane, so in the tmux
+server's environment, which is the one the lead gets. On success it
+exports `AUTOBAHN_LEAD_SCOPE=<unit>` and execs `systemd-run --user --scope
+--quiet --collect --unit=<unit> --property=OOMPolicy=continue --
+<command>` (with `--expand-environment=no` where `systemd-run` is 254 or
+later), which execs the command: the pane's pid and exit status are the
+command's. Otherwise (no `systemd-run`, no user bus in the tmux server's
+environment, a systemd that refuses the property for a scope, or a probe
+that takes more than 10 s) it prints "autobahn-client: no scope of its own
+with OOMPolicy=continue for this lead ...: <error>" to the pane, where the
 saved scrollback keeps it, and execs the bare command. The property cannot
 be set on a running scope (`systemctl --user set-property` refuses
 `OOMPolicy`), which is why the command starts in a new one.
 
 After `new-session` the client reads the unit of the pane's pid from
-`/proc/<pid>/cgroup`, waiting (at most 45 s) until the pid no longer
-shows the tmux server's command line (forked, not yet exec'd), the wrapper
-or `systemd-run`, and records it as `current`'s `unit`, unless the
-pane shares the tmux server's cgroup. When it is not the client's scope the
-service logs "lead session <name> runs in <unit>, not in a scope of its own
-with OOMPolicy=continue ...". On macOS the pane runs the bare command,
+`/proc/<pid>/cgroup`, waiting (at most 25 s) until the pid no longer shows
+the tmux server's command line (forked, not yet exec'd), the wrapper or
+`systemd-run`, nor, in its environment, `AUTOBAHN_LEAD_SCOPE` naming the
+unit (`systemd-run --scope` can exec the command a moment before the pid
+shows in the scope's cgroup), and records it as `current`'s `unit`, unless
+the pane shares the tmux server's cgroup. When it is not the client's scope
+the service logs "lead session <name> runs in <unit>, not in a scope of its
+own with OOMPolicy=continue ...". On macOS the pane runs the bare command,
 nothing is read or logged, and no unit is recorded. `leads check` says what
 a launch does and whether `systemd-run` works from its own environment. The
 owner's systemd configuration and tmux server are not touched.

@@ -76,14 +76,24 @@ v2), 2026-12-29.
   `leads::tmux::tests` with 4 test threads. An instrumented copy of the
   wrapper had 40 of 40 launches in their own scope, waiting at most one
   20 ms step. A pid whose cmdline is the server's now counts as starting.
-- With that fixed, the 2 s wait was still too short under load (129c3f4):
-  `every_launch_ends_in_the_clients_scope` failed in 3 of about 50 runs
-  while two loops of the tests ran at once, each failing pane alive, with
-  no fallback line (so the probe had succeeded) and in a `tmux-spawn-*`
-  scope: tmux's scope had come after the wait and taken the pid back. In
-  200 concurrent launches of the instrumented wrapper, 70 waited the full
-  2 s. The wait is now up to 30 s where tmux will ask for a scope: its
-  server has libsystemd mapped and a user bus in its environment.
+- With that fixed, `every_launch_ends_in_the_clients_scope` still failed in
+  3 of about 50 runs (129c3f4): a pane alive, with no fallback line (so the
+  probe had succeeded), read as in its `tmux-spawn-*` scope. I first took
+  it for tmux's scope coming after the 2 s wait and taking the pid back,
+  and made the wait longer (99d4200). That was wrong: the wrapper had
+  waited only 2 or 6 steps of 20 ms, so tmux's scope had come in time, and
+  with the pid's cmdline and its cgroup re-read a second later in the
+  test's message, the next failure showed the pid already running the
+  command (`sh -c "sleep 30"`) and, a second later, in the client's scope.
+  `systemd-run --scope` can exec the command a moment before the pid shows
+  in the scope's cgroup. The wrapper now exports `AUTOBAHN_LEAD_SCOPE=<unit>`
+  on that path, and `settled_unit` keeps reading the cgroup while the pid's
+  environment has it. The longer wait was kept, at 10 s rather than 30 s,
+  only where tmux will ask for a scope (its server has libsystemd mapped
+  and a user bus in its environment); no measurement shows tmux's scope
+  later than 2 s. In 200 concurrent launches of the instrumented wrapper
+  70 waited the full 2 s, but in those no tmux scope came at all, and none
+  was taken back.
 - tmux can report a pane dead before it has reaped the command, with
   neither `#{pane_dead_status}` nor `#{pane_dead_signal}`: the acceptance
   test once read `Dead { status: None, signal: None }` for a pane whose
@@ -107,15 +117,17 @@ v2), 2026-12-29.
   (under `timeout 10` where it exists), and on success execs the command through
   `systemd-run --user --scope --quiet --collect --unit=<unit>
   --property=OOMPolicy=continue`; otherwise it prints why to the pane and execs
-  the bare command. It exports `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms
-  steps it waited. `extra_option` adds `--expand-environment=no` for systemd 254
-  and later. `settled_unit` then reads the pane pid's unit until the pid has
-  left tmux's fork, the wrapper and `systemd-run` (at most 45 s), and leaves it
-  out when it is the tmux server's cgroup; a unit other than the client's scope
-  is logged with `fallback_line`. Nothing is cached. `Pane::Dead` carries
-  `status` and `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a
-  10 s timeout (`crate::experiment::run_with_timeout`) into `Oom::Killed` or
-  `Oom::Stopped` (`oom_in_journal`).
+  the bare command. On the scope path it exports `AUTOBAHN_LEAD_SCOPE=<unit>`,
+  and `settled_unit` waits for the cgroup while the pid's environment has it. It
+  exports `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms steps it waited.
+  `extra_option` adds `--expand-environment=no` for systemd 254 and later.
+  `settled_unit` then reads the pane pid's unit until the pid has left tmux's
+  fork, the wrapper and `systemd-run` (at most 25 s), and leaves it out when it
+  is the tmux server's cgroup; a unit other than the client's scope is logged
+  with `fallback_line`. Nothing is cached. `Pane::Dead` carries `status` and
+  `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a 10 s timeout
+  (`crate::experiment::run_with_timeout`) into `Oom::Killed` or `Oom::Stopped`
+  (`oom_in_journal`).
 - `leads/mod.rs`: `current` records `unit`; `Ended` records `signal`,
   `vanished` and `oom`. Clean or died is decided from the status as on
   main. `death_reason` names an OOM death for `Oom::Stopped`, or for
