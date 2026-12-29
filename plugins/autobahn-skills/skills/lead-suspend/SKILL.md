@@ -244,9 +244,23 @@ reviews recorded (task and attempt id), attempt-group selections recorded
 
 ## Decided, not filed
 
+## Backlog, gated
+From the grooming pass (lead-resume, "Groom the backlog"): each `backlog`
+task checked and left parked, with its gate named, or "undecided" with its
+question id or "not asked". Carry the previous doc's rows forward while the
+task is still gated or undecided.
+| Task | Gate | Checked |
+
+## Ready-aged
+Unattended, in a project with `ready_aged = true` (lead-resume's
+`references/unattended.md`, "Ready-aged tasks"): each `ready_aged` task,
+with what this session did (dispatched, asked, moved to `backlog`) and why.
+| Task | Done | Why |
+
 ## Next dispatches, in order
 1. TASK to worker (or group `workers` in alternating order): why it is next;
-   what it waits on.
+   what it waits on. Include each task the grooming pass promoted to
+   `ready`, with a worker suggestion.
 
 ## How the lead works here
 Project practice: how reviews are run and recorded (`review_tier` on each

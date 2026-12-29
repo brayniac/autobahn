@@ -162,10 +162,29 @@ pub struct OwnerQuestion {
     pub recommendation: String,
 }
 
+/// What a `lead_demand` call asks for beyond the project: the per-project
+/// opt-ins of `[leads.projects]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemandAsk {
+    /// Count open research flags (`research_inbox`).
+    pub research_inbox: bool,
+    /// Count ready tasks untouched this many minutes (`ready_aged`).
+    pub ready_aged_minutes: Option<u32>,
+}
+
+impl DemandAsk {
+    pub fn of(p: &crate::config::LeadProject) -> Self {
+        Self {
+            research_inbox: p.research_inbox,
+            ready_aged_minutes: p.ready_aged_threshold(),
+        }
+    }
+}
+
 /// The server calls of the leads loop.
 #[allow(async_fn_in_trait)]
 pub trait LeadServer {
-    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand>;
+    async fn demand(&self, project: &str, client: &str, ask: DemandAsk) -> Result<Demand>;
     /// `claim_lead {client, session, reserve: true}`.
     async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()>;
     /// `release_lead {session}`.
@@ -173,8 +192,15 @@ pub trait LeadServer {
     /// Whether `record_lead_usage` recorded anything for `session`
     /// (`lead_usage_mark` has a mark).
     async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool>;
-    /// Record a dead session's usage from its transcript.
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()>;
+    /// Record a dead session's usage from its transcript, in `profile` (the
+    /// `CLAUDE_CONFIG_DIR` it ran under, AB-3041) or else the service's
+    /// own.
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()>;
     /// The project's lead handoff docs (`handoffs/lead-YYYY-MM-DD`), each
     /// with when its current version was written, from `list_docs`. The
     /// check before `/exit` (AB-3818) accepts a release that named its
@@ -221,15 +247,19 @@ impl TrackerServer {
 }
 
 impl LeadServer for TrackerServer {
-    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand> {
+    async fn demand(&self, project: &str, client: &str, ask: DemandAsk) -> Result<Demand> {
         // Over MCP: the `finished=` timestamps of the HTTP form are not
-        // sent, so nothing needs percent-encoding.
-        self.t()
-            .call(
-                "lead_demand",
-                json!({"project": project, "client": client, "research_inbox": research_inbox}),
-            )
-            .await
+        // sent, so nothing needs percent-encoding. A server from before
+        // AB-3694 ignores ready_aged_minutes.
+        let mut args = json!({
+            "project": project,
+            "client": client,
+            "research_inbox": ask.research_inbox,
+        });
+        if let Some(m) = ask.ready_aged_minutes {
+            args["ready_aged_minutes"] = json!(m);
+        }
+        self.t().call("lead_demand", args).await
     }
 
     async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()> {
@@ -265,10 +295,14 @@ impl LeadServer for TrackerServer {
         Ok(!v["mark"].is_null())
     }
 
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
-        let profile = self
-            .profile
-            .as_ref()
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let profile = profile
+            .or(self.profile.as_deref())
             .context("no Claude Code profile (CLAUDE_CONFIG_DIR or HOME) to read from")?;
         self.client
             .record_lead_usage(profile, project, session)

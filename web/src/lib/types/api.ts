@@ -38,7 +38,19 @@ leads: Array<LeadRow>,
  * Open no-capable-client alerts (AB-2531), newest first: a project
  * that needs a lead and has no client alive that can lead it.
  */
-alerts: Array<InboxAlert>, };
+alerts: Array<InboxAlert>, 
+/**
+ * The signed-in state; `None` when web sign-in is not configured
+ * (AB-3948).
+ */
+auth: SignedIn | null, };
+
+export type SignedIn = { 
+/**
+ * The signed-in person's actor handle, e.g. `alice`; `None` when the
+ * browser is not signed in.
+ */
+actor: string | null, };
 
 export type InboxQuestion = { 
 /**
@@ -158,7 +170,12 @@ failed: string,
  */
 failed_age: string, };
 
-export type InboxTokenData = Record<symbol, never>;
+export type InboxTokenData = { 
+/**
+ * The signed-in state; `None` when web sign-in is not configured
+ * (AB-3948).
+ */
+auth: SignedIn | null, };
 
 export type InboxItem = { 
 /**
@@ -313,7 +330,7 @@ at_age: string, };
 
 export type LeadDemandCount = { 
 /**
- * review, group_decision, ready_dispatch, research_flag,
+ * review, group_decision, ready_dispatch, ready_aged, research_flag,
  * owner_answered or experiment_returned.
  */
 kind: string, count: number, 

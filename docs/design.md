@@ -73,7 +73,10 @@ same audit record whichever interface it came through.
   workstream and any number of labels. `proposed` (a column, so the creator
   cannot clear it with `update_task`) is set on a task a held actor created,
   or whose title, body, acceptance or labels a held actor changed, until a
-  trusted actor accepts it.
+  trusted actor accepts it. A derived, read-time `stage` (the delivery
+  pipeline the owner reads: development, measuring, review, merge, ...) is
+  designed in [docs/pipeline.md](pipeline.md); it is computed from the state
+  and other existing data, never stored, and changes none of the above.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
@@ -1836,6 +1839,44 @@ after the lease ended applies to it too: that rule reads the session id from
 the last `task_claimed` event, which was recorded before the migration as
 well. A handoff that does not name the job that claimed is then refused.
 
+A job lease whose holder has recorded a failed attempt protects nothing: the
+job is over, and only a skipped release kept the lease (AB-3995; AB-3841's
+misdiagnosed lease losses left four tasks waiting out the 60-minute expiry
+in one night). `claim_task` with `over_failed_job: <job id>` breaks such a
+lease and claims in one transaction. It verifies, under the write lock, that
+the named job holds the live lease and that the newest attempt at the task
+with that job id, recorded by the lease's own actor, has outcome `failed` (a
+canceled worker's attempt is `failed` too). The actor check matters:
+`record_attempt` lets any actor that once claimed the task record an attempt
+naming any job, so an attempt by another actor is no evidence. Once the
+evidence is there, any actor that may claim the task may break the lease.
+
+The break ends the lease as the sweeper ends an expired one: a task claimed
+from `review` goes back to `review` with its assignee, any other task in
+progress to `ready`, unassigned. It records a `lease_broken` event with the
+holder, the job, the attempt id, `state` (before) and `to` (after), runs the
+group hooks every lease-clearing transaction runs (a pending abandon of an
+`abandoning` group is applied), and only then runs the claim's own checks
+(the group slot checks among them) and the claim, which records the right
+`from_state`. A claim those checks refuse rolls the break back with it, and
+of two racing claims the loser's transaction sees the winner's lease. When
+the verification fails (the named job does not hold the lease, its newest
+attempt did not fail, or there is none) nothing is broken and the usual
+refusal stands, so a holder that is alive and mid-upload keeps its lease.
+
+Task reads carry `in_progress_from` while the task is `in_progress`: the
+state its claim took it from. The client's `dispatch` passes
+`over_failed_job` when `get_task` shows the lease's session id is a job id
+and `list_attempts` shows that job's newest attempt failed, and then gives
+the task back to `in_progress_from` (not `in_progress`) if the new job does
+not succeed; any other lease still refuses the dispatch with "is leased by".
+A group's resume pass does not wait on such a lease either: the next slot's
+dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
+the backstop for a supervisor that died without recording anything. A job
+canceled before its worker ran records no attempt, so its lease is not
+breakable; its supervisor releases the task itself, and the expiry is the
+backstop. Lead leases are untouched.
+
 ## Lead leases
 
 A lead lease (migration 0028, `crates/autobahn-server/src/service/leads.rs`)
@@ -1929,8 +1970,9 @@ project answers not found), and it stores nothing. The code is
 `service/lead_demand.rs`.
 
 Calls: MCP tool `lead_demand {project, client?, research_inbox?,
-finished_experiments?}` and `GET /api/lead_demand?project=KEY[&client=ID]
-[&research_inbox=true][&finished=ID@TIME,...]`. `client` is the caller's
+ready_aged_minutes?, finished_experiments?}` and `GET
+/api/lead_demand?project=KEY[&client=ID][&research_inbox=true]
+[&ready_aged_minutes=N][&finished=ID@TIME,...]`. `client` is the caller's
 autobahn-client id (`register_client`); with it the call moves that
 client's `last_seen` and reports whether it is capable ("Client registry
 and lead placement" below).
@@ -1955,6 +1997,7 @@ absent without `client`); see the next section.
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
 | `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and was last updated at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the task's last update plus the threshold |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
 | `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
@@ -1973,6 +2016,45 @@ Notes on the reasons:
   not this project's, or names no task, is skipped. "Held by no one" stands
   for "with no job": a dispatched job holds the task's lease, and a group's
   slots run under the group.
+- `ready_aged` (AB-3694): the rule for work filed outside a lead session.
+  `ready_dispatch` reads only the newest lead handoff. On the first day of
+  full-auto an attended session filed four ready tasks in the 20 minutes before
+  an unattended lead suspended, which its handoff did not name, and a fifth
+  after the suspend, which no handoff could name; none made demand, and the
+  leads service idled for about 2.5 hours until the handoff was edited by hand.
+  The owner chose this reason on 2026-12-28 (question AB-3694#q1, option 1). It
+  is opt-in per project: autobahn-client passes `ready_aged_minutes` only for a
+  project with `ready_aged = true` in `[leads.projects]` (threshold
+  `ready_aged_minutes`, default 45), as `research_inbox` gates `research_flag`.
+  Demand says only that there is work: the launched lead triages it. The owner
+  decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
+  may dispatch an aged ready task its triage finds fit although no handoff names
+  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
+  handoff what it did with each (lead-resume's `references/unattended.md`,
+  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
+  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
+  not one. A task named in "Next dispatches" is reported under both kinds,
+  because the client filters them against different times after a clean end (see
+  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
+  written before the release, it would never start a lead. A proposed task (a
+  research flag included) is never one, so flags still wake a lead only through
+  `research_inbox`; a task under a live lease (a dispatched job) or in a running
+  group is covered by that job. `since` is the moment the task crossed the
+  threshold, so the client's `start_after_minutes` counts from there. A lead
+  does not move it, so a task that a lead was started for and left `ready` is
+  not demand again until it is updated. The same holds for a task that aged
+  before the last clean lead's launch when the project opts in only after it:
+  update such a task to have it counted. One that crosses the threshold while
+  a lead runs starts one more lead after that lead's clean end, and only one. A
+  backlog task a lead promotes to `ready` becomes demand one threshold after the
+  promotion, so grooming can start a later lead; the five promotions per
+  session, `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
+  it: a rule for what the suspending lead puts in "Next dispatches" (it cannot
+  see work filed after the suspend, as the fifth task was) and a convention that
+  the attended session edits the handoff (manual; the failure was forgetting
+  it). Reopen if `ready_aged` causes launch churn on a project with a
+  deliberately parked backlog despite the opt-in; parking such work in `backlog`
+  rather than `ready` keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
@@ -1988,7 +2070,8 @@ case, an open owner question (an `open` structured question, a
 `needs-owner` task or a handoff's open questions: an unattended lead cannot
 answer it), a question the asking client applies itself (it is in
 `client_questions` instead), and a ready task not named
-in "Next dispatches" (adopted Q3 (a) of the design doc).
+in "Next dispatches" (adopted Q3 (a) of the design doc) unless the caller
+asks for `ready_aged`.
 
 ## Client registry and lead placement
 
@@ -2098,15 +2181,15 @@ one person cannot launch under another's client. Checked twice:
 Each pass of the background loop runs `check_lead_alerts` with
 `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30,
 1-10080). For each active, unmerged project with `lead.enabled` whose
-`lead_demand` is `needed`, with no lead lease or reservation held and no
-capable client alive, it raises an alert once that has lasted the
-threshold. `lead_demand` is read as an in-memory admin, without
-`research_inbox` or `finished_experiments`, so research flags and returned
-experiments do not count. The threshold counts from the latest of: the
-oldest reason's `since`, the last moment a capable client was alive (its
-`last_seen` plus 5 minutes), and the last lead session's end (`last_end`).
-The server keeps no timer of its own, so a restart does not reset the
-count.
+`lead_demand` is `needed`, with no lead lease or reservation held and no capable
+client alive, it raises an alert once that has lasted the threshold.
+`lead_demand` is read as an in-memory admin, without `research_inbox`,
+`ready_aged_minutes` or `finished_experiments`, so research flags, aged ready
+tasks and returned experiments do not count. The threshold counts from the
+latest of: the oldest reason's `since`, the last moment a capable client was
+alive (its `last_seen` plus 5 minutes), and the last lead session's end
+(`last_end`). The server keeps no timer of its own, so a restart does not reset
+the count.
 
 An alert is a row in `lead_alerts`, at most one open per project, with a
 text such as "no client can lead AB: needs os:macos; capable clients: none
@@ -2200,6 +2283,59 @@ for it, and the server accepts it only for:
 A token whose row says `answer` but whose actor is an agent, or which is a
 job token, is refused as unauthorized. `token-list` shows answer tokens like
 any other token of the user, as `human`; revoke one with `token-revoke`.
+
+### Web sign-in sessions
+
+With `serve --config` set (AB-3948; README, "Web sign-in"), a person in a
+browser can sign in with an OpenID Connect provider instead of pasting an
+answer token. The flow (ported from brayniac/bark) lives in `oidc.rs` (the
+authorization code flow with PKCE: discovery, JWKS with a refetch on an
+unknown key id, RS256-only ID-token validation, `aud`/`azp`, nonce,
+`email_verified`), `signin.rs` (the config file, the `[[web.users]]`
+allowlist mapping a verified email to a user's human-actor handle, and the
+session store: sessions keyed by the SHA-256 of a random 256-bit cookie
+value, persisted to `[session] state_file` (mode 0600) so restarts keep
+sign-ins, dropped on load when expired or when the allowlist no longer maps
+their email to their actor) and `web/login.rs` (`GET /api/oidc/login`,
+`GET /api/oidc/callback`, `POST /api/logout`, mounted in the UI router only
+when configured).
+
+The session cookie is `HttpOnly`, `SameSite=Strict` and `Secure`, and
+holds only the opaque session id. It is named `__Host-autobahn_session`, so
+a browser refuses it unless it is `Secure`, has `Path=/` and no `Domain`:
+a sibling subdomain or a plain-HTTP page cannot set or shadow it. The
+sign-in's state cookie needs `Path=/api/oidc`, which `__Host-` forbids, so
+it is `__Secure-autobahn_oidc_state`. With `cookie_secure = false`, allowed
+only for a loopback `public_origin`, both drop `Secure` and the prefix.
+The bearer middleware accepts the session exactly where it accepts an
+answer token: a request without an `Authorization` header resolves the
+cookie to the mapped user's human actor with `Actor::answer_only` set, so
+the HTTP route allowlist, the MCP tool allowlist and `answer_question`'s
+only-a-person rule apply unchanged, and `owner_answered` names the person.
+Every non-GET request that carries the session cookie, `POST /api/logout`
+included, must also send an `Origin` equal to `public_origin`, else it gets
+403 and changes nothing — a second fence behind `SameSite=Strict`, as in
+bark. A sign-in whose email is not in `[[web.users]]`, or whose entry
+names a handle that is no user, gets a refusal page and no cookie; `serve`
+also warns at startup about each such handle. Without `--config` nothing
+is mounted and a cookie authenticates nothing.
+
+The config file is checked at startup: `public_origin` must be exactly the
+origin a browser sends (`https`, a lower-case host, a port only when not
+the default, no path), `public_origin` and `oidc.issuer` must be `https`
+unless their host is loopback, and `session.ttl_hours` must fit in seconds
+past the current time.
+
+Sign-ins in progress are kept in memory, keyed by their `state`, for ten
+minutes, at most 16,384 at once; when the map is full, the one closest to
+expiry is dropped. `GET /api/oidc/login` needs no credential, so anyone
+who can reach the server can fill the map and so cancel a person's sign-in
+in progress, who then signs in again. That is accepted: it costs a retry,
+not access (a dropped sign-in can never complete, and live sessions are
+untouched), and the alternatives are worse — an unbounded map is a memory
+exhaustion, and refusing new sign-ins when full would lock the owner out
+for as long as the flood lasts. The UI is meant to be reached only through
+the front end, which can rate-limit the route.
 
 ### Push notifications
 
@@ -2972,7 +3108,9 @@ Policy, checked before anything is claimed:
   `AWS_*`, `AZURE_*` and Google credential variables. The list errs toward
   dropping.
 - The task must have no lease, and no job for it may be running in this
-  state directory ("Job supervisors", subsection 5).
+  state directory ("Job supervisors", subsection 5). One exception: a lease
+  whose holding job has recorded a failed attempt is broken by the claim,
+  which verifies the attempt on the server ("Task leases", AB-3995).
 
 Dispatching one task to several workers from one base commit with one prompt is
 designed in "Attempt groups". The server records groups (AB-535, AB-536) and
@@ -6748,8 +6886,9 @@ never by its arguments:
   found: ones that SIGKILL did not end within the rounds (at least 5 s, for
   example a process in uninterruptible sleep, which is also in the "killed"
   warning) and ones it could not be sent to (for example EPERM for another
-  user's process). One that exited after the last scan read it is not listed
-  (AB-195).
+  user's process). One that exited after the last scan read it, or was
+  exiting then, is not listed: the start time is read again, and once more
+  100 ms later if any are left (AB-195, AB-3757).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
@@ -8983,6 +9122,8 @@ repo = "/Users/me/src/autobahn"
 command = ["claude"]               # interactive CLI, argv, no shell
 enabled = true
 research_inbox = false
+ready_aged = false                 # count ready tasks untouched this long
+ready_aged_minutes = 45            # as demand (AB-3694)
 start_after_minutes = 10
 min_gap_minutes = 30
 max_sessions_per_day = 6
@@ -9026,8 +9167,18 @@ path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed
 (below), and no headless worker that runs without `[isolation]` for the
 project unless `allow_unsandboxed_workers` is true. After a clean suspend
-only reasons whose `since` is at or after the release count. No launch
-without a successful `lead_demand`.
+only reasons whose `since` is at or after that session's launch count
+(AB-3981): the lead is presumed to have handled what it was launched for,
+not a reason that arose while it ran, which can arrive between its last
+demand check and its suspend and go unseen; `ready_aged` is one of
+these, as its `since` is the task's crossing of the threshold, which no
+lead's handoff moves. `ready_dispatch` is the
+exception: it counts only if its `since` is at or after the session's
+end, because the server dates it from the newest handoff doc version and
+every lead's doc lists a still-waiting task again. When the server reports
+demand but every reason is filtered this way, the round logs one line about
+it per 60 passes (about hourly), so the wait is visible in the journal. No
+launch without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9035,7 +9186,7 @@ writes `current`, then runs one tmux command on the dedicated socket
 remain-on-exit on`, `set-option -g history-limit 100000`, `new-session -d
 -s lead-<KEY> -c <repo>` with `AUTOBAHN_LEAD_UNATTENDED=1`,
 `AUTOBAHN_LEAD_SESSION=<uuid>`, `AUTOBAHN_LEAD_CLIENT=<client id>` and
-`AUTOBAHN_LEAD_SUBSCRIPTION=<[leads] subscription>` (empty for none; the
+`AUTOBAHN_LEAD_SUBSCRIPTION=<the routed subscription>` (empty for none; the
 same name is recorded in `current` as `subscription`, see "A lead's
 dispatch is confined to its own subscription" below), and the command
 plus the compiled-in resume prompt (`leads::prompt`) as the last argument.
@@ -9044,6 +9195,72 @@ For a command whose program is `claude` the client adds `--session-id
 session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
 renews the lease. After a death the prompt adds "The previous lead session
 died without a handoff at TIME ...".
+
+On Linux the pane runs the command through a small `sh` wrapper (AB-3891,
+`WRAPPER` in `leads/tmux.rs`) that puts it in a transient user scope of its
+own, `autobahn-lead-<KEY>-<uuid>.scope`, with `OOMPolicy=continue`. tmux
+puts each pane in a `tmux-spawn-*.scope`, and the user manager's
+`DefaultOOMPolicy` is `stop`: in such a scope an OOM kill of any process (a
+build, a test, a link step) makes systemd stop the whole scope with SIGTERM,
+which takes the lead, its MCP client, and the job supervisors and workers
+that client started, since they run in the same scope. In the client's
+scope only the kernel's victim dies, and the lead sees a failed command.
+
+The wrapper first waits until its cgroup is no longer the tmux server's:
+tmux asks systemd for its scope after the fork and does not wait, so a
+scope started at once could lose the pid back to tmux's. It waits, by the
+clock, at most 10 s where the tmux server has libsystemd mapped
+(`/proc/<server pid>/maps`) and a user bus in its environment, so it asks
+for a scope; else at most 2 s, so a Linux without systemd starts the lead
+after 2 s, with one extra line in the pane. It then runs `systemd-run
+--user --scope ... -- true` with the property; this probe runs in the
+pane, so in the tmux server's environment, which is the one the lead gets.
+It tries `--expand-environment=no` first (a later systemd switches that
+default on for `--scope`, which would expand `${...}` in the lead's
+prompt), then `--quiet` in its place, for a systemd before 254 that does
+not know the option. On success it execs `systemd-run --user --scope
+--quiet --collect --unit=<unit> --property=OOMPolicy=continue <the same
+option> -- <command>`, which execs the command: the pane's pid and exit
+status are the command's. Otherwise (no `systemd-run`, no user bus in the
+tmux server's environment, a systemd that refuses the property for a
+scope, or a probe that takes more than 10 s) it prints "autobahn-client:
+no scope of its own with OOMPolicy=continue for this lead: <error>" to the
+pane, where the saved scrollback keeps it, and execs the bare command. The
+property cannot be set on a running scope (`systemctl --user set-property`
+refuses `OOMPolicy`), which is why the command starts in a new one.
+
+The launch returns as soon as tmux has started the pane; it does not wait
+for the wrapper. Each round, while a live session is not known to run in
+its own scope, the client reads the pane pid's `/proc/<pid>/cgroup` once
+and records its unit as `current`'s `unit` (none when the pane shares the
+tmux server's cgroup). A pid that still shows the tmux server's command
+line (forked, not yet exec'd), the wrapper or `systemd-run` is still
+starting and is read again the next round. The first time a pane is seen
+settled in another unit, the round logs "lead session <uuid> runs in
+<unit>, not in a scope of its own with OOMPolicy=continue ...". On macOS
+the pane runs the bare command, nothing is read or logged, and no unit is
+recorded. `leads check` says what a launch does and whether `systemd-run`
+works from its own environment. The owner's systemd configuration and tmux
+server are not touched.
+
+A pane's end is read as its exit status and, apart, the signal that ended
+it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
+status alone (a pane ended by a signal has none), so a lead that suspended
+properly and was then killed ended clean. When a session ends, unless the
+client killed it, the client reads the journal (`journalctl --user
+--since=<the session's start> -u <unit>`, at most 10 s, without blocking
+the service) of the session's own scope, whose name is always known, and
+of the unit last read for it if that is another. So a lead that dies
+before any round read its unit, after a slow launch or a client restart,
+is still found in its own scope's journal. The death's reason names an OOM
+kill only where it ended the lead: "systemd stopped its scope after an OOM
+kill in it, signal 15" when the journal has "Failed with result
+'oom-kill'" (a scope with `stop`, such as tmux's), or "killed by the OOM
+killer, signal 9" when the journal has "killed by the OOM killer" and the
+lead itself was killed with SIGKILL (status 137 or signal 9). Otherwise an
+OOM kill in the unit is added after the real reason: "exit status 1 (an
+earlier OOM kill in its scope)". The reason is in the death's log line and
+in `last_end` (`reason`), and `leads list` shows it after "died".
 
 Watching a running session, every round:
 
@@ -9086,8 +9303,11 @@ that release, and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later, so the doc's own
-`ready_dispatch` reasons do not launch another lead. Died: the client
+when the doc was found by `list_docs` and written later
+(`min_gap_minutes` counts from the session's last act); the end records
+the session's launch, which the demand filter compares against (AB-3981),
+except for `ready_dispatch`, which it compares with the end: the doc's own
+listing does not launch the next lead. Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
@@ -9183,11 +9403,35 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
   checked" and blocks nothing.
+- Lead tools (AB-4113). A lead claims its lease with the MCP servers
+  `autobahn` and `autobahn-client` and works from the skills plugin; a
+  profile without them starts a lead that cannot claim, which the
+  3-minute timeout kills as a death. The preflight looks for the server
+  names (`preflight::LEAD_MCP_SERVERS`) at user scope (the global
+  config's `mcpServers`), for the repo (its entry under the global
+  config's `projects`, local scope) or in the repo's `.mcp.json` (project
+  scope), and for the plugin enabled under `enabledPlugins` as
+  `autobahn-skills@<marketplace>` or `au@<marketplace>` in the profile's
+  `settings.json` or the repo's `.claude/settings.json` or
+  `.claude/settings.local.json`. These are where Claude Code 2.1.358
+  wrote them for `claude mcp add --scope user|local|project` and `claude
+  plugin install autobahn-skills@autobahn` under a scratch HOME. Only
+  names are read: each server definition and every other settings key is
+  skipped unparsed (`serde::de::IgnoredAny`), since they hold tokens, and
+  a file not of that shape fails without its parse error. A missing one
+  fails the preflight, naming the login, the file and the server or
+  plugin. A lead command with `--mcp-config` or `--plugin-dir` brings its
+  own and is not checked for them. A project server in `.mcp.json` that
+  the owner has not approved still asks at launch, which the screen check
+  below catches.
 - Updates. A launch of `claude` sets `DISABLE_AUTOUPDATER=1`, and
-  `CLAUDE_CONFIG_DIR` when the service has it, so the session uses the
-  login the preflight checked. The owner updates the lead CLI (`claude
-  update`); the service's binary-change restart covers the client's own
-  binary.
+  `CLAUDE_CONFIG_DIR` when the login the preflight checked has one, so the
+  session uses that login. When it has none (the default profile), the
+  launch removes `CLAUDE_CONFIG_DIR` from the session's environment
+  (`env -u`; `tmux new-session -e` can only set a variable), so a value
+  in the leads' tmux server's own environment is not inherited. The owner
+  updates the lead CLI (`claude update`); the service's binary-change
+  restart covers the client's own binary.
 
 A lead CLI other than `claude` (agy, pi) gets every check as "not
 checked": nothing is written, nothing blocks, no updater variable is
@@ -9332,9 +9576,10 @@ Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
 `credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
-overrides it. The rule was not checked against a Mac's keychain when it
-was written; `security dump-keychain` (without `-d`, which prints no
-secrets) lists the names. Off macOS a missing file is an error and the
+overrides it. The rule was checked on a Mac for one `CLAUDE_CONFIG_DIR`
+profile (AB-3737, docs/journal/2026-12-28-keychain-budget-read.md);
+`security dump-keychain` (without `-d`, which prints no secrets) lists
+the names. Off macOS a missing file is an error and the
 budget is unknown. `leads list` and `leads check` print a budget line for
 every `[subscriptions]` entry, the `[leads]` one first, naming the file or
 keychain item its token was read from. A worker that is subscription-billed but
@@ -9425,11 +9670,11 @@ warn for attended**, checked in `dispatch::scope::check`:
   as attended. Whether agy passes them is not verified. The check fails
   open: a client that sees no `AUTOBAHN_LEAD_UNATTENDED` warns rather than
   refuses. The lead's subscription is that
-  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the `[leads] subscription`
-  at launch, not at dispatch, so a later edit of client.toml or a
-  per-launch choice (AB-3041) does not change what a running lead may
-  dispatch. Empty means launched under none, and then only local workers
-  pass.
+  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the subscription the launch
+  chose (AB-3041), not one read at dispatch, so a later edit of
+  client.toml or a later launch's choice does not change what a running
+  lead may dispatch. Empty means launched under none, and then only local
+  workers pass.
 - An unattended lead's dispatch of any other worker is refused before the
   claim and before a role's tokens are minted, with an error naming the
   worker's subscription and the lead's and ending "nothing was dispatched";
@@ -9444,14 +9689,135 @@ warn for attended**, checked in `dispatch::scope::check`:
   recorded), and the experiment pass counts no try against `MAX_TRIES`.
   The service, or an attended client, dispatches it on its next pass.
 - Any other caller (an attended session, the owner by hand, the service's
-  passes, `maintain`) is compared with `[leads] subscription`. A worker
-  outside the rule gets a warning on the job naming both, and the job
-  runs, the shape of the budget's warning above. With no `[leads]
-  subscription` there is no subscription to call the caller's own, and
-  nothing is warned.
+  passes, `maintain`) is compared with the `[leads]` subscriptions
+  (`subscriptions`, else `subscription`), any of which a lead may be
+  launched under (AB-3041). A worker on none of them, and not local, gets
+  a warning on the job naming both, and the job runs, the shape of the
+  budget's warning above. With neither key set there is no subscription
+  to call the caller's own, and nothing is warned.
 
 The worker-side `subscription` key and the per-subscription budget are
 unchanged.
+
+#### Routing automatic work across subscriptions (AB-3041)
+
+Owner direction 2026-12-27: with several subscriptions configured,
+automatic work prefers the pool whose quota window resets first — its
+remaining quota is use-it-or-lose-it — and, with AB-3628's burn window
+open, uses the remainder up. Because AB-3126 confines a lead's tree to
+the subscription it was launched under, the choice happens at lead
+launch, not at dispatch (owner decision, same date, superseding the
+task's earlier dispatch-time framing).
+
+`[leads] subscriptions` lists the candidate pools (the singular
+`subscription` still parses as a one-entry list); each
+`[subscriptions.<name>]` may set `vendor`, `profile` (the login's config
+directory; `~/` expands against the lead environment's home) and
+`profile_env` (the variable the launch sets to the profile; for vendor
+`"claude"` only `CLAUDE_CONFIG_DIR`, which the usage reading meters, and
+another value is refused at parse). An unset `vendor` reads as
+`"claude"` for the profile variable and the usage reading. Only claude
+has a usage reader, so a subscription of another vendor must set
+`automatic_share` to 1 (never gated) or 0 (paused), and the keys that
+read a Claude login (`credentials`, `keychain_service`, `usage_url`) are
+refused on it. The budget's OAuth token follows the subscription's
+`credentials`, else `<profile>/.credentials.json`, so two logins read two
+different quotas. The launch preflight checks every listed claude login
+in its own profile with its own credentials file, runs a launch's checks
+in the chosen subscription's login (even when that is the service's own
+profile), and seeds that profile; the credentials notices and owner task
+name each login that is expired or expiring, and an expired login stops
+only the launches routed to it while a cached usage reading still routes
+there; once the reading fails it is unknown and falls through, and since
+no lead then runs under it, nothing refreshes its access token. The
+session records the `CLAUDE_CONFIG_DIR` it was launched with, so a dead
+lead's usage is read there and an owner question about a prompt names
+that login.
+
+A `profile` that is Claude Code's default directory (`~/.claude`,
+compared after `~/` expansion and canonicalization) is the default login
+(AB-4113): its launch removes `CLAUDE_CONFIG_DIR` instead of setting it,
+its preflight reads `~/.claude.json`, and its record has no profile, so
+its usage is read from `~/.claude` and its keychain item (macOS) has no
+hash. Claude Code reads its global config from
+`$CLAUDE_CONFIG_DIR/.claude.json` whenever the variable is set, so
+`CLAUDE_CONFIG_DIR=~/.claude` reads `~/.claude/.claude.json`, which lacks
+the user-scope MCP servers registered with the variable unset; an empty
+value reads as unset (both seen with 2.1.358 under a scratch HOME).
+Leads launched under the default login's subscription with the variable
+set started without their tools and died at the claim timeout, three in
+a row stopping a project.
+
+A second profile needs what the default one has: a login (`claude auth
+login`), the MCP servers `autobahn` and `autobahn-client` (`claude mcp
+add --scope user`) and the plugin (`claude plugin install
+autobahn-skills@autobahn`), each run with `CLAUDE_CONFIG_DIR` set to the
+profile. Before routing, the loop runs the preflight's lead-tools check
+in each listed claude login for the project; a subscription whose login
+lacks them falls through like a spent pool, with the reason in the
+launch's `subscription_reason`, the round's wait and `leads check`, and
+the per-project notice `lead-tools` names each such login, its file and
+what is missing. With no login left that has them, nothing launches and
+nothing dies.
+
+Each round the leads loop evaluates every listed subscription's standing
+and, for each lead command, chooses among the subscriptions that apply to
+it (`pools.rs`): one whose explicit `vendor` is the command's, or one
+with no explicit `vendor` (and the singular `subscription`), which
+applies to every command, as before routing — a command's vendor is its
+program's file name, so a wrapper script would otherwise match no pool
+and launch ungated. With `[leads]` subscriptions configured and none
+that applies to the command, nothing launches, with a `lead-route` notice
+naming the vendor, and `leads check` reports it as a fault; only a
+config with neither key launches under no subscription, which `leads
+check` says too. One vendor's spent quota never pauses another's
+explicitly vendored leads. It launches under: a pool whose burn window is
+open first — its remainder is lost at its reset — then
+the pool whose window resets soonest, a pool with no known reset last;
+spent and unknown pools fall through; a tie keeps the owner's configured
+order, so the choice is deterministic. The chosen pool and the reason,
+including what fell through, go to the launch log and the lead's record
+(`subscription_reason`), and `AUTOBAHN_LEAD_SUBSCRIPTION` carries the
+choice for AB-3126's check as before. `leads check` prints, per project,
+the subscription the next launch would run under and why, and runs the
+preflight in that login. With every applicable pool spent, nothing
+launches and each subscription keeps its own notice.
+
+An Anthropic account's monthly API credit (Max and Ultra plans carry
+one; it is spent only through API keys of the account's linked Console
+organization and expires at each billing cycle) is an optional second
+pool: `[subscriptions.<name>.api_credit]` with `grant_usd` and
+`cycle_day` (configuration; no API reports the balance, the grant or the
+cycle date — AB-3275, `docs/journal/2026-12-28-api-credit-reading.md`),
+`admin_key_env` plus `api_key_id` or `workspace_id` to read the cycle's
+spend from the Admin API cost endpoint (4-24 h lag), `reserve_usd`
+(required, 0 allowed; what is kept back for spend not yet seen: the lag,
+and jobs still running, killed or queued), and its own
+`burn_window_hours` (default 24). The spend is the endpoint's total plus
+the cost the client's own ended credit-backed jobs on this machine
+reported since the response's `data_refreshed_at`, or those jobs' cost
+over the whole cycle when that is more; a null `data_refreshed_at`, or no
+admin key, is no reading. A job of the cycle whose agent ended on the
+API's "credit balance is too low" error (a stream-json `result` with
+`is_error`, or a message Claude Code wrote for an API error), or that
+failed with it, makes the credit exhausted until the cycle ends; text the
+job only read or quoted never counts. Those records live in a per-credit
+ledger in the state directory (`credit/<hex name>.json`: job id, end
+time, cost and the error flag, one entry per job, kept two cycles),
+written when the job's supervisor ends and by gc before it removes
+anything of a job, so they outlive gc's removal of the job directory; a
+ledger that cannot be read refuses the dispatch. The request follows no
+redirect, since it carries the admin key. A `billing = "api"` worker
+names the pool with `api_credit = "<name>"`. Its dispatch is
+refused, before the claim, while the credit is exhausted or unreadable:
+this guard fails closed, unlike the weekly budget's warning, because API
+billing past the credit charges real money. `allow_over_credit = true`
+on the table is the explicit owner override; every dispatch under it is
+logged and carries a job warning. Leads are never launched on API
+billing: credit pools gate dispatches, not launches. Preferring a credit
+pool that expires before every weekly reset would mean an unattended
+lead dispatching API-billed workers, which AB-3126 refuses. The owner
+kept that rule (AB-3908), so nothing uses `Pool::of_credit`.
 
 #### Ruled out
 
@@ -12912,9 +13278,9 @@ windows.
 A window is attributed to a task only when exactly one of the project's
 tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
-`task_released`, `task_completed` or `lease_expired` event, or the
-`task_updated` event of a state change, whichever comes first; a lease still
-held ends at its `lease_expires_at`. A task released to ready has no interval
+`task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
+or the `task_updated` event of a state change, whichever comes first; a
+lease still held ends at its `lease_expires_at`. A task released to ready has no interval
 after the release, and a task reopened and claimed again has one interval per
 lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
@@ -13560,7 +13926,9 @@ design text below:
 - The refusals that stop the pass are: a missing `env` name, token or gateway
   setting, a changed task text, no remote with the group's URL, and a task
   that has a job outside the group. Any other error is recorded in the group
-  file and the next pass tries again. `dispatch(task, group)` clears the stop.
+  file and the next pass tries again. A lead's `dispatch(task, group)`, a
+  repeat of the group's dispatch, or a dispatch that adds slots clears the
+  stop, once the slot it starts passes the scope check.
 - The pass skips a group whose next slot has a start failure. An error in
   `prepare` after the claim leaves one too, so the lead dispatches that slot.
 - `dispatch` (a first call, a repeated call with the same arguments, or
@@ -15352,7 +15720,8 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
-`attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`attempt_reviewed` (verdict in `data`), `lease_expired`, `lease_broken`
+(holder, job and attempt in `data`), `doc_written`,
 `journal_synced` (commit and counts in `data`),
 `project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
@@ -16093,8 +16462,8 @@ The app:
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` with the answer token from `/inbox/token` as `Authorization: Bearer`, through the bearer layer; the page shows the server's refusal if any. Below, "Waiting on you": tasks whose questions are all answered or applied but still labelled `needs-owner`, one line each — the task linked, its title and the latest such question's applied note's first line (else the answer note's, else the answer) as the owner's own action; never "answer by editing the task". Then, when any exist, a one-line count of needs-owner tasks with no question record at all ("needs conversion"): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads (AB-3986). Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": tasks whose questions are all answered or applied but still labelled `needs-owner`, one line each — the task linked, its title and the latest such question's applied note's first line (else the answer note's, else the answer) as the owner's own action; never "answer by editing the task". Then, when any exist, a one-line count of needs-owner tasks with no question record at all ("needs conversion"): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads (AB-3986). Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -16141,21 +16510,29 @@ Access:
   which clients can read. Any client that can connect to the listen address
   can read every page (for example by sending the server's IP as Host).
   Limit access with the listen address or a firewall.
-- There is no login. Every read runs as a fixed viewer: an admin actor that
-  exists only in memory, so it sees every customer. The activity page passes
-  an explicit window to `catch_up`, so the viewer never reads or writes a
-  catch-up mark.
+- Reads need no login. Every read runs as a fixed viewer: an admin actor
+  that exists only in memory, so it sees every customer. The activity page
+  passes an explicit window to `catch_up`, so the viewer never reads or
+  writes a catch-up mark. Web sign-in (AB-3948; "Web sign-in sessions"
+  above) authenticates only the inbox's answers; it does not scope reads.
 - Only GET (and HEAD) is routed; other methods get 405. A path that is
   neither a UI route nor `/healthz` or `/metrics` answers 401 without a
   valid token and 404 with one, so an unauthenticated caller cannot tell
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
+  The exception is web sign-in, when configured: the UI router then also
+  routes `GET /api/oidc/login`, `GET /api/oidc/callback` and
+  `POST /api/logout`, which touch only the session store; unconfigured,
+  those paths answer 401 like any unknown path.
 - The one write a page makes is the inbox's answer to an owner question,
   which a script posts to the JSON API (`POST /api/questions/{id}/answer`)
-  with an answer token as a bearer header; it goes through the bearer layer,
-  not the UI router, and is recorded as the token's person. A bearer header,
-  not a cookie, so a page on another site cannot make the browser send it,
-  and there is no CSRF exposure. The CSP is unchanged: the request is
+  with an answer token as a bearer header, or, signed in, with the session
+  cookie; either way it goes through the bearer layer,
+  not the UI router, and is recorded as the person. A bearer header cannot
+  be sent by a page on another site; the session cookie is
+  `SameSite=Strict`, so a cross-site page cannot send it either, and a
+  cookie-authenticated write must also carry the page's own `Origin`. The
+  CSP is unchanged: the request is
   same-origin (`connect-src 'self'`), and no `<form>` is submitted
   (`form-action 'none'`).
 - The server is multi-tenant, so any client that can connect sees every

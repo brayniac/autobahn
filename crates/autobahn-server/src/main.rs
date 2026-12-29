@@ -147,6 +147,13 @@ fn accept_word(can_accept: bool) -> &'static str {
     }
 }
 
+/// `serve --config`'s path. Unlike clap's own `PathBuf` parser it accepts
+/// an empty value, which `serve` then treats as no config, so that an empty
+/// AUTOBAHN_SERVER_CONFIG in an environment file means unset.
+fn parse_config_path(s: &str) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(s))
+}
+
 fn parse_k(s: &str) -> Result<usize, String> {
     let k: usize = s.parse().map_err(|_| format!("invalid integer: {s:?}"))?;
     let max = autobahn_server::search_eval::MAX_K;
@@ -163,6 +170,16 @@ enum Cmd {
     Serve {
         #[arg(long, env = "AUTOBAHN_LISTEN", default_value = "127.0.0.1:7400")]
         listen: String,
+        /// TOML file that turns web sign-in on (AB-3948): public_origin,
+        /// cookie_secure, [oidc] issuer/client_id/client_secret_file,
+        /// [session] ttl_hours/state_file, and [[web.users]] entries mapping
+        /// a Google account email to a user's human actor. Omit it and the
+        /// server behaves as before: the web inbox answers with a pasted
+        /// answer token and the sign-in routes stay unrouted. The variable
+        /// is not AUTOBAHN_CONFIG, which names the client's own config file;
+        /// an empty value counts as unset.
+        #[arg(long, env = "AUTOBAHN_SERVER_CONFIG", value_parser = parse_config_path)]
+        config: Option<PathBuf>,
         /// Extra hostnames accepted on /mcp, /metrics and the web UI, e.g. autobahn.internal. Repeatable.
         #[arg(
             long = "allowed-host",
@@ -691,6 +708,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve {
             listen,
+            config: signin_config,
             allowed_hosts,
             metrics_exclude_projects,
             ui_exclude_projects,
@@ -755,7 +773,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             });
-            let config = serve_config(
+            let mut config = serve_config(
                 allowed_hosts,
                 &metrics_exclude_projects,
                 env_exclude(
@@ -771,6 +789,49 @@ async fn main() -> anyhow::Result<()> {
                 .as_deref(),
                 researcher_url.as_deref(),
             )?;
+            // An empty AUTOBAHN_SERVER_CONFIG counts as unset.
+            let signin_config = signin_config.filter(|p| !p.as_os_str().is_empty());
+            config.web_auth = match &signin_config {
+                Some(path) => {
+                    let cfg = autobahn_server::signin::Config::load(path)?;
+                    let secret =
+                        autobahn_server::signin::read_client_secret(&cfg.oidc.client_secret_file)?;
+                    let auth =
+                        std::sync::Arc::new(autobahn_server::signin::WebAuth::new(&cfg, secret)?);
+                    // A typo here is refused at sign-in; say so now, too.
+                    for user in &cfg.web.users {
+                        if let Err(e) = svc.human_actor(&user.actor).await {
+                            tracing::warn!(
+                                actor = %user.actor,
+                                error = %e,
+                                "a [[web.users]] actor names no user with a human actor; \
+                                 that person will be refused at sign-in"
+                            );
+                        }
+                    }
+                    tracing::info!(
+                        issuer = %cfg.oidc.issuer,
+                        users = cfg.web.users.len(),
+                        state_file = ?cfg.session.state_file,
+                        "web sign-in enabled"
+                    );
+                    // Expired sessions leave the store and the state file
+                    // without waiting for the next request.
+                    tokio::spawn(
+                        auth.sessions
+                            .clone()
+                            .sweep_periodically(Duration::from_secs(300)),
+                    );
+                    Some(auth)
+                }
+                None => {
+                    tracing::info!(
+                        "no --config: web sign-in off; the inbox answers with a pasted \
+                         answer token"
+                    );
+                    None
+                }
+            };
             tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
             tracing::info!(excluded = ?config.ui_exclude_projects, "projects hidden by the web UI");
             if let Some(url) = &config.researcher_url {
@@ -1327,6 +1388,7 @@ fn serve_config(
         metrics_exclude_projects,
         ui_exclude_projects,
         researcher_url,
+        web_auth: None,
     })
 }
 

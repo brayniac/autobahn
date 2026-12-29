@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use super::server::LeadServer;
+use super::server::{DemandAsk, LeadServer};
 use super::state::{self, ProjectDir};
 use super::tmux::{self, Mux, Tmux};
 use super::{current_notices, registry, rfc3339};
@@ -213,6 +213,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                         ""
                     }
                 );
+                // The launch routing's choice (AB-3041), so the listing
+                // says which pool the session burns and why.
+                if let Some(sub) = &c.subscription {
+                    let _ = writeln!(
+                        s,
+                        "  under subscription {sub}{}",
+                        c.subscription_reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
+                    );
+                }
                 let _ = writeln!(
                     s,
                     "  attach: {} -S {} attach -t {}",
@@ -241,7 +253,11 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                 s,
                 "  last session {} ended {} at {}",
                 e.session,
-                if e.clean { "clean" } else { "died" },
+                match (&e.clean, &e.reason) {
+                    (true, _) => "clean".to_string(),
+                    (false, Some(why)) => format!("died ({why})"),
+                    (false, None) => "died".to_string(),
+                },
                 rfc3339(e.at_ms)
             );
         }
@@ -269,6 +285,68 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
         }
     }
     s
+}
+
+/// What `leads check` says about project `p`'s next launch: the
+/// subscription the routing would run it under and why (AB-3041), or why
+/// none, and the launch preflight in that subscription's login, writing
+/// nothing. Returns the text and whether the preflight blocks the launch.
+pub(crate) fn launch_lines(
+    p: &crate::config::LeadProject,
+    pools: &[super::LeadPool<'_>],
+    logins: &[super::Login],
+) -> (String, bool) {
+    let mut s = String::new();
+    let mut bad = false;
+    let unfit = super::unfit_logins(p, logins);
+    let route = super::route_for(pools, &super::vendor_of(&p.command), &unfit);
+    let chosen = match &route {
+        super::Route::None => {
+            let _ = writeln!(
+                s,
+                "  route: under no subscription (no [leads] subscription is configured, so no \
+                 budget gates the launch)"
+            );
+            None
+        }
+        super::Route::Chosen(c) => {
+            let _ = writeln!(s, "  route: under subscription {} ({})", c.name, c.reason);
+            Some(c)
+        }
+        // Over budget is a state, not a fault of the setup: not `bad`.
+        super::Route::Over(why) => {
+            let _ = writeln!(s, "  route: no launch: {why}");
+            None
+        }
+        // A setup no subscription serves is a fault of the setup.
+        super::Route::Unserved(why) => {
+            bad = true;
+            let _ = writeln!(s, "  route: no launch: {why}");
+            None
+        }
+    };
+    let login = super::login_for(logins, chosen);
+    let o = super::preflight::evaluate(p, &login.env, &login.check, false);
+    let _ = writeln!(
+        s,
+        "  preflight{}: {}",
+        login
+            .sub
+            .as_deref()
+            .map(|n| format!(" (subscription {n}'s login)"))
+            .unwrap_or_default(),
+        match o.blocking() {
+            Some(_) => "FAILED, no launch",
+            None => "ok",
+        }
+    );
+    if o.blocking().is_some() {
+        bad = true;
+    }
+    for line in o.lines() {
+        let _ = writeln!(s, "    {line}");
+    }
+    (s, bad)
 }
 
 /// Each `[subscriptions]` entry's weekly usage against the automatic-work
@@ -391,13 +469,34 @@ pub(crate) fn unbudgeted_line(cfg: &Config) -> Option<String> {
 }
 
 async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(String, i32)> {
+    check_with(
+        a,
+        cfg,
+        sd,
+        key,
+        &crate::budget::Budget::new(),
+        &super::preflight::LeadEnv::from_process(),
+    )
+    .await
+}
+
+/// [`check`] with the budget that reads the usage and the environment the
+/// preflight checks, which a test fakes.
+pub(crate) async fn check_with(
+    a: &Args,
+    cfg: &Config,
+    sd: &Path,
+    key: Option<&str>,
+    budget: &crate::budget::Budget,
+    env: &super::preflight::LeadEnv,
+) -> Result<(String, i32)> {
     let mut s = String::new();
     let mut bad = false;
     let socket = state::socket(sd);
-    let mux = Tmux {
-        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
-        socket: socket.clone(),
-    };
+    let mux = Tmux::new(
+        cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        socket.clone(),
+    );
     if !cfg.leads.enabled {
         let _ = writeln!(s, "[leads] enabled is off: the service launches no lead");
     }
@@ -419,10 +518,29 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
             let _ = writeln!(s, "socket: {}", socket.display());
         }
     }
+    if cfg!(target_os = "linux") {
+        // Not a failure: the launch falls back to the bare command. The
+        // launch decides in the pane, in the tmux server's environment;
+        // this probe runs in this process's.
+        let _ = writeln!(
+            s,
+            "oom: a launch runs the lead in a systemd scope of its own with OOMPolicy=continue \
+             when systemd-run works from the tmux server's environment, else the bare command \
+             with a log line"
+        );
+        match tmux::probe_scope(&mux.systemd_run) {
+            Ok(()) => {
+                let _ = writeln!(s, "oom: systemd-run works from this environment");
+            }
+            Err(why) => {
+                let _ = writeln!(s, "oom: systemd-run fails from this environment: {why}");
+            }
+        }
+    }
     let client = registry::client_id(sd)?;
     let _ = writeln!(s, "client id: {client}");
     let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
-    if let Some(line) = budget_line(cfg).await {
+    if let Some(line) = budget_lines(cfg, budget).await {
         s.push_str(&line);
     }
     if let Some(line) = unbudgeted_line(cfg) {
@@ -452,17 +570,12 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     // The launch preflight (AB-3647), as the service's loop would find it
     // now, but writing nothing: with this command's environment, which is
     // the service's when run as the same user with the same profile.
-    let env = super::preflight::LeadEnv::from_process();
-    let creds = super::preflight::credentials(
-        &env,
-        env.credentials(
-            cfg.lead_subscription()
-                .and_then(|(_, s)| s.credentials.as_deref()),
-        )
-        .as_deref(),
-        chrono::Utc::now().timestamp_millis(),
-        cfg.leads.credentials_warn().as_millis() as i64,
-    );
+    // Each login is checked in its own profile with its own credentials
+    // file, and a project's preflight in the login its launch would be
+    // routed to (AB-3041).
+    let now = chrono::Utc::now().timestamp_millis();
+    let pools = super::lead_pools(cfg, budget, now).await;
+    let logins = super::lead_logins(cfg, env, now);
     for k in projects {
         let _ = writeln!(s, "\n{k}:");
         let Some(p) = cfg.leads.project(&k) else {
@@ -496,26 +609,14 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
             bad = true;
             let _ = writeln!(s, "  disabled: {}", why.trim());
         }
-        let o = super::preflight::evaluate(p, &env, &creds, false);
-        let _ = writeln!(
-            s,
-            "  preflight: {}",
-            match o.blocking() {
-                Some(_) => "FAILED, no launch",
-                None => "ok",
-            }
-        );
-        if o.blocking().is_some() {
-            bad = true;
-        }
-        for line in o.lines() {
-            let _ = writeln!(s, "    {line}");
-        }
+        let (lines, blocked) = launch_lines(p, &pools, &logins);
+        s.push_str(&lines);
+        bad |= blocked;
         let Some(ts) = &tracker_server else {
             let _ = writeln!(s, "  (no token: the server's demand is not checked)");
             continue;
         };
-        match ts.demand(&k, &client, p.research_inbox).await {
+        match ts.demand(&k, &client, DemandAsk::of(p)).await {
             Ok(d) => {
                 let _ = writeln!(
                     s,

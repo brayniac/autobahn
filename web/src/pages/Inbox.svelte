@@ -2,10 +2,34 @@
   import Layout from "../lib/Layout.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
+  import { onMount } from "svelte";
+  import { SIGNIN_PATH, clearToken, logout } from "../lib/answer";
   import { projectHref, taskHref } from "../lib/data";
   import type { InboxData } from "../lib/types/api";
 
-  let { data }: { data: InboxData } = $props();
+  let {
+    data,
+    fetchImpl = fetch,
+    store = localStorage,
+    reload = () => location.reload(),
+  }: {
+    data: InboxData;
+    fetchImpl?: typeof fetch;
+    store?: Storage;
+    reload?: () => void;
+  } = $props();
+
+  // With sign-in configured, an answer token left from before is never
+  // used; delete it so no long-lived token stays in this browser.
+  onMount(() => {
+    if (data.auth !== null) clearToken(store);
+  });
+
+  async function signOut() {
+    clearToken(store);
+    await logout(fetchImpl);
+    reload();
+  }
 </script>
 
 <Layout>
@@ -13,17 +37,33 @@
 
   <section>
     <h2>Questions</h2>
+    {#if data.auth !== null}
+      {#if data.auth.actor !== null}
+        <p class="muted" id="signin-state">
+          Signed in as {data.auth.actor}.
+          <button type="button" onclick={signOut}>Sign out</button>
+        </p>
+      {:else}
+        <p class="muted" id="signin-state">
+          <a href={SIGNIN_PATH}>Sign in</a> to answer.
+        </p>
+      {/if}
+    {/if}
     {#if data.questions.length === 0}
       <p class="muted">No open owner questions.</p>
     {:else}
-      <p class="muted">
-        Owner questions from leads, newest first. Answering needs an answer
-        token in this browser: set it on the <a href="/inbox/token">
-          token page
-        </a>.
-      </p>
+      {#if data.auth === null}
+        <p class="muted">
+          Owner questions from leads, newest first. Answering needs an answer
+          token in this browser: set it on the <a href="/inbox/token">
+            token page
+          </a>.
+        </p>
+      {:else}
+        <p class="muted">Owner questions from leads, newest first.</p>
+      {/if}
       {#each data.questions as q (q.id)}
-        <QuestionCard {q} />
+        <QuestionCard {q} auth={data.auth} {fetchImpl} {store} />
       {/each}
     {/if}
     {#if data.waiting.length > 0}

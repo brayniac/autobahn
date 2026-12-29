@@ -872,6 +872,8 @@ repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
 command = ["claude"]                # an interactive CLI; no -p
 # enabled = true
 # research_inbox = false            # count research flags as demand
+# ready_aged = false                # count ready tasks untouched for
+# ready_aged_minutes = 45           #   this long as demand (AB-3694)
 # start_after_minutes = 10          # the oldest reason must be this old
 # min_gap_minutes = 30              # after a session ends
 # max_sessions_per_day = 6          # UTC
@@ -897,16 +899,22 @@ and a task asks you to sign in again (`claude auth login`), and it closes
 once the login is valid; 48 hours before the expiry (`[leads]
 credentials_warn_hours`) a task warns you once. It launches the CLI with
 `DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
-update the lead CLI yourself (`claude update`). `leads check` shows each
+update the lead CLI yourself (`claude update`). It checks that the login
+has the MCP servers `autobahn` and `autobahn-client` (at user scope, for
+the repo, or in its `.mcp.json`) and the skills plugin
+(`autobahn-skills@autobahn`) enabled, reading their names only; without
+them a lead could not claim its lease, so none launches and a notice
+names the file and what is missing. `leads check` shows each
 project's preflight. A failed preflight is not a death. Other lead CLIs
 (agy, pi) are not checked. A `claude` lead that still stops at a prompt
 is killed at the 3-minute timeout below, and the client asks you at once,
 on a task with its screen, to answer the prompt by hand and reset.
 
 A session that has not claimed the lead lease 3 minutes after its launch
-is killed and counted as a death. After 3 deaths in a row the client
-stops, and asks you on a task "automatic lead for AB keeps dying" whether
-to reset or disable.
+is killed and counted as a death; a likely cause is a lead started
+without its MCP tools, which `leads check` checks. After 3 deaths in a
+row the client stops, and asks you on a task "automatic lead for AB keeps
+dying" whether to reset or disable.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any
@@ -949,11 +957,38 @@ subscription's usage was read with. An open burn window and an unreadable
 or stale budget raise notices of their own; a budget notice that names its
 window's reset expires there.
 
-An unattended lead dispatches only workers naming its `[leads]
-subscription` or `billing = "local"` ones; `dispatch` refuses any other
-(docs/design.md, "A lead's dispatch is confined to its own subscription").
-With `[leads] subscription` unset, unattended leads may dispatch local
-workers only.
+An unattended lead dispatches only workers naming the subscription it
+was launched under or `billing = "local"` ones; `dispatch` refuses any
+other (docs/design.md, "A lead's dispatch is confined to its own
+subscription"). With no `[leads]` subscription set, unattended leads may
+dispatch local workers only.
+
+With several accounts, `[leads] subscriptions = ["a", "b"]` lists the
+pools and each `[subscriptions.<name>]` may set `vendor` and `profile`
+(the login's config directory, set in the launch environment as
+`CLAUDE_CONFIG_DIR` for claude, or as `profile_env` for another vendor).
+A pool with an explicit `vendor` serves only leads of that vendor; one
+without serves every lead, and a lead no pool serves is not launched. A
+subscription of a vendor other than claude has no usage reader and must
+set `automatic_share = 1` or `0`. A launch runs under the pool whose burn
+window is open, else the one whose window resets soonest — unused quota
+is lost at the reset — and a spent pool falls through. `profile =
+"~/.claude"` is the default login: its leads run with `CLAUDE_CONFIG_DIR`
+unset, since set to `~/.claude` Claude Code reads another config file
+(`~/.claude/.claude.json`, not `~/.claude.json`). Any other profile needs
+what the default one has, each step run with `CLAUDE_CONFIG_DIR` set to
+it: a login (`claude auth login`), both MCP servers (the `claude mcp add`
+commands above, with `--scope user`) and the plugin (`claude plugin
+install autobahn-skills@autobahn`). A pool whose login lacks a server or
+the plugin falls through like a spent one, and the notice `lead-tools`
+says which. Each login is
+checked in its own profile; the launch log and `leads check` name the
+choice and the reason (docs/design.md, "Routing automatic work across
+subscriptions"). An account's monthly API credit can be a pool of its
+own: `[subscriptions.<name>.api_credit]` names the grant, the billing
+cycle day and the reserve kept back, and a `billing = "api"` worker with
+`api_credit = "<name>"` is refused while the credit is exhausted or
+unreadable, unless the table sets `allow_over_credit = true`.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an
@@ -971,6 +1006,7 @@ Problems also show in `autobahn-client notices`.
 | `token-create --no-claim`, `actor-claim HANDLE [--agent NAME] allow\|deny` | Whether an actor may call `claim_task` (and so `dispatch` or `pickup` a task). A new or existing actor can claim unless given `--no-claim`. Use it for a held actor that only proposes tasks, such as a paper finder; leave it on for a held actor that works on accepted tasks, such as the maintainer's triage worker. `--no-claim` is refused for an actor that already exists and can claim; `actor-claim` changes it. `whoami` shows `can_claim`. |
 | `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `token-create --role ROLE`, `actor-role HANDLE [--agent NAME] ROLE\|none` | An actor's role: `lead`, `researcher`, `maintainer`, `security_auditor`, `worker`, `reviewer`, `security_reviewer`, `integrator`, `experimenter`, `perf_engineer`, `planner`, `release_operator` or `auditor`. The role decides the actor's intake, accept, claim and flags settings, so `actor-intake`, `actor-accept`, `actor-claim` and `actor-flags` refuse an actor that has one, and `token-create --role` cannot be combined with `--held`, `--worker` or `--no-claim`. It also decides whether the actor may record reviews and complete tasks (only `lead` may). The token of any role but `lead` and `researcher` can only issue and revoke job tokens. `token-create --role` is refused for an actor that already exists without that role; `actor-role` changes it. `none` clears the role and keeps the settings it left. A change of role revokes the actor's job tokens. `whoami` shows `role`. See "Roles and job tokens" in the design doc. |
+| `token-create HANDLE --answer` | An answer token for the user's human actor: accepted only to read and answer owner questions (and `whoami`), refused for everything else. Paste it once on the web UI's `/inbox/token` page to answer from the inbox. With web sign-in configured (see "Web sign-in"), a signed-in browser needs none. |
 | `propose-tasks --label LABEL [--project KEY] [--dry-run]` | Mark existing open tasks (`backlog` or `ready`) carrying LABEL, created by an actor with `files_flags` on, with `proposed = 0`, no `task_accepted` event, and neither `relevant` nor `not-relevant` as proposed in `backlog` (AB-546). Advances `updated_at` by the intake-gate rule and records a `task_updated` event with `reproposed: true` (plus `state` when moving from `ready`). Skips and reports matching tasks holding a live lease (expired leases are not treated as live and are cleared). Runs one transaction per project, resolves `--project` across current keys and former-key aliases, reports changes without writing under `--dry-run`, and is safe to repeat. See "Research flags" -> "Existing flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
@@ -1022,8 +1058,9 @@ called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
 `/` and `/p/KEY` are drawn by `web/src/lib/Heatmap.svelte`.
 
-Nothing can be changed from the UI; accept or decline a proposed task with
-the MCP tools `accept_task` and `update_task`.
+The one change the UI can make is answering an owner question on `/inbox`
+(see "Web sign-in" below). Accept or decline a proposed task with the MCP
+tools `accept_task` and `update_task`.
 
 The server holds every customer's projects, so hide the ones that should not be
 shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
@@ -1032,6 +1069,103 @@ list, usage total and heatmap, and its pages answer 404. When neither is set,
 the UI hides the projects in the `/metrics` exclusion list; set
 `AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
 `docs/design.md`.
+
+### Web sign-in
+
+The one write the UI makes is answering an owner question on `/inbox`.
+Without further setup that needs an answer token, minted with
+`autobahn-admin token-create <handle> --answer` and pasted once on
+`/inbox/token`, which keeps it in the browser's `localStorage`. With sign-in
+configured (AB-3948) the browser holds no token: the person signs in with an
+OpenID Connect provider (Google), and the server sets an `HttpOnly`,
+`SameSite=Strict`, `Secure` cookie holding an opaque session id. The session
+answers exactly where an answer token does, and the answer is recorded as
+the mapped person. Bearer tokens are untouched: agents, MCP and API clients
+authenticate as before.
+
+Pass `serve` a `--config FILE` (env `AUTOBAHN_SERVER_CONFIG`; an empty value
+counts as unset). `AUTOBAHN_CONFIG` is the client's variable, not the
+server's. For example:
+
+```toml
+# The origin the owner's browser uses: https, a host and an optional port,
+# no path and no trailing '/'. Secure cookies need HTTPS here; serve speaks
+# plain HTTP, so terminate TLS in the front end (Caddy, nginx) that proxies
+# to it, and list its hostname in --allowed-host.
+public_origin = "https://autobahn.example.test"
+
+[oidc]
+issuer = "https://accounts.google.com"
+client_id = "...apps.googleusercontent.com"
+# Holds the OAuth client secret and nothing else. Owned by the user serve
+# runs as (`autobahn` in the package), mode 0600, outside any repository;
+# serve refuses a file group or others can read.
+client_secret_file = "/etc/autobahn/oidc-client-secret"
+
+[session]
+ttl_hours = 168                              # how long a sign-in lasts
+# Sessions (hashed ids only, mode 0600) survive a restart with this set;
+# without it a restart signs everyone out. The directory must be writable
+# by the service user: the package's /var/lib/autobahn is.
+state_file = "/var/lib/autobahn/sessions"
+
+# Who may sign in: every other account gets a refusal and no session.
+# `actor` is the handle of the user's human actor (user-add); answers are
+# recorded as that person. Emails match without regard to case.
+[[web.users]]
+email = "owner@example.test"
+actor = "alice"
+```
+
+`public_origin` and `issuer` must be `https` unless their host is loopback
+(`localhost`, `127.0.0.1`, `[::1]`), and `cookie_secure = false`, which
+drops `Secure` from the cookies, is refused unless `public_origin` is
+loopback. `serve` warns at startup about a `[[web.users]]` actor that names
+no user with a human actor; such a person is refused at sign-in.
+
+With the Debian package, which runs `serve` as the user `autobahn` under
+`ProtectSystem=strict` (so only `/var/lib/autobahn` is writable), set it up
+in this order:
+
+```sh
+# 1. The client secret, readable by the service user only.
+sudo install -o autobahn -g autobahn -m 0600 secret /etc/autobahn/oidc-client-secret
+# 2. The config file above, readable by the service user, writable by root.
+sudo install -o root -g autobahn -m 0640 server.toml /etc/autobahn/server.toml
+# 3. Point serve at it. In the same file, list the host of public_origin in
+#    AUTOBAHN_ALLOWED_HOSTS, or every page answers 403 through the proxy.
+echo 'AUTOBAHN_SERVER_CONFIG=/etc/autobahn/server.toml' | sudo tee -a /etc/autobahn/server.env
+# 4. Restart, and check that it started with sign-in on.
+sudo systemctl restart autobahn-server
+sleep 3
+sudo journalctl -u autobahn-server --since '-10s' | grep 'web sign-in enabled'
+systemctl is-active autobahn-server
+```
+
+Delete the file `secret` once it is installed. If the service does not
+start, `sudo journalctl -u autobahn-server` names the file or the setting it
+refused; until the config is right, remove the line from `server.env` and
+restart to go back to the pasted token.
+
+Register the OAuth client with the provider as a web application whose
+authorized redirect URI is `public_origin` + `/api/oidc/callback`, here
+`https://autobahn.example.test/api/oidc/callback`; the server builds the URI
+the same way, so the two must match. The server fetches the provider's
+discovery document and keys and exchanges each sign-in's code server to
+server, so it must reach the issuer over HTTPS. `GET /api/oidc/login` starts
+a sign-in (the inbox links to it), and `POST /api/logout` ends the session.
+
+With the config set, `/inbox` and `/inbox/token` show who is signed in, the
+token paste form is hidden, and the inbox answers only with the session: an
+answer token stored in the browser from before is never sent, and both
+pages delete it. Without `--config` nothing else changes: the sign-in
+routes stay unrouted and the token page works as before, so the change
+deploys safely before the config exists. The data of `/inbox` and
+`/inbox/token` (and `/inbox.json`) gains `"auth": null`, and startup logs
+one line saying sign-in is off. To remove a person, delete their
+`[[web.users]]` entry and restart; their saved sessions are dropped on
+load. Reads stay as they are: pages are served without a login, under the
+Host check above.
 
 ### Research pages
 

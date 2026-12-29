@@ -213,6 +213,39 @@ pub enum Pacing {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionConfig {
+    /// The vendor whose CLI this subscription signs in: `"claude"`,
+    /// `"agy"`, or another CLI's program name, as the first word of a
+    /// `[leads.projects]` command names it. Lead-launch routing (AB-3041)
+    /// picks a subscription with an explicit `vendor` only for a lead
+    /// command of that vendor, so one vendor's spent quota never pauses
+    /// another's leads; an entry without it applies to every lead command,
+    /// as the singular `[leads] subscription` always does. Unset reads as
+    /// `"claude"` for the profile variable and the usage reading. Only
+    /// claude has a usage reader: a subscription of another vendor must set
+    /// `automatic_share` to 1 (never gated) or 0 (paused), and never reads
+    /// a Claude login.
+    pub vendor: Option<String>,
+    /// The CLI profile directory of this subscription's login, which a lead
+    /// launched under it runs with (`CLAUDE_CONFIG_DIR` for a claude lead;
+    /// `profile_env` names the variable for another vendor). A leading `~/`
+    /// expands against HOME. Required on every entry of `[leads]
+    /// subscriptions` when more than one is listed, since the launch selects
+    /// the login by it (AB-3041). When `credentials` is unset, the usage
+    /// token is read from `<profile>/.credentials.json`. `~/.claude` (the
+    /// CLI's default directory, however written) is the default login: a
+    /// claude lead under it runs with `CLAUDE_CONFIG_DIR` unset, since set
+    /// to `~/.claude` the CLI reads `~/.claude/.claude.json` instead of
+    /// `~/.claude.json` (AB-4113). Another profile needs, set up with
+    /// `CLAUDE_CONFIG_DIR` pointing at it: a login, the MCP servers
+    /// `autobahn` and `autobahn-client`, and the plugin
+    /// `autobahn-skills@autobahn`; the launch preflight checks for each, and
+    /// a subscription whose login lacks one is not launched into.
+    pub profile: Option<PathBuf>,
+    /// The environment variable a lead launch sets to `profile`. Default
+    /// `CLAUDE_CONFIG_DIR` for vendor `"claude"`; required with `profile`
+    /// for any other vendor, since this client knows no other vendor's
+    /// variable.
+    pub profile_env: Option<String>,
     /// The share of the weekly quota automatic work may spend, 0 to 1.
     /// Default 0.5. 0 pauses automatic work on this subscription; 1 never
     /// pauses it.
@@ -248,9 +281,43 @@ pub struct SubscriptionConfig {
     /// The usage endpoint. Default [`crate::budget::USAGE_URL`], the OAuth
     /// endpoint behind Claude Code's `/usage` display.
     pub usage_url: Option<String>,
+    /// The monthly API credit of the account behind this subscription (a
+    /// Max or Ultra plan carries one), spent only through API keys of the
+    /// account's linked Console organization (AB-3041; the reading is
+    /// AB-3275, docs/journal/2026-12-28-api-credit-reading.md). A `billing =
+    /// "api"` worker names this pool with `api_credit = "<name>"`, and its
+    /// dispatch is refused when the credit is exhausted or unreadable,
+    /// unless `allow_over_credit` overrides.
+    pub api_credit: Option<ApiCreditConfig>,
 }
 
 impl SubscriptionConfig {
+    /// `"claude"` when unset.
+    pub fn vendor(&self) -> &str {
+        self.vendor.as_deref().unwrap_or(DEFAULT_VENDOR)
+    }
+
+    /// The variable a lead launch sets to `profile`:
+    /// `profile_env`, else `CLAUDE_CONFIG_DIR` for vendor `"claude"`.
+    pub fn profile_env(&self) -> Option<&str> {
+        self.profile_env
+            .as_deref()
+            .or_else(|| (self.vendor() == DEFAULT_VENDOR).then_some(CLAUDE_PROFILE_ENV))
+    }
+
+    /// The OAuth credentials file the usage reading's token comes from:
+    /// `credentials`, else `<profile>/.credentials.json` when `profile` is
+    /// set, else `None` (the process environment decides). Always `None`
+    /// for a vendor other than claude, whose login is not a Claude one.
+    pub fn credentials_file(&self) -> Option<PathBuf> {
+        if self.vendor() != DEFAULT_VENDOR {
+            return None;
+        }
+        self.credentials
+            .clone()
+            .or_else(|| self.profile.as_ref().map(|p| p.join(".credentials.json")))
+    }
+
     pub fn automatic_share(&self) -> f64 {
         self.automatic_share.unwrap_or(DEFAULT_AUTOMATIC_SHARE)
     }
@@ -268,10 +335,110 @@ impl SubscriptionConfig {
     }
 }
 
+/// `[subscriptions.<name>] vendor` when unset.
+pub const DEFAULT_VENDOR: &str = "claude";
+/// The profile variable of vendor `"claude"`.
+pub const CLAUDE_PROFILE_ENV: &str = "CLAUDE_CONFIG_DIR";
+/// `api_credit burn_window_hours` when unset. The credit expires monthly,
+/// so its burn window is longer than the weekly default.
+pub const DEFAULT_CREDIT_BURN_WINDOW_HOURS: f64 = 24.0;
+/// `api_credit poll_minutes` when unset; the cost data itself lags 4 to 24
+/// hours, so polling faster gains nothing (AB-3275).
+pub const DEFAULT_CREDIT_POLL_MINUTES: u64 = 30;
+/// `api_credit stale_minutes` when unset.
+pub const DEFAULT_CREDIT_STALE_MINUTES: u64 = 120;
+
+/// One `[subscriptions.<name>.api_credit]` table: the monthly API credit of
+/// the account, read as the configured grant minus the spend the Admin
+/// API's cost endpoint reports for the billing cycle (AB-3275; no API
+/// reports the balance or the cycle date, so `grant_usd` and `cycle_day`
+/// are configuration). The guard is mandatory and fails closed: a worker
+/// backed by an exhausted or unreadable credit is refused, unless
+/// `allow_over_credit` is set, and every override is logged.
+///
+/// ```toml
+/// [subscriptions.anthropic.api_credit]
+/// grant_usd = 100            # Max 100, Ultra 200
+/// cycle_day = 14             # day of month the plan renews; 29-31 clamp
+/// admin_key_env = "AUTOBAHN_CREDIT_ADMIN_KEY"
+/// api_key_id = "apikey_..."  # cost filter: the key's id, not its secret
+/// reserve_usd = 10          # required; 0 keeps nothing back
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiCreditConfig {
+    /// The monthly grant in USD. Required; no API reports it.
+    pub grant_usd: f64,
+    /// The day of the month the billing cycle starts (the plan's renewal
+    /// day, from the Console's Billing page), 1 to 31; 29-31 clamp to the
+    /// month's end. Required; no API reports it.
+    pub cycle_day: u32,
+    /// The environment variable (of the client process) holding an Admin
+    /// API key of the linked Console organization, which reads the cycle's
+    /// spend from the cost endpoint. Without it the credit is unreadable
+    /// and the guard fails closed.
+    pub admin_key_env: Option<String>,
+    /// The id (`apikey_...`, not the secret) of the API key whose spend
+    /// counts against the credit; filters the cost query so other
+    /// organization spend is not charged to this pool. With
+    /// `admin_key_env`, this or `workspace_id` is required.
+    pub api_key_id: Option<String>,
+    /// The workspace (`wrkspc_...`) whose spend counts; an alternative to
+    /// `api_key_id`.
+    pub workspace_id: Option<String>,
+    /// Stop dispatching credit-backed workers when the remaining credit is
+    /// at or under this, in USD. Required, so the owner chooses it; 0 is
+    /// allowed when written out. The cost data lags 4 to 24 hours and a
+    /// running job reports its cost only when it ends, so the reserve is
+    /// what covers that spend: what the reading and the client's records
+    /// have not seen yet.
+    pub reserve_usd: f64,
+    /// Hours before the cycle's end in which the credit pool's burn window
+    /// is open (what is unspent then is lost). Default 24; 0 disables it.
+    pub burn_window_hours: Option<f64>,
+    /// The explicit owner override (AB-3041): dispatch credit-backed
+    /// workers even when the credit is exhausted or unreadable, billing
+    /// money past the grant. Every dispatch under it is logged and carries
+    /// a job warning. Default false.
+    #[serde(default)]
+    pub allow_over_credit: bool,
+    /// Minutes one spend reading serves. Default 30.
+    pub poll_minutes: Option<u64>,
+    /// A last successful reading older than this fails closed (the poll's
+    /// age, not the data's, which lawfully lags). Default 120.
+    pub stale_minutes: Option<u64>,
+    /// The cost endpoint. Default [`crate::credit::COST_URL`]. https, or
+    /// plain http to loopback for tests.
+    pub cost_url: Option<String>,
+}
+
+impl ApiCreditConfig {
+    pub fn burn_window_hours(&self) -> f64 {
+        self.burn_window_hours
+            .unwrap_or(DEFAULT_CREDIT_BURN_WINDOW_HOURS)
+    }
+
+    pub fn poll_minutes(&self) -> u64 {
+        self.poll_minutes.unwrap_or(DEFAULT_CREDIT_POLL_MINUTES)
+    }
+
+    pub fn stale_minutes(&self) -> u64 {
+        self.stale_minutes.unwrap_or(DEFAULT_CREDIT_STALE_MINUTES)
+    }
+}
+
 /// `[leads] max_concurrent` when unset.
 pub const DEFAULT_LEADS_MAX_CONCURRENT: u32 = 2;
 /// `[leads.projects.<KEY>] start_after_minutes` when unset.
 pub const DEFAULT_LEAD_START_AFTER_MINUTES: u64 = 10;
+/// `[leads.projects.<KEY>] ready_aged_minutes` (AB-3694): how long a ready
+/// task goes untouched before it counts as lead demand, when the project
+/// sets `ready_aged = true`.
+pub const DEFAULT_LEAD_READY_AGED_MINUTES: u32 = 45;
+/// The largest `ready_aged_minutes` the server takes: 30 days. A value
+/// outside 1 to this makes the server refuse every `lead_demand` call for
+/// the project, so the config is refused when loaded instead.
+pub const MAX_LEAD_READY_AGED_MINUTES: u32 = 30 * 24 * 60;
 /// `min_gap_minutes` when unset.
 pub const DEFAULT_LEAD_MIN_GAP_MINUTES: u64 = 30;
 /// `max_sessions_per_day` when unset.
@@ -320,6 +487,17 @@ pub struct LeadsConfig {
     /// (AB-2514). Without it, no budget applies to leads. A client.toml
     /// with this key is refused by clients from before it was added.
     pub subscription: Option<String>,
+    /// Several `[subscriptions]` entries lead launches route across
+    /// (AB-3041): each launch runs under the one, among those whose
+    /// `vendor` is the lead command's and those with no `vendor`, whose
+    /// window resets soonest and still has budget, preferring an open burn
+    /// window; a spent one falls through, and a command none of them
+    /// applies to is not launched. With more than one
+    /// entry, each must set `profile`, since the launch selects the login
+    /// by it. Mutually exclusive with `subscription`. A client.toml with
+    /// this key is refused by clients from before it was added.
+    #[serde(default)]
+    pub subscriptions: Vec<String>,
     /// Hours before the lead login's expiry at which the launch preflight
     /// tells the owner (AB-3647); launches go on until it expires. Default
     /// 48.
@@ -345,6 +523,18 @@ pub struct LeadProject {
     /// Count open research flags as demand. Default false.
     #[serde(default)]
     pub research_inbox: bool,
+    /// Count a ready task that no one holds, in no running attempt group,
+    /// not proposed and not labelled `needs-owner`, untouched for
+    /// `ready_aged_minutes`, as demand (AB-3694): work filed outside a lead
+    /// session then wakes a lead.
+    /// Default false. A client.toml with this key is refused by clients
+    /// from before it was added; a server from before it ignores it.
+    #[serde(default)]
+    pub ready_aged: bool,
+    /// The age for `ready_aged`, from the task's last update. Default 45;
+    /// 1 to 43200, else the file is refused. Read only with
+    /// `ready_aged = true`.
+    pub ready_aged_minutes: Option<u32>,
     /// The oldest reason must be this old before a launch. Default 10.
     pub start_after_minutes: Option<u64>,
     /// No launch within this long of the last session's end. Default 30.
@@ -407,6 +597,14 @@ impl LeadsConfig {
 impl LeadProject {
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+    /// The `ready_aged` threshold in minutes to pass to `lead_demand`, or
+    /// none when the project has not opted in.
+    pub fn ready_aged_threshold(&self) -> Option<u32> {
+        self.ready_aged.then(|| {
+            self.ready_aged_minutes
+                .unwrap_or(DEFAULT_LEAD_READY_AGED_MINUTES)
+        })
     }
     pub fn start_after(&self) -> Duration {
         minutes(
@@ -986,6 +1184,16 @@ pub struct WorkerConfig {
     /// still read the spec.
     #[serde(default, skip_serializing)]
     pub subscription: Option<String>,
+    /// The `[subscriptions.<name>]` entry whose monthly API credit this
+    /// worker's key spends (AB-3041): only on a `billing = "api"` worker,
+    /// and the named subscription must have an `api_credit` table. The
+    /// dispatch is refused while that credit is exhausted or unreadable,
+    /// unless the table's `allow_over_credit` overrides. A client.toml with
+    /// this key is refused by clients from before it was added. Never
+    /// written to a job's `spec.json`, so a client from before this key can
+    /// still read the spec.
+    #[serde(default, skip_serializing)]
+    pub api_credit: Option<String>,
     /// Whether this agent+model may run headless at all. A pair whose
     /// headless use would not bill against a subscription stays false and
     /// is interactive-only.
@@ -1126,6 +1334,7 @@ impl WorkerConfig {
             model,
             billing,
             subscription,
+            api_credit,
             headless,
             command,
             token: _,
@@ -1151,6 +1360,7 @@ impl WorkerConfig {
             model: model.clone(),
             billing: *billing,
             subscription: subscription.clone(),
+            api_credit: api_credit.clone(),
             headless: *headless,
             command: command.clone(),
             token: None,
@@ -1237,6 +1447,8 @@ impl Config {
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.check_subscriptions()
             .with_context(|| format!("in {}", path.display()))?;
+        cfg.check_leads()
+            .with_context(|| format!("in {}", path.display()))?;
         #[cfg(unix)]
         if cfg
             .workers
@@ -1300,23 +1512,90 @@ impl Config {
             // "http://localhost:x@evil.example/" the host is evil.example,
             // the text before the "@" is userinfo.
             if let Some(url) = &s.usage_url {
-                let parsed = url::Url::parse(url)
-                    .map_err(|e| anyhow!("subscriptions.{name}: usage_url: {e}"))?;
-                if !parsed.username().is_empty() || parsed.password().is_some() {
-                    bail!("subscriptions.{name}: usage_url must not carry userinfo");
-                }
-                let loopback = match parsed.host() {
-                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                    Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-                    None => false,
-                };
-                if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+                check_token_url(url, &format!("subscriptions.{name}: usage_url"))?;
+            }
+            // Only claude has a usage reader (AB-3041): another vendor's
+            // subscription states its standing outright, and never names a
+            // Claude login to read.
+            if s.vendor() != DEFAULT_VENDOR {
+                let v = s.vendor();
+                if !matches!(s.automatic_share, Some(x) if x == 0.0 || x == 1.0) {
                     bail!(
-                        "subscriptions.{name}: usage_url must use https (the request \
-                         carries the account's OAuth token); plain http is allowed only \
-                         to a loopback address"
+                        "subscriptions.{name}: vendor {v:?} has no usage reader, so its \
+                         budget cannot be gated; set automatic_share = 1 (never paused) or \
+                         0 (paused)"
                     );
+                }
+                for (key, set) in [
+                    ("credentials", s.credentials.is_some()),
+                    ("keychain_service", s.keychain_service.is_some()),
+                    ("usage_url", s.usage_url.is_some()),
+                ] {
+                    if set {
+                        bail!(
+                            "subscriptions.{name}: {key} reads a Claude login, which vendor \
+                             {v:?} does not have"
+                        );
+                    }
+                }
+            }
+            if s.profile_env.is_some() && s.profile.is_none() {
+                bail!("subscriptions.{name}: profile_env without profile has nothing to point at");
+            }
+            // A claude login is metered from `<profile>/.credentials.json`;
+            // a launch that sets the profile in another variable runs
+            // another login than the one the budget reads.
+            if s.vendor() == DEFAULT_VENDOR
+                && let Some(e) = s.profile_env.as_deref()
+                && e != CLAUDE_PROFILE_ENV
+            {
+                bail!(
+                    "subscriptions.{name}: profile_env = {e:?} for vendor \"claude\": the claude \
+                     CLI reads its login from {CLAUDE_PROFILE_ENV}, which the usage reading \
+                     meters, so leave profile_env out or set it to {CLAUDE_PROFILE_ENV}"
+                );
+            }
+            if s.profile.is_some() && s.profile_env().is_none() {
+                bail!(
+                    "subscriptions.{name}: vendor {:?} has no known profile variable; set \
+                     profile_env to the variable its CLI reads the profile directory from",
+                    s.vendor()
+                );
+            }
+            if let Some(c) = &s.api_credit {
+                let at = |k: &str| format!("subscriptions.{name}.api_credit: {k}");
+                if !c.grant_usd.is_finite() || c.grant_usd <= 0.0 {
+                    bail!("{} must be above 0", at("grant_usd"));
+                }
+                if !(1..=31).contains(&c.cycle_day) {
+                    bail!("{} must be a day of the month, 1 to 31", at("cycle_day"));
+                }
+                if !(0.0..c.grant_usd).contains(&c.reserve_usd) {
+                    bail!(
+                        "{} must be at least 0 and under grant_usd",
+                        at("reserve_usd")
+                    );
+                }
+                // A month is at least 28 days; a longer window would be open
+                // from the cycle's start.
+                if let Some(h) = c.burn_window_hours
+                    && !(0.0..28.0 * 24.0).contains(&h)
+                {
+                    bail!(
+                        "{} must be at least 0 and under 672 (the shortest cycle)",
+                        at("burn_window_hours")
+                    );
+                }
+                // An unfiltered cost query counts the whole organization,
+                // including spend the credit does not cover (AB-3275).
+                if c.admin_key_env.is_some() && c.api_key_id.is_none() && c.workspace_id.is_none() {
+                    bail!(
+                        "subscriptions.{name}.api_credit: with admin_key_env, api_key_id or \
+                         workspace_id is required, so the cost query is never unfiltered"
+                    );
+                }
+                if let Some(url) = &c.cost_url {
+                    check_token_url(url, &format!("subscriptions.{name}.api_credit: cost_url"))?;
                 }
             }
         }
@@ -1336,9 +1615,71 @@ impl Config {
                     );
                 }
             }
+            if let Some(sub) = &w.api_credit {
+                named(&format!("worker {name}"), sub)?;
+                if w.billing != Billing::Api {
+                    bail!(
+                        "worker {name} names an api_credit pool but its billing is not \
+                         \"api\", so its jobs do not spend that credit"
+                    );
+                }
+                if self
+                    .subscriptions
+                    .get(sub)
+                    .is_some_and(|s| s.api_credit.is_none())
+                {
+                    bail!(
+                        "worker {name} names the api_credit of subscription {sub:?}, which \
+                         has no [subscriptions.{sub}.api_credit] table"
+                    );
+                }
+            }
         }
         if let Some(sub) = &self.leads.subscription {
             named("[leads]", sub)?;
+            if !self.leads.subscriptions.is_empty() {
+                bail!(
+                    "[leads] sets both subscription and subscriptions; use subscriptions \
+                     alone (its first entry is the primary)"
+                );
+            }
+        }
+        let list = &self.leads.subscriptions;
+        for (i, sub) in list.iter().enumerate() {
+            named("[leads] subscriptions", sub)?;
+            if list[..i].contains(sub) {
+                bail!("[leads] subscriptions lists {sub:?} twice");
+            }
+            // The launch selects the login by the profile; without one,
+            // every candidate would run the same login.
+            if list.len() > 1
+                && self
+                    .subscriptions
+                    .get(sub)
+                    .is_some_and(|s| s.profile.is_none())
+            {
+                bail!(
+                    "[leads] subscriptions lists {sub:?}, which has no profile; with more \
+                     than one subscription the launch selects the login by profile (AB-3041)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `[leads.projects]` value the server would refuse on every
+    /// `lead_demand` call (AB-3694).
+    fn check_leads(&self) -> Result<()> {
+        for (key, p) in &self.leads.projects {
+            if let Some(m) = p
+                .ready_aged_minutes
+                .filter(|m| !(1..=MAX_LEAD_READY_AGED_MINUTES).contains(m))
+            {
+                bail!(
+                    "[leads.projects.{key}] ready_aged_minutes must be 1 to \
+                     {MAX_LEAD_READY_AGED_MINUTES}, not {m}"
+                );
+            }
         }
         Ok(())
     }
@@ -1356,11 +1697,47 @@ impl Config {
         Some((name, self.subscriptions.get(name)?))
     }
 
-    /// The `[subscriptions]` entry lead sessions bill, when `[leads]` names
-    /// one (AB-2514).
+    /// The `[subscriptions]` entries lead launches may run under, in the
+    /// owner's order: `[leads] subscriptions` when set, else `[leads]
+    /// subscription` alone (AB-3041). An entry the `[subscriptions]` table
+    /// does not have is left out (`check_subscriptions` refuses it at parse;
+    /// this also guards a built `Config`).
+    pub fn lead_subscriptions(&self) -> Vec<(&str, &SubscriptionConfig)> {
+        let names: Vec<&str> = if self.leads.subscriptions.is_empty() {
+            self.leads.subscription.as_deref().into_iter().collect()
+        } else {
+            self.leads
+                .subscriptions
+                .iter()
+                .map(String::as_str)
+                .collect()
+        };
+        names
+            .into_iter()
+            .filter_map(|n| Some((n, self.subscriptions.get(n)?)))
+            .collect()
+    }
+
+    /// The primary `[subscriptions]` entry lead sessions bill (AB-2514):
+    /// the first of [`Self::lead_subscriptions`]. The launch may route a
+    /// lead to a later one (AB-3041).
     pub fn lead_subscription(&self) -> Option<(&str, &SubscriptionConfig)> {
-        let name = self.leads.subscription.as_deref()?;
-        Some((name, self.subscriptions.get(name)?))
+        self.lead_subscriptions().into_iter().next()
+    }
+
+    /// The monthly API-credit pool `w`'s jobs spend, when its billing is
+    /// api and it names one (AB-3041): the subscription's name, its table
+    /// and the credit table.
+    pub fn credit_of<'a>(
+        &'a self,
+        w: &'a WorkerConfig,
+    ) -> Option<(&'a str, &'a SubscriptionConfig, &'a ApiCreditConfig)> {
+        if w.billing != Billing::Api {
+            return None;
+        }
+        let name = w.api_credit.as_deref()?;
+        let sub = self.subscriptions.get(name)?;
+        Some((name, sub, sub.api_credit.as_ref()?))
     }
 
     /// Why `name` may not be dispatched, or `Ok` if it may.
@@ -1372,6 +1749,30 @@ impl Config {
         w.check(name, self.allow_api_billing)?;
         Ok(w)
     }
+}
+
+/// Refuse `url` (named `what` in the error) unless it is https, or plain
+/// http to a parsed loopback host (for tests): the request it is used for
+/// carries an account credential, which a plain-http URL would send in
+/// clear text. Userinfo is refused in every scheme.
+fn check_token_url(url: &str, what: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).map_err(|e| anyhow!("{what}: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{what} must not carry userinfo");
+    }
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+        bail!(
+            "{what} must use https (the request carries the account's credential); plain \
+             http is allowed only to a loopback address"
+        );
+    }
+    Ok(())
 }
 
 /// Why no worker key may set the variable `name`, if none may: dispatch owns
@@ -1636,6 +2037,7 @@ mod tests {
             model: None,
             billing: Billing::Subscription,
             subscription: None,
+            api_credit: None,
             headless: true,
             command: vec!["claude".into(), "-p".into(), "{prompt}".into()],
             token: Some("t".into()),
@@ -1766,6 +2168,165 @@ mod tests {
         }
         let e = err("[subscriptions.a]\nusage_url = \"not a url\"\n");
         assert!(e.contains("usage_url"), "{e}");
+    }
+
+    /// The routing keys of AB-3041: `[leads] subscriptions`, `vendor`,
+    /// `profile` and `profile_env`, with their checks.
+    #[test]
+    fn lead_subscriptions_route_by_profile_and_are_checked() {
+        let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
+        let err = |text: &str| format!("{:#}", parse(text).unwrap_err());
+        let cfg = parse(
+            "[subscriptions.a]\nprofile = \"~/.claude\"\n\
+             [subscriptions.b]\nprofile = \"~/.claude-b\"\n\
+             [leads]\nsubscriptions = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        let subs = cfg.lead_subscriptions();
+        assert_eq!(subs.iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["a", "b"]);
+        // The primary is the first; vendor and profile_env default to
+        // claude's.
+        assert_eq!(cfg.lead_subscription().unwrap().0, "a");
+        let a = &cfg.subscriptions["a"];
+        assert_eq!(a.vendor(), "claude");
+        assert_eq!(a.profile_env(), Some("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            a.credentials_file().unwrap(),
+            Path::new("~/.claude/.credentials.json")
+        );
+        // The singular key still works and is the one-entry list.
+        let cfg = parse("[subscriptions.a]\n[leads]\nsubscription = \"a\"\n").unwrap();
+        assert_eq!(cfg.lead_subscriptions().len(), 1);
+
+        let e = err(
+            "[subscriptions.a]\nprofile = \"/p\"\n[leads]\nsubscription = \"a\"\n\
+             subscriptions = [\"a\"]\n",
+        );
+        assert!(e.contains("both subscription and subscriptions"), "{e}");
+        let e = err("[leads]\nsubscriptions = [\"x\"]\n");
+        assert!(e.contains("names subscription \"x\""), "{e}");
+        let e =
+            err("[subscriptions.a]\nprofile = \"/p\"\n[leads]\nsubscriptions = [\"a\", \"a\"]\n");
+        assert!(e.contains("twice"), "{e}");
+        // More than one entry: each selects its login by profile.
+        let e = err("[subscriptions.a]\nprofile = \"/p\"\n[subscriptions.b]\n\
+             [leads]\nsubscriptions = [\"a\", \"b\"]\n");
+        assert!(e.contains("\"b\", which has no profile"), "{e}");
+        // Another vendor has no known profile variable.
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n");
+        assert!(e.contains("profile_env"), "{e}");
+        let g = &parse(
+            "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n\
+             profile_env = \"AGY_HOME\"\n",
+        )
+        .unwrap()
+        .subscriptions["g"];
+        assert_eq!(g.profile_env(), Some("AGY_HOME"));
+        // It never names a Claude login.
+        assert_eq!(g.credentials_file(), None);
+        // Another vendor has no usage reader: its standing is stated
+        // outright, and no key that reads a Claude login is accepted.
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\n");
+        assert!(e.contains("no usage reader"), "{e}");
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 0.5\n");
+        assert!(e.contains("no usage reader"), "{e}");
+        parse("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 0\n").unwrap();
+        for key in [
+            "credentials = \"/c.json\"",
+            "keychain_service = \"k\"",
+            "usage_url = \"https://u.example/\"",
+        ] {
+            let e = err(&format!(
+                "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\n{key}\n"
+            ));
+            assert!(e.contains("reads a Claude login"), "{e}");
+        }
+        let e = err("[subscriptions.a]\nprofile_env = \"X\"\n");
+        assert!(e.contains("profile_env without profile"), "{e}");
+        // A claude login is read from CLAUDE_CONFIG_DIR; another variable
+        // would launch one login and meter another.
+        let e = err("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"HOME\"\n");
+        assert!(
+            e.contains("profile_env = \"HOME\" for vendor \"claude\""),
+            "{e}"
+        );
+        parse("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"CLAUDE_CONFIG_DIR\"\n")
+            .unwrap();
+    }
+
+    /// The API-credit arm's keys (AB-3041; the reading is AB-3275).
+    #[test]
+    fn api_credit_tables_parse_and_are_checked() {
+        let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
+        let err = |text: &str| format!("{:#}", parse(text).unwrap_err());
+        const CREDIT: &str =
+            "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = 0\n";
+        let cfg = parse(&format!(
+            "{CREDIT}admin_key_env = \"K\"\napi_key_id = \"apikey_1\"\n\
+             [workers.burn]\nagent = \"claude-code\"\nbilling = \"api\"\n\
+             command = [\"claude\"]\napi_credit = \"a\"\ntoken_env = \"T\"\n"
+        ))
+        .unwrap();
+        let w = &cfg.workers["burn"];
+        let (name, _, credit) = cfg.credit_of(w).unwrap();
+        assert_eq!(name, "a");
+        assert_eq!(credit.reserve_usd, 0.0);
+        assert_eq!(credit.burn_window_hours(), 24.0);
+        assert_eq!(credit.poll_minutes(), 30);
+        assert_eq!(credit.stale_minutes(), 120);
+        assert!(!credit.allow_over_credit);
+        // spec.json never carries the key, so older clients read the spec.
+        let v = serde_json::to_value(w).unwrap();
+        assert!(v.get("api_credit").is_none());
+
+        let e = err("[subscriptions.a.api_credit]\ncycle_day = 14\nreserve_usd = 0\n");
+        assert!(e.contains("grant_usd"), "{e}");
+        // The reserve is the owner's choice: required, 0 allowed.
+        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\n");
+        assert!(e.contains("reserve_usd"), "{e}");
+        let e = err(
+            "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = -1\n",
+        );
+        assert!(e.contains("reserve_usd must be at least 0"), "{e}");
+        let e =
+            err("[subscriptions.a.api_credit]\ngrant_usd = 0\ncycle_day = 14\nreserve_usd = 0\n");
+        assert!(e.contains("grant_usd must be above 0"), "{e}");
+        for d in ["0", "32"] {
+            let e = err(&format!(
+                "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = {d}\nreserve_usd = 0\n"
+            ));
+            assert!(e.contains("cycle_day"), "{e}");
+        }
+        let e = err(&CREDIT.replace("reserve_usd = 0", "reserve_usd = 100"));
+        assert!(e.contains("under grant_usd"), "{e}");
+        let e = err(&format!("{CREDIT}burn_window_hours = 672\n"));
+        assert!(e.contains("burn_window_hours"), "{e}");
+        // Unfiltered cost queries count the whole organization.
+        let e = err(&format!("{CREDIT}admin_key_env = \"K\"\n"));
+        assert!(e.contains("never unfiltered"), "{e}");
+        // The cost request carries the admin key: https or loopback only.
+        let e = err(&format!(
+            "{CREDIT}cost_url = \"http://api.evil.example/\"\n"
+        ));
+        assert!(e.contains("https"), "{e}");
+        parse(&format!("{CREDIT}cost_url = \"http://127.0.0.1:9/\"\n")).unwrap();
+
+        // The worker key needs api billing and an api_credit table.
+        let e = err(&format!(
+            "{CREDIT}[workers.w]\nagent = \"a\"\nbilling = \"local\"\ncommand = [\"w\"]\n\
+             api_credit = \"a\"\n"
+        ));
+        assert!(e.contains("billing is not \"api\""), "{e}");
+        let e = err(
+            "[subscriptions.a]\n[workers.w]\nagent = \"a\"\nbilling = \"api\"\n\
+             command = [\"w\"]\napi_credit = \"a\"\n",
+        );
+        assert!(e.contains("no [subscriptions.a.api_credit] table"), "{e}");
+        let e = err(
+            "[workers.w]\nagent = \"a\"\nbilling = \"api\"\ncommand = [\"w\"]\n\
+             api_credit = \"x\"\n",
+        );
+        assert!(e.contains("names subscription \"x\""), "{e}");
     }
 
     #[test]
@@ -2061,6 +2622,8 @@ mod tests {
             command = ["claude", "--model", "opus"]
             enabled = false
             research_inbox = true
+            ready_aged = true
+            ready_aged_minutes = 90
             start_after_minutes = 1
             min_gap_minutes = 2
             max_sessions_per_day = 3
@@ -2076,6 +2639,7 @@ mod tests {
         let ab = l.project("AB").unwrap();
         assert_eq!(ab.command, ["claude"]);
         assert!(ab.enabled() && !ab.research_inbox);
+        assert_eq!(ab.ready_aged_threshold(), None);
         assert_eq!(ab.start_after(), Duration::from_secs(600));
         assert_eq!(ab.min_gap(), Duration::from_secs(1800));
         assert_eq!(ab.max_sessions_per_day(), 6);
@@ -2083,6 +2647,13 @@ mod tests {
         assert_eq!(ab.idle(), Duration::from_secs(1800));
         let web = l.project("web").unwrap();
         assert!(!web.enabled() && web.research_inbox);
+        assert_eq!(web.ready_aged_threshold(), Some(90));
+        let on: Config =
+            toml::from_str("[leads.projects.AB]\nrepo = \"/x\"\nready_aged = true\n").unwrap();
+        assert_eq!(
+            on.leads.project("AB").unwrap().ready_aged_threshold(),
+            Some(45)
+        );
         assert_eq!(web.idle(), Duration::from_secs(300));
         let on: Vec<String> = l.enabled_projects().into_iter().map(|(k, _)| k).collect();
         assert_eq!(on, ["AB"]);
@@ -2094,6 +2665,29 @@ mod tests {
         assert!(
             toml::from_str::<Config>("[leads.projects.AB]\nrepo = \"/x\"\nbogus = 1\n").is_err()
         );
+    }
+
+    #[test]
+    fn ready_aged_minutes_out_of_range_is_refused_on_load() {
+        let parse = |m: u32| {
+            Config::parse(
+                Path::new("client.toml"),
+                &format!(
+                    "[leads.projects.AB]\nrepo = \"/x\"\nready_aged = true\n\
+                     ready_aged_minutes = {m}\n"
+                ),
+            )
+        };
+        for m in [1, 45, MAX_LEAD_READY_AGED_MINUTES] {
+            parse(m).unwrap();
+        }
+        for m in [0, MAX_LEAD_READY_AGED_MINUTES + 1] {
+            let e = format!("{:#}", parse(m).unwrap_err());
+            assert!(
+                e.contains("[leads.projects.AB] ready_aged_minutes must be 1 to 43200"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

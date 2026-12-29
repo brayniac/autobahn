@@ -301,6 +301,18 @@ impl Budget {
                 source: None,
             };
         }
+        // Only claude has a usage reader (AB-3041); the parse refuses a
+        // share between 0 and 1 for another vendor, and this guards a built
+        // `Config`. Its login is never read as a Claude one.
+        if sub.vendor() != crate::config::DEFAULT_VENDOR {
+            return Standing::Unknown {
+                message: format!(
+                    "subscription {name} is of vendor {:?}, which has no usage reader; set \
+                     its automatic_share to 1 or 0",
+                    sub.vendor()
+                ),
+            };
+        }
         let r = match self.reading(name, sub, now_ms).await {
             Ok(r) => r,
             Err(e) => {
@@ -421,6 +433,10 @@ async fn fetch(
     keychain: Option<&KeychainFn>,
     now_ms: i64,
 ) -> Result<Reading> {
+    // A Claude login is never read for another vendor (AB-3041).
+    if sub.vendor() != crate::config::DEFAULT_VENDOR {
+        bail!("vendor {:?} has no usage reader", sub.vendor());
+    }
     let (token, source) = token_for(
         sub,
         std::env::var_os("CLAUDE_CONFIG_DIR"),
@@ -463,7 +479,8 @@ async fn fetch(
 /// credentials file when it exists, else (on macOS) the keychain item
 /// Claude Code keeps its login in (AB-3693). Any other failure to read the
 /// file is an error, not a fallback: a file that exists but is unreadable
-/// is the owner's to fix.
+/// is the owner's to fix. The file is the subscription's `credentials`,
+/// else its `profile`'s (AB-3041), else the process environment's.
 fn token_for(
     sub: &SubscriptionConfig,
     config_dir: Option<std::ffi::OsString>,
@@ -471,8 +488,8 @@ fn token_for(
     keychain: Option<&KeychainFn>,
     now_ms: i64,
 ) -> Result<(String, Source)> {
-    let path =
-        resolve_credentials_path(sub.credentials.as_deref(), config_dir.clone(), home.clone())?;
+    let configured = sub.credentials_file();
+    let path = resolve_credentials_path(configured.as_deref(), config_dir.clone(), home.clone())?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => {
@@ -506,8 +523,9 @@ fn token_for(
 /// `CLAUDE_CONFIG_DIR` profile the same with `-` and the first 8 hex
 /// digits of the SHA-256 of the profile directory appended, so profiles
 /// do not share an item. The profile is the configured `credentials`
-/// file's directory when that is set, else `CLAUDE_CONFIG_DIR`. The
-/// subscription's `keychain_service` overrides the rule.
+/// file's directory when that or `profile` is set (AB-3041), else
+/// `CLAUDE_CONFIG_DIR`. The subscription's `keychain_service` overrides
+/// the rule.
 fn keychain_service(
     sub: &SubscriptionConfig,
     path: &Path,
@@ -517,11 +535,15 @@ fn keychain_service(
     if let Some(s) = &sub.keychain_service {
         return s.clone();
     }
-    let profile = match &sub.credentials {
-        // A configured file in `~/.claude` is the default profile's.
+    let profile = match sub.credentials_file() {
+        // A configured file in `~/.claude` is the default profile's, whose
+        // item has no hash (AB-4113: compared as the launch compares it,
+        // so `profile = "~/.claude"` reads the item the CLI wrote).
         Some(_) => path
             .parent()
-            .filter(|p| Some(*p) != default_dir)
+            .filter(|p| {
+                !crate::leads::preflight::is_default_profile(p, default_dir.and_then(Path::parent))
+            })
             .map(|p| p.as_os_str().to_os_string()),
         None => config_dir.filter(|d| !d.is_empty()),
     };
@@ -1199,6 +1221,19 @@ mod tests {
                 service: KEYCHAIN_SERVICE.into()
             }
         );
+        // AB-4113: a subscription whose profile is the default directory,
+        // however written, reads the default profile's item.
+        for p in ["~/.claude", "~/.claude/", "~/.claude/."] {
+            let s = sub(&format!("profile = {p:?}"));
+            let (_, src) = token_for(&s, None, os(&home), Some(&kc), NOW).unwrap();
+            assert_eq!(
+                src,
+                Source::Keychain {
+                    service: KEYCHAIN_SERVICE.into()
+                },
+                "{p}"
+            );
+        }
 
         // keychain_service overrides the rule.
         let (kc, _) = fake_keychain("mine", Some(item("fake-token-3")));
@@ -1210,6 +1245,69 @@ mod tests {
                 service: "mine".into()
             }
         );
+    }
+
+    /// AB-3041: a subscription with only `profile` reads the token from
+    /// `<profile>/.credentials.json`, not the process profile's file, and
+    /// with no file its keychain item is that profile's hashed name.
+    #[test]
+    fn a_subscriptions_profile_selects_its_credentials_and_keychain_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let process_profile = tmp.path().join("proc");
+        std::fs::create_dir(&process_profile).unwrap();
+        creds_file(&process_profile, &item("fake-wrong-token"));
+        let own = tmp.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        creds_file(&own, &item("fake-own-token"));
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        let s = sub(&format!("profile = {:?}", own));
+        let (tok, src) = token_for(&s, os(&process_profile), None, None, NOW).unwrap();
+        assert!(tok == "fake-own-token", "the profile's token was not used");
+        assert_eq!(src, Source::File(own.join(".credentials.json")));
+        std::fs::remove_file(own.join(".credentials.json")).unwrap();
+        let service: &'static str = Box::leak(suffixed(&own).into_boxed_str());
+        let (kc, _) = fake_keychain(service, Some(item("fake-kc-token")));
+        let (tok, src) = token_for(&s, os(&process_profile), None, Some(&kc), NOW).unwrap();
+        assert!(tok == "fake-kc-token", "the profile's item was not used");
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: service.into()
+            }
+        );
+    }
+
+    /// AB-3041: a subscription of another vendor has no usage reader. Its
+    /// stated share decides (1 never gates, 0 pauses); any other share is
+    /// unknown, and nothing reads a Claude login for it — the real budget,
+    /// no fake reading, with a credentials file that would serve a token.
+    #[tokio::test]
+    async fn another_vendor_is_never_metered_with_a_claude_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        creds_file(tmp.path(), &item("fake-claude-token"));
+        let agy = |share: f64| SubscriptionConfig {
+            vendor: Some("agy".into()),
+            automatic_share: Some(share),
+            credentials: Some(tmp.path().join(".credentials.json")),
+            usage_url: Some("http://127.0.0.1:9/usage".into()),
+            ..Default::default()
+        };
+        let b = Budget::with_keychain(None);
+        assert_eq!(b.standing("g", &agy(1.0), NOW).await, Standing::Unlimited);
+        assert!(matches!(
+            b.standing("g", &agy(0.0), NOW).await,
+            Standing::Over {
+                case: Over::Spent,
+                ..
+            }
+        ));
+        let st = b.standing("g", &agy(0.5), NOW).await;
+        assert!(
+            matches!(&st, Standing::Unknown { message } if message.contains("no usage reader")),
+            "{st:?}"
+        );
+        let e = fetch(&agy(0.5), None, NOW).await.unwrap_err().to_string();
+        assert!(e.contains("no usage reader"), "{e}");
     }
 
     /// An existing file wins and the keychain is not asked; with no

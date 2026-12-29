@@ -299,6 +299,7 @@ describe("Layout Research nav tab", () => {
         notifications: [],
         leads: [],
         alerts: [],
+        auth: null,
       },
     });
     expect(
@@ -322,6 +323,7 @@ describe("Layout Research nav tab", () => {
         notifications: [],
         leads: [],
         alerts: [],
+        auth: null,
       },
     });
     expect(

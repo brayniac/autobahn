@@ -10,6 +10,7 @@ const EMPTY = {
   notifications: [],
   leads: [],
   alerts: [],
+  auth: null,
 };
 
 const DATA: InboxData = {

@@ -383,6 +383,9 @@ pub struct DispatchHooks {
     /// Debug builds only: stands in for the subscription usage endpoint of
     /// the automatic-work budget (AB-2514).
     pub fake_usage: Option<crate::budget::FakeUsage>,
+    /// Debug builds only: stands in for the cost endpoint of the API-credit
+    /// guard (AB-3041).
+    pub fake_credit: Option<crate::credit::FakeCredit>,
 }
 
 /// The client.toml a [`Dispatcher`] was built from.
@@ -545,12 +548,62 @@ pub struct Dispatcher {
     /// The automatic-work budget's usage readings (AB-2514), shared with
     /// the service's leads loop through [`Self::budget`].
     budget: crate::budget::Budget,
+    /// The monthly API-credit readings of the credit guard (AB-3041).
+    credit: crate::credit::CreditBudget,
 }
 
 #[derive(Deserialize)]
 struct Claim {
     task: Value,
     latest_handoff: Option<Handoff>,
+}
+
+/// A lease a dispatch may claim over (AB-3995): the holding job has
+/// recorded a failed attempt at the task, so the lease protects nothing.
+pub(crate) struct DeadLease {
+    /// The job in the lease's session id.
+    job: String,
+    /// The job's failed attempt, for the takeover note.
+    attempt: String,
+}
+
+/// The dead lease on the task `t` (a `get_task` response's `task`), if its
+/// holder is a dispatched job whose newest attempt at the task, recorded by
+/// the lease's actor, has outcome `failed` — a canceled worker's attempt
+/// is `failed` too. None for any other lease: a holder without a recorded
+/// terminal outcome may be alive and mid-upload (a release retries for up
+/// to 15 minutes), so only the server's 60-minute expiry ends its lease.
+/// The claim re-verifies on the server, atomically, so a stale read here
+/// breaks nothing.
+pub(crate) async fn dead_lease(
+    tracker: &Tracker,
+    task: &str,
+    t: &Value,
+) -> Result<Option<DeadLease>> {
+    let Some(job) = t["lease_session_id"]
+        .as_str()
+        .filter(|s| autobahn_types::is_job_id(s))
+    else {
+        return Ok(None);
+    };
+    let attempts: Value = tracker
+        .call("list_attempts", json!({ "task": task }))
+        .await?;
+    // Newest first; the job's newest attempt by the lease's own actor
+    // decides, as on the server: another actor's attempt naming the job is
+    // no evidence.
+    let newest = attempts["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["job_id"].as_str() == Some(job) && a["recorded_by"] == t["lease_holder"]);
+    Ok(newest
+        .filter(|a| a["outcome"].as_str() == Some("failed"))
+        .and_then(|a| a["id"].as_str())
+        .map(|attempt| DeadLease {
+            job: job.to_string(),
+            attempt: attempt.to_string(),
+        }))
 }
 
 /// Where a job starts and what it pushes to ([`Dispatcher::choose_base`]).
@@ -680,6 +733,11 @@ impl Dispatcher {
                 .unwrap_or_else(supervisor::own_program),
             budget: crate::budget::Budget::with_fake(if cfg!(debug_assertions) {
                 opts.dispatch_hooks.fake_usage.clone()
+            } else {
+                None
+            }),
+            credit: crate::credit::CreditBudget::with_fake(if cfg!(debug_assertions) {
+                opts.dispatch_hooks.fake_credit.clone()
             } else {
                 None
             }),
@@ -1184,6 +1242,56 @@ impl Dispatcher {
         {
             return Err(Refusal::of(anyhow!("{m}; {MISSING_ENV_FIX}")));
         }
+        // The API-credit guard (AB-3041): a worker whose key spends a
+        // monthly credit (`api_credit = "<name>"`) is refused while that
+        // credit is exhausted or unreadable — API billing past the credit
+        // charges real money, so unlike the weekly budget's warning below
+        // this guard is mandatory and fails closed. It runs before the
+        // claim, so a refused task is left as it was. The explicit
+        // `allow_over_credit` override proceeds; it is logged here and
+        // warns on the job below.
+        let credit_warning = match cfg.credit_of(&w) {
+            None => None,
+            Some((sub_name, _, credit)) => {
+                let now = chrono::Utc::now().timestamp_millis();
+                // Every worker whose key spends this credit, not only this
+                // one: the credit is the account's.
+                let backed: std::collections::HashSet<&str> = cfg
+                    .workers
+                    .iter()
+                    .filter(|(_, o)| cfg.credit_of(o).is_some_and(|(n, _, _)| n == sub_name))
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                let (cycle_start, _) = crate::credit::cycle(credit.cycle_day, now);
+                let standing = match credit_jobs(&self.state_dir, sub_name, &backed, cycle_start) {
+                    Ok(jobs) => self.credit.standing(sub_name, credit, &jobs, now).await,
+                    Err(e) => crate::credit::CreditStanding::Unknown {
+                        message: format!(
+                            "the API credit of subscription {sub_name} could not be read: the \
+                             client's records of its jobs could not be read: {e:#}"
+                        ),
+                    },
+                };
+                match standing {
+                    crate::credit::CreditStanding::Under { .. } => None,
+                    crate::credit::CreditStanding::Exhausted { message, .. }
+                    | crate::credit::CreditStanding::Unknown { message } => {
+                        if !credit.allow_over_credit {
+                            return Err(Refusal::of(anyhow!(
+                                "{message}; set allow_over_credit = true on \
+                                 [subscriptions.{sub_name}.api_credit] to dispatch anyway"
+                            )));
+                        }
+                        let m = format!(
+                            "{message}; allow_over_credit is set, so this job runs anyway and \
+                             may bill money past the credit"
+                        );
+                        tracing::warn!("dispatching {task} to worker {worker}: {m}");
+                        Some(m)
+                    }
+                }
+            }
+        };
         // The job's supervisor token for a role, else the worker's own.
         let own_token = w.resolve_token(worker, &self.parent_env);
         let token = match &role {
@@ -1276,9 +1384,21 @@ impl Dispatcher {
         let current: Value = tracker
             .call("get_task", json!({ "task": task, "detail": "full" }))
             .await?;
-        if let Some(holder) = current["task"]["lease_holder"].as_str() {
-            bail!("{task} is leased by {holder}; it can be dispatched once released");
-        }
+        // A lease whose holding job has recorded a failed attempt protects
+        // nothing: the job is over, and only its skipped release kept the
+        // lease (AB-3995). The claim below breaks it, naming the job, and
+        // the server verifies the attempt again inside the claim. Any other
+        // lease still protects work — its holder may be alive and
+        // mid-upload — so the dispatch is refused as before.
+        let over = match current["task"]["lease_holder"].as_str() {
+            None => None,
+            Some(holder) => match dead_lease(&tracker, task, &current["task"]).await? {
+                Some(d) => Some(d),
+                None => {
+                    bail!("{task} is leased by {holder}; it can be dispatched once released")
+                }
+            },
+        };
         if let Some(g) = &opts.group {
             let now = crate::groups::task_text_sha256(&current["task"]);
             if now != g.file.task_text_sha256 {
@@ -1291,10 +1411,15 @@ impl Dispatcher {
                 )));
             }
         }
-        let prior_state = current["task"]["state"]
-            .as_str()
-            .unwrap_or("ready")
-            .to_string();
+        // Over a dead lease the task is `in_progress` with the dead job's
+        // claim; the claim breaks the lease first and puts the task back
+        // where that claim took it from, as an expiry would (AB-3995), so
+        // that origin is the state this job gives the task back to.
+        let prior_state = match (&over, current["task"]["in_progress_from"].as_str()) {
+            (Some(_), Some(from)) if current["task"]["state"] == "in_progress" => from,
+            _ => current["task"]["state"].as_str().unwrap_or("ready"),
+        }
+        .to_string();
         if cfg!(debug_assertions)
             && let Some(p) = &self.dispatch_hooks.pause_before_claim
         {
@@ -1408,6 +1533,9 @@ impl Dispatcher {
             claim_args["group"] = json!(g.file.id);
             claim_args["slot"] = json!(g.slot);
         }
+        if let Some(d) = &over {
+            claim_args["over_failed_job"] = json!(d.job);
+        }
         let claim: Claim = match tracker.call("claim_task", claim_args).await {
             Ok(c) => c,
             Err(e) => {
@@ -1417,6 +1545,13 @@ impl Dispatcher {
         };
         if cfg!(debug_assertions) && self.dispatch_hooks.stop_after_claim {
             bail!("dispatch stopped after its claim (test hook)");
+        }
+        if let Some(d) = &over {
+            tracing::info!(
+                "job {id}: took the lease of {task} over from failed job {} (attempt {})",
+                d.job,
+                d.attempt
+            );
         }
         crate::faults::pause("dispatch_after_claim").await?;
         let release_prior = |e: &anyhow::Error| {
@@ -1488,6 +1623,15 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        if let Some(d) = &over {
+            // In the job's record too, not only the client's log: whoever
+            // reads the job learns the lease was not free.
+            prepared.warnings.push(format!(
+                "took the lease over from failed job {} (attempt {})",
+                d.job, d.attempt
+            ));
+        }
+        prepared.warnings.extend(credit_warning);
         if let scope::Scope::Warn(m) = scope::check(cfg, &self.parent_env, worker, &w) {
             prepared.warnings.push(m);
         }
@@ -1675,6 +1819,7 @@ impl Dispatcher {
             memory_fetch_status: prepared.memory_fetch_status,
             gateway: gateway_job.clone(),
             sandbox: sandbox.map(|s| s.spec),
+            api_credit: w.api_credit.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -4120,6 +4265,122 @@ pub(crate) fn attach_trajectory(
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
+}
+
+/// The ledger entry of an ended job of a credit-backed worker, from its job
+/// directory, with the name of the subscription whose credit it spent;
+/// `None` for a job that has not ended or whose worker names no credit.
+/// The cost is what its agent reported in the trajectory. The credit error
+/// is the agent's own terminal error in the trajectory
+/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job,
+/// never a line the job only read or quoted.
+pub(crate) fn credit_entry_of(
+    id: &str,
+    st: &jobfiles::State,
+    spec: &jobfiles::Spec,
+) -> Option<(String, crate::credit::LedgerEntry)> {
+    if st.phase != Phase::Done {
+        return None;
+    }
+    let name = spec.api_credit.clone()?;
+    let dir = spec.job_dir.join(TRAJECTORY_DIR);
+    let format = spec.worker_config.trajectory_format.as_deref();
+    let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
+    let mut too_low = st.job.state == JobState::Failed
+        && st
+            .job
+            .error
+            .as_deref()
+            .is_some_and(crate::credit::says_too_low);
+    feed_trajectory_files(&dir, None, &mut |l| {
+        too_low |= crate::credit::is_terminal_too_low(l)
+    });
+    Some((
+        name,
+        crate::credit::LedgerEntry {
+            job: id.to_string(),
+            ended_at_ms: st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64,
+            cost_usd,
+            too_low,
+        },
+    ))
+}
+
+/// Write job `id`'s entry to its credit's ledger if it is an ended job of a
+/// credit-backed worker and the ledger has no entry for it yet. The job's
+/// supervisor calls this when it ends, and gc before it removes anything
+/// of the job, so the entry outlives the job directory.
+pub(crate) fn record_credit_job(
+    state_dir: &Path,
+    id: &str,
+    st: &jobfiles::State,
+    spec: &jobfiles::Spec,
+    now_ms: i64,
+) -> Result<()> {
+    let Some((name, entry)) = credit_entry_of(id, st, spec) else {
+        return Ok(());
+    };
+    if crate::credit::read_ledger(state_dir, &name)?
+        .iter()
+        .any(|e| e.job == id)
+    {
+        return Ok(());
+    }
+    crate::credit::record_ledger(state_dir, &name, entry, now_ms)
+}
+
+/// The client's own records of the ended jobs that spent the credit of
+/// subscription `name` on this machine at or after `since_ms`, for the
+/// API-credit guard (AB-3041; AB-3275, "Measured spend, covering the lag"):
+/// the credit's ledger, which outlives the job directories gc removes, and
+/// any ended job directory that the ledger lacks and whose spec names a
+/// credit, for a worker in `workers` or for this credit. A job whose spec
+/// names no credit is not counted. A running job has reported no cost yet
+/// and is not counted. An unreadable ledger, or the unreadable spec of
+/// an ended job of a worker in `workers`, is an error, which refuses the
+/// dispatch. A job whose state cannot be read is left out: its worker is
+/// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
+/// limits).
+pub(crate) fn credit_jobs(
+    state_dir: &Path,
+    name: &str,
+    workers: &std::collections::HashSet<&str>,
+    since_ms: i64,
+) -> Result<Vec<crate::credit::JobCost>> {
+    let ledger = crate::credit::read_ledger(state_dir, name)?;
+    let recorded: std::collections::HashSet<&str> = ledger.iter().map(|e| e.job.as_str()).collect();
+    let mut out: Vec<_> = ledger.iter().map(|e| e.cost()).collect();
+    let layout = Layout::new(state_dir);
+    for id in layout.job_ids() {
+        if recorded.contains(id.as_str()) {
+            continue;
+        }
+        let ctl = layout.ctl(&id);
+        let Ok(st) = jobfiles::read_state(&ctl) else {
+            continue;
+        };
+        if st.phase != Phase::Done {
+            continue;
+        }
+        let backed = workers.contains(st.job.worker.as_str());
+        let spec = match jobfiles::read_spec(&ctl) {
+            Ok(s) => s,
+            Err(e) if backed => {
+                return Err(e.context(format!(
+                    "reading the record of job {id} of credit-backed worker {}",
+                    st.job.worker
+                )));
+            }
+            Err(_) => continue,
+        };
+        if let Some((n, entry)) = credit_entry_of(&id, &st, &spec)
+            && (backed || n == name)
+        {
+            out.push(entry.cost());
+        }
+    }
+    out.retain(|j| j.at_ms >= since_ms);
+    Ok(out)
 }
 
 /// The first valid `conversation_id` of an Antigravity stream's `init` events
