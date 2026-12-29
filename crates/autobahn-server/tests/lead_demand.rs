@@ -772,7 +772,10 @@ async fn ready_aged_also_reports_a_ready_dispatch() {
     // clean end, so a named task is reported under both.
     assert_eq!(
         of(&d, "ready_aged"),
-        [(named.clone(), T0 + 45 * MIN), (other.clone(), T0 + 45 * MIN)]
+        [
+            (named.clone(), T0 + 45 * MIN),
+            (other.clone(), T0 + 45 * MIN)
+        ]
     );
     // Kind order: ready_dispatch, then ready_aged.
     let kinds: Vec<&str> = d.reasons.iter().map(|r| r.kind.as_str()).collect();
