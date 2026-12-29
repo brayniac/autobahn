@@ -147,10 +147,13 @@ built five minutes after 7e72d591 merged.
 - Not shown: seeding on a profile with a real login. The keys were
   already settled when checked, and `ok` does not say whether the client
   seeded them or the owner answered the dialogs. `leads check` never
-  seeds and never prints `seeded`; only the launch preflight does.
+  seeds and never prints `seeded`; only the leads loop's preflight seeds,
+  and it reports `<KEY>: seeded ...`.
 
 ## Left to do
 
 - Seeding on a profile with a real login is unobserved. The first launch
-  on a new lead profile on macOS shows it: the launch preflight reports
-  `first-run prompts: seeded`.
+  on a new lead profile on macOS shows it: the leads loop's line for that
+  round reads `<KEY>: seeded hasCompletedOnboarding = true,
+  claudeInChromeDefaultEnabled = false in <profile>/.claude.json`
+  (`leads/mod.rs`, the `State::Seeded` branch).
