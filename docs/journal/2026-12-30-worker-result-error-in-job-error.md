@@ -39,6 +39,15 @@ Tests: `a_failed_worker_error_has_its_result_error_text` and
 `crates/autobahn-client/tests/dispatch.rs`;
 `a_stream_error_is_one_cut_line_of_an_error_result_only` in `dispatch.rs`.
 
+Verification on 2026-12-30, on a host at load average about 240:
+`.autobahn/pre-handoff` printed `pre-handoff: ok`. In
+`cargo test --locked -p autobahn-client --no-fail-fast` every test passed,
+but the `dispatch` target's test-hygiene check reported a leaked temp dir. A
+rerun of that target left nothing behind but failed
+`an_idle_worker_is_stopped_with_sigterm_and_its_work_committed` on a deadline
+assertion, and that test passed when rerun by name. Neither failure touches
+this change's paths.
+
 ## Decisions
 
 - Only an error result counts. A non-error result followed by exit 1 adds
