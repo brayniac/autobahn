@@ -6,6 +6,12 @@
 //!   `owner_question_asked` and queues a push notification
 //!   (`super::notifications`). The same open question text on the same task
 //!   returns the existing question, so a respawned lead does not ask twice.
+//!   A question is a `decision` (the default: the owner picks an option) or
+//!   an `action` (AB-3986): something only the owner can do, stated in one
+//!   plain line of at most [`MAX_ACTION_CHARS`] characters, with the
+//!   options defaulting to done ("Done") and wont ("Not doing this") so the
+//!   caller leaves options and recommendation out. The web inbox lists an
+//!   open action as a "Waiting on you" to-do, not a question card.
 //! - `answer_question` is open only to a human actor with access to the
 //!   project, so an agent cannot answer its own question. It records
 //!   `owner_answered` and removes `needs-owner` when no open question is
@@ -35,6 +41,13 @@ use crate::model::{Actor, Task, ts};
 
 /// The label a task with an open owner question carries.
 pub const NEEDS_OWNER_LABEL: &str = "needs-owner";
+/// The kinds of a question: the owner picks an option, or does something
+/// only the owner can do.
+pub const KIND_DECISION: &str = "decision";
+pub const KIND_ACTION: &str = "action";
+/// Longest `action` question, in characters: one plain line saying what the
+/// owner does.
+pub const MAX_ACTION_CHARS: usize = 200;
 /// The answer that picks no option; it needs a note.
 pub const OTHER_ANSWER: &str = "other";
 /// Fewest and most options a question may have.
@@ -66,14 +79,24 @@ pub struct QuestionOption {
 /// An `ask_owner` call, after the task.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct NewQuestion {
-    /// The question, markdown: one paragraph to a few.
+    /// "decision" (default): the owner picks an option. "action": something
+    /// only the owner can do; question is then one plain line (no markdown,
+    /// at most 200 characters) saying what, options and recommendation are
+    /// left out (they default to done "Done" / wont "Not doing this",
+    /// recommending done), and steps go in context.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The question, markdown: one paragraph to a few. For kind "action":
+    /// one plain line saying what the owner does.
     pub question: String,
     /// Markdown, optional: what you saw and why you ask.
     #[serde(default)]
     pub context: Option<String>,
-    /// 2 to 8 choices.
+    /// 2 to 8 choices. Leave out for kind "action".
+    #[serde(default)]
     pub options: Vec<QuestionOption>,
-    /// The id of the option you recommend.
+    /// The id of the option you recommend. Leave out for kind "action".
+    #[serde(default)]
     pub recommendation: String,
     /// Whether the owner may answer "other" with a note. Default true.
     #[serde(default)]
@@ -109,6 +132,8 @@ pub struct OwnerQuestion {
     pub task: String,
     /// open, answered, applied or withdrawn.
     pub state: String,
+    /// "decision" or "action".
+    pub kind: String,
     pub question: String,
     pub context: Option<String>,
     pub options: Vec<QuestionOption>,
@@ -158,6 +183,7 @@ struct Row {
     task: String,
     number: i64,
     state: String,
+    kind: String,
     question: String,
     context: Option<String>,
     options: String,
@@ -188,6 +214,7 @@ impl Row {
             id: question_id(&self.task, self.number),
             task: self.task,
             state: self.state,
+            kind: self.kind,
             question: self.question,
             context: self.context,
             options,
@@ -214,7 +241,7 @@ impl Row {
 /// The columns of [`Row`], over `owner_questions q` joined to its task `t`
 /// and project `p`.
 pub(crate) const QUESTION_SELECT: &str = "SELECT q.id, \
-    p.key || '-' || t.number AS task, q.number, q.state, q.question, q.context, \
+    p.key || '-' || t.number AS task, q.number, q.state, q.kind, q.question, q.context, \
     q.options, q.recommendation, q.allow_other, q.applied_by, q.client_id, \
     q.asked_by AS asked_by_id, ab.display AS asked_by, q.asked_session, q.created_at, \
     q.answer, q.answer_note, an.display AS answered_by, q.answered_at, q.applied_note, \
@@ -276,6 +303,7 @@ fn req_text(what: &str, s: &str, max: usize) -> Result<String> {
 
 /// A new question, checked and trimmed.
 struct Checked {
+    kind: String,
     question: String,
     context: Option<String>,
     options: Vec<QuestionOption>,
@@ -286,17 +314,70 @@ struct Checked {
     session: Option<String>,
 }
 
+/// The default options of an `action` question: the owner ticks it off done
+/// or declines it.
+fn action_options() -> Vec<QuestionOption> {
+    vec![
+        QuestionOption {
+            id: "done".into(),
+            label: "Done".into(),
+            detail: None,
+        },
+        QuestionOption {
+            id: "wont".into(),
+            label: "Not doing this".into(),
+            detail: None,
+        },
+    ]
+}
+
 fn check_question(q: &NewQuestion) -> Result<Checked> {
-    let question = req_text("question", &q.question, MAX_QUESTION_CHARS)?;
+    let kind = match q.kind.as_deref().map(str::trim) {
+        None | Some("") | Some(KIND_DECISION) => KIND_DECISION,
+        Some(KIND_ACTION) => KIND_ACTION,
+        Some(other) => {
+            return Err(Error::Invalid(format!(
+                "kind must be \"{KIND_DECISION}\" or \"{KIND_ACTION}\", not {other:?}"
+            )));
+        }
+    };
+    let question = if kind == KIND_ACTION {
+        let line = req_text("question", &q.question, MAX_ACTION_CHARS)?;
+        if line.contains('\n') {
+            return Err(Error::Invalid(
+                "an action is one plain line saying what the owner does; \
+                 put the steps in context"
+                    .into(),
+            ));
+        }
+        line
+    } else {
+        req_text("question", &q.question, MAX_QUESTION_CHARS)?
+    };
     let context = opt_text("context", q.context.as_deref(), MAX_CONTEXT_CHARS)?;
-    if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&q.options.len()) {
+    // An action defaults its options and recommendation, so the caller
+    // leaves both out; given options are checked as for a decision.
+    let defaulted = kind == KIND_ACTION && q.options.is_empty();
+    let given_options;
+    let given_recommendation;
+    let (q_options, q_recommendation) = if defaulted {
+        given_options = action_options();
+        given_recommendation = match q.recommendation.trim() {
+            "" => "done".to_string(),
+            r => r.to_string(),
+        };
+        (&given_options, given_recommendation.as_str())
+    } else {
+        (&q.options, q.recommendation.as_str())
+    };
+    if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&q_options.len()) {
         return Err(Error::Invalid(format!(
             "a question has {MIN_OPTIONS} to {MAX_OPTIONS} options, not {}",
-            q.options.len()
+            q_options.len()
         )));
     }
-    let mut options = Vec::with_capacity(q.options.len());
-    for o in &q.options {
+    let mut options = Vec::with_capacity(q_options.len());
+    for o in q_options {
         let id = o.id.trim();
         if !valid_option_id(id) {
             return Err(Error::Invalid(format!(
@@ -330,11 +411,11 @@ fn check_question(q: &NewQuestion) -> Result<Checked> {
             )?,
         });
     }
-    let recommendation = q.recommendation.trim().to_string();
+    let recommendation = q_recommendation.trim().to_string();
     if !options.iter().any(|o| o.id == recommendation) {
         return Err(Error::Invalid(format!(
             "recommendation {:?} names none of the options ({})",
-            q.recommendation,
+            q_recommendation,
             options
                 .iter()
                 .map(|o| o.id.as_str())
@@ -359,6 +440,7 @@ fn check_question(q: &NewQuestion) -> Result<Checked> {
     };
     let session = opt_text("session", q.session.as_deref(), MAX_SESSION_CHARS)?;
     Ok(Checked {
+        kind: kind.to_string(),
         question,
         context,
         options,
@@ -508,10 +590,11 @@ impl Service {
         }
         let same: Option<i64> = sqlx::query_scalar(
             "SELECT number FROM owner_questions WHERE task_id = ? AND state = 'open' \
-             AND question = ? ORDER BY number LIMIT 1",
+             AND question = ? AND kind = ? ORDER BY number LIMIT 1",
         )
         .bind(&t.id)
         .bind(&c.question)
+        .bind(&c.kind)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(n) = same {
@@ -533,14 +616,15 @@ impl Service {
         let row_id = new_id();
         sqlx::query(
             "INSERT INTO owner_questions (id, task_id, number, asked_by, asked_session, \
-             question, context, options, recommendation, allow_other, applied_by, client_id, \
-             created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             kind, question, context, options, recommendation, allow_other, applied_by, \
+             client_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row_id)
         .bind(&t.id)
         .bind(number)
         .bind(&actor.id)
         .bind(&c.session)
+        .bind(&c.kind)
         .bind(&c.question)
         .bind(&c.context)
         .bind(&options)
@@ -565,6 +649,7 @@ impl Service {
                 &mut tx,
                 QueuedQuestion {
                     question_row_id: &row_id,
+                    kind: &c.kind,
                     project_id: &t.project_id,
                     project_key: &t.project,
                     task_id: &t.id,
@@ -588,6 +673,7 @@ impl Service {
             "owner_question_asked",
             json!({
                 "question": id,
+                "kind": c.kind,
                 "options": c.options.iter().map(|o| &o.id).collect::<Vec<_>>(),
                 "recommendation": c.recommendation,
                 "applied_by": c.applied_by,
@@ -826,14 +912,13 @@ impl Service {
     }
 
     /// Open tasks labelled `needs-owner` with no open question, as
-    /// (reference, title, project key), newest first: the inbox's
-    /// "unstructured" questions, written in the task body.
-    pub async fn unstructured_owner_tasks(
-        &self,
-        actor: &Actor,
-    ) -> Result<Vec<(String, String, String)>> {
+    /// (reference, project key): the label without an open question is lead
+    /// hygiene debt (AB-3986) — a lead converts such a task to an
+    /// `ask_owner` question or removes the label. The inbox and the
+    /// overview count them; the owner is not asked to read them.
+    pub async fn unconverted_owner_tasks(&self, actor: &Actor) -> Result<Vec<(String, String)>> {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT p.key || '-' || t.number, t.title, p.key FROM tasks t \
+            "SELECT p.key || '-' || t.number, p.key FROM tasks t \
              JOIN projects p ON p.id = t.project_id \
              JOIN task_labels l ON l.task_id = t.id AND l.label = ",
         );

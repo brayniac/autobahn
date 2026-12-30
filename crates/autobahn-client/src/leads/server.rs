@@ -156,6 +156,11 @@ pub struct Registration {
 /// The owner question the client asks when a project's lead keeps dying.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerQuestion {
+    /// "decision" (None reads as decision on the server) or "action"
+    /// (AB-3986). Sent either way; a server older than the kind ignores
+    /// the field, so an action's options are passed explicitly and such a
+    /// server files it as a decision with the same answers.
+    pub kind: Option<String>,
     pub question: String,
     pub context: String,
     pub options: Vec<Value>,
@@ -218,6 +223,9 @@ pub trait LeadServer {
     /// `ask_owner` with `applied_by: "client"`. Returns the question id.
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String>;
     async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()>;
+    /// Withdraw an open or answered question this client asked, when it no
+    /// longer matters (for example the login it asked about is valid now).
+    async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()>;
 }
 
 /// [`LeadServer`] over the client's [`Tracker`].
@@ -385,12 +393,7 @@ impl LeadServer for TrackerServer {
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String> {
         let v: Value = self
             .t()
-            .call(
-                "ask_owner",
-                json!({"task": task, "question": q.question, "context": q.context,
-                       "options": q.options, "recommendation": q.recommendation,
-                       "allow_other": true, "applied_by": "client", "client": client}),
-            )
+            .call("ask_owner", ask_owner_args(task, q, client))
             .await?;
         v["id"]
             .as_str()
@@ -408,11 +411,45 @@ impl LeadServer for TrackerServer {
             .await?;
         Ok(())
     }
+
+    async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call("withdraw_question", json!({"id": id, "reason": reason}))
+            .await?;
+        Ok(())
+    }
+}
+
+/// The `ask_owner` arguments for a question this client applies itself.
+fn ask_owner_args(task: &str, q: &OwnerQuestion, client: &str) -> Value {
+    json!({"task": task, "kind": q.kind, "question": q.question,
+           "context": q.context,
+           "options": q.options, "recommendation": q.recommendation,
+           "allow_other": true, "applied_by": "client", "client": client})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_owner_sends_the_kind() {
+        let q = OwnerQuestion {
+            kind: Some("action".into()),
+            question: "Sign in.".into(),
+            context: "why".into(),
+            options: vec![json!({"id": "done", "label": "Done"})],
+            recommendation: "done".into(),
+        };
+        let v = ask_owner_args("AB-1", &q, "c1");
+        assert_eq!(v["kind"], "action");
+        assert_eq!(v["task"], "AB-1");
+        assert_eq!(v["applied_by"], "client");
+        assert_eq!(v["client"], "c1");
+        assert_eq!(v["recommendation"], "done");
+        assert_eq!(v["options"][0]["id"], "done");
+    }
 
     #[test]
     fn demand_parses_the_servers_shape() {

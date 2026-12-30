@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionRow from "../lib/ActionRow.svelte";
   import Layout from "../lib/Layout.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
@@ -66,20 +67,25 @@
         <QuestionCard {q} auth={data.auth} {fetchImpl} {store} />
       {/each}
     {/if}
-    {#if data.unstructured.length > 0}
-      <h3>Unstructured</h3>
+    {#if data.waiting.length > 0}
+      <h3>Waiting on you</h3>
       <p class="muted">
-        Tasks labelled needs-owner with the question in the task body. Answer by
-        editing the task.
+        Things only you can do, each one line. Tick one off with Done, or
+        decline it.
       </p>
-      <ul class="unstructured">
-        {#each data.unstructured as u (u.reference)}
-          <li>
-            <a href={taskHref(u.reference)}>{u.reference}</a>
-            {u.title}
-          </li>
+      <ul class="waiting">
+        {#each data.waiting as w (w.id)}
+          <ActionRow {w} auth={data.auth} {fetchImpl} {store} />
         {/each}
       </ul>
+    {/if}
+    {#if data.needs_conversion > 0}
+      <p class="muted needs-conversion">
+        {data.needs_conversion} needs-owner
+        {data.needs_conversion === 1 ? "task carries" : "tasks carry"} no open question,
+        for the next lead to convert into a question or unlabel. Nothing for you to
+        read.
+      </p>
     {/if}
   </section>
 

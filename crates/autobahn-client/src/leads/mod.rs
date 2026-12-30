@@ -190,6 +190,29 @@ pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> 
     current
 }
 
+/// The client-wide host gate notices (AB-4231): one kind per gate, so a
+/// change of gate tells the sessions again, while a moving reading under the
+/// same gate updates the text in place (`keep_since`, as the budget notices
+/// do) rather than telling every session at each new reading. The settle
+/// time is passing, not a state to tell anyone, and has no notice.
+fn host_notices(state_dir: &Path, hold: Option<&crate::host::Hold>, now: i64) {
+    use crate::host::Gate;
+    for g in [Gate::Cap, Gate::Floor] {
+        let message = hold
+            .filter(|h| h.gate == g)
+            .map(|h| format!("the host gate holds launches and dispatches: {}", h.why));
+        set_notice_inner(
+            state_dir,
+            "",
+            &format!("host-{}", g.key()),
+            message.as_deref(),
+            now,
+            true,
+            None,
+        );
+    }
+}
+
 fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>, now: i64) {
     set_notice_inner(state_dir, project, kind, message, now, false, None);
 }
@@ -759,6 +782,15 @@ pub struct Loop<S, M, C> {
     /// and a test that is not about the preflight leaves it unset so the
     /// loop does not touch the machine's own CLI config.
     pub preflight: Option<preflight::LeadEnv>,
+    /// Where the host gate reads MemAvailable (AB-4231):
+    /// [`crate::host::MEMINFO`]; a test points it at a file of its own.
+    pub meminfo: PathBuf,
+    /// Whether the round has said that the floor is set but the OS gives no
+    /// MemAvailable reading, once per service run.
+    warned_meminfo: bool,
+    /// Whether the round has warned that the agent cap is not above
+    /// `max_concurrent`, once per service run.
+    warned_cap: bool,
 }
 
 fn hash(s: &str) -> u64 {
@@ -812,6 +844,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             warned_unknown: HashSet::new(),
             fell_back: HashSet::new(),
             preflight: None,
+            meminfo: PathBuf::from(crate::host::MEMINFO),
+            warned_meminfo: false,
+            warned_cap: false,
         }
     }
 
@@ -901,6 +936,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
         for (k, d) in &demands {
             self.apply_answers(k, d, &mut did).await;
+            self.apply_credentials_answer(k, d, &mut did).await;
         }
 
         // Watch every session on record.
@@ -949,6 +985,39 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         let mut running = (recorded.len() + unknown.len()) as u32;
+        // The host gate (AB-4231): the notice names the gate that holds
+        // now, so `leads list` shows it; each launch below decides on a
+        // fresh reading under `locks/host.lock`. Without `[host]` gates,
+        // nothing is read, and a notice left from before is cleared.
+        let hold = if cfg.host.gates() {
+            let host_avail = crate::host::available_mib(&self.meminfo);
+            if cfg.host.min_available_mib.is_some() && host_avail.is_none() && !self.warned_meminfo
+            {
+                self.warned_meminfo = true;
+                tracing::warn!(
+                    "leads: [host] min_available_mib is set but {} has no MemAvailable \
+                     reading on this OS; only max_agent_jobs gates",
+                    self.meminfo.display()
+                );
+            }
+            if let Some(w) = cfg.host.cap_warning(leads)
+                && !self.warned_cap
+            {
+                self.warned_cap = true;
+                tracing::warn!("leads: {w}");
+            }
+            crate::host::blocked(
+                &cfg.host,
+                &crate::host::Reading {
+                    available_mib: host_avail,
+                    agents: self.host_agents(cfg, running),
+                    since_admission_ms: None,
+                },
+            )
+        } else {
+            None
+        };
+        host_notices(&self.state_dir, hold.as_ref(), now);
         let logins = self
             .credentials_preflight(cfg, &enabled, now, &mut did)
             .await;
@@ -1086,6 +1155,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     .as_deref(),
                 now,
             );
+            // The host gate (AB-4231), read fresh for each launch under
+            // `locks/host.lock`, held through the launch: a queued job
+            // cannot leave the queue between this reading and the launch,
+            // and the next launch sees this one in the count and the
+            // settle time. `running` has this round's launches.
+            let (host_lock, host_gate) = self.host_admission(cfg, running);
             let launches = pd.launches();
             let deaths = pd.deaths();
             let disabled = pd.disabled();
@@ -1104,14 +1179,26 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 disabled: disabled.as_deref(),
                 refusal: refused.as_deref(),
                 over_budget: over_budget.as_deref(),
+                host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
             match v {
                 Verdict::Launch => {
                     if self
-                        .launch(k, p, chosen.as_ref(), last.as_ref(), now, &mut did)
+                        .launch(
+                            k,
+                            p,
+                            chosen.as_ref(),
+                            last.as_ref(),
+                            cfg.host.lead_properties(),
+                            now,
+                            &mut did,
+                        )
                         .await
                     {
+                        if host_lock.is_some() {
+                            crate::host::record_admission(&self.state_dir);
+                        }
                         running += 1;
                     }
                 }
@@ -1224,6 +1311,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         if let Some(t) = &held
             && Some(t.kind.as_str()) != kind
         {
+            // The action asked on the task (AB-3986) no longer applies:
+            // withdraw it so it leaves the inbox with the task. One already
+            // answered and applied refuses; the task closes either way.
+            if let Some(q) = &t.question
+                && let Err(e) = self
+                    .server
+                    .withdraw_question(q, "the login check no longer reports this")
+                    .await
+            {
+                tracing::debug!("leads: withdrawing {q} failed: {e:#}");
+            }
             match self.server.close_owner_task(&t.task).await {
                 Ok(()) => {
                     let _ = state::set_credentials_task(&self.state_dir, None);
@@ -1241,7 +1339,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let Some(kind) = kind else {
             return Some(logins);
         };
-        if state::credentials_task(&self.state_dir).is_some() {
+        // A task held with no question (the ask failed, the owner answered
+        // `done` while the login still fails, or the state file is from a
+        // client before actions) is asked on again, once per round until
+        // an ask succeeds (AB-3986 review).
+        let held = state::credentials_task(&self.state_dir);
+        if held.as_ref().is_some_and(|t| t.question.is_some()) {
             return Some(logins);
         }
         let title = if kind == "expired" {
@@ -1277,19 +1380,75 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 "Automatic leads still launch until the login expires. "
             }
         );
-        match self.server.owner_task(&project, &title, &body).await {
-            Ok(task) => {
+        // The owner's own step is asked as an `ask_owner` action (AB-3986):
+        // one line, the default done/wont answers, applied by this client,
+        // so the task is a "Waiting on you" to-do in the web inbox instead
+        // of a bare label. The options are passed explicitly: a server
+        // older than the kind ignores the field and files a decision with
+        // the same answers.
+        let action_line = if kind == "expired" {
+            format!(
+                "Sign in {} on {}.",
+                named(preflight::State::Fail),
+                self.display
+            )
+        } else {
+            format!(
+                "Sign in {} on {} before it expires.",
+                named(preflight::State::Warn),
+                self.display
+            )
+        };
+        let action = OwnerQuestion {
+            kind: Some("action".into()),
+            question: action_line,
+            context: body.clone(),
+            options: vec![
+                serde_json::json!({"id": "done", "label": "Done"}),
+                serde_json::json!({"id": "wont", "label": "Not doing this"}),
+            ],
+            recommendation: "done".into(),
+        };
+        let (project, task) = match held {
+            Some(t) => (t.project, t.task),
+            None => match self.server.owner_task(&project, &title, &body).await {
+                Ok(task) => {
+                    // Saved before the ask, so a failed ask is retried on
+                    // this task next round rather than opening another.
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            kind: kind.into(),
+                            project: project.clone(),
+                            task: task.clone(),
+                            question: None,
+                        }),
+                    );
+                    did.push(format!("{project}: owner task {task}: {title}"));
+                    (project, task)
+                }
+                Err(e) => {
+                    tracing::warn!("leads: opening the credentials task failed: {e:#}");
+                    return Some(logins);
+                }
+            },
+        };
+        match self.server.ask_owner(&task, &action, &self.client).await {
+            Ok(id) => {
                 let _ = state::set_credentials_task(
                     &self.state_dir,
                     Some(&state::CredentialsTask {
                         kind: kind.into(),
                         project: project.clone(),
                         task: task.clone(),
+                        question: Some(id.clone()),
                     }),
                 );
-                did.push(format!("{project}: owner task {task}: {title}"));
+                did.push(format!("{project}: asked {id} on {task}"));
             }
-            Err(e) => tracing::warn!("leads: opening the credentials task failed: {e:#}"),
+            Err(e) => {
+                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}")
+            }
         }
         Some(logins)
     }
@@ -1382,6 +1541,69 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
+    /// The answer to the credentials task's action (AB-3986): the owner
+    /// ticked it off (`done`) or declined it (`wont`). Either way the
+    /// client keeps checking the login before each launch and closes the
+    /// task when a check passes; the apply note says so, and the task's
+    /// state file keeps the question so the close withdraws an unanswered
+    /// one.
+    async fn apply_credentials_answer(&mut self, key: &str, d: &Demand, did: &mut Vec<String>) {
+        let Some(t) = state::credentials_task(&self.state_dir) else {
+            return;
+        };
+        if t.project != key {
+            return;
+        }
+        let Some(id) = &t.question else {
+            return;
+        };
+        let Some(q) = d.client_questions.iter().find(|q| &q.id == id) else {
+            return;
+        };
+        if q.state != "answered" {
+            return;
+        }
+        let note = match q.answer.as_deref() {
+            Some("done") => format!(
+                "the client checks the login before each launch and closes {} when a \
+                 check passes",
+                t.task
+            ),
+            Some("wont") => format!(
+                "recorded; no automatic lead launches under an expired login, and {} \
+                 stays open until a check passes",
+                t.task
+            ),
+            other => format!(
+                "the client took no action on the answer {}{}",
+                other.unwrap_or("?"),
+                q.answer_note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+            ),
+        };
+        match self.server.apply_answer(&q.id, &note, &self.client).await {
+            Ok(()) => {
+                // `done` while the task is still held means the login still
+                // failed its last check: forget the question so the next
+                // failing check asks again. `wont` keeps it, so the owner
+                // is not asked again (AB-3986 review).
+                if q.answer.as_deref() == Some("done") {
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            question: None,
+                            ..t.clone()
+                        }),
+                    );
+                }
+                did.push(format!("{key}: applied the answer to {}: {note}", q.id))
+            }
+            Err(e) => tracing::warn!("leads {key}: apply_answer {} failed: {e:#}", q.id),
+        }
+    }
+
     async fn ask_keeps_dying(&mut self, key: &str, now: i64, did: &mut Vec<String>) {
         let pd = self.pd(key);
         let log = newest_log(&pd.dir)
@@ -1422,6 +1644,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} stopped at an interactive prompt the \
                      launch preflight does not know (the screen is below), so the client stopped \
@@ -1448,6 +1671,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
                      client stopped launching it. Reset and retry, or disable automatic leads for \
@@ -2044,12 +2268,49 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         self.debounce.insert(key.to_string(), 0);
     }
 
+    /// The host gate for one launch (AB-4231): `locks/host.lock`, to hold
+    /// through the launch, and why the gate holds, from a fresh reading with
+    /// `leads` lead sessions running. Without `[host]` gates, neither.
+    fn host_admission(&self, cfg: &Config, leads: u32) -> (Option<std::fs::File>, Option<String>) {
+        if !cfg.host.gates() {
+            return (None, None);
+        }
+        let lock = match crate::host::try_lock(&self.state_dir) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return (
+                    None,
+                    Some("another admission (a queued job or a launch) is at the gate".into()),
+                );
+            }
+            Err(e) => return (None, Some(format!("taking locks/host.lock: {e}"))),
+        };
+        let r = crate::host::Reading {
+            available_mib: crate::host::available_mib(&self.meminfo),
+            agents: self.host_agents(cfg, leads),
+            since_admission_ms: crate::host::since_admission_ms(&self.state_dir),
+        };
+        let why = crate::host::blocked(&cfg.host, &r).map(|h| h.why);
+        (Some(lock), why)
+    }
+
+    /// The agents the cap counts with `leads` lead sessions running: those
+    /// and the running jobs. Without `max_agent_jobs`, 0, read from nothing.
+    fn host_agents(&self, cfg: &Config, leads: u32) -> u32 {
+        if cfg.host.max_agent_jobs.is_none() {
+            return 0;
+        }
+        leads + crate::host::running_jobs(&self.state_dir, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &mut self,
         key: &str,
         p: &LeadProject,
         chosen: Option<&Chosen>,
         last: Option<&LastEnd>,
+        props: Vec<String>,
         now: i64,
         did: &mut Vec<String>,
     ) -> bool {
@@ -2116,6 +2377,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             unset,
             argv,
             unit: tmux::scope_unit(key, &session),
+            // The lead scope's memory bounds ([host], AB-4231).
+            props,
         };
         self.debounce.insert(key.to_string(), 0);
         match self.mux.launch(&l) {

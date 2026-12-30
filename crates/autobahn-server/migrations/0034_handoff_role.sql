@@ -9,5 +9,5 @@
 ALTER TABLE handoffs ADD COLUMN role TEXT;
 
 -- Rollback without restoring a backup: stop autobahn-server, drop the column,
--- delete this migration's row from _sqlx_migrations (version 33), then start
+-- delete this migration's row from _sqlx_migrations (version 34), then start
 -- the previous version. The statements are in CHANGELOG.md.

@@ -343,9 +343,6 @@ fn needs_you_detail(s: &StageSignals, now: i64) -> String {
             one_line(&excerpt(&q.question, QUESTION_CHARS))
         );
     }
-    if s.label(super::questions::NEEDS_OWNER_LABEL) {
-        return "labelled needs-owner".into();
-    }
     format!("blocked on a person for {}", span(now - s.updated_at))
 }
 
@@ -424,9 +421,10 @@ pub fn derive(s: &StageSignals, now: i64) -> StageRead {
         return read(Stage::Development, development_detail(s, now));
     }
     // Row 7: the owner (or a person) must act. "Not parked" keeps a parked
-    // experiment whose blocked_on was never set in row 8.
+    // experiment whose blocked_on was never set in row 8. A needs-owner
+    // label with no open question is the lead's to convert (AB-3986): it
+    // sets needs_owner, not this stage.
     if s.question.is_some()
-        || s.label(super::questions::NEEDS_OWNER_LABEL)
         || (s.state == "blocked"
             && (s.blocked_on.as_deref() == Some("person")
                 || (s.blocked_on.is_none() && !s.parked_experiment())))

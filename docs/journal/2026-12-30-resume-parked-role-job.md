@@ -21,7 +21,7 @@ job".
 
 ## What changed
 
-- `crates/autobahn-server/migrations/0033_handoff_role.sql`: `handoffs.role`.
+- `crates/autobahn-server/migrations/0034_handoff_role.sql`: `handoffs.role`.
   `insert_handoff` (`src/service/handoffs.rs`) stores the actor's role when
   the handoff is written with a job token, and `list_handoffs` returns it
   (`autobahn_types::Handoff::role`, left out when none).
@@ -48,7 +48,7 @@ job".
   from the server (the mint, the `whoami` role) is a failed dispatch counted
   against `MAX_TRIES`, as any other.
 - A handoff without `role` is read as no role, also from a server before
-  0033. No server has run role jobs outside tests: stage 1's deploy waits for
+  0034. No server has run role jobs outside tests: stage 1's deploy waits for
   this change (owner's answer to `AB-2258#q1`, 2026-12-30).
 
 ## Ruled out
@@ -78,7 +78,7 @@ of 280 to 360 from other jobs.
   `tests/dispatch.rs`
   `a_parked_experiment_is_resumed_when_its_experiment_finishes`, which now
   checks the no-role handoff and resumed job have no role.
-- `memory_schema`'s rollback test runs the CHANGELOG's 0033 steps and
+- `memory_schema`'s rollback test runs the CHANGELOG's 0034 steps and
   passes.
 - `cargo test --workspace --no-fail-fast`: 25 tests in 7 binaries failed,
   among them the rollback test (fixed). The other 24 are timing assertions.

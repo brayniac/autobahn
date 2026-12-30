@@ -38,6 +38,7 @@ use crate::model::{
 use crate::service::accounting::TaskUsage;
 use crate::service::lead_demand::LeadDemandQuery;
 use crate::service::leads::{LEAD_LEASE_MINUTES, LEAD_RESERVATION_MINUTES, LeadLease};
+use crate::service::questions::KIND_ACTION;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Every page links the theme
@@ -572,15 +573,16 @@ fn fmt_duration(ms: u64) -> String {
 }
 
 /// The task label the lead puts on a task whose question only the owner can
-/// answer. A task carrying it that is not done, canceled or blocked makes its
-/// project read "Needs you".
+/// answer. The badge counts the owner's open questions on such tasks, not
+/// the label itself (AB-3986).
 pub const NEEDS_OWNER_LABEL: &str = "needs-owner";
 
 /// The kinds that make a project read "Needs you", in the order the badge's
-/// reason lists them: what the owner has to decide. `blocked` is not one of
-/// them: a blocked task waits on something outside the project, so it reads
-/// as "Waiting".
-const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
+/// reason lists them: what the owner has to decide or do. `blocked` is not
+/// one of them: a blocked task waits on something outside the project, so
+/// it reads as "Waiting" — but an open owner question on it still counts,
+/// since the owner is what it waits on.
+const NEEDS_YOU_KINDS: [&str; 3] = [OWNER_DECISION, OWNER_ACTION, "proposed"];
 
 /// The kinds that make a project read "With lead": work queued for the lead
 /// session or an agent, with nothing for the owner to decide. An
@@ -594,22 +596,35 @@ const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
 /// proposed task is always in backlog. `attention` also leaves out
 /// `open_questions` under `lead.enabled`, so there an open handoff question
 /// no longer counts toward "With lead".
-const WITH_LEAD_KINDS: [&str; 3] = ["failed_attempt", "open_questions", "lease_expired"];
+const WITH_LEAD_KINDS: [&str; 4] = [
+    "failed_attempt",
+    "open_questions",
+    "lease_expired",
+    TO_CONVERT,
+];
 
-/// The overview's own kind for a task carrying [`NEEDS_OWNER_LABEL`] that is
-/// not done, canceled or blocked.
-/// It replaces the task's `open_questions` item, if it has one, so the
-/// question is counted once. The attention service does not produce this
-/// kind, with `lead.enabled` true or false.
+/// The overview's own kinds, which the attention service does not produce.
+/// They mirror the inbox (AB-3986): one `owner_decision` per open owner
+/// question of kind decision (the inbox's question cards), one
+/// `owner_action` per open question of kind action (its "Waiting on you"
+/// to-dos), and one `to_convert` per open task labelled
+/// [`NEEDS_OWNER_LABEL`] with no open question (its "needs conversion"
+/// count — lead hygiene debt, so it reads "With lead", not "Needs you").
+/// A counted question's task has no `open_questions` item, so nothing is
+/// counted twice.
 const OWNER_DECISION: &str = "owner_decision";
+const OWNER_ACTION: &str = "owner_action";
+const TO_CONVERT: &str = "to_convert";
 
 /// What the reason of a badge calls each kind: the phrase for a count of 1,
 /// then the phrase for any other count.
-const KIND_PHRASES: [(&str, &str, &str); 6] = [
+const KIND_PHRASES: [(&str, &str, &str); 8] = [
     (OWNER_DECISION, "owner decision", "owner decisions"),
+    (OWNER_ACTION, "owner action", "owner actions"),
     ("failed_attempt", "failed attempt", "failed attempts"),
     ("open_questions", "open question", "open questions"),
     ("lease_expired", "expired lease", "expired leases"),
+    (TO_CONVERT, "to convert", "to convert"),
     ("proposed", "proposed", "proposed"),
     ("blocked", "blocked", "blocked"),
 ];
@@ -617,9 +632,8 @@ const KIND_PHRASES: [(&str, &str, &str); 6] = [
 /// Which badge a project gets, as the first rule that matches:
 ///
 /// 1. the project's own status, when it is not active;
-/// 2. "Needs you", when it has a proposed task or a task labelled
-///    [`NEEDS_OWNER_LABEL`] that is not done, canceled or blocked (see
-///    [`NEEDS_YOU_KINDS`]);
+/// 2. "Needs you", when it has a proposed task or an open owner question —
+///    a decision or an action (see [`NEEDS_YOU_KINDS`]);
 /// 3. "With lead", when a task is in review (counted from `counts`, since
 ///    `attention` leaves review out under `lead.enabled`) or it has
 ///    attention items of a kind the lead session handles (see
@@ -757,12 +771,14 @@ async fn overview_data(
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let period = usage::Period::ending(svc.clock().now(), days);
-    // Attention items by kind, per project, plus one `owner_decision` per
-    // task labelled needs-owner that is not done, canceled or blocked. Needs
-    // you and With lead count these; With lead also counts tasks in review
-    // from `project_brief`'s task counts, since `attention` leaves `review`
-    // out under `lead.enabled` (AB-3790), and the other badge rules use those
-    // counts too. The badge adds one query, open_tasks_labelled below.
+    // Attention items by kind, per project, plus one `owner_decision` or
+    // `owner_action` per open owner question and one `to_convert` per
+    // labelled task without one (AB-3986). Needs you and With lead count
+    // these; With lead also counts tasks in review from `project_brief`'s
+    // task counts, since `attention` leaves `review` out under
+    // `lead.enabled` (AB-3790), and the other badge rules use those counts
+    // too. The badge adds two queries, open_questions and
+    // unconverted_owner_tasks below.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
     let mut count = |project: String, kind: String| {
@@ -776,12 +792,20 @@ async fn overview_data(
             .entry(kind)
             .or_default() += 1;
     };
-    let owner: Vec<(String, String)> = svc.open_tasks_labelled(&v, NEEDS_OWNER_LABEL).await?;
-    let labelled: HashSet<&str> = owner.iter().map(|(_, t)| t.as_str()).collect();
+    // The owner's counts mirror the inbox (AB-3986): one owner decision or
+    // action per open owner question, whatever the task's state (a blocked
+    // task with an open question waits on the owner); a labelled task with
+    // no open question is the lead's to convert.
+    let open_qs = svc.open_questions(&v).await?;
+    let unconverted = svc.unconverted_owner_tasks(&v).await?;
+    let owner_tasks: HashSet<&str> = open_qs
+        .iter()
+        .map(|q| q.task.as_str())
+        .chain(unconverted.iter().map(|(t, _)| t.as_str()))
+        .collect();
     let items = svc.attention(&v, None).await?;
-    // A blocked task waits on something else: its open questions count for
-    // neither badge until it is unblocked, and open_tasks_labelled leaves it
-    // out of the owner decisions.
+    // A blocked task waits on something else: its handoff questions count
+    // for neither badge until it is unblocked.
     let blocked: HashSet<String> = items
         .iter()
         .filter(|i| i.kind == "blocked")
@@ -795,16 +819,26 @@ async fn overview_data(
         if item.task.is_empty() {
             continue;
         }
-        // A labelled task's question is counted as its owner decision.
+        // A task counted for the owner (or for conversion) does not also
+        // count its handoff's open questions.
         if item.kind == "open_questions"
-            && (labelled.contains(item.task.as_str()) || blocked.contains(&item.task))
+            && (owner_tasks.contains(item.task.as_str()) || blocked.contains(&item.task))
         {
             continue;
         }
         count(item.project, item.kind);
     }
-    for (project, _) in &owner {
-        count(project.clone(), OWNER_DECISION.to_string());
+    for q in &open_qs {
+        let project = q.task.rsplit_once('-').map_or("", |(k, _)| k).to_string();
+        let kind = if q.kind == KIND_ACTION {
+            OWNER_ACTION
+        } else {
+            OWNER_DECISION
+        };
+        count(project, kind.to_string());
+    }
+    for (_, project) in &unconverted {
+        count(project.clone(), TO_CONVERT.to_string());
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
@@ -1411,50 +1445,68 @@ async fn inbox_data(
             creator: t.created_by,
         })
         .collect();
+    // One open question appears once: a decision as a question card, an
+    // action as a "Waiting on you" to-do row (AB-3986).
     let mut questions = Vec::new();
+    let mut waiting = Vec::new();
     for q in svc.open_questions(&v).await? {
         let project = q.task.rsplit_once('-').map_or("", |(k, _)| k).to_string();
         if hidden.has(&project) {
             continue;
         }
         let title = svc.resolve_task(&v, &q.task).await?.title;
-        questions.push(app::InboxQuestion {
-            anchor: q.id.replace('#', "-"),
-            question_html: markdown::render(&q.question),
-            context_html: q.context.as_deref().map(markdown::render),
-            options: q
-                .options
-                .into_iter()
-                .map(|o| app::InboxOption {
-                    recommended: o.id == q.recommendation,
-                    detail_html: o.detail.as_deref().map(markdown::render),
-                    id: o.id,
-                    label: o.label,
-                })
-                .collect(),
-            recommendation: q.recommendation,
-            allow_other: q.allow_other,
-            asked_by: q.asked_by,
-            asked: ts::fmt(q.created_at),
-            asked_age: rel_age(now, q.created_at),
-            client_applied: q.applied_by.is_some(),
-            id: q.id,
-            task: q.task,
-            project,
-            title,
-        });
+        let options: Vec<app::InboxOption> = q
+            .options
+            .into_iter()
+            .map(|o| app::InboxOption {
+                recommended: o.id == q.recommendation,
+                detail_html: o.detail.as_deref().map(markdown::render),
+                id: o.id,
+                label: o.label,
+            })
+            .collect();
+        if q.kind == KIND_ACTION {
+            waiting.push(app::InboxWaiting {
+                anchor: q.id.replace('#', "-"),
+                action: q.question,
+                context_html: q.context.as_deref().map(markdown::render),
+                options,
+                recommendation: q.recommendation,
+                allow_other: q.allow_other,
+                asked_by: q.asked_by,
+                asked: ts::fmt(q.created_at),
+                asked_age: rel_age(now, q.created_at),
+                client_applied: q.applied_by.is_some(),
+                id: q.id,
+                reference: q.task,
+                project,
+                title,
+            });
+        } else {
+            questions.push(app::InboxQuestion {
+                anchor: q.id.replace('#', "-"),
+                question_html: markdown::render(&q.question),
+                context_html: q.context.as_deref().map(markdown::render),
+                options,
+                recommendation: q.recommendation,
+                allow_other: q.allow_other,
+                asked_by: q.asked_by,
+                asked: ts::fmt(q.created_at),
+                asked_age: rel_age(now, q.created_at),
+                client_applied: q.applied_by.is_some(),
+                id: q.id,
+                task: q.task,
+                project,
+                title,
+            });
+        }
     }
-    let unstructured = svc
-        .unstructured_owner_tasks(&v)
+    let needs_conversion = svc
+        .unconverted_owner_tasks(&v)
         .await?
         .into_iter()
-        .filter(|(_, _, project)| !hidden.has(project))
-        .map(|(reference, title, project)| app::InboxUnstructured {
-            reference,
-            project,
-            title,
-        })
-        .collect();
+        .filter(|(_, project)| !hidden.has(project))
+        .count() as i64;
     let since = now - FAILED_NOTIFICATION_DAYS * 24 * 3_600_000;
     let notifications = svc
         .failed_notifications(&v, since, FAILED_NOTIFICATION_LIMIT)
@@ -1504,7 +1556,8 @@ async fn inbox_data(
         alerts,
         leads,
         questions,
-        unstructured,
+        waiting,
+        needs_conversion,
         items,
         flags,
         notifications,
