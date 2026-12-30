@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { SIGNIN_PATH, getToken, postAnswer } from "./answer";
+  import { SIGNIN_PATH, submitAnswer } from "./answer";
   import { taskHref } from "./data";
   import type { InboxQuestion, SignedIn } from "./types/api";
 
@@ -28,39 +28,15 @@
   async function submit() {
     error = null;
     sessionEnded = false;
-    // With sign-in configured, only the session cookie answers: a stored
-    // answer token is never read (the inbox deletes it). Without sign-in,
-    // the stored answer token answers.
-    let token: string | null = null;
-    if (auth !== null) {
-      if (auth.actor === null) {
-        error = "Not signed in: sign in to answer.";
-        return;
-      }
-    } else {
-      token = getToken(store);
-      if (token === null) {
-        error = "No answer token in this browser: set one on the token page.";
-        return;
-      }
-    }
-    if (choice === "") {
-      error = "Pick an option.";
-      return;
-    }
-    if (choice === "other" && note.trim() === "") {
-      error = "Say what you want in the note.";
-      return;
-    }
     sending = true;
-    const r = await postAnswer(q.id, choice, note, token, fetchImpl);
+    const r = await submitAnswer(q.id, choice, note, auth, store, fetchImpl);
     sending = false;
-    if (r.ok) done = r.answer;
-    else if (auth !== null && r.status === 401) {
+    if (r.kind === "answered") done = r.answer;
+    else if (r.kind === "session-ended") {
       // The choice and the note stay, so the person can sign in in another
       // tab and answer again from here.
       sessionEnded = true;
-    } else error = `Not answered (${r.status}): ${r.error}`;
+    } else error = r.message;
   }
 </script>
 

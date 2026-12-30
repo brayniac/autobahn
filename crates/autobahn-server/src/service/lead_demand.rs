@@ -18,8 +18,9 @@
 //!   section names a task that is `ready`, not proposed, held by no one and
 //!   in no running attempt group.
 //! - `ready_aged`: a task that is `ready`, not proposed, held by no one and in
-//!   no running attempt group, not labelled `needs-owner`, last updated at
-//!   least the caller's `ready_aged_minutes` ago; a task also named in "Next
+//!   no running attempt group, not labelled `needs-owner`, whose last update
+//!   and newest group's end are both at least the caller's
+//!   `ready_aged_minutes` ago (AB-4157); a task also named in "Next
 //!   dispatches" is reported under both kinds; only when the caller passes that
 //!   threshold (AB-3694). Work filed outside a lead session is otherwise never
 //!   demand, and an unattended lead's "Next dispatches" cannot name work filed
@@ -105,10 +106,10 @@ pub struct LeadDemandQuery {
     #[serde(default)]
     pub research_inbox: bool,
     /// Count a ready task (not proposed, held by no one, in no running
-    /// attempt group) last updated at least this many minutes ago as
-    /// demand (`ready_aged`): the project opts in with `ready_aged = true`
-    /// in client.toml's `[leads.projects]`. 1 to 43200; absent, no such
-    /// reason.
+    /// attempt group) whose last update and newest attempt group's end are
+    /// both at least this many minutes ago as demand (`ready_aged`): the
+    /// project opts in with `ready_aged = true` in client.toml's
+    /// `[leads.projects]`. 1 to 43200; absent, no such reason.
     #[serde(default)]
     pub ready_aged_minutes: Option<u32>,
     /// SystemsLab experiments the caller has seen finish, for
@@ -445,15 +446,25 @@ impl Service {
         // launch. A task labelled needs-owner waits on the owner, not a lead.
         if let Some(m) = q.ready_aged_minutes {
             let age = i64::from(m) * 60_000;
+            // A task dates from the later of its update and the end of its
+            // newest group: abandoning a group before any slot was claimed
+            // leaves the task's updated_at as it was (AB-4157). Every group
+            // of a task counted here has ended, so the newest end is the
+            // largest updated_at. Abandoning an older finished group later
+            // counts as an end too.
             let sql = format!(
-                "SELECT {REF} AS task, NULL AS group_id, t.updated_at + ?3 AS since, \
-                 NULL AS body FROM tasks t JOIN projects p ON p.id = t.project_id \
+                "SELECT task, NULL AS group_id, at + ?3 AS since, NULL AS body FROM \
+                 (SELECT {REF} AS task, MAX(t.updated_at, COALESCE((SELECT \
+                     MAX(g.updated_at) FROM attempt_groups g WHERE g.task_id = t.id), 0)) \
+                     AS at \
+                 FROM tasks t JOIN projects p ON p.id = t.project_id \
                  WHERE t.project_id = ?1 AND t.state = 'ready' AND t.proposed = 0 \
-                 AND {UNHELD} AND t.updated_at + ?3 <= ?2 \
+                 AND {UNHELD} \
                  AND NOT EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = t.id \
                      AND l.label = '{NEEDS_OWNER_LABEL}') \
                  AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.task_id = t.id \
-                     AND g.state IN ('open', 'abandoning'))"
+                     AND g.state IN ('open', 'abandoning'))) \
+                 WHERE at + ?3 <= ?2"
             );
             let rows: Vec<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(&p.id)

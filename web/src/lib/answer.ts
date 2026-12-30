@@ -9,6 +9,8 @@
 // resolves the `HttpOnly` cookie, which this script cannot read, to the
 // signed-in person.
 
+import type { SignedIn } from "./types/api";
+
 /** The `localStorage` key of the answer token. */
 export const TOKEN_KEY = "autobahn-answer-token";
 
@@ -88,6 +90,49 @@ export async function postAnswer(
   }
   const q = JSON.parse(text) as { state: string; answer: string };
   return { ok: true, state: q.state, answer: q.answer };
+}
+
+/** What answering from a page came to. */
+export type SubmitResult =
+  | { kind: "answered"; answer: string }
+  | { kind: "session-ended" }
+  | { kind: "error"; message: string };
+
+/** Answer a question from a page: with the session cookie when web sign-in
+ * is configured (`auth` given), else with the stored answer token. The
+ * question cards and the "Waiting on you" rows share this path. */
+export async function submitAnswer(
+  id: string,
+  choice: string,
+  note: string,
+  auth: SignedIn | null,
+  store: Storage,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SubmitResult> {
+  // With sign-in configured, only the session cookie answers: a stored
+  // answer token is never read (the inbox deletes it). Without sign-in,
+  // the stored answer token answers.
+  let token: string | null = null;
+  if (auth !== null) {
+    if (auth.actor === null)
+      return { kind: "error", message: "Not signed in: sign in to answer." };
+  } else {
+    token = getToken(store);
+    if (token === null)
+      return {
+        kind: "error",
+        message: "No answer token in this browser: set one on the token page.",
+      };
+  }
+  if (choice === "") return { kind: "error", message: "Pick an option." };
+  if (choice === "other" && note.trim() === "")
+    return { kind: "error", message: "Say what you want in the note." };
+  const r = await postAnswer(id, choice, note, token, fetchImpl);
+  if (r.ok) return { kind: "answered", answer: r.answer };
+  // The server answered 401 to a signed-in answer: the session expired or
+  // was ended elsewhere.
+  if (auth !== null && r.status === 401) return { kind: "session-ended" };
+  return { kind: "error", message: `Not answered (${r.status}): ${r.error}` };
 }
 
 /** Check a token with `GET /api/me`; returns the actor's display name. */

@@ -7,6 +7,11 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: `update_task` records `title`, `body` and `acceptance` in
+  its `task_updated` event only when the value changes, as it already did for
+  `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
+  with a label edit on a running job's task made the job's supervisor read a
+  re-scope and report a lost lease.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
@@ -23,6 +28,58 @@ package when that version is new.
   shut while the newest dispatched job's attempt is not yet uploaded,
   except for a job its holder released without a handoff, which never
   ran.
+- The web inbox's "Unstructured" owner-question section is gone, and an
+  owner's own to-do is a question the owner ticks off (AB-3986).
+  `ask_owner` takes `kind`: `decision` (the default; everything as before)
+  or `action` — something only the owner can do, stated as one plain line
+  of at most 200 characters (the steps go in `context`), with `options`
+  and `recommendation` left out, defaulting to `done` ("Done") and `wont`
+  ("Not doing this"), recommending `done`. The kind shows in
+  `get_question`, `get_task`, `lead_demand`'s `client_questions` and the
+  push notification's payload. The inbox lists an open decision as a
+  question card and an open action under "Waiting on you" as one line with
+  its answers, context folded, through the same answer path — never
+  "answer by editing the task"; a task with both shows each once. A
+  labelled task with no open question shows only as a "needs conversion"
+  count: lead hygiene debt, not something the owner reads. `/inbox.json`
+  drops `unstructured` and adds `waiting`, the open actions (`id`,
+  `anchor`, `reference`, `project`, `title`, `action`, `context_html`,
+  `options`, `recommendation`, `allow_other`, `asked_by`, `asked`,
+  `asked_age`, `client_applied`), and `needs_conversion`, the count of
+  open labelled tasks with no open question. The overview badge counts
+  open questions per kind ("1 owner decision, 1 owner action" under
+  "Needs you", whatever state the task is in) and labelled tasks without one
+  as the lead's ("1 to convert" under "With lead"), matching the inbox instead
+  of the bare label. The derived `stage` agrees: the label with no open
+  question sets `needs_owner` and leaves the task in its own stage, not in
+  `needs-you`.
+  autobahn-client asks the owner's step on its credentials task as an
+  action (`applied_by: "client"`, explicit done/wont options so an older
+  server without `kind` files a decision with the same answers), applies
+  an answer with a note saying it keeps checking, and withdraws an open
+  one when a later check passes and it closes the task. A failed ask, a
+  `done` while the login still fails, and a task held by an older client's
+  state file are asked again on the same task the next round; a `wont` is
+  not asked again. The lead skills
+  (delegate, lead-resume, lead-suspend, research) state the contract in a
+  sentence and point at "Owner questions" in lead-resume's
+  `references/unattended.md`: a decision is `ask_owner`, an owner action
+  is `ask_owner` with `kind: "action"`, never the label alone; applying an
+  answer that leaves the owner work asks the action first; a dated
+  reminder takes no label and goes `blocked` on `external`; a labelled
+  task with no open question is converted on sight. autobahn-skills goes
+  to 0.4.28.
+  Migration 0033 adds `owner_questions.kind` with a `decision` default.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE owner_questions DROP COLUMN kind;
+  DELETE FROM _sqlx_migrations WHERE version = 33;
+  COMMIT;
+  ```
+
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
@@ -420,6 +477,29 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
+- autobahn-client: an optional `[host]` table bounds the agent load of a
+  shared host (AB-4231). `min_available_mib` (a floor of `MemAvailable`
+  from `/proc/meminfo`) and `max_agent_jobs` (live lead sessions plus jobs
+  on this client, across workers) queue a dispatch, attended or from a
+  lead, behind the gate as behind `max_jobs`, with a supervisor log line
+  naming the gate and the reading and the reason in `job_status`, and
+  defer a lead launch (the round retries, with a notice per gate); `leads
+  check` prints a `host:` line with the reading. With the floor set, each
+  admission holds the next for `admission_settle_secs` (default 30), so a
+  burst cannot pass the floor on one stale reading.
+  `lead_memory_high_mib`/`lead_memory_max_mib` and
+  `job_memory_high_mib`/`job_memory_max_mib` set `MemoryHigh=` and
+  `MemoryMax=` on each lead's scope and on a new per-job `systemd-run
+  --user --scope` with `OOMPolicy=continue`; where the scope cannot be
+  started the lead or the job runs bare, as before. On macOS only the cap
+  gates. The lead count's tmux call is bounded at 2 s, and falls back to
+  the lead records, logged once, when tmux fails with its server up or
+  times out. A lead launch's tmux call is bounded at 10 s, also without
+  `[host]`. A zero (but `admission_settle_secs = 0`, which turns the settle
+  time off), a floor at or above `MemTotal` or a max under its high is
+  refused when client.toml is read; clients from before this refuse a
+  client.toml with `[host]`. Without `[host]` nothing else changes (README,
+  "Headless workers").
 - autobahn-client: a `dispatch(task, group, workers)` interrupted after
   the server added the slots, by a kill or a failed `fetch` before the next
   slot was dispatched, no longer adds the slots a second time when it is
@@ -429,6 +509,11 @@ package when that version is new.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
   dispatch says the request is cleared, so the next identical call adds.
+- autobahn-server: a `ready_aged` lead-demand reason dates from the later
+  of the task's update and the end of its newest attempt group (AB-4157).
+  A group abandoned before any slot was claimed does not update the task,
+  so the reason dated from before the group, and after a lead's clean end
+  the client ignored it and started no lead for the task.
 
 ## 0.1.36 - 2026-12-28
 

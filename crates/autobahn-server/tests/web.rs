@@ -1565,6 +1565,9 @@ fn failed_attempt(task: &str) -> NewAttempt {
 /// - QONLY: an open question on a ready task with no label, nothing else;
 /// - OWNERQ: the same, on a task labelled needs-owner;
 /// - OWNERNOQ: a ready task labelled needs-owner, with no handoff;
+/// - OWNERASK: a ready task with an open `ask_owner` decision;
+/// - OWNERACT: a blocked task with an open `ask_owner` action (the shape of
+///   a client's own owner task, AB-3986);
 /// - OWNERSHUT: a done and a canceled task labelled needs-owner, each with
 ///   an open question, beside one ready task;
 /// - OWNERBLK: two blocked tasks with an open question each, one of them
@@ -1607,6 +1610,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "QONLY",
         "OWNERQ",
         "OWNERNOQ",
+        "OWNERASK",
+        "OWNERACT",
         "OWNERSHUT",
         "OWNERBLK",
         "LEADSON",
@@ -1711,6 +1716,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             "a decision for the owner",
             Some(TaskState::Ready),
         ),
+        ("OWNERASK", "an asked decision", Some(TaskState::Ready)),
+        ("OWNERACT", "an owner action", Some(TaskState::Blocked)),
         ("OWNERSHUT", "answered and done", Some(TaskState::Ready)),
         ("OWNERSHUT", "answered and dropped", Some(TaskState::Ready)),
         ("OWNERSHUT", "ready", Some(TaskState::Ready)),
@@ -1746,6 +1753,40 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     svc.update_task(&alice, "QONLY-1", label(&["experiment"]))
         .await
         .unwrap();
+
+    // OWNERASK and OWNERACT carry real owner questions (AB-3986): a
+    // decision with options, and an action on a blocked task.
+    {
+        use autobahn_server::service::questions::{NewQuestion, QuestionOption};
+        let opt = |id: &str, label: &str| QuestionOption {
+            id: id.into(),
+            label: label.into(),
+            detail: None,
+        };
+        svc.ask_owner(
+            &alice,
+            "OWNERASK-1",
+            &NewQuestion {
+                question: "Ship it?".into(),
+                options: vec![opt("ship", "Ship it"), opt("wait", "Wait")],
+                recommendation: "ship".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        svc.ask_owner(
+            &alice,
+            "OWNERACT-1",
+            &NewQuestion {
+                kind: Some("action".into()),
+                question: "Sign the lead login in.".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
 
     // The failed attempt: the newest attempt on an open task, never claimed
     // since. Only an actor that has claimed the task may record one, and a
@@ -2027,16 +2068,12 @@ async fn overview_badges_name_the_rule_behind_them() {
 
     let want = [
         // Review, a failed attempt, an expired lease and an open question on
-        // an unlabelled task sit with the lead; a task labelled needs-owner
-        // and a proposal wait on the owner. NEEDY-3's open question is its
-        // owner decision, counted once. The reason counts only the kinds
-        // behind the badge shown.
-        (
-            "NEEDY",
-            "Needs you",
-            "needs-you",
-            "1 owner decision, 1 proposed",
-        ),
+        // an unlabelled task sit with the lead; a proposal waits on the
+        // owner. NEEDY-3 carries needs-owner with no open owner question
+        // (AB-3986): the lead's to convert, not the owner's, and its handoff
+        // question is not counted beside it. The reason counts only the
+        // kinds behind the badge shown.
+        ("NEEDY", "Needs you", "needs-you", "1 proposed"),
         // A task in review reads With lead, and outranks a task in progress.
         ("BOTH", "With lead", "with-lead", "1 in review"),
         ("FAILONLY", "With lead", "with-lead", "1 failed attempt"),
@@ -2078,15 +2115,19 @@ async fn overview_badges_name_the_rule_behind_them() {
             "with-lead",
             "1 in review, 1 open question",
         ),
-        // The same question on a task labelled needs-owner is the owner's.
-        ("OWNERQ", "Needs you", "needs-you", "1 owner decision"),
-        // The label alone is enough; no handoff needs to ask anything.
-        ("OWNERNOQ", "Needs you", "needs-you", "1 owner decision"),
+        // The label with no open owner question is the lead's to convert
+        // (AB-3986), the task's handoff question folded into it.
+        ("OWNERQ", "With lead", "with-lead", "1 to convert"),
+        ("OWNERNOQ", "With lead", "with-lead", "1 to convert"),
+        // An open owner question is the owner's: a decision, and an action
+        // even on a blocked task — the owner is what it waits on.
+        ("OWNERASK", "Needs you", "needs-you", "1 owner decision"),
+        ("OWNERACT", "Needs you", "needs-you", "1 owner action"),
         // A labelled task that is done or canceled does not count.
         ("OWNERSHUT", "Ready", "ready", "1 ready"),
-        // A blocked task waits on something else: neither its label nor its
-        // open question counts until it is unblocked.
-        ("OWNERBLK", "Waiting", "waiting", "2 blocked"),
+        // A blocked task's handoff questions wait with it, but its label
+        // without an open question is still the lead's to convert.
+        ("OWNERBLK", "With lead", "with-lead", "1 to convert"),
         // Moving outranks Waiting.
         ("MIXED", "Moving", "moving", "1 in progress"),
         // With lead outranks Waiting.
@@ -2125,6 +2166,8 @@ async fn overview_badges_name_the_rule_behind_them() {
         "MIXED",
         "MOVING",
         "NEEDY",
+        "OWNERACT",
+        "OWNERASK",
         "OWNERBLK",
         "OWNERNOQ",
         "OWNERQ",
@@ -2152,14 +2195,17 @@ async fn overview_badges_name_the_rule_behind_them() {
         .collect();
     assert_eq!(rows, order, "row order");
 
-    // The attention column counts what the badge counts: OWNERQ-1's open
-    // question and its label are one item, and OWNERSHUT's closed tasks are
-    // none.
+    // The attention column counts what the badge counts: OWNERQ-1's
+    // handoff question folds into its to-convert item, OWNERSHUT's closed
+    // tasks are none, and OWNERBLK counts its two blocked tasks and the
+    // labelled one's to-convert item.
     for (key, n) in [
         ("OWNERQ", 1),
         ("OWNERNOQ", 1),
+        ("OWNERASK", 1),
+        ("OWNERACT", 2),
         ("OWNERSHUT", 0),
-        ("OWNERBLK", 2),
+        ("OWNERBLK", 3),
         ("NEEDY", 5),
         // The lead-enabled project's review and question are the lead's:
         // they are not attention items (AB-3790). The proposal is.
@@ -5184,8 +5230,10 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
 
 /// An owner question (AB-2529) on the inbox and in `/inbox.json`: its
 /// options, the recommendation, the other box, markdown rendered without raw
-/// HTML; a question in a hidden project left out; a needs-owner task with no
-/// question listed as unstructured; and the task page's question list.
+/// HTML; a question in a hidden project left out; and the task page's
+/// question list. The needs-owner renderings (AB-3986): a task with an open
+/// question appears once, in questions; one labelled with no open question
+/// is only counted, as conversion debt, hidden projects left out.
 #[tokio::test]
 async fn inbox_shows_owner_questions() {
     use autobahn_server::service::questions::{NewQuestion, QuestionOption};
@@ -5239,13 +5287,26 @@ async fn inbox_shows_owner_questions() {
         )
         .await
         .unwrap();
-    let unstructured = task(
+    // Conversion debt: labelled, no question record at all.
+    task(
         &w.svc,
         &pi,
         NewTask {
             project: "WEB".into(),
             title: "Old style question".into(),
             state: Some(TaskState::Blocked),
+            labels: vec!["needs-owner".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    // The same state in a hidden project counts nowhere.
+    task(
+        &w.svc,
+        &pi,
+        NewTask {
+            project: "SECRET".into(),
+            title: "hidden-task-title 3".into(),
             labels: vec!["needs-owner".into()],
             ..Default::default()
         },
@@ -5280,10 +5341,12 @@ async fn inbox_shows_owner_questions() {
     assert_eq!(opts[0]["detail_html"], "<p>behind a <em>flag</em></p>\n");
     assert_eq!(opts[1]["recommended"], false);
     assert!(opts[1]["detail_html"].is_null());
-    let un = data["unstructured"].as_array().unwrap();
-    assert_eq!(un.len(), 1, "{data}");
-    assert_eq!(un[0]["reference"], unstructured.as_str());
-    assert_eq!(un[0]["title"], "Old style question");
+    // WEB-1 carries needs-owner with its open question: it appears once,
+    // in questions — not as a to-do and not in the conversion count. The
+    // labelled task with no question is only counted; the hidden one not
+    // even there.
+    assert_eq!(data["waiting"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["needs_conversion"], 1, "{data}");
 
     let resp = reqwest::get(format!("{}/inbox.json", w.base))
         .await
@@ -5322,6 +5385,200 @@ async fn inbox_shows_owner_questions() {
     assert!(t.contains("WEB-1#q1 · answered"), "{t}");
     assert!(t.contains("Answered by alice"), "{t}");
     assert!(t.contains("after the release"), "{t}");
+
+    // Applied, nothing waits on the owner for it; re-labelled by hand with
+    // no open question, the task is conversion debt beside the old-style
+    // one (AB-3986), never a list the owner reads.
+    w.svc
+        .apply_answer(&pi, "WEB-1#q1", "Waiting a week.", None)
+        .await
+        .unwrap();
+    w.svc
+        .update_task(
+            &pi,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                labels: Some(vec!["needs-owner".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["questions"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["waiting"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["needs_conversion"], 2, "{data}");
+}
+
+/// The "Waiting on you" list (AB-3986): an open `action` question is a
+/// one-line to-do, answered through the question path like any question. A
+/// decision and an action on one task each show once; an applied question
+/// beside an open one leaves the task listed once; a later answer or
+/// withdrawal of another question does not drop an open action; an
+/// answered action leaves the list; and a task whose questions are all
+/// withdrawn counts only for conversion.
+#[tokio::test]
+async fn inbox_waiting_lists_open_actions() {
+    use autobahn_server::service::questions::{NewAnswer, NewQuestion, QuestionOption};
+    let w = world(&[]).await;
+    let pi = w.svc.authenticate(&w.token).await.unwrap();
+    let decision = |q: &str| NewQuestion {
+        question: q.into(),
+        options: vec![
+            QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                detail: None,
+            },
+            QuestionOption {
+                id: "no".into(),
+                label: "No".into(),
+                detail: None,
+            },
+        ],
+        recommendation: "yes".into(),
+        ..Default::default()
+    };
+    // An action with defaulted options, and a decision, on one task.
+    let action = w
+        .svc
+        .ask_owner(
+            &pi,
+            "WEB-1",
+            &NewQuestion {
+                kind: Some("action".into()),
+                question: "Rotate the *production* key.".into(),
+                context: Some("`step one`, then step two.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(action.question.kind, "action");
+    assert_eq!(action.question.id, "WEB-1#q1");
+    w.svc
+        .ask_owner(&pi, "WEB-1", &decision("Ship it?"))
+        .await
+        .unwrap();
+
+    // Each open question shows once: the decision as a card, the action as
+    // a to-do row with the default answers; the task is in no third place.
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let qs = data["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 1, "{data}");
+    assert_eq!(qs[0]["id"], "WEB-1#q2");
+    let waiting = data["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1, "{data}");
+    let row = &waiting[0];
+    assert_eq!(row["id"], "WEB-1#q1");
+    assert_eq!(row["anchor"], "WEB-1-q1");
+    assert_eq!(row["reference"], "WEB-1");
+    assert_eq!(row["project"], "WEB");
+    assert_eq!(row["title"], format!("Fix the login form {T_TASK}"));
+    // The action line is plain text, not rendered markdown.
+    assert_eq!(row["action"], "Rotate the *production* key.");
+    assert_eq!(
+        row["context_html"],
+        "<p><code>step one</code>, then step two.</p>\n"
+    );
+    let opts = row["options"].as_array().unwrap();
+    assert_eq!(opts.len(), 2, "{data}");
+    assert_eq!(opts[0]["id"], "done");
+    assert_eq!(opts[0]["label"], "Done");
+    assert_eq!(opts[0]["recommended"], true);
+    assert_eq!(opts[1]["id"], "wont");
+    assert_eq!(opts[1]["label"], "Not doing this");
+    assert_eq!(row["recommendation"], "done");
+    assert_eq!(row["allow_other"], true);
+    assert_eq!(data["needs_conversion"], 0, "{data}");
+
+    // Answering and applying the decision drops its card but not the open
+    // action: the task still appears exactly once.
+    let (alice, _) = w.svc.create_token("alice", None, "").await.unwrap();
+    w.svc
+        .answer_question(
+            &alice,
+            "WEB-1#q2",
+            &NewAnswer {
+                answer: "yes".into(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .apply_answer(&pi, "WEB-1#q2", "Shipped.", None)
+        .await
+        .unwrap();
+    // A third question, withdrawn, does not drop the action either.
+    w.svc
+        .ask_owner(&pi, "WEB-1", &decision("Also this?"))
+        .await
+        .unwrap();
+    w.svc
+        .withdraw_question(&pi, "WEB-1#q3", "moot")
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["questions"].as_array().unwrap().len(), 0, "{data}");
+    let waiting = data["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1, "{data}");
+    assert_eq!(waiting[0]["id"], "WEB-1#q1");
+    assert_eq!(data["needs_conversion"], 0, "{data}");
+
+    // The owner ticks the action off: it leaves the list, and the label
+    // goes with it — nothing is left to convert.
+    w.svc
+        .answer_question(
+            &alice,
+            "WEB-1#q1",
+            &NewAnswer {
+                answer: "done".into(),
+                note: Some("Rotated this morning.".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["waiting"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["needs_conversion"], 0, "{data}");
+
+    // A task whose questions are all withdrawn but still carries the label
+    // (re-added by hand) counts only for conversion.
+    let other = task(
+        &w.svc,
+        &pi,
+        NewTask {
+            project: "WEB".into(),
+            title: "an old ask".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .ask_owner(&pi, &other, &decision("Still relevant?"))
+        .await
+        .unwrap();
+    w.svc
+        .withdraw_question(&pi, &format!("{other}#q1"), "stale")
+        .await
+        .unwrap();
+    w.svc
+        .update_task(
+            &pi,
+            &other,
+            autobahn_server::service::TaskPatch {
+                labels: Some(vec!["needs-owner".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["questions"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["waiting"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["needs_conversion"], 1, "{data}");
 }
 
 /// A push notification that failed its last retry (AB-2530) is listed on

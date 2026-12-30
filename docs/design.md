@@ -732,8 +732,9 @@ out of `attention` and "Needs you". The creator test alone is not enough
 either: the triage worker could rewrite an open flag, or edit an accepted
 one, which re-proposes it, and the task would match again. So any
 `task_updated` event on the task by an actor other than its creator that
-set the title, body or acceptance (even to the same text) or changed the
-labels makes it an ordinary proposed task from then on. `accept_task`
+changed the title, body, acceptance or labels makes it an ordinary
+proposed task from then on (sending the same text again does not, since
+AB-3909). `accept_task`
 records `task_accepted`, and a priority, state, assignee or workstream
 change is not a text change, so neither counts. A decline that adds a label
 does count, but a declined task is not open. Tested in
@@ -1413,9 +1414,9 @@ A flag someone has claimed, or sent to review or done, is no longer waiting
 for an answer in a queue, so it shows wherever its state shows. A call with
 a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
 carrying that label, so the lead skills' `needs-owner` search and the
-overview's "Needs you" rule, which reads `open_tasks_labelled` in
-`service/attention.rs`, agree. `mine: true` lists a caller's own tasks, so a
-flag assigned to the caller shows there.
+overview's "Needs you" rule, which counts open owner questions
+(`open_questions` in `service/questions.rs`, AB-3986), agree. `mine: true`
+lists a caller's own tasks, so a flag assigned to the caller shows there.
 
 What that does to each existing reader, with no change to the reader:
 
@@ -1997,7 +1998,7 @@ absent without `client`); see the next section.
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
 | `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
-| `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and was last updated at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the task's last update plus the threshold |
+| `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and both its last update and its newest group's end, if it has a group, are at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the later of the task's last update and its newest group's end, plus the threshold (AB-4157) |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
 | `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
@@ -2040,9 +2041,10 @@ Notes on the reasons:
   research flag included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
-  threshold, so the client's `start_after_minutes` counts from there. A lead
-  does not move it, so a task that a lead was started for and left `ready` is
-  not demand again until it is updated. The same holds for a task that aged
+  threshold, so the client's `start_after_minutes` counts from there. A lead's
+  launch and end do not move it, so a task that a lead was started for and
+  left `ready` is not demand again until it is updated or an attempt group of
+  it ends (a lead that makes a group and abandons it moves `since`). The same holds for a task that aged
   before the last clean lead's launch when the project opts in only after it:
   update such a task to have it counted. One that crosses the threshold while
   a lead runs starts one more lead after that lead's clean end, and only one. A
@@ -2239,16 +2241,23 @@ States: `open` to `answered` (answer_question), `answered` to `applied`
 
 | Tool | HTTP | Who | What |
 |---|---|---|---|
-| `ask_owner {task, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`, and queues a push notification ("Push notifications" below). The same question text while one is open on the task returns that one, with `created: false`. |
+| `ask_owner {task, kind?, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`, and queues a push notification ("Push notifications" below). `kind` is `decision` (default) or `action` (AB-3986, migration 0033): something only the owner can do — `question` is one plain line of at most 200 characters, the steps go in `context`, and `options` and `recommendation` are left out, defaulting to `done` ("Done") and `wont` ("Not doing this") with `done` recommended. The same question text while one of the same kind is open on the task returns that one, with `created: false`. |
 | `get_question {id}` | `GET /api/questions/{id}` | any actor that can see the task, answer tokens included | One question. `get_task` returns every question of the task, oldest first, in `questions`. |
 | `answer_question {id, answer, note?}` | `POST /api/questions/{id}/answer` | a human actor (not a job token) with access to the project | Sets `answered`, records `owner_answered`, removes `needs-owner` when no open question is left on the task. `other` needs `allow_other` and a note. The same answer by the same person again returns the question; another answer to an answered question is refused. |
 | `apply_answer {id, note, client?}` | `POST /api/questions/{id}/apply` | any actor that can see the task; for a client-applied question, only with `client` equal to the asking client's id | Sets `applied`, records `owner_answer_applied`. Refused for an open question. |
 | `withdraw_question {id, reason}` | `POST /api/questions/{id}/withdraw` | the asking actor, or a human | Sets `withdrawn`, records `owner_question_withdrawn`, removes `needs-owner` as `answer_question` does. |
 
 `needs-owner` is added by `ask_owner` and removed only by an answer or a
-withdrawal that leaves no open question, so a person can still add the label
-by hand for a question written in the task body; the inbox lists such a task
-as unstructured. The label change is recorded in the question's event
+withdrawal that leaves no open question. A hand-added label is bound by the
+lead skills' contract (AB-3986): the label never stands without an open
+question. The inbox lists an open `decision` as a question card and an open
+`action` as a "Waiting on you" to-do (the line, the task, the context
+folded, and the answers through the same answer path), each once; a
+labelled task with no open question shows only in a "needs conversion"
+count that the next lead works off by converting per the contract (a
+decision or action with `ask_owner`, a dated reminder unlabelled and
+`blocked` on `external`). The label
+change is recorded in the question's event
 (`label_added`, `label_removed`), not as a `task_updated` event, and does
 not move the task's `updated_at`, which `review` and `ready_dispatch` read
 as their `since`. `catch_up` reports the four `owner_*` events.
@@ -6277,6 +6286,133 @@ name; `running` is those with a non-null `slot`. `wait_job` waits until
 `done` as for any job, so time in the queue counts against its timeout.
 `dispatch` returns as soon as the job is queued.
 
+##### The host gate
+
+AB-4231. `max_jobs` bounds one worker; nothing bounded the agent load of a
+host shared with VMs, builds and services, and a burst of dispatches on
+top of a lead fleet could squeeze the host's free memory to a few GiB. The
+optional `[host]` table (`HostConfig`, `config.rs`) adds three admission
+gates and two pairs of scope memory bounds. The gate is in
+`crates/autobahn-client/src/host.rs`.
+
+- `max_agent_jobs` (the cap): live lead sessions (`lead-*` sessions on the
+  state directory's tmux server with a pane that has not exited, recorded
+  or not), plus jobs of this state directory in any phase but `queued` and
+  `done` whose `supervisor.lock` is held, across every worker.
+- `min_available_mib` (the floor): `MemAvailable` in `/proc/meminfo`.
+- `admission_settle_secs` (the settle time; default 30, 0 for off, read
+  only with the floor set and a reading): the time since the last
+  admission, from `locks/host-admitted`.
+
+All three are read fresh at each decision, under `locks/host.lock`, which
+every admission takes with `LOCK_NB` (busy: try again on the next poll or
+round) and holds until the admitted job has written `starting` or the
+lead's tmux session exists, and then records the admission's time. A
+recorded time after now (the clock was stepped back) counts as no record;
+read as "just admitted", it would hold every admission until the clock
+caught up. The cap is exact under the lock while tmux answers: the next
+decision counts the last admission. The lead count runs `tmux
+list-panes` under the lock, bounded at 2 s (`LEADS_COUNT_TIMEOUT`) and on
+a blocking thread of the job's runtime. tmux leaves its socket file behind
+when the server exits, so when the call fails and a connection to the
+socket is refused, there is no server and no lead. When tmux is missing,
+times out, or fails with the server up, it counts the lead records not
+marked ended instead (they can count a dead session but not miss a live
+one the service launched, so the cap errs toward holding), and a held job
+logs that once, `leads check` on each run. Without `max_agent_jobs`, no
+agent is counted and tmux is not run. A lead launch's tmux call is bounded
+at 10 s (`LAUNCH_TIMEOUT`, `leads/tmux.rs`), since it too runs under the
+lock; one that times out may still have started its session, so the launch
+kills the session by name (itself bounded) and fails, and the next round
+launches again. If that kill fails too, the session runs with no record: the
+round counts it toward `max_concurrent` and the cap and leaves it alone, as
+any session it does not know, until the owner ends it. The floor is not:
+`MemAvailable` shows a new agent's memory only once it has loaded, so at
+exactly the floor a burst of three dispatches and two leads all passed on
+one reading (the AB-4231 review). The settle time closes that: after an
+admission, the next waits until the settle time has passed and then reads
+the floor again. Decided: a settle time, not a reservation per recent
+admission, because a reservation needs an estimate of an agent's memory,
+which ranges from a few hundred MiB for a local-model agent to many GiB for
+one running builds, while the settle time reads the last admission's own
+effect. Its cost is that a burst near the floor starts one agent per settle
+time. Reopen if bursts on hosts with room to spare are held for long; a
+reservation could then let them through.
+
+Decided: opt-in, with no built-in floor; a default floor would queue
+dispatches on a small or loaded host with no word from its owner, and
+would make test suites depend on the memory of the machine they run on. A
+zero (for any key but `admission_settle_secs`, where 0 turns the settle
+time off), a floor at or above `MemTotal` (when it can be read) and a
+`*_max_mib` under its `*_high_mib` are refused at parse. A cap not above
+`[leads] max_concurrent` is warned about (by `leads check` and once per
+leads service run), since the leads alone could then fill it and wait on
+their own queued jobs.
+
+Dispatch: the spec carries the `[host]` table read at dispatch, and
+`[leads] tmux` for the lead count. A job whose spec gates goes through the
+queue stage above even when its worker has no `max_jobs`. In step 3, the
+first job of its worker's queue takes `host.lock`, then checks the gate,
+counting every other job; if it holds, it logs "job <id>: waiting in the
+queue, held by the host gate: <gate>: <reading>" when the gate that holds
+changes (not when only the reading moves), writes the reason to
+`host_hold` in its state (which `job_status` shows as the queue's
+`held_by`), and waits; the queue renewal note adds "; held by the host
+gate, <reason>". If it is open, it goes on to the slots (or, without
+`max_jobs`, straight to the lease check) and keeps `host.lock` until it
+has written `starting`. The order across workers is whoever takes
+`host.lock` first; within a worker it stays by ticket. Decided: gate in
+the queue stage, not in `dispatch` before the claim, so a held job keeps
+the claim, the lease renewals and the cancel path of a job behind
+`max_jobs`.
+
+Leads: before each launch the round takes `host.lock` and decides on a
+fresh reading, with the round's own sessions (recorded and foreign) and
+launches as the lead count, and keeps the lock through the launch. A
+launch the gate holds waits ("the host gate holds the launch: <reason>"),
+after the budget check, and the round retries, as for a spent budget. The
+round keeps one client-wide notice per gate, `host-max_agent_jobs` or
+`host-min_available_mib`, while that gate holds; a new reading updates
+the text in place and keeps its `since_ms` (as the budget notices do), so
+the sessions are not told again at each reading. The settle time has no
+notice. `leads check` prints `host: <reading>, <count> (cap <n>)` and the
+gate that holds, and is not failed by it: a held gate is a state, not a
+fault of the setup.
+
+Without `/proc/meminfo` (macOS) the floor and the settle time do not gate,
+and the leads service and each held job log that once. Decided: fail open
+there, since failing closed would stop every launch on such a host for
+good; the cap still gates.
+
+Scope bounds: `lead_memory_high_mib`/`lead_memory_max_mib` are passed as
+`--property=MemoryHigh=<n>M` and `--property=MemoryMax=<n>M` to the lead
+wrapper (AB-3891, below) as one space-joined third argument, used unquoted
+in both the probe and the exec; each property is one word of digits. A
+systemd that refuses one fails the probe, and the lead runs bare with the
+line naming why. `job_memory_high_mib`/`job_memory_max_mib` put the job's
+`run-job` process in `systemd-run --user --scope --quiet --collect
+--unit=autobahn-job-<id>-<hex nanos>.scope --property=OOMPolicy=continue
+<bounds> --expand-environment=no -- <program> run-job ...`, after a probe
+with `-- true` the same way (`--expand-environment=no` first, then
+without it; 10 s each). With only lead bounds set the job gets the scope
+too, without bounds: the MCP process that starts a lead's jobs runs in the
+lead's scope, and a job started bare from it would count against the
+lead's limit. `systemd-run --scope` execs the command, so the pid, the
+lock descriptors at 3 and 4, stdio and the exit status are as without it,
+and the supervisor's fork, the worker and its builds stay in the scope.
+`<program>` for `/proc/self/exe` is `/proc/<pid>/exe` of the starting
+process: after the exec `/proc/self/exe` would name `systemd-run`, and the
+link's target reads `<path> (deleted)` once the binary has been replaced
+(section 6, "Upgrades"), while `/proc/<pid>/exe` opens the running binary
+either way, and the starting process is alive at the exec because it waits
+for the intermediate. A recovery whose start process exits non-zero is
+logged. The unit name has a unique suffix because a recovery may start
+while the dead job's worker still holds the old scope's name. Without
+bounds, on a non-Linux host, or when the probes fail, the job runs
+unscoped with a warning in the dispatching process's log. With
+`OOMPolicy=continue`, an OOM kill at `MemoryMax=` takes the kernel's
+victim inside the scope, not the scope, so a lead or a job survives one.
+
 #### 5. One running job per task, per state directory
 
 `dispatch` takes `task-<hex>.lock` with `LOCK_NB` before the server lease
@@ -9387,14 +9523,20 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   CLI renews the access token, whose expiry is hours away); without one,
   until `expiresAt`. Missing or expired: no launch, the client notice
   `credentials`, and one owner task "automatic leads on HOST: the lead
-  login needs signing in" (`blocked`, `needs-owner`, in the first project
-  led with claude) naming the file, the expiry time and what to run
-  (`claude auth login` under the lead's `CLAUDE_CONFIG_DIR`). Within
+  login needs signing in" (`blocked`, in the first project led with
+  claude) naming the file, the expiry time and what to run (`claude auth
+  login` under the lead's `CLAUDE_CONFIG_DIR`). The client asks the
+  owner's step on it as an `ask_owner` action (AB-3986, `kind: "action"`,
+  `applied_by: "client"`, explicit done/wont options so an older server
+  files a decision with the same answers), which adds the `needs-owner`
+  label and puts one line in the inbox's "Waiting on you"; an answered
+  action is applied with a note saying the client keeps checking. Within
   `[leads] credentials_warn_hours` (default 48) of the expiry: launches go
   on, the notice `credentials-expiring` and the task "... the lead login
-  expires soon", once. The task is recorded in
-  `<state_dir>/leads/credentials-task.json` and moved to done
-  (`update_task`) by the first check that no longer finds its condition.
+  expires soon", once. The task and its question are recorded in
+  `<state_dir>/leads/credentials-task.json`; the first check that no
+  longer finds the condition withdraws an open question and moves the task
+  to done (`update_task`).
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
   checked" and blocks nothing.
@@ -16469,7 +16611,7 @@ The app:
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -16485,7 +16627,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `waiting`, the open questions of kind `action`, each with `id`, `anchor`, `reference`, `project`, `title`, `action` (the one line, plain text), `context_html`, `options` (as for `questions`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `needs_conversion`, the count of open needs-owner tasks with no open question; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
@@ -16580,18 +16722,20 @@ in this order:
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
 2. Needs you (red): at least one `proposed` attention item (a task waiting
-   for `accept_task`), or at least one task labelled `needs-owner` that is
-   not done, canceled or blocked. The lead puts that label on a task whose
-   question only the owner can answer, and removes it once the owner answers
-   (the `delegate`, `lead-resume` and `lead-suspend` skills). A blocked task
-   waits on something else, so the owner cannot act on it yet: it counts
-   once it is unblocked. The reason counts them as "N owner decision(s)" and
-   "N proposed", in that order. `blocked` is not one of them; it is a later
-   rule. A research flag is not a `proposed` item (AB-545), so open flags do
-   not set this badge.
+   for `accept_task`), or at least one open owner question — counted per
+   question as "N owner decision(s)" and "N owner action(s)" (AB-3986),
+   then "N proposed", in that order. The counts mirror the inbox: a
+   decision is one of its question cards, an action one of its "Waiting on
+   you" to-dos. An open question counts whatever state its task is in — a
+   blocked task with one waits on the owner (a client's credentials task,
+   for example). A research flag is not a `proposed` item (AB-545), so
+   open flags do not set this badge.
 3. With lead (indigo): no kind above, and at least one task in state
    `review` or one attention item of kind `failed_attempt`,
-   `open_questions` or `lease_expired`, in that order in the reason. Tasks
+   `open_questions` or `lease_expired`, or an open task labelled
+   `needs-owner` with no open question ("N to convert", AB-3986: the
+   inbox's "needs conversion" count — lead hygiene debt the next lead
+   converts per the skills' contract), in that order in the reason. Tasks
    in review come from the project brief's task counts, not the feed:
    `attention` leaves `review` out in a project with `lead.enabled` true
    (AB-3790), and a queued review is still the lead's work. The counts leave
@@ -16599,11 +16743,11 @@ in this order:
    same tasks the `review` kind lists. In such a project `attention` lists
    no `open_questions` items either, so an open handoff question there does
    not count toward With lead. An `open_questions` item is a handoff's Open
-   questions section on a task that is neither labelled nor blocked: most
-   are for the next worker or the lead, and the lead labels the ones that
-   are the owner's. An `open_questions` item on a labelled task is not
-   counted here; the task is counted once, as its owner decision. One on a
-   blocked task counts for neither badge until the task is unblocked. The
+   questions section on a task: most are for the next worker or the lead,
+   and the lead converts the owner's into owner questions. An
+   `open_questions` item on a task counted for the owner or for conversion
+   is not counted again; one on a blocked task counts for neither badge
+   until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
    claimed from review; it is folded into "open question", since, with
@@ -16620,12 +16764,12 @@ in this order:
    reads "no open tasks, N research flags".
 
 Needs you and With lead count the attention list the page already reads,
-plus the tasks labelled `needs-owner` that are not done, canceled or
-blocked, from `Service::open_tasks_labelled` (one query for the page, not one
-per project). With lead also counts tasks in review from `project_brief`'s
-task counts, which the other rules read alone. The row's attention column
-and `/overview.json`'s `attention` count the same feed items and owner
-decisions as the badge, so a labelled task with an open question counts
+plus the open owner questions (`Service::open_questions`) and the labelled
+tasks without one (`Service::unconverted_owner_tasks`) — two queries for
+the page, not two per project. With lead also counts tasks in review from
+`project_brief`'s task counts, which the other rules read alone. The row's
+attention column and `/overview.json`'s `attention` count the same feed
+items, owner questions and to-convert tasks as the badge, so a task counts
 once; they do not count the tasks in review, which in a project with
 `lead.enabled` true are in the Review column only. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",

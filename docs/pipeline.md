@@ -94,7 +94,7 @@ refinements:
 | 4 | `merge` | `in_progress`, claimed from `review`, lease not a job's, merge gate open |
 | 5 | `review` | `in_progress`, claimed from `review`, lease not a job's |
 | 6 | `research` or `development` | working; `research` with a label of section 2.1 |
-| 7 | `needs-you` | open owner question, or `needs-owner`, or `blocked` on `person`, or `blocked` with `blocked_on` unset and not parked |
+| 7 | `needs-you` | open owner question (a decision or an action, AB-3986), or `blocked` on `person`, or `blocked` with `blocked_on` unset and not parked; a `needs-owner` label with no open question is the lead's to convert and does not set this stage |
 | 8 | `measuring` | `blocked`, label `experiment`, park lines in the newest handoff |
 | 9 | `blocked` | `blocked` |
 | 10 | `merge` | `review`, merge gate open |
@@ -104,7 +104,8 @@ refinements:
 | 14 | `backlog` | `backlog` |
 
 Reads also return `needs_owner`, true when the task has an open owner question,
-or is open and labelled `needs-owner`. The Waiting band lists these tasks beside
+or is open and labelled `needs-owner` (the label with no open question is
+conversion debt, AB-3986). The Waiting band lists these tasks beside
 their own stage, so it shows a question on a task that is being worked on. It
 also reads open questions on closed tasks, with the query the inbox uses
 (`open_questions`). A job waiting behind `max_jobs` holds the lease and reads as
@@ -196,7 +197,7 @@ when there is nothing beyond the stage name. Per stage:
 | `measuring` | "waiting on experiment `<id>`" (first id, "+N more" when several) |
 | `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "group abandoned, no attempt chosen" / "accepted `<age>` ago; a newer job's attempt is not yet recorded" (gate shut by the newest job claim) / "held by `<holder>`" (rows 4-5) |
 | `merge` | "accepted `<age>` ago; branch `<attempts.branch>` unmerged" or "attempt of slot `<n>` chosen from group" |
-| `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars, whitespace runs and newlines collapsed to one space>`" / "labelled needs-owner" / "blocked on a person for `<age>`" |
+| `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars, whitespace runs and newlines collapsed to one space>`" / "blocked on a person for `<age>`" |
 | `blocked` | "blocked on external for `<age>`" |
 | `done`, `canceled` | empty |
 
