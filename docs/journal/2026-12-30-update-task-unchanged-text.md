@@ -54,12 +54,19 @@ second run.
 - `catch_up` (`crates/autobahn-server/src/service/attention.rs`) returns
   each event's `data` as stored and reads no key of it; an absent key is
   simply absent from the item.
-- The web activity page (`web/src/pages/Activity.svelte`) prints `data` as
-  JSON text; an absent key is not shown.
+- The web activity page (`web/src/pages/Activity.svelte`) and the project
+  page (`Project.svelte`) print `data` as JSON text; an absent key is not
+  shown.
 - `OPEN_FLAG` (`crates/autobahn-server/src/service/mod.rs`) treats a
   research flag as edited by another actor when one of these keys (or
   `labels`) is in that actor's `task_updated`. An unchanged resend no longer
   counts as an edit, which matches its intent (the text did not change).
+  `docs/design.md` had said "even to the same text"; that rule described
+  what the event could tell, and is dropped on purpose.
+- `record_attempt` (`crates/autobahn-server/src/service/training.rs`) takes
+  every actor with one of these keys in a `task_updated` as an author of the
+  task's text, for `training-export --exclude-model`. An actor that only
+  resent the text is no longer one.
 - The researcher's `answer` (`crates/researcher/src/post.rs`) reads only
   `declined` and `state` of `task_updated`.
 
