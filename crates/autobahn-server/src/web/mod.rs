@@ -1565,8 +1565,11 @@ async fn project_data(
         .split_once('?')
         .map(|(_, q)| format!("{q}&"))
         .unwrap_or_default();
-    // Removing one filter keeps the others.
-    let ws_clear_href = board_href(&p.key, None, state_known_sel, proposed_known);
+    // Removing one filter keeps the others and the view.
+    let ws_clear_href = match view {
+        ProjectView::Board => board_href(&p.key, None, state_known_sel, proposed_known),
+        _ => pipeline_href(&p.key, None, stage_known.map(Stage::as_str)),
+    };
     let state_clear_href = board_href(&p.key, ws_known_sel, None, proposed_known);
     let proposed_clear_href = board_href(&p.key, ws_known_sel, state_known_sel, None);
     let state_filter = state_sel

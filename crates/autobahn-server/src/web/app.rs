@@ -632,7 +632,8 @@ pub(super) struct ProjectData {
     /// The heading above the board when it is filtered: a workstream's name,
     /// "(none)" or an unknown slug. `None` when the board is unfiltered.
     pub ws_filter: Option<String>,
-    /// The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
+    /// The shown view without `?ws=`: the board keeps a known `?state=` and
+    /// `?proposed=`, the pipeline a known `?stage=`.
     pub ws_clear_href: String,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,

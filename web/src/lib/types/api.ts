@@ -836,7 +836,8 @@ pipeline: Pipeline | null,
  */
 ws_filter: string | null, 
 /**
- * The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
+ * The shown view without `?ws=`: the board keeps a known `?state=` and
+ * `?proposed=`, the pipeline a known `?stage=`.
  */
 ws_clear_href: string, 
 /**

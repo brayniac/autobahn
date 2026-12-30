@@ -543,9 +543,14 @@ async fn a_stage_shows_twenty_rows_and_links_to_the_rest() {
         row(stage(&d, "backlog"), &t).unwrap()["ws"]["slug"],
         "login"
     );
+    // Clearing ?ws= keeps the pipeline and a known ?stage=.
+    assert_eq!(d["ws_clear_href"], "/p/WEB");
+    let d = data(&w, "/p/WEB?ws=login&stage=ready").await;
+    assert_eq!(d["ws_clear_href"], "/p/WEB?stage=ready");
     let d = data(&w, "/p/WEB?ws=nope").await;
     assert_eq!(d["ws_note"], "no workstream \"nope\" in this project");
     assert_eq!(stage(&d, "ready")["count"], 0);
+    assert_eq!(d["ws_clear_href"], "/p/WEB");
 }
 
 #[tokio::test]
@@ -575,10 +580,19 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
         .ask_owner(&w.lead, &ready_q, &question("and which topic?"))
         .await
         .unwrap();
-    // An open question on a canceled task: listed, so it can be withdrawn.
+    // An open action on a canceled task: listed, so it can be withdrawn.
     let closed = task(&w, "closed with question", TaskState::Ready, &[]).await;
     w.svc
-        .ask_owner(&w.lead, &closed, &question("still needed?"))
+        .ask_owner(
+            &w.lead,
+            &closed,
+            &NewQuestion {
+                kind: Some("action".into()),
+                options: vec![],
+                recommendation: String::new(),
+                ..question("Revoke the old deploy key")
+            },
+        )
         .await
         .unwrap();
     patch(
@@ -650,9 +664,10 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
     let c = row(you, &closed).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(c["stage"], "canceled");
     assert!(
-        c["detail"].as_str().unwrap().contains("still needed?"),
+        c["detail"].as_str().unwrap().contains("Revoke the old deploy key"),
         "{c}"
     );
+    assert_eq!(c["question"]["kind"], "action");
     let p = row(you, &person).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(p["stage"], "needs-you");
     assert!(p["question"].is_null());

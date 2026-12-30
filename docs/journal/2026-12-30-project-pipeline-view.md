@@ -121,8 +121,11 @@ one click away. Built in the layout rules of `docs/web-ui-redesign.md`
   `?proposed=true`, and the board's own "+N more" links carry `state=`;
   all keep working with no change at their source. The board's links
   that would carry neither (its filter-clear links, period links, card
-  workstream tags) add `view=board`. An explicit `?view=` wins, and a
-  parameter the shown view does not read gets a note (rule L7).
+  workstream tags) add `view=board`. The "Workstream: X ✕" link clears
+  `?ws=` in the view shown: on the pipeline it keeps a known `?stage=`
+  (`/p/WEB?ws=login&stage=ready` clears to `/p/WEB?stage=ready`), on the
+  board a known `?state=` and `?proposed=`. An explicit `?view=` wins, and
+  a parameter the shown view does not read gets a note (rule L7).
 - **Only the shown view is read.** The pipeline view does not load the
   board's columns, nor the board the pipeline, so neither page costs the
   other's queries.
@@ -137,8 +140,11 @@ one click away. Built in the layout rules of `docs/web-ui-redesign.md`
 
 - **The strip stays columns, narrower, not full-width stage rows.** With
   full-width rows (as the band's groups), Merge would sit below up to 140
-  rows of the seven stages before it; columns keep every stage's heading
-  on the first screen. Reopen with the redesign's W7.
+  rows of the seven stages before it; columns put all eight stages on one
+  row, directly under the Waiting band. In a window 900 px high that row
+  starts below the first screen, under the header, the Lead and Clients
+  sections and the band; shortening those is the redesign's job. Reopen
+  with the redesign's W7.
 
 ## Ruled out
 
@@ -183,6 +189,7 @@ fails for each):
 | (i) `needs_conversion` kept under `?stage=` | `the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone` |
 
 The strip, seen with `examples/seed_ui_fixture.rs` in headless Chromium:
-at 1280 and 1440 px all eight stages sit on one row, so Review and Merge
-are on the first screen under the Waiting band; at 500 px they stack two
-to a row, as the board's columns do.
+at 1280 and 1440 px all eight stages sit on one row, directly under the
+Waiting band; at 500 px they stack two to a row, as the board's columns
+do, and long words in the band and the strip wrap
+(`overflow-wrap: anywhere`).
