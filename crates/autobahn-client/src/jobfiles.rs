@@ -225,6 +225,11 @@ pub struct State {
     pub worker_actor: String,
     #[serde(default)]
     pub queue_ticket: Option<u64>,
+    /// While queued: why the host gate (AB-4231) holds the job, naming the
+    /// gate and the reading when the gate last changed. `None` when it does
+    /// not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_hold: Option<String>,
     #[serde(default)]
     pub slot: Option<u32>,
     #[serde(default)]
@@ -408,6 +413,7 @@ impl State {
             prior_state,
             worker_actor,
             queue_ticket: None,
+            host_hold: None,
             slot: None,
             released: false,
             finish_returned: false,
@@ -607,10 +613,34 @@ pub struct Spec {
     /// from before AB-3041.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_credit: Option<String>,
+    /// The `[host]` table at dispatch (AB-4231): the admission gates the
+    /// queue stage holds this job against, and the job scope's memory
+    /// bounds. The default (nothing gated, no bounds) on a spec from
+    /// before it, and left out of the file then, so a client from before
+    /// this field can still read the spec.
+    #[serde(default, skip_serializing_if = "is_default_host")]
+    pub host: crate::config::HostConfig,
+    /// `[leads] tmux` at dispatch: the tmux the host gate asks for the
+    /// live lead sessions (AB-4231). `None`: `tmux` on `PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads_tmux: Option<PathBuf>,
+}
+
+impl Spec {
+    /// The tmux binary the host gate counts lead sessions with.
+    pub fn leads_tmux(&self) -> PathBuf {
+        self.leads_tmux
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("tmux"))
+    }
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
     *p == PushConfig::default()
+}
+
+fn is_default_host(h: &crate::config::HostConfig) -> bool {
+    *h == crate::config::HostConfig::default()
 }
 
 fn is_default_sweep(s: &SweepConfig) -> bool {
@@ -692,6 +722,8 @@ impl Spec {
             gateway: None,
             api_credit: None,
             sandbox: None,
+            host: crate::config::HostConfig::default(),
+            leads_tmux: None,
         }
     }
 
@@ -767,6 +799,13 @@ impl Layout {
 
     pub fn queue_seq(&self, worker: &str) -> PathBuf {
         self.locks().join(format!("queue-{}.seq", hex(worker)))
+    }
+
+    /// Held by a queued job while it checks the host gate and leaves the
+    /// queue (AB-4231), one per state directory across every worker, so two
+    /// queued jobs cannot pass one free admission together.
+    pub fn host_lock(&self) -> PathBuf {
+        self.locks().join("host.lock")
     }
 
     /// The ids of every control directory, skipping names that start with a
