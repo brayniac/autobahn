@@ -3891,6 +3891,25 @@ billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
 
+S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
+check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
+worker can rewrite it to name another repository. The worktree path must
+not be a symlink. `.git` must be either a sandboxed job's own clone (a
+directory with no `commondir`, accepted only when the job's spec has a
+sandbox) or a linked worktree of the shared repository whose `gitdir:`
+line, read as git reads it, names a directory in `<common>/worktrees` that
+names it back.
+git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
+the checked directories (`Repo::open_checked_job_tree`), so it does not
+read `.git` or `core.worktree` again. S9 removes `index.lock` from the
+checked directory with no git. A refused tree is kept with a warning.
+gc's git in a sandboxed job's clone runs under the job's sandbox, whose
+config the worker can write; when the sandbox is not known or cannot
+start, gc runs no git there, keeps the tree and skips its build output
+(AB-2546). Every git command in a job tree runs with
+`GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
+asked for a missing object.
+
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
 command is started inside a repository the worker nests in the tree and adds
@@ -8218,9 +8237,10 @@ by S2.
   the error. Stage 1 pushed nothing here, so a SIGTERM followed by SIGKILL
   lost the work; it still never pushes to the task branch from `stopping`.
 - `finishing` with `finish_returned` false: remove a leftover `index.lock`
-  from the worktree's git directory (`git rev-parse --git-path index.lock`
-  in the worktree; the dead owner's group and the worker's group are dead,
-  so no git process holds it, and a commit with it present fails). If
+  from the worktree's git directory, found from the files and checked with
+  no git (`git::remove_leftover_index_lock`, see "Git outside the
+  sandbox"; the dead owner's group and the worker's group are dead, so no
+  git process holds it, and a commit with it present fails). If
   `finish_input.body` is not recorded (the supervisor died in step 1 or 2
   of "After the worker"), read the handoff file and record the body as step
   2 does. Run `finish` with that body, the push target, and `succeeded`

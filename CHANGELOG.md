@@ -106,15 +106,20 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
-- autobahn-client: no git command outside a sandbox follows a job tree's
-  `.git` to another repository (AB-2546). S9 recovery finds the git
-  directory from the files and removes a leftover `index.lock` there with
-  no git. Branch cleanup checks the directory and runs its `update-ref`
-  under the job's sandbox. `complete` reads a job worktree's status and
-  detached HEAD only when its `.git` is the one the shared repository
-  registered for it. A worker that rewrote `.git` to name another
-  repository could make recovery remove that repository's `index.lock`, or
-  make branch cleanup detach its HEAD. Now the tree is kept with a warning.
+- autobahn-client: S9 recovery, branch cleanup and `complete` check a job
+  tree's `.git` before they use it, and gc's git in a sandboxed job's clone
+  runs under the job's sandbox (AB-2546). The check reads the files, not
+  git: the worktree path must not be a symlink, and `.git` must be a
+  sandboxed job's own clone or a linked worktree that the shared repository
+  registered for that path. git then runs with `GIT_DIR`, `GIT_WORK_TREE`
+  and `GIT_COMMON_DIR` set to the checked directories. S9 removes a
+  leftover `index.lock` there with no git. Branch cleanup's `update-ref`
+  runs under the job's sandbox, when it has one. A worker that rewrote
+  `.git` could make recovery remove another repository's `index.lock`, or
+  make branch cleanup detach its HEAD; now the tree is kept with a
+  warning. gc runs no git in an own clone whose sandbox is not known or
+  cannot start: it keeps the tree and skips its build output. git in a job
+  tree runs with `GIT_NO_LAZY_FETCH=1`.
 - autobahn-client: the API-credit guard counts an ended API-billed job of
   a credit-backed worker whose spec names no credit (dispatched before the
   worker got `api_credit`) against the credit that backs the worker now,
