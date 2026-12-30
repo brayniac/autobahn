@@ -732,8 +732,9 @@ out of `attention` and "Needs you". The creator test alone is not enough
 either: the triage worker could rewrite an open flag, or edit an accepted
 one, which re-proposes it, and the task would match again. So any
 `task_updated` event on the task by an actor other than its creator that
-set the title, body or acceptance (even to the same text) or changed the
-labels makes it an ordinary proposed task from then on. `accept_task`
+changed the title, body, acceptance or labels makes it an ordinary
+proposed task from then on (sending the same text again does not, since
+AB-3909). `accept_task`
 records `task_accepted`, and a priority, state, assignee or workstream
 change is not a text change, so neither counts. A decline that adds a label
 does count, but a declined task is not open. Tested in
@@ -6284,6 +6285,133 @@ jobs' state files. `ahead` and `running` list only jobs of the same worker
 name; `running` is those with a non-null `slot`. `wait_job` waits until
 `done` as for any job, so time in the queue counts against its timeout.
 `dispatch` returns as soon as the job is queued.
+
+##### The host gate
+
+AB-4231. `max_jobs` bounds one worker; nothing bounded the agent load of a
+host shared with VMs, builds and services, and a burst of dispatches on
+top of a lead fleet could squeeze the host's free memory to a few GiB. The
+optional `[host]` table (`HostConfig`, `config.rs`) adds three admission
+gates and two pairs of scope memory bounds. The gate is in
+`crates/autobahn-client/src/host.rs`.
+
+- `max_agent_jobs` (the cap): live lead sessions (`lead-*` sessions on the
+  state directory's tmux server with a pane that has not exited, recorded
+  or not), plus jobs of this state directory in any phase but `queued` and
+  `done` whose `supervisor.lock` is held, across every worker.
+- `min_available_mib` (the floor): `MemAvailable` in `/proc/meminfo`.
+- `admission_settle_secs` (the settle time; default 30, 0 for off, read
+  only with the floor set and a reading): the time since the last
+  admission, from `locks/host-admitted`.
+
+All three are read fresh at each decision, under `locks/host.lock`, which
+every admission takes with `LOCK_NB` (busy: try again on the next poll or
+round) and holds until the admitted job has written `starting` or the
+lead's tmux session exists, and then records the admission's time. A
+recorded time after now (the clock was stepped back) counts as no record;
+read as "just admitted", it would hold every admission until the clock
+caught up. The cap is exact under the lock while tmux answers: the next
+decision counts the last admission. The lead count runs `tmux
+list-panes` under the lock, bounded at 2 s (`LEADS_COUNT_TIMEOUT`) and on
+a blocking thread of the job's runtime. tmux leaves its socket file behind
+when the server exits, so when the call fails and a connection to the
+socket is refused, there is no server and no lead. When tmux is missing,
+times out, or fails with the server up, it counts the lead records not
+marked ended instead (they can count a dead session but not miss a live
+one the service launched, so the cap errs toward holding), and a held job
+logs that once, `leads check` on each run. Without `max_agent_jobs`, no
+agent is counted and tmux is not run. A lead launch's tmux call is bounded
+at 10 s (`LAUNCH_TIMEOUT`, `leads/tmux.rs`), since it too runs under the
+lock; one that times out may still have started its session, so the launch
+kills the session by name (itself bounded) and fails, and the next round
+launches again. If that kill fails too, the session runs with no record: the
+round counts it toward `max_concurrent` and the cap and leaves it alone, as
+any session it does not know, until the owner ends it. The floor is not:
+`MemAvailable` shows a new agent's memory only once it has loaded, so at
+exactly the floor a burst of three dispatches and two leads all passed on
+one reading (the AB-4231 review). The settle time closes that: after an
+admission, the next waits until the settle time has passed and then reads
+the floor again. Decided: a settle time, not a reservation per recent
+admission, because a reservation needs an estimate of an agent's memory,
+which ranges from a few hundred MiB for a local-model agent to many GiB for
+one running builds, while the settle time reads the last admission's own
+effect. Its cost is that a burst near the floor starts one agent per settle
+time. Reopen if bursts on hosts with room to spare are held for long; a
+reservation could then let them through.
+
+Decided: opt-in, with no built-in floor; a default floor would queue
+dispatches on a small or loaded host with no word from its owner, and
+would make test suites depend on the memory of the machine they run on. A
+zero (for any key but `admission_settle_secs`, where 0 turns the settle
+time off), a floor at or above `MemTotal` (when it can be read) and a
+`*_max_mib` under its `*_high_mib` are refused at parse. A cap not above
+`[leads] max_concurrent` is warned about (by `leads check` and once per
+leads service run), since the leads alone could then fill it and wait on
+their own queued jobs.
+
+Dispatch: the spec carries the `[host]` table read at dispatch, and
+`[leads] tmux` for the lead count. A job whose spec gates goes through the
+queue stage above even when its worker has no `max_jobs`. In step 3, the
+first job of its worker's queue takes `host.lock`, then checks the gate,
+counting every other job; if it holds, it logs "job <id>: waiting in the
+queue, held by the host gate: <gate>: <reading>" when the gate that holds
+changes (not when only the reading moves), writes the reason to
+`host_hold` in its state (which `job_status` shows as the queue's
+`held_by`), and waits; the queue renewal note adds "; held by the host
+gate, <reason>". If it is open, it goes on to the slots (or, without
+`max_jobs`, straight to the lease check) and keeps `host.lock` until it
+has written `starting`. The order across workers is whoever takes
+`host.lock` first; within a worker it stays by ticket. Decided: gate in
+the queue stage, not in `dispatch` before the claim, so a held job keeps
+the claim, the lease renewals and the cancel path of a job behind
+`max_jobs`.
+
+Leads: before each launch the round takes `host.lock` and decides on a
+fresh reading, with the round's own sessions (recorded and foreign) and
+launches as the lead count, and keeps the lock through the launch. A
+launch the gate holds waits ("the host gate holds the launch: <reason>"),
+after the budget check, and the round retries, as for a spent budget. The
+round keeps one client-wide notice per gate, `host-max_agent_jobs` or
+`host-min_available_mib`, while that gate holds; a new reading updates
+the text in place and keeps its `since_ms` (as the budget notices do), so
+the sessions are not told again at each reading. The settle time has no
+notice. `leads check` prints `host: <reading>, <count> (cap <n>)` and the
+gate that holds, and is not failed by it: a held gate is a state, not a
+fault of the setup.
+
+Without `/proc/meminfo` (macOS) the floor and the settle time do not gate,
+and the leads service and each held job log that once. Decided: fail open
+there, since failing closed would stop every launch on such a host for
+good; the cap still gates.
+
+Scope bounds: `lead_memory_high_mib`/`lead_memory_max_mib` are passed as
+`--property=MemoryHigh=<n>M` and `--property=MemoryMax=<n>M` to the lead
+wrapper (AB-3891, below) as one space-joined third argument, used unquoted
+in both the probe and the exec; each property is one word of digits. A
+systemd that refuses one fails the probe, and the lead runs bare with the
+line naming why. `job_memory_high_mib`/`job_memory_max_mib` put the job's
+`run-job` process in `systemd-run --user --scope --quiet --collect
+--unit=autobahn-job-<id>-<hex nanos>.scope --property=OOMPolicy=continue
+<bounds> --expand-environment=no -- <program> run-job ...`, after a probe
+with `-- true` the same way (`--expand-environment=no` first, then
+without it; 10 s each). With only lead bounds set the job gets the scope
+too, without bounds: the MCP process that starts a lead's jobs runs in the
+lead's scope, and a job started bare from it would count against the
+lead's limit. `systemd-run --scope` execs the command, so the pid, the
+lock descriptors at 3 and 4, stdio and the exit status are as without it,
+and the supervisor's fork, the worker and its builds stay in the scope.
+`<program>` for `/proc/self/exe` is `/proc/<pid>/exe` of the starting
+process: after the exec `/proc/self/exe` would name `systemd-run`, and the
+link's target reads `<path> (deleted)` once the binary has been replaced
+(section 6, "Upgrades"), while `/proc/<pid>/exe` opens the running binary
+either way, and the starting process is alive at the exec because it waits
+for the intermediate. A recovery whose start process exits non-zero is
+logged. The unit name has a unique suffix because a recovery may start
+while the dead job's worker still holds the old scope's name. Without
+bounds, on a non-Linux host, or when the probes fail, the job runs
+unscoped with a warning in the dispatching process's log. With
+`OOMPolicy=continue`, an OOM kill at `MemoryMax=` takes the kernel's
+victim inside the scope, not the scope, so a lead or a job survives one.
 
 #### 5. One running job per task, per state directory
 

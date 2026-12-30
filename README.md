@@ -262,6 +262,73 @@ start in order as slots free up. Clients from before `max_jobs` was added
 refuse a client.toml that has it, so upgrade every client that reads the
 file before adding it.
 
+A shared host can bound the whole agent load with a `[host]` table
+(docs/design.md, "The host gate"). It is opt-in: with no `[host]`, nothing
+is gated or bounded.
+
+```toml
+[host]
+min_available_mib = 16384     # floor of MemAvailable, in MiB
+max_agent_jobs = 12           # lead sessions + jobs at once, this client
+admission_settle_secs = 30    # after an admission, the floor holds the next
+lead_memory_high_mib = 24576  # MemoryHigh= of each lead's scope
+lead_memory_max_mib = 32768   # MemoryMax= of each lead's scope
+job_memory_high_mib = 12288   # MemoryHigh= of each job's scope
+job_memory_max_mib = 16384    # MemoryMax= of each job's scope
+```
+
+Every key is optional. A dispatch, attended or from a lead, that finds
+`MemAvailable` (from `/proc/meminfo`) under `min_available_mib`, or the
+running lead sessions and jobs of this client at `max_agent_jobs`, is
+claimed and queued (`phase = queued`, as behind `max_jobs`), and its
+supervisor log says "waiting in the queue, held by the host gate:
+<gate>: <reading>", once each time the gate that holds changes.
+`job_status` shows the same reason in the queue's `held_by`. The job
+starts, in ticket order, once the reading is back over the floor or a
+slot frees. A worker's own `max_jobs` still applies inside the cap.
+
+The floor and the cap work together. The cap is exact while tmux answers:
+an admitted job counts from the moment it leaves the queue and a lead
+from its tmux session, and every admission decides under one lock, so a
+burst cannot pass the cap. When the leads' tmux server is there but tmux
+fails or takes over 2 s, the leads are counted from the lead records not
+marked ended instead, which can count a dead session but not miss a live
+one the leads service launched, and the log says so once (`leads check` on
+each run). Without `max_agent_jobs`, nothing is counted and tmux is not run.
+The floor reads `MemAvailable`, which shows a new agent's memory only once
+it has started, so a burst would all pass on one stale reading. With the
+floor set, each admission (a job leaving the queue or a lead launch)
+therefore holds the next one for `admission_settle_secs` (default 30; 0
+turns it off), and the next one then reads the floor again.
+A burst of dispatches on a host near its floor starts one agent per settle
+time; the cap bounds the burst however much memory is free.
+
+Set the floor to cover the host's non-agent peak: services, page cache and
+the owner's own work. Memory already carved out, such as VM hugepages, is
+not in `MemAvailable` and needs no part of the floor. Set
+`max_agent_jobs` above `[leads] max_concurrent`: else the lead sessions
+alone can fill the cap and their dispatches wait until a lead ends
+(`leads check` and the leads service warn). A floor at or above the host's
+`MemTotal`, a zero for any key but `admission_settle_secs` (where 0 turns
+the settle time off), or a `*_max_mib` under its `*_high_mib` is refused
+when the file is read.
+
+On Linux with a systemd user manager, each job's supervisor (and so its
+worker and builds) runs in a scope of its own,
+`autobahn-job-<id>-<suffix>.scope`, with `OOMPolicy=continue` and the
+`job_memory_*` bounds as `MemoryHigh=` and `MemoryMax=`: the kernel
+reclaims from agents first and, at the hard limit, kills inside the scope
+before VMs and system services feel pressure. Where `systemd-run --user
+--scope` does not work, the job runs unscoped, as before, with a warning
+in the dispatching process's log. With neither `job_memory_*` nor
+`lead_memory_*` set no job scope is started; with only `lead_memory_*`
+set, a job still gets a scope of its own, without bounds, so a lead's jobs
+do not count against the lead's limit. A client whose binary was replaced
+while it runs (an upgrade) still starts scoped jobs. On macOS there is no
+`MemAvailable` reading, so only `max_agent_jobs` gates and the scope
+bounds do nothing; the leads service and each held job log that once.
+Clients from before `[host]` refuse a client.toml that has it.
+
 A worker may set `gateway = true`, which sets `AUTOBAHN_GATEWAY_URL` and
 `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment; the agent's own
 configuration sends its requests there (docs/inference-gateway.md, A2).
@@ -989,6 +1056,22 @@ own: `[subscriptions.<name>.api_credit]` names the grant, the billing
 cycle day and the reserve kept back, and a `billing = "api"` worker with
 `api_credit = "<name>"` is refused while the credit is exhausted or
 unreadable, unless the table sets `allow_over_credit = true`.
+
+The `[host]` table (see "Headless workers") gates launches too: a lead
+launch that would cross `min_available_mib` or `max_agent_jobs`, or that
+comes within `admission_settle_secs` of the last admission, is deferred
+and the round retries, as over budget. Each launch reads the gate fresh,
+under the same lock as the dispatches, so one round launches at most one
+lead per settle time with the floor set. While the floor or the cap holds,
+a client-wide notice names it (`host-min_available_mib` or
+`host-max_agent_jobs`); a new reading updates its text without telling
+the sessions again. Live lead sessions count toward `max_agent_jobs` with
+the jobs. `lead_memory_high_mib` and `lead_memory_max_mib` become
+`MemoryHigh=` and `MemoryMax=` of each lead's `OOMPolicy=continue` scope,
+so an OOM kill at the limit takes one process, not the session; where the
+scope cannot be started the lead runs bare, as before. `leads check`
+prints a `host:` line with the current reading, the count, and the gate
+that holds, if any, and the scope properties.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

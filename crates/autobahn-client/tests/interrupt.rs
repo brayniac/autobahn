@@ -259,8 +259,19 @@ enum Stop {
 
 impl McpProc {
     async fn start(s: &Setup, config: &Path, pause: Option<(&str, &Path)>) -> Self {
+        let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        Self::start_cmd(s, config, pause, cmd).await
+    }
+
+    /// [`McpProc::start`] with the command to run, for a test that runs
+    /// another binary or sets its environment.
+    async fn start_cmd(
+        s: &Setup,
+        config: &Path,
+        pause: Option<(&str, &Path)>,
+        mut cmd: tokio::process::Command,
+    ) -> Self {
         use tokio::io::AsyncBufReadExt;
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
         cmd.args(["--agent", "test", "--token", &s.token])
             .args(["--server", &s.base])
             .arg("--config")
@@ -999,3 +1010,81 @@ mod hygiene;
 
 #[path = "../../../test-support/write_exe.rs"]
 mod write_exe;
+
+// ---------------------------------------------------------------------------
+// The host gate's job scopes (AB-4231)
+
+/// B1 of the AB-4231 review: a client whose binary was replaced on disk
+/// while it runs (an upgrade) still starts jobs in a scope with the
+/// `[host]` bounds. `/proc/self/exe` then reads `<path> (deleted)`, which
+/// systemd-run could not exec; the scope runs `/proc/<client pid>/exe`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_whose_binary_was_deleted_still_starts_scoped_jobs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = setup().await;
+    let cfg = client_toml(
+        &s,
+        "printf '## Goal\\nx\\n## Done\\nwork\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}\n[host]\njob_memory_max_mib = 4096\n")).unwrap();
+    // A systemd-run on PATH that records its arguments and execs the
+    // command after `--`, as `systemd-run --scope` does.
+    let bin = s.tmp.path().join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = s.tmp.path().join("scope-args");
+    std::fs::write(
+        bin.join("systemd-run"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {log:?}\n\
+             while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("systemd-run"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // The client runs from a copy that is deleted once it has started.
+    let exe = s.tmp.path().join("autobahn-client-copy");
+    let st = std::process::Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_autobahn-client"))
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let mut client = McpProc::start_cmd(&s, &cfg, None, cmd).await;
+    std::fs::remove_file(&exe).unwrap();
+    let pid = client.child.id().unwrap();
+    let job = client
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "worker": "pi-local", "repo_path": s.repo }),
+        )
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    let done = client
+        .call("wait_job", json!({ "job": id, "timeout_seconds": 60 }))
+        .await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let run = calls.lines().nth(1).unwrap_or_default();
+    assert!(
+        run.contains(&format!("-- /proc/{pid}/exe run-job {id}")),
+        "{calls}"
+    );
+    assert!(run.contains("--property=MemoryMax=4096M"), "{calls}");
+    assert!(!calls.contains("(deleted)"), "{calls}");
+    client.close().await;
+}
