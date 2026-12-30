@@ -7,13 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: the API-credit guard counts an ended job of a
-  credit-backed worker whose spec names no credit (dispatched before the
-  worker got `api_credit`) against the credit that backs the worker now,
-  rather than waiting for the cost endpoint (AB-3983). The `lead-route`,
-  `unsandboxed`, `lead-tools`, `preflight` and `launch` notices of a
-  project are cleared once it is removed from the config or disabled, or
-  `[leads]` is turned off.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
@@ -56,6 +49,13 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
+- autobahn-client: the API-credit guard counts an ended job of a
+  credit-backed worker whose spec names no credit (dispatched before the
+  worker got `api_credit`) against the credit that backs the worker now,
+  rather than waiting for the cost endpoint (AB-3983). The `lead-route`,
+  `unsandboxed`, `lead-tools`, `preflight` and `launch` notices of a
+  project are cleared once it is removed from the config or disabled, or
+  `[leads]` is turned off.
 - autobahn-client: a lead whose subscription's `profile` is `~/.claude`
   launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
