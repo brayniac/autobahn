@@ -1151,7 +1151,12 @@ impl Dispatcher {
         match r {
             Ok(v) => {
                 if reused {
-                    warnings.push(reuse_warning(group, &pending.request, &v, before.as_deref()));
+                    warnings.push(reuse_warning(
+                        group,
+                        &pending.request,
+                        &v,
+                        before.as_deref(),
+                    ));
                 }
             }
             Err(e) if is_answered(&e) => {

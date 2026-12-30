@@ -2073,7 +2073,9 @@ async fn slots_are_added_to_an_open_group() {
     assert_eq!(slots(&s, &g).await.len(), 4, "{v:?}");
     // A first add repeated no request, so it says nothing of one (AB-4397).
     assert!(
-        !v.warnings.iter().any(|w| w.contains("repeated the pending")),
+        !v.warnings
+            .iter()
+            .any(|w| w.contains("repeated the pending")),
         "{v:?}"
     );
     // The call dispatched slot 1; the pass runs the rest after it.
@@ -2610,7 +2612,9 @@ async fn a_repeat_while_a_slot_runs_here_clears_the_request() {
         .await;
     assert_eq!(slots(&s, &g).await.len(), 3, "{v}");
     assert!(
-        v["warnings"].to_string().contains("no new slots were added"),
+        v["warnings"]
+            .to_string()
+            .contains("no new slots were added"),
         "{v}"
     );
     assert!(
