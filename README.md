@@ -933,6 +933,8 @@ labels = ["gpu"]                    # optional: matched against the project's le
 # tmux = "/opt/homebrew/bin/tmux"   # optional: else tmux on PATH
 # allow_unsandboxed_workers = true  # see below
 # credentials_warn_hours = 48       # warn this long before the lead login expires
+# stale_demand_minutes = 60         # after a clean end, reasons that lead is
+#                                   #   presumed to have handled wait this long
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
@@ -982,6 +984,13 @@ is killed and counted as a death; a likely cause is a lead started
 without its MCP tools, which `leads check` checks. After 3 deaths in a
 row the client stops, and asks you on a task "automatic lead for AB keeps
 dying" whether to reset or disable.
+
+After a clean suspend, demand that lead was launched for, and the tasks
+its own handoff lists, launch no new lead for `stale_demand_minutes`
+(60); a reason still there after that launches one, so a task that waits
+all day starts a lead about once an hour, at most one launch fewer than
+`max_sessions_per_day` a day, keeping the last for new demand such as
+your answer.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any

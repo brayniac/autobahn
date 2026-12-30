@@ -9246,6 +9246,7 @@ max_concurrent = 2                 # all projects on this client
 tmux = "tmux"                      # default tmux on PATH
 labels = []                        # registered as label:<x>
 allow_unsandboxed_workers = false
+stale_demand_minutes = 60          # how long a clean end holds reasons back
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"
@@ -9305,9 +9306,24 @@ these, as its `since` is the task's crossing of the threshold, which no
 lead's handoff moves. `ready_dispatch` is the
 exception: it counts only if its `since` is at or after the session's
 end, because the server dates it from the newest handoff doc version and
-every lead's doc lists a still-waiting task again. When the server reports
-demand but every reason is filtered this way, the round logs one line about
-it per 60 passes (about hourly), so the wait is visible in the journal. No
+every lead's doc lists a still-waiting task again. The filter holds a
+reason back for `[leads] stale_demand_minutes` (default 60) after the clean
+end and no longer (AB-4263): a lead may defer a reason on purpose, and an
+hour keeps it from launching lead after lead for it, but a lead may also
+drop one (an owner's answer carried out without `apply_answer`, a review
+it never reached, the listed work its own handoff doc dates a few seconds
+before its release), and a reason still reported past the window counts
+again, of every kind. A task that waits all day, listed again by each
+lead, so launches a lead about once per window (an hour plus the session
+and two passes after each end); a launch for such expired reasons alone is
+not made when it would take the day's last launch under
+`max_sessions_per_day` (a cap of 1 keeps no reserve), so an owner's answer
+later that day still launches one. With the defaults that is 5 launches a
+day for the waiting task and the sixth for new demand. When the server
+reports demand but every reason is held back, the round logs one line about
+it per 60 passes (about hourly), with the time the suppression expires
+("suppressed, expires at T"), so the wait is visible in the journal; a
+launch whose reasons include expired ones says so in its own line. No
 launch without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
@@ -9453,7 +9469,10 @@ it with `ask_owner` (`applied_by: "client"`, its own `client` id): the last
 `lead_demand`'s `client_questions`: `reset` clears the count, `disable`
 writes the `disabled` file; it then calls `apply_answer` with its `client`
 id. `autobahn-client leads reset KEY` clears the count, the question file
-and the disable answer.
+and the disable answer. The keeps-dying notice is cleared with the count
+(by the answer, `leads reset` or a count under 3 when the notices are
+read), and is not shown while a session of the project's own runs
+(AB-4263).
 
 Restart and reboot: the tmux server is a separate daemon and the units
 leave started processes alive (`KillMode=process`, `AbandonProcessGroup`),

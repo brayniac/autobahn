@@ -1,0 +1,114 @@
+---
+status: shipped
+opened: 2026-12-30
+updated: 2026-12-30
+task: AB-4263
+branch: task/ab-4263
+prs: []
+---
+# The lead-demand filter's suppression expires an hour after a clean end
+
+## Goal
+
+Stop the leads loop from suppressing a demand reason forever because a
+clean-ended lead is presumed to have handled it. After AB-3981
+([2026-12-29-demand-filter-session-start](2026-12-29-demand-filter-session-start.md))
+`effective_reasons` (`crates/autobahn-client/src/leads/decide.rs`) held back
+a reason older than the last clean session's launch, and a `ready_dispatch`
+older than its end, with no time limit. Three stalls were seen (task
+AB-4263): an `owner_answered` reason a lead carried out without calling
+`apply_answer`; a review that entered before a lead's launch and that lead
+never reviewed (about 18 hours with no launch); and a suspending lead whose
+handoff doc dated all 8 of the project's `ready_dispatch` reasons seconds
+before its release (1 hour 46 minutes, with 7 ready tasks and 1 review
+waiting). The filter itself stays: without it the service launches lead
+after lead for a reason a lead deferred on purpose.
+
+## What shipped
+
+- `crates/autobahn-client/src/config.rs`: `[leads] stale_demand_minutes`
+  (`LeadsConfig::stale_demand`, default
+  `DEFAULT_LEADS_STALE_DEMAND_MINUTES` = 60).
+- `crates/autobahn-client/src/leads/decide.rs`: `sort_reasons` sorts the
+  reasons into `fresh` (no clean end, or newer than the AB-3981 boundary),
+  `held` (older, inside the window) and `expired` (older, past the
+  window), with `expires_ms` = the clean end plus the window, for every
+  kind of reason, `ready_dispatch` included. `effective_reasons` and
+  `next_count` count fresh and expired ones. `decide` makes no launch for
+  expired reasons alone when it would take the day's last launch under
+  `max_sessions_per_day` (a cap of 1 keeps no reserve).
+- `crates/autobahn-client/src/leads/mod.rs`: the fully-filtered line ends
+  "; suppressed, expires at T"; a launch whose reasons include expired ones
+  ends its "launched session" line with "; the suppression of N demand
+  reason(s) the clean-ended session S was presumed to have handled expired
+  at T" (", beside newer ones" when fresh reasons came with them).
+- The keeps-dying notice: `current_notices` removes it when the project's
+  death count is under 3 (`leads reset`, or the owner's reset), and leaves
+  it out while the project has a session on record (`current`), keeping
+  the file so a death of that session still finds it. `leads reset`
+  (`leads/cli.rs`) removes it as well.
+- `docs/design.md` "Lead sessions in tmux", README `[leads]`, CHANGELOG.
+
+## Decisions
+
+- **The window counts from the clean end, the same for every kind.** The
+  task asked for that; it also needs no new state: `last_end` already
+  holds `at_ms`. A lead launched at expiry that defers the reason again
+  ends clean and opens a new window, so the bound is one launch per
+  window plus session, not a burst.
+- **A launch for expired reasons alone leaves the day's last launch to new
+  demand.** The cost check showed why it is needed. With the defaults one
+  task waiting all day launches a lead every 81 minutes (60 minutes of
+  window, one debounce pass, a 20-minute session):
+  `a_task_listed_all_day_launches_once_per_window_and_an_answer_still_launches`
+  (`crates/autobahn-client/src/leads/tests.rs`) launched at 00:22, 01:43,
+  03:04, 04:25 and 05:46 UTC and then held. That is one launch per window,
+  as the task allowed, not worse. Without the reserve, the same spacing
+  would reach the cap of 6 at about 07:07 (inferred from the spacing, not
+  run), and an owner's answer later that day would wait for the next UTC
+  day, which is the failure AB-3981 recorded (an answer waiting 9 hours).
+  With it, the answer at 20:00 launched the sixth at once (the expired
+  listing beside it is already past `start_after_minutes` and the
+  debounce). So a waiting task costs at most `max_sessions_per_day` less
+  one (5) launches a day.
+- **The keeps-dying notice is hidden, not removed, while a session runs.**
+  Removing it would lose it if that session dies with the count still at
+  3 and the question still open, since the question is asked only once.
+
+## Ruled out
+
+- **Removing the filter**: AB-3981's simulation spent all six launches of
+  a day on one waiting task. Not reopened.
+- **Backing off per reason (doubling the window each time a reason
+  relaunches)**: tighter, but needs a record per reason, and the reserve
+  already bounds the cost. Reopen if expired-reason launches are seen to
+  crowd out real work on a project with several waiting tasks.
+- **A separate daily cap for expired-reason launches**: a second limit to
+  configure; the reserve inside the one cap gives the same guarantee.
+  Reopen if one launch kept back is too few for a project's new demand.
+
+## Known costs
+
+- A task that waits on purpose (gated on another task) now starts up to
+  5 leads a day where it started none. Each lead sees it and ends; the
+  window and the reserve bound it.
+- With `max_sessions_per_day = 1` an expired reason may take the only
+  launch, and a later answer waits for the next day.
+
+## Verification
+
+`cargo test --locked -p autobahn-client --lib leads::`: 146 passed, among
+them
+`a_held_back_reason_suppresses_a_launch_inside_the_window_and_not_after`
+and `expired_reasons_alone_leave_the_last_launch_of_the_day_to_new_demand`
+(`decide.rs`),
+`a_task_listed_all_day_launches_once_per_window_and_an_answer_still_launches`,
+`the_suppression_line_names_its_expiry_and_the_launch_says_it_expired` and
+`reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listing`
+(`tests.rs`). The tests that asserted a filtered reason never relaunches
+now assert it does not inside the window and does after it
+(`held_then_relaunched`). The full crate run is in the handoff.
+
+## Left to do
+
+- Nothing for this change. The reopen conditions above stand.
