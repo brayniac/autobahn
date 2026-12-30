@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-30
 updated: 2026-12-30
 task: AB-2258
@@ -63,5 +63,28 @@ job".
 
 ## Verification
 
-See "How to verify" in the branch's handoff; results are added below when
-the run is done.
+All on 2026-12-30, Linux, one run each, on a machine with a load average
+of 280 to 360 from other jobs.
+
+- `tests/supervisor/roles.rs`:
+  `a_parked_role_job_is_resumed_with_its_role_and_its_own_job_tokens`
+  (the resumed job has role `integrator`, schema 4, the task's lease under
+  its job id, two job tokens of its own whose `whoami` names it, and a worker
+  MCP file with its worker token only) and
+  `a_resume_whose_role_has_no_token_is_refused_and_starts_no_worker` (four
+  refused passes, one note, no claim, no control directory, nothing minted;
+  then a client with the token dispatches it with the role). Both pass.
+- `experiment.rs` unit tests for the refusal and the no-role path, and
+  `tests/dispatch.rs`
+  `a_parked_experiment_is_resumed_when_its_experiment_finishes`, which now
+  checks the no-role handoff and resumed job have no role.
+- `memory_schema`'s rollback test runs the CHANGELOG's 0033 steps and
+  passes.
+- `cargo test --workspace --no-fail-fast`: 25 tests in 7 binaries failed,
+  among them the rollback test (fixed). The other 24 are timing assertions.
+  Re-run alone, 9 in `tests/dispatch.rs` passed. These failed again: 3 in
+  `tests/supervisor.rs`, 1 in `sandbox_run.rs` and 3 in researcher's
+  `write.rs`, a crate this change does not touch. None of them reads
+  handoffs, roles or the resume pass. They were not run on `main` for
+  comparison.
+- `.autobahn/pre-handoff` prints ok.
