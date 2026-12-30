@@ -8345,12 +8345,10 @@ fn credit_opts() -> Options {
     o
 }
 
-/// Sweep the state directory as gc would 25 hours from now with every
-/// retention at a day, and check that job `id`'s directory is gone.
-async fn sweep_job_away(s: &Setup, id: &str) {
-    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+/// gc's options for a sweep 25 hours from now with every retention at a day.
+fn gc_a_day_later() -> autobahn_client::gc::Options {
     let day = Duration::from_secs(86_400);
-    let o = autobahn_client::gc::Options {
+    autobahn_client::gc::Options {
         dry_run: false,
         now_ms: autobahn_client::jobfiles::now_ms() + 25 * 3_600_000,
         worktree_retention: day,
@@ -8358,7 +8356,14 @@ async fn sweep_job_away(s: &Setup, id: &str) {
         uploaded_retention: day,
         build_dirs: vec![],
         measure_kept: false,
-    };
+    }
+}
+
+/// Sweep the state directory as gc would 25 hours from now with every
+/// retention at a day, and check that job `id`'s directory is gone.
+async fn sweep_job_away(s: &Setup, id: &str) {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let o = gc_a_day_later();
     let t0 = std::time::Instant::now();
     while layout.job_dir(id).exists() && t0.elapsed() < Duration::from_secs(10) {
         autobahn_client::gc::sweep(&layout, &o).await;
@@ -8459,6 +8464,136 @@ async fn an_unreadable_credit_ledger_refuses_the_dispatch() {
         msg.contains("could not be read") && msg.contains("credit ledger"),
         "{msg}"
     );
+}
+
+/// Run one job of credit-backed worker `api` on `script` to its end, wait
+/// for its supervisor to write its entry to the credit's ledger, then
+/// remove the ledger, so the guard reads the job from its directory alone.
+/// Returns the job's id and its control directory.
+async fn credit_job_without_ledger(
+    s: &Setup,
+    d: &Arc<Dispatcher>,
+    task: &str,
+) -> (String, std::path::PathBuf) {
+    let state = s.tmp.path().join("state");
+    let job = d.dispatch(task, "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let t0 = std::time::Instant::now();
+    loop {
+        let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
+        if ledger.iter().any(|e| e.job == job.id) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no ledger entry");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::remove_file(autobahn_client::credit::ledger_path(&state, "anthropic")).unwrap();
+    let ctl = autobahn_client::jobfiles::Layout::new(&state).ctl(&job.id);
+    (job.id, ctl)
+}
+
+/// AB-3983: an ended job of a worker the credit backs now counts against
+/// the credit though its spec names no credit (it was dispatched before
+/// AB-3041, or before its worker got `api_credit`) and the ledger has no
+/// entry for it.
+#[tokio::test]
+async fn a_backed_workers_job_whose_spec_names_no_credit_spends_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("is exhausted") && msg.contains("$-5.00"),
+        "{msg}"
+    );
+}
+
+/// AB-3041, AB-3983: the spec of a credit-backed worker's ended job that
+/// cannot be read, with no ledger entry for the job, refuses the dispatch:
+/// its cost and credit error are not known.
+#[tokio::test]
+async fn an_unreadable_spec_of_a_backed_workers_job_refuses_the_dispatch() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 1.0));
+    let sh = script(&s, "good.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (id, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    std::fs::write(ctl.join(autobahn_client::jobfiles::SPEC_FILE), "not json").unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains(&format!("reading the record of job {id}")) && msg.contains("api"),
+        "{msg}"
+    );
+}
+
+/// AB-3041, AB-3983: a failed job whose error says the credit balance is
+/// too low exhausts the credit, though nothing in its trajectory says so.
+#[tokio::test]
+async fn a_failed_jobs_credit_too_low_error_exhausts_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 0.0));
+    let sh = script(&s, "good.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.state = JobState::Failed;
+    st.job.error = Some("Your credit balance is too low to access the Anthropic API.".into());
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("credit balance is too low"), "{msg}");
+}
+
+/// AB-3041, AB-3983: gc keeps an ended credit-backed job whose ledger entry
+/// it cannot write, so the job's cost stays counted; once the write works,
+/// gc writes the entry and removes the job.
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_keeps_a_job_whose_ledger_entry_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (id, _) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let state = s.tmp.path().join("state");
+    let dir = autobahn_client::credit::ledger_path(&state, "anthropic")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(dir.join("probe"), "").is_ok() {
+        // Root ignores the mode, so the write cannot be made to fail.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: the ledger's directory stays writable");
+        return;
+    }
+    let layout = autobahn_client::jobfiles::Layout::new(&state);
+    let o = gc_a_day_later();
+    let mut report = autobahn_client::gc::sweep(&layout, &o).await;
+    while report.busy {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        report = autobahn_client::gc::sweep(&layout, &o).await;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        report
+            .kept()
+            .any(|i| i.job == id && i.reason.contains("ledger entry could not be written")),
+        "{}",
+        report.render()
+    );
+    assert!(layout.job_dir(&id).exists());
+    sweep_job_away(&s, &id).await;
+    let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
+    assert!(ledger.iter().any(|e| e.job == id), "{ledger:?}");
 }
 
 /// AB-3041: the API-credit guard. A `billing = "api"` worker whose
