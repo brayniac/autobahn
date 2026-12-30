@@ -48,9 +48,12 @@ does instead.
   task; `wont` — record the answer in the task body and close or change
   the task so nothing waits on that action any more.
 - Attended, an owner who answers an open question in the session (an
-  action done, a decision made): they tick it off in the inbox, or you
+  action done, a decision made): they answer it in the inbox, or you
   `withdraw_question` it with their answer as the reason, so it leaves
-  "Waiting on you". Record the answer in the task body either way.
+  the inbox. The server lets you withdraw only a question your own actor
+  asked. Never withdraw one with `applied_by: "client"`: its client acts on
+  the answer and would lose it, so the owner answers that one in the
+  inbox. Record the answer in the task body either way.
 - A labelled task with **no open question** is converted on sight: a
   decision becomes an `ask_owner` question with options and a
   recommendation; an owner action becomes an `ask_owner` action; a dated

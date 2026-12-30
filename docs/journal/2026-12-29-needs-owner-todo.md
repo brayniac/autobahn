@@ -75,8 +75,9 @@ label contract explicit in the lead skills.
   was opened, the owner answered `done` while the login still fails, or
   the state file is from a client before actions) is asked on again the
   next round, on the same task; a `wont` keeps its question and is not
-  asked again (the second T2 review found the first two cases left only
-  the needs-conversion count while no lead launched).
+  asked again (the second T2 review found that the failed ask and the
+  older client's state file left only the needs-conversion count while no
+  lead launched).
 - The skills contract lives once, in "Owner questions" of
   `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`;
   delegate, lead-resume, lead-suspend and research state the rule in a
@@ -110,9 +111,15 @@ Known gaps, left on purpose:
 - If `withdraw_question` fails while the credentials task closes, the
   action stays open on a done task: `open_questions` does not filter by
   task state, so it stays under "Waiting on you" until the owner ticks it
-  off. The withdrawal also refuses for an applied question, so the client
-  cannot tell a real failure from that and keep the task open. Reopen if
-  such leftovers are seen.
+  off. It takes a withdrawal that fails after its retries and a close
+  right after it that succeeds. The client could keep the task open for
+  that round when the error is not a refusal (`is_refusal`,
+  `crates/autobahn-client/src/tracker.rs`). Reopen if such leftovers are
+  seen.
+- A credentials task without a question that someone closes by hand while
+  the login still fails: the server refuses the ask on a closed task each
+  round, so the log has a warning and the inbox nothing until the login
+  passes. Dropping the held task on a refusal would open a new one.
 - `ActionRow` (`web/src/lib/ActionRow.svelte`) shows no option `detail`:
   the default done/wont options and the client's credentials action have
   none. Reopen when an asker gives actions options with details.

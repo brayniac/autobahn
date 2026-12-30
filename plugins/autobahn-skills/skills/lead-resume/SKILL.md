@@ -163,11 +163,12 @@ converts a labelled task without one on sight; the owner-question contract
    to the doc or the task.
 4. Record each answer in its task's body (`update_task`). An open question
    record, decision or action, stays in the inbox until the owner answers it
-   there or you `withdraw_question` it with their answer as the reason; either
-   drops the label. With no record, drop it in `update_task` (`labels` replaces
-   the list: pass the others). A question with no task gets its answer written
-   where the work that depends on it will read it: the task it concerns, or a
-   new task.
+   there. Your own actor's you may `withdraw_question` with their answer as the
+   reason, but never one with `applied_by: "client"`: its client needs the
+   answer. Either drops the label. With no record, drop it in `update_task`
+   (`labels` replaces the list: pass the others). A question with no task gets
+   its answer written where the work that depends on it will read it: the task
+   it concerns, or a new task.
 5. A question the owner defers is filed with `ask_owner` (question,
    context, options, recommendation) when it has no question record yet,
    so the label stays backed by an open question they can answer in the
@@ -367,11 +368,9 @@ When the backlog is groomed and nothing else waits on the lead, work the
 project's research inbox (open tasks labelled `research-flag`)
 with the `research` skill.
 
-Step 2 asked the person every owner question whose task is not blocked.
-Ask any other question in "Questions for the person" when it next matters,
-stated in full with its options. Do not refer them back to the doc. An owner question that comes
-up during the session is handled as the review in step 4 says: ask now,
-per the owner-question contract.
+Step 2 asked the person every open owner question. One that comes up during
+the session is handled as the review in step 4 says: ask now, stated in full
+with its options, per the owner-question contract.
 
 ## 6. Tell the person
 
