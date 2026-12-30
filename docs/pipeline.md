@@ -105,11 +105,13 @@ refinements:
 
 Reads also return `needs_owner`, true when the task has an open owner question,
 or is open and labelled `needs-owner` (the label with no open question is
-conversion debt, AB-3986). The Waiting band lists these tasks beside
-their own stage, so it shows a question on a task that is being worked on. It
-also reads open questions on closed tasks, with the query the inbox uses
-(`open_questions`). A job waiting behind `max_jobs` holds the lease and reads as
-`development`; phase 2 can have the client report the queue.
+conversion debt, AB-3986). The Waiting band lists the tasks with an open
+owner question beside their own stage, so it shows a question on a task that is
+being worked on; it only counts the tasks that carry the label with no open
+question (section 4). It also reads open questions on closed tasks, with the
+query the inbox uses (`open_questions`). A job waiting behind `max_jobs` holds
+the lease and reads as `development`; phase 2 can have the client report the
+queue.
 
 Notes on the rows:
 
@@ -334,9 +336,11 @@ stays in MCP and the state machine.
   heading's count links there too (rule L4 of docs/web-ui-redesign.md).
   `done` is the count of tasks done in the page's period (`?days=`, by
   their last change), plain text: no list shows exactly those.
-- **Counts** derive the stage of every open task from a query without
-  `body` and `acceptance`, with no 500-row limit; `/pipeline` runs it once
-  across the visible projects.
+- **Counts** derive the stage of every open task with no 500-row limit;
+  `/pipeline` runs the query once across the visible projects. The query
+  should leave out `body` and `acceptance`; the project page does not do
+  this yet: it pages through `search_tasks_page`, which loads them (AB-4045,
+  journal `2026-12-30-project-pipeline-view.md`).
 - Plumbing follows the existing pages: data structs in `web/app.rs`, ts-rs
   bindings regenerated, `web-dist/` rebuilt, CSP unchanged, router tests
   pin `?view=`, `?stage=` and unknown values (empty view with a note, as
@@ -352,7 +356,8 @@ stays in MCP and the state machine.
   - Work in hand wins over everything but terminal and proposed (rows 4-6
     before 7-14): a lead reviewing, a job running, a resumed experiment.
     An open question or `needs-owner` on such a task does not change its
-    stage; `needs_owner` carries it to the Waiting band. Reopen if the
+    stage; an open question lists it in the Waiting band beside its stage,
+    and the label alone is only counted there (section 4). Reopen if the
     owner misses questions this way: the alternative is to move row 7
     above row 4.
   - A question or a person on a task not being worked wins over parked,
@@ -517,8 +522,9 @@ the owner deferred it (Q3, 2026-12-29).
    test of section 5 belongs to task 6.
 3. **web: the project pipeline view.** `/p/{KEY}` gains the pipeline
    section per `docs/pipeline.md` section 4 (strip order, Waiting band
-   including `needs_owner` tasks, per-stage caps and `?stage=`, `?view=`
-   switch; default per the owner's answer to Q2); ts-rs bindings and
+   with the tasks that have an open question and a count of the label-only
+   ones, per-stage caps and `?stage=`, `?view=` switch; default per the
+   owner's answer to Q2); ts-rs bindings and
    `web-dist/` rebuilt; router tests pin the parameters and unknown values.
    Needs task 2 and the answer to Q2. Acceptance: a parked experiment task shows
    under Measuring with its experiment id; an accepted-unmerged task under Merge

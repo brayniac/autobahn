@@ -310,8 +310,8 @@ async fn main() -> anyhow::Result<()> {
             format!(
                 "# Goal\n\nMeasure allocator {n}.\n\n## Done\n\n- launched the run\n\n\
                  ## Left to do\n\n- read the result\n\n\
-                 autobahn-park: systemslab exp-{:04}\n",
-                7000 + n
+                 autobahn-park: systemslab 7f2c{:04x}-0000-4000-8000-000000000000\n",
+                n
             )
         } else {
             "# Goal\n\nShip it.\n\n## Left to do\n\n- waiting\n".to_string()

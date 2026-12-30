@@ -114,7 +114,7 @@
         <p class="muted">{pl.stage_note}</p>
       {/if}
       {#if pl.waiting.length > 0}
-        <div class="waiting">
+        <div class="waiting-band">
           <h3>Waiting</h3>
           {#each pl.waiting as c (c.stage)}
             <div class="stage-group stage-{c.stage}">
@@ -135,8 +135,15 @@
                       {#if t.detail !== ""}
                         <span class="muted">· {t.detail}</span>
                       {/if}
+                      {#if t.ws !== null}
+                        <span class="tag ws{t.ws.color}">{t.ws.name}</span>
+                      {/if}
                       {#if t.question !== null}
-                        <a href={t.question.href}>answer</a>
+                        <a href={t.question.href}>
+                          {t.question.kind === "action"
+                            ? "Done or decline"
+                            : "answer"}
+                        </a>
                       {/if}
                     </li>
                   {/each}
@@ -168,6 +175,9 @@
                       {t.reference}
                     </a>
                     {t.title}
+                    {#if t.ws !== null}
+                      <span class="tag ws{t.ws.color}">{t.ws.name}</span>
+                    {/if}
                     {#if t.detail !== ""}
                       <div class="muted">{t.detail}</div>
                     {/if}
@@ -260,7 +270,9 @@
                 <td>
                   <a
                     class="tag ws{w.color}"
-                    href={wsHref(data.key, w.slug)}
+                    href={data.view === "board"
+                      ? boardWsHref(data.key, w.slug)
+                      : wsHref(data.key, w.slug)}
                     title={w.goal}
                   >
                     {w.name}

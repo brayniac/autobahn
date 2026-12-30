@@ -885,8 +885,10 @@ workstreams: Array<WsRow>,
  */
 usage: Report, heatmaps: Heatmaps, 
 /**
- * The offered periods as links that keep a known `?ws=`, `?state=` and
- * `?proposed=`.
+ * The offered periods as links that keep the shown view and its known
+ * filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
+ * `?proposed=` on the board, with `view=board` when neither of the last
+ * two is set.
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
@@ -996,7 +998,11 @@ id: string,
 /**
  * `/inbox#<ref>-q<n>`.
  */
-href: string, };
+href: string, 
+/**
+ * `decision` (a card to answer) or `action` (a to-do to tick off).
+ */
+kind: string, };
 
 export type BoardColumn = { 
 /**

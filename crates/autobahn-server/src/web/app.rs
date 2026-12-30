@@ -660,8 +660,10 @@ pub(super) struct ProjectData {
     /// The usage section's report over the whole project.
     pub usage: Report,
     pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep a known `?ws=`, `?state=` and
-    /// `?proposed=`.
+    /// The offered periods as links that keep the shown view and its known
+    /// filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
+    /// `?proposed=` on the board, with `view=board` when neither of the last
+    /// two is set.
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
@@ -758,6 +760,8 @@ pub(super) struct QuestionLink {
     pub id: String,
     /// `/inbox#<ref>-q<n>`.
     pub href: String,
+    /// `decision` (a card to answer) or `action` (a to-do to tick off).
+    pub kind: String,
 }
 
 /// One column of the board.

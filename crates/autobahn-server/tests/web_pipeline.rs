@@ -26,6 +26,11 @@ struct World {
 }
 
 async fn world() -> World {
+    world_hiding(&[]).await
+}
+
+/// A world whose UI hides the projects in `hidden` (`--ui-exclude-project`).
+async fn world_hiding(hidden: &[&str]) -> World {
     let svc = Service::open("sqlite::memory:").await.unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     let (lead, _) = svc
@@ -59,7 +64,7 @@ async fn world() -> World {
         api::Config {
             allowed_hosts: vec!["autobahn.internal".into()],
             metrics_exclude_projects: vec![],
-            ui_exclude_projects: vec![],
+            ui_exclude_projects: hidden.iter().map(|p| p.to_string()).collect(),
             researcher_url: None,
             web_auth: None,
         },
@@ -481,19 +486,39 @@ async fn a_stage_shows_twenty_rows_and_links_to_the_rest() {
         task(&w, &format!("bulk {n}"), TaskState::Ready, &[]).await;
     }
     task(&w, "in login", TaskState::Ready, &[]).await;
+    // Created last, so the read returns it last: the sort by priority puts
+    // it first.
+    let urgent = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "urgent".into(),
+                state: Some(TaskState::Ready),
+                priority: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
     let d = data(&w, "/p/WEB").await;
     let r = stage(&d, "ready");
-    assert_eq!(r["count"], 26);
+    assert_eq!(r["count"], 27);
     assert_eq!(r["rows"].as_array().unwrap().len(), 20);
+    assert_eq!(r["rows"][0]["reference"], urgent, "{r}");
     assert_eq!(
         r["more"],
-        serde_json::json!({ "count": 6, "href": "/p/WEB?stage=ready" })
+        serde_json::json!({ "count": 7, "href": "/p/WEB?stage=ready" })
     );
     let d = data(&w, "/p/WEB?stage=ready").await;
     let r = stage(&d, "ready");
-    assert_eq!(r["count"], 26);
-    assert_eq!(r["rows"].as_array().unwrap().len(), 26);
+    assert_eq!(r["count"], 27);
+    assert_eq!(r["rows"].as_array().unwrap().len(), 27);
+    assert_eq!(r["rows"][0]["reference"], urgent, "{r}");
     assert!(r["more"].is_null());
+    assert!(d["pipeline"]["stage_note"].is_null(), "{d}");
 
     // ?ws= narrows the pipeline, and its links keep it.
     let t = task(&w, "login task", TaskState::Backlog, &[]).await;
@@ -535,10 +560,19 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
         .ask_owner(&w.lead, &asked, &question("which cache?"))
         .await
         .unwrap();
+    // A second question on it: the row stays with the oldest.
+    w.svc
+        .ask_owner(&w.lead, &asked, &question("and which store?"))
+        .await
+        .unwrap();
     // An open question on a ready task: needs-you, its detail the question.
     let ready_q = task(&w, "asked, not worked", TaskState::Ready, &[]).await;
     w.svc
         .ask_owner(&w.lead, &ready_q, &question("which queue?"))
+        .await
+        .unwrap();
+    w.svc
+        .ask_owner(&w.lead, &ready_q, &question("and which topic?"))
         .await
         .unwrap();
     // An open question on a canceled task: listed, so it can be withdrawn.
@@ -604,6 +638,7 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
         "{a}"
     );
     assert_eq!(a["question"]["id"], format!("{asked}#q1"));
+    assert_eq!(a["question"]["kind"], "decision");
     assert_eq!(a["question"]["href"], format!("/inbox#{asked}-q1"));
     let r = row(you, &ready_q).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(r["stage"], "needs-you");
@@ -645,10 +680,143 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
     assert_eq!(d["pipeline"]["needs_conversion"], 1);
     assert!(row(stage(&d, "ready"), &label).is_some(), "{d}");
 
-    // ?stage=needs-you lists exactly what the group counts.
+    // ?stage=needs-you lists exactly what the group counts, and shows no
+    // conversion count: the strip is not shown.
     let d = data(&w, "/p/WEB?stage=needs-you").await;
     let you = stage(&d, "needs-you");
     assert_eq!(you["count"], 4);
     assert_eq!(you["rows"].as_array().unwrap().len(), 4);
     assert!(row(you, &label).is_none(), "{d}");
+    assert_eq!(d["pipeline"]["needs_conversion"], 0, "{d}");
+
+    // ?ws= applies to the closed task with a question as to the open ones:
+    // it has no workstream, so it shows under ?ws=- and not ?ws=login.
+    let d = data(&w, "/p/WEB?ws=login").await;
+    assert_eq!(stage(&d, "needs-you")["count"], 0, "{d}");
+    assert!(row(stage(&d, "needs-you"), &closed).is_none(), "{d}");
+    let d = data(&w, "/p/WEB?ws=-").await;
+    assert_eq!(stage(&d, "needs-you")["count"], 4, "{d}");
+    assert!(row(stage(&d, "needs-you"), &closed).is_some(), "{d}");
+}
+
+#[tokio::test]
+async fn the_waiting_band_lists_only_this_projects_questions() {
+    let w = world_hiding(&["SEC"]).await;
+    for key in ["API", "SEC"] {
+        w.svc
+            .create_project(&w.alice, "acme", key, key, "", None)
+            .await
+            .unwrap();
+        let t = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: key.into(),
+                    title: format!("{key} asks"),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .reference;
+        w.svc
+            .ask_owner(&w.lead, &t, &question("elsewhere?"))
+            .await
+            .unwrap();
+        // A closed one too: closed tasks are read by reference.
+        let c = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: key.into(),
+                    title: format!("{key} closed"),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .reference;
+        w.svc
+            .ask_owner(&w.lead, &c, &question("closed elsewhere?"))
+            .await
+            .unwrap();
+        patch(
+            &w,
+            &c,
+            TaskPatch {
+                state: Some(TaskState::Canceled),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let mine = task(&w, "mine", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &mine, &question("here?"))
+        .await
+        .unwrap();
+    let d = data(&w, "/p/WEB").await;
+    let you = stage(&d, "needs-you");
+    assert_eq!(you["count"], 1, "{d}");
+    assert_eq!(you["rows"][0]["reference"], mine, "{d}");
+    let d = data(&w, "/p/API").await;
+    assert_eq!(stage(&d, "needs-you")["count"], 2, "{d}");
+}
+
+#[tokio::test]
+async fn done_counts_the_tasks_done_in_the_period() {
+    let w = world().await;
+    let recent = task(&w, "done lately", TaskState::Done, &[]).await;
+    let old = task(&w, "done long ago", TaskState::Done, &[]).await;
+    task(&w, "still open", TaskState::Ready, &[]).await;
+    let _ = recent;
+    let t = w.svc.resolve_task(&w.alice, &old).await.unwrap();
+    let forty_days_ago = chrono_now_ms() - 40 * 86_400_000;
+    sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+        .bind(forty_days_ago)
+        .bind(&t.id)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let d = data(&w, "/p/WEB?days=30").await;
+    assert_eq!(d["pipeline"]["done"], 1, "{d}");
+    assert_eq!(d["pipeline"]["done_days"], 30, "{d}");
+    let d = data(&w, "/p/WEB?days=90").await;
+    assert_eq!(d["pipeline"]["done"], 2, "{d}");
+    // Not a list: no stage of the pipeline is `done`.
+    let d = data(&w, "/p/WEB?stage=ready").await;
+    assert!(d["pipeline"]["done"].is_null(), "{d}");
+}
+
+fn chrono_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn more_than_500_tasks_in_a_stage_are_all_counted() {
+    let w = world().await;
+    for n in 0..505 {
+        task(&w, &format!("bulk {n}"), TaskState::Ready, &[]).await;
+    }
+    let d = data(&w, "/p/WEB").await;
+    let r = stage(&d, "ready");
+    assert_eq!(r["count"], 505, "{r}");
+    assert_eq!(r["more"]["count"], 485);
+    let d = data(&w, "/p/WEB?stage=ready").await;
+    let r = stage(&d, "ready");
+    assert_eq!(r["count"], 505);
+    assert_eq!(r["rows"].as_array().unwrap().len(), 500);
+    assert_eq!(
+        d["pipeline"]["stage_note"],
+        "Only the first 500 of 505 tasks are shown: that is the most the \
+         pipeline lists."
+    );
 }

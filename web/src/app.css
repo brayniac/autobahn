@@ -64,11 +64,14 @@ article.question textarea {
    section 4). The Waiting band sits above the strip; its "Needs you" group
    takes the "needs you" badge colours, as a project that needs a lead does
    in the lead rows. Rows are one line per task (rule L2,
-   docs/web-ui-redesign.md). */
-.waiting {
+   docs/web-ui-redesign.md). The strip's eight stages sit side by side in
+   a window of about 1,040 px or wider, so Review and Merge are on the
+   first screen of a laptop; on a phone they stack as the board's columns
+   do. */
+.waiting-band {
   margin-bottom: var(--space-4);
 }
-.waiting h3 {
+.waiting-band h3 {
   margin: 0 0 var(--space-2);
 }
 .stage-group {
@@ -96,4 +99,18 @@ article.question textarea {
 }
 .stage-rows .ref {
   font-weight: 600;
+}
+
+.board.strip {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--space-2);
+}
+.board.strip .col {
+  padding: var(--space-2);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .board.strip {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  }
 }

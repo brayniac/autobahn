@@ -70,6 +70,35 @@ one click away. Built in the layout rules of `docs/web-ui-redesign.md`
   band without a label-only task); `tests/web.rs`'s board tests read
   `?view=board`; `web/test/project.test.ts` covers the strip, the band
   and the switch.
+- After the T2 review of ef898eb (2026-12-30):
+  - `docs/pipeline.md` sections 2, 5 and 9 say the band lists the tasks
+    with an open question and only counts the label-only ones, and
+    section 4 says the project page does not yet leave `body` and
+    `acceptance` out of its read. `docs/design.md`'s route table and
+    `README.md` describe the pipeline view; the `period_links` comment in
+    `web/app.rs` says which filters a period link keeps.
+  - `tests/web_pipeline.rs` gains
+    `the_waiting_band_lists_only_this_projects_questions` (another
+    project, and one hidden with `--ui-exclude-project`, each with open
+    and closed tasks with questions), `done_counts_the_tasks_done_in_the_period`
+    (one task done 40 days ago, read with `?days=30` and `?days=90`),
+    `more_than_500_tasks_in_a_stage_are_all_counted` (505 ready tasks),
+    and assertions in the existing tests for the sort (a P0 task created
+    last is the first row), the oldest question (a second question on two
+    tasks), `?ws=` on a closed task (`?ws=login` and `?ws=-`), and
+    `needs_conversion` under `?stage=`. Mutation results are in "How to
+    verify".
+  - The strip has its own grid, `minmax(120px, 1fr)` with a narrower gap
+    (`web/src/app.css`), so its eight stages sit on one row from a window
+    of about 1,040 px; below 760 px it falls back to the board's 180 px.
+    The band's class is `waiting-band`, so it no longer shares `.waiting`
+    with the inbox's to-do list.
+  - The workstream legend links to `?view=board&ws=` under the board and
+    to `?ws=` (the pipeline) otherwise; a pipeline row draws its
+    workstream tag (not a link, as the row's ref is the link); a to-do's
+    link says "Done or decline", from `QuestionLink.kind`.
+  - `examples/seed_ui_fixture.rs` writes UUID-shaped experiment ids, so
+    its parked tasks show under Measuring.
 
 ## Decisions (and why)
 
@@ -105,6 +134,11 @@ one click away. Built in the layout rules of `docs/web-ui-redesign.md`
 - **`?stage=done` and `?stage=canceled` get the unknown-stage note.** The
   pipeline lists open tasks; `done` is a count with no list (L4), and
   `canceled` is not shown, as the board treats `?state=done`.
+
+- **The strip stays columns, narrower, not full-width stage rows.** With
+  full-width rows (as the band's groups), Merge would sit below up to 140
+  rows of the seven stages before it; columns keep every stage's heading
+  on the first screen. Reopen with the redesign's W7.
 
 ## Ruled out
 

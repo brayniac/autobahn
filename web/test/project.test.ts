@@ -406,7 +406,8 @@ describe("Project page", () => {
     const { container } = render(Project, { data: DATA });
     const legend = container.querySelectorAll("section")[2];
     const a = legend.querySelector("a.tag.ws3")!;
-    expect(a.getAttribute("href")).toBe("/p/WEB?ws=log-in");
+    // On the board, the legend filters the board.
+    expect(a.getAttribute("href")).toBe("/p/WEB?view=board&ws=log-in");
     expect(a.getAttribute("title")).toBe("a login");
     const hrefs = [...container.querySelectorAll("a")].map((x) =>
       x.getAttribute("href"),
@@ -450,14 +451,15 @@ const row = (
   reference: string,
   stage: string,
   detail: string,
-  question: { id: string; href: string } | null = null,
+  question: { id: string; href: string; kind: string } | null = null,
+  ws: StageRow["ws"] = null,
 ): StageRow => ({
   reference,
   title: `Title of ${reference}`,
   stage,
   detail,
   question,
-  ws: null,
+  ws,
 });
 
 const column = (
@@ -483,8 +485,16 @@ const PIPELINE: Pipeline = {
       row("WEB-7", "ready", "question #q1 open 5 h: which cache?", {
         id: "WEB-7#q1",
         href: "/inbox#WEB-7-q1",
+        kind: "decision",
       }),
       row("WEB-8", "needs-you", "blocked on a person for 2 d"),
+      row(
+        "WEB-9",
+        "needs-you",
+        "question #q1 open 1 h: rotate the key",
+        { id: "WEB-9#q1", href: "/inbox#WEB-9-q1", kind: "action" },
+        { name: "Log in", slug: "log-in", color: 3 },
+      ),
     ]),
     column("blocked", "Blocked", []),
   ],
@@ -496,7 +506,11 @@ const PIPELINE: Pipeline = {
     column("ready", "Ready", [row("WEB-7", "ready", "ready for 3 h")], 25),
     column("development", "Development", []),
     column("measuring", "Measuring", [
-      row("WEB-3", "measuring", "waiting on experiment 7f2c"),
+      row("WEB-3", "measuring", "waiting on experiment 7f2c", null, {
+        name: "Log in",
+        slug: "log-in",
+        color: 3,
+      }),
     ]),
     column("review", "Review", []),
     column("merge", "Merge", [
@@ -536,6 +550,10 @@ describe("Project pipeline", () => {
     const measuring = container.querySelector(".strip .stage-measuring")!;
     expect(measuring.textContent).toContain("WEB-3");
     expect(measuring.textContent).toContain("waiting on experiment 7f2c");
+    // A row's workstream is a tag, as on a board card, not a link.
+    const tag = measuring.querySelector(".tag.ws3")!;
+    expect(tag.textContent!.trim()).toBe("Log in");
+    expect(tag.tagName).toBe("SPAN");
     const merge = container.querySelector(".strip .stage-merge")!;
     expect(merge.textContent).toContain("branch task/web-4 unmerged");
     expect(merge.querySelector("a.ref")!.getAttribute("href")).toBe("/t/WEB-4");
@@ -550,15 +568,15 @@ describe("Project pipeline", () => {
 
   it("puts the Waiting band above the strip, with questions and the conversion count", () => {
     const { container } = render(Project, { data: PIPELINE_DATA });
-    const band = container.querySelector(".waiting")!;
+    const band = container.querySelector(".waiting-band")!;
     const strip = container.querySelector(".strip")!;
     expect(
       band.compareDocumentPosition(strip) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     const you = band.querySelector(".stage-needs-you")!;
-    expect(you.querySelector("h4 a")!.textContent).toBe("Needs you (2)");
+    expect(you.querySelector("h4 a")!.textContent).toBe("Needs you (3)");
     const items = you.querySelectorAll("li");
-    expect(items).toHaveLength(2);
+    expect(items).toHaveLength(3);
     // A question on a task in another stage shows that stage and the
     // question, and links to the inbox.
     expect(items[0].querySelector(".tag.stage")!.textContent).toBe("ready");
@@ -571,11 +589,32 @@ describe("Project pipeline", () => {
     // A needs-you task shows no stage tag of its own.
     expect(items[1].querySelector(".tag.stage")).toBeNull();
     expect(items[1].textContent).toContain("blocked on a person");
+    // A to-do links to its inbox row in the inbox's words, with its
+    // workstream tag.
+    expect(
+      within(items[2] as HTMLElement)
+        .getByRole("link", { name: "Done or decline" })
+        .getAttribute("href"),
+    ).toBe("/inbox#WEB-9-q1");
+    expect(
+      within(items[2] as HTMLElement).queryByRole("link", { name: "answer" }),
+    ).toBeNull();
+    expect(items[2].querySelector(".tag.ws3")!.textContent!.trim()).toBe(
+      "Log in",
+    );
     const blocked = band.querySelector(".stage-blocked")!;
     expect(blocked.textContent).toContain("None.");
     expect(band.querySelector(".needs-conversion")!.textContent).toContain(
       "2 needs-owner tasks without a question",
     );
+  });
+
+  it("links the legend to the pipeline filtered to the workstream", () => {
+    const { container } = render(Project, { data: PIPELINE_DATA });
+    const legend = container.querySelectorAll("section")[2];
+    expect(
+      legend.querySelector("a.tag.ws3")!.getAttribute("href"),
+    ).toBe("/p/WEB?ws=log-in");
   });
 
   it("switches views: the pipeline is current, the board a link", () => {

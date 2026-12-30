@@ -1113,8 +1113,8 @@ struct PipelineScope<'a> {
 struct PipelineTask {
     task: Task,
     stage: String,
-    /// The task's oldest open owner question: its id and line.
-    question: Option<(String, QuestionSignal)>,
+    /// The task's oldest open owner question: its id, kind and line.
+    question: Option<(String, String, QuestionSignal)>,
 }
 
 /// The pipeline section (docs/pipeline.md section 4): every open task of
@@ -1180,7 +1180,7 @@ async fn pipeline_section(
     // inbox uses (newest first, so the last one seen is the oldest). It
     // covers closed tasks too: a question left open on a closed task shows,
     // so it can be withdrawn.
-    let mut questions: HashMap<String, (String, QuestionSignal)> = HashMap::new();
+    let mut questions: HashMap<String, (String, String, QuestionSignal)> = HashMap::new();
     if !scope.ws_unknown {
         for q in svc.open_questions(v).await? {
             let project = q.task.rsplit_once('-').map_or("", |(k, _)| k);
@@ -1196,7 +1196,7 @@ async fn pipeline_section(
                 question: q.question,
                 created_at: q.created_at,
             };
-            questions.insert(q.task, (q.id, signal));
+            questions.insert(q.task, (q.id, q.kind, signal));
         }
     }
     let open: HashSet<String> = tasks.iter().map(|t| t.reference.clone()).collect();
@@ -1256,7 +1256,7 @@ async fn pipeline_section(
             .map(|t| {
                 let question = t.question.as_ref().filter(|_| needs_you);
                 let detail = match question {
-                    Some((_, q)) if t.stage != stage.as_str() => question_detail(q, now),
+                    Some((_, _, q)) if t.stage != stage.as_str() => question_detail(q, now),
                     _ => t.task.stage_detail.clone().unwrap_or_default(),
                 };
                 app::StageRow {
@@ -1264,9 +1264,10 @@ async fn pipeline_section(
                     title: t.task.title.clone(),
                     stage: t.stage.clone(),
                     detail,
-                    question: question.map(|(id, _)| app::QuestionLink {
+                    question: question.map(|(id, kind, _)| app::QuestionLink {
                         href: format!("/inbox#{}", id.replace('#', "-")),
                         id: id.clone(),
+                        kind: kind.clone(),
                     }),
                     ws: ws_tag(t.task.workstream.as_deref(), ws_names, colors),
                 }

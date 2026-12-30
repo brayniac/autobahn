@@ -17,7 +17,11 @@ package when that version is new.
   the `needs-owner` label is not listed, only counted as needing
   conversion. The board is at `?view=board`; a URL with `?state=` or
   `?proposed=` and no `?view=` still opens the board, so existing links
-  keep working. An unknown `?view=` or `?stage=` shows a note.
+  keep working. An unknown `?view=` or `?stage=` shows a note. The
+  workstream label on a task page and the workstream legend on the
+  pipeline now open the pipeline filtered to that workstream, not the
+  board; the legend under `?view=board` and the board's cards keep to the
+  board.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
