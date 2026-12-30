@@ -104,8 +104,8 @@ a manual clock that the recorder also reads:
   renewed until the latest message is exactly 2 hours old, not a minute
   later even with the transcript's mtime just refreshed, renewed again after
   an appended message, expired once quiet again. It pins the bound: it fails
-  with the bound at 1 hour or at 3 hours, and with the mtime check back.
-- `a_message_in_the_future_does_not_renew`: a recorded message stamped 50
+  with the bound at 1 hour or at 3 hours.
+- `a_message_in_the_future_does_not_renew`: a recorded message stamped 15
   minutes ahead renews nothing until its time has come. Fails when a future
   stamp counts as now.
 - `a_leads_own_call_renews_with_no_new_message`: with nothing new and a

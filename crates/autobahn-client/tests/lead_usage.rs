@@ -1459,7 +1459,8 @@ fn stamp(ms: i64) -> String {
 }
 
 /// Advance `clock` by `by` and wait for a recording that renews `lead-1`'s
-/// lease to 30 minutes after the new time.
+/// lease to 30 minutes after the new time. Recordings that read the clock
+/// before the advance may say anything.
 async fn advance_and_renew(
     svc: &Service,
     alice: &autobahn_server::model::Actor,
@@ -1469,24 +1470,29 @@ async fn advance_and_renew(
 ) {
     clock.advance(by);
     let want = Some(("lead-1".to_string(), clock.now() + 30 * MINUTE));
-    loop {
-        let tick = next_tick(rx).await;
-        assert!(tick.1, "{tick:?}: the lease renewed at {}", clock.now());
-        // A recording that read the clock before the advance renewed to the
-        // earlier time; the next one renews to this one.
-        if lease(svc, alice).await == want {
-            break;
+    within_10s(async {
+        while lease(svc, alice).await != want {
+            next_tick(rx).await;
         }
-    }
+    })
+    .await;
 }
 
 /// Wait for a recording that does not renew, then check that the next three
-/// do not either.
-async fn stop_renewing(rx: &mut Ticks) {
+/// do not either and that the lease does not move; returns its expiry. The
+/// recorder is one loop, so no renewal is in flight after the first.
+async fn stop_renewing(
+    svc: &Service,
+    alice: &autobahn_server::model::Actor,
+    rx: &mut Ticks,
+) -> Option<i64> {
     within_10s(async { while next_tick(rx).await != (0, false) {} }).await;
+    let held = lease(svc, alice).await;
     for _ in 0..3 {
         assert_eq!(next_tick(rx).await, (0, false));
     }
+    assert_eq!(lease(svc, alice).await, held);
+    held.map(|l| l.1)
 }
 
 async fn lease(svc: &Service, alice: &autobahn_server::model::Actor) -> Option<(String, i64)> {
@@ -1634,7 +1640,6 @@ async fn a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message() {
         advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
     }
     assert_eq!(clock.now(), LEASE_T0 + 110 * MINUTE);
-    let held = Some(("lead-1".to_string(), LEASE_T0 + 140 * MINUTE));
 
     // A minute later, with the transcript's mtime just refreshed.
     std::fs::File::options()
@@ -1644,16 +1649,24 @@ async fn a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message() {
         .set_modified(std::time::SystemTime::now())
         .unwrap();
     clock.advance(MINUTE);
-    stop_renewing(&mut rx).await;
-    assert_eq!(lease(&svc, &alice).await, held);
+    // A recording that decided at 110 minutes may have renewed after the
+    // advance.
+    let held = stop_renewing(&svc, &alice, &mut rx).await.unwrap();
+    assert!(
+        (140..=141).contains(&((held - LEASE_T0) / MINUTE)),
+        "{held}"
+    );
 
     append(&path, &msg("m2", &stamp(clock.now()), 1));
     within_10s(async { while next_tick(&mut rx).await != (1, true) {} }).await;
     advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
 
     clock.advance(2 * 60 * MINUTE);
-    stop_renewing(&mut rx).await;
-    assert_eq!(lease(&svc, &alice).await, None, "the lease expired");
+    assert_eq!(
+        stop_renewing(&svc, &alice, &mut rx).await,
+        None,
+        "the lease expired"
+    );
 }
 
 /// A message stamped after now does not count as one from the last 2
@@ -1663,7 +1676,7 @@ async fn a_message_in_the_future_does_not_renew() {
     let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
     let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
     // Within the server's skew, so it is recorded.
-    append(&path, &msg("m2", &stamp(LEASE_T0 + 50 * MINUTE), 1));
+    append(&path, &msg("m2", &stamp(LEASE_T0 + 15 * MINUTE), 1));
     let r = client
         .record_lead_usage(&profile, "WEB", "lead-1")
         .await
@@ -1671,13 +1684,12 @@ async fn a_message_in_the_future_does_not_renew() {
     assert_eq!(r.recorded, 1);
     let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
     clock.advance(10 * MINUTE);
-    stop_renewing(&mut rx).await;
     assert_eq!(
-        lease(&svc, &alice).await,
-        Some(("lead-1".to_string(), LEASE_T0 + 30 * MINUTE))
+        stop_renewing(&svc, &alice, &mut rx).await,
+        Some(LEASE_T0 + 30 * MINUTE)
     );
     // Once that time has come, the message counts.
-    advance_and_renew(&svc, &alice, &clock, &mut rx, 40 * MINUTE).await;
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
 }
 
 /// A lead's own call renews its lease with no new message, however old its
