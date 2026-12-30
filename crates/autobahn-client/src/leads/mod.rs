@@ -901,6 +901,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
         for (k, d) in &demands {
             self.apply_answers(k, d, &mut did).await;
+            self.apply_credentials_answer(k, d, &mut did).await;
         }
 
         // Watch every session on record.
@@ -1224,6 +1225,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         if let Some(t) = &held
             && Some(t.kind.as_str()) != kind
         {
+            // The action asked on the task (AB-3986) no longer applies:
+            // withdraw it so it leaves the inbox with the task. One already
+            // answered and applied refuses; the task closes either way.
+            if let Some(q) = &t.question
+                && let Err(e) = self
+                    .server
+                    .withdraw_question(q, "the login check no longer reports this")
+                    .await
+            {
+                tracing::debug!("leads: withdrawing {q} failed: {e:#}");
+            }
             match self.server.close_owner_task(&t.task).await {
                 Ok(()) => {
                     let _ = state::set_credentials_task(&self.state_dir, None);
@@ -1241,7 +1253,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let Some(kind) = kind else {
             return Some(logins);
         };
-        if state::credentials_task(&self.state_dir).is_some() {
+        // A task held with no question (the ask failed, the owner answered
+        // `done` while the login still fails, or the state file is from a
+        // client before actions) is asked on again, once per round until
+        // an ask succeeds (AB-3986 review).
+        let held = state::credentials_task(&self.state_dir);
+        if held.as_ref().is_some_and(|t| t.question.is_some()) {
             return Some(logins);
         }
         let title = if kind == "expired" {
@@ -1277,19 +1294,75 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 "Automatic leads still launch until the login expires. "
             }
         );
-        match self.server.owner_task(&project, &title, &body).await {
-            Ok(task) => {
+        // The owner's own step is asked as an `ask_owner` action (AB-3986):
+        // one line, the default done/wont answers, applied by this client,
+        // so the task is a "Waiting on you" to-do in the web inbox instead
+        // of a bare label. The options are passed explicitly: a server
+        // older than the kind ignores the field and files a decision with
+        // the same answers.
+        let action_line = if kind == "expired" {
+            format!(
+                "Sign in {} on {}.",
+                named(preflight::State::Fail),
+                self.display
+            )
+        } else {
+            format!(
+                "Sign in {} on {} before it expires.",
+                named(preflight::State::Warn),
+                self.display
+            )
+        };
+        let action = OwnerQuestion {
+            kind: Some("action".into()),
+            question: action_line,
+            context: body.clone(),
+            options: vec![
+                serde_json::json!({"id": "done", "label": "Done"}),
+                serde_json::json!({"id": "wont", "label": "Not doing this"}),
+            ],
+            recommendation: "done".into(),
+        };
+        let (project, task) = match held {
+            Some(t) => (t.project, t.task),
+            None => match self.server.owner_task(&project, &title, &body).await {
+                Ok(task) => {
+                    // Saved before the ask, so a failed ask is retried on
+                    // this task next round rather than opening another.
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            kind: kind.into(),
+                            project: project.clone(),
+                            task: task.clone(),
+                            question: None,
+                        }),
+                    );
+                    did.push(format!("{project}: owner task {task}: {title}"));
+                    (project, task)
+                }
+                Err(e) => {
+                    tracing::warn!("leads: opening the credentials task failed: {e:#}");
+                    return Some(logins);
+                }
+            },
+        };
+        match self.server.ask_owner(&task, &action, &self.client).await {
+            Ok(id) => {
                 let _ = state::set_credentials_task(
                     &self.state_dir,
                     Some(&state::CredentialsTask {
                         kind: kind.into(),
                         project: project.clone(),
                         task: task.clone(),
+                        question: Some(id.clone()),
                     }),
                 );
-                did.push(format!("{project}: owner task {task}: {title}"));
+                did.push(format!("{project}: asked {id} on {task}"));
             }
-            Err(e) => tracing::warn!("leads: opening the credentials task failed: {e:#}"),
+            Err(e) => {
+                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}")
+            }
         }
         Some(logins)
     }
@@ -1382,6 +1455,69 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
+    /// The answer to the credentials task's action (AB-3986): the owner
+    /// ticked it off (`done`) or declined it (`wont`). Either way the
+    /// client keeps checking the login before each launch and closes the
+    /// task when a check passes; the apply note says so, and the task's
+    /// state file keeps the question so the close withdraws an unanswered
+    /// one.
+    async fn apply_credentials_answer(&mut self, key: &str, d: &Demand, did: &mut Vec<String>) {
+        let Some(t) = state::credentials_task(&self.state_dir) else {
+            return;
+        };
+        if t.project != key {
+            return;
+        }
+        let Some(id) = &t.question else {
+            return;
+        };
+        let Some(q) = d.client_questions.iter().find(|q| &q.id == id) else {
+            return;
+        };
+        if q.state != "answered" {
+            return;
+        }
+        let note = match q.answer.as_deref() {
+            Some("done") => format!(
+                "the client checks the login before each launch and closes {} when a \
+                 check passes",
+                t.task
+            ),
+            Some("wont") => format!(
+                "recorded; no automatic lead launches under an expired login, and {} \
+                 stays open until a check passes",
+                t.task
+            ),
+            other => format!(
+                "the client took no action on the answer {}{}",
+                other.unwrap_or("?"),
+                q.answer_note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+            ),
+        };
+        match self.server.apply_answer(&q.id, &note, &self.client).await {
+            Ok(()) => {
+                // `done` while the task is still held means the login still
+                // failed its last check: forget the question so the next
+                // failing check asks again. `wont` keeps it, so the owner
+                // is not asked again (AB-3986 review).
+                if q.answer.as_deref() == Some("done") {
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            question: None,
+                            ..t.clone()
+                        }),
+                    );
+                }
+                did.push(format!("{key}: applied the answer to {}: {note}", q.id))
+            }
+            Err(e) => tracing::warn!("leads {key}: apply_answer {} failed: {e:#}", q.id),
+        }
+    }
+
     async fn ask_keeps_dying(&mut self, key: &str, now: i64, did: &mut Vec<String>) {
         let pd = self.pd(key);
         let log = newest_log(&pd.dir)
@@ -1422,6 +1558,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} stopped at an interactive prompt the \
                      launch preflight does not know (the screen is below), so the client stopped \
@@ -1448,6 +1585,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
                      client stopped launching it. Reset and retry, or disable automatic leads for \

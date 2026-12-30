@@ -465,10 +465,11 @@ async fn row_7_blocked_with_the_wait_unset() {
 }
 
 #[tokio::test]
-async fn row_7_needs_owner_label() {
+async fn a_needs_owner_label_without_a_question_keeps_the_stage() {
+    // The lead converts such a task (AB-3986); needs_owner carries it.
     let w = world().await;
     let t = task_with(&w, "owner decides", TaskState::Ready, &["needs-owner"]).await;
-    expect(&w, &t, "needs-you", "labelled needs-owner", true).await;
+    expect(&w, &t, "ready", "ready for", true).await;
 }
 
 // ---- rows 8-9: the rest of blocked ------------------------------------------

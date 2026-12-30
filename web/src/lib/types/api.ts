@@ -3,14 +3,21 @@
 
 export type InboxData = { 
 /**
- * Open owner questions (ask_owner), newest first.
+ * Open owner questions (ask_owner) of kind `decision`, newest first.
  */
 questions: Array<InboxQuestion>, 
 /**
- * Open tasks labelled `needs-owner` with no open question: a question
- * written in the task body, answered by editing the task.
+ * Open owner questions of kind `action` (AB-3986), newest first: the
+ * owner's own to-dos, answered (done / not doing this) through the
+ * same path as a question.
  */
-unstructured: Array<InboxUnstructured>, items: Array<InboxItem>, 
+waiting: Array<InboxWaiting>, 
+/**
+ * Open tasks labelled `needs-owner` with no open question: lead
+ * hygiene debt (AB-3986), counted, not listed. A lead converts each
+ * into an `ask_owner` question or removes the label.
+ */
+needs_conversion: number, items: Array<InboxItem>, 
 /**
  * Projects with open research flags, by key.
  */
@@ -110,7 +117,15 @@ detail_html: string | null,
  */
 recommended: boolean, };
 
-export type InboxUnstructured = { 
+export type InboxWaiting = { 
+/**
+ * The question's id, `KEY-N#qM`.
+ */
+id: string, 
+/**
+ * The row's element id and URL fragment, `KEY-N-qM`.
+ */
+anchor: string, 
 /**
  * The task's reference, `KEY-N`.
  */
@@ -118,7 +133,43 @@ reference: string,
 /**
  * The project key.
  */
-project: string, title: string, };
+project: string, title: string, 
+/**
+ * The one-line action, plain text (the question of the `action`).
+ */
+action: string, 
+/**
+ * The context (the steps), rendered like `question_html`, if any.
+ */
+context_html: string | null, 
+/**
+ * The answers, usually done ("Done") and wont ("Not doing this").
+ */
+options: Array<InboxOption>, 
+/**
+ * The recommended option's id.
+ */
+recommendation: string, 
+/**
+ * Whether "other" with a note is accepted.
+ */
+allow_other: boolean, 
+/**
+ * The asking actor, `user/agent`.
+ */
+asked_by: string, 
+/**
+ * When it was asked, formatted by `ts::fmt` (UTC).
+ */
+asked: string, 
+/**
+ * `rel_age` of `asked`.
+ */
+asked_age: string, 
+/**
+ * True when the asking client, not a lead, applies the answer.
+ */
+client_applied: boolean, };
 
 export type InboxNotification = { 
 /**

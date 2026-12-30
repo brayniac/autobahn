@@ -5,7 +5,8 @@ import type { InboxData, LeadRow } from "../src/lib/types/api";
 
 const EMPTY = {
   questions: [],
-  unstructured: [],
+  waiting: [],
+  needs_conversion: 0,
   notifications: [],
   leads: [],
   alerts: [],
@@ -155,6 +156,74 @@ describe("Inbox", () => {
       "2026-12-25T00:38:00Z",
     );
     expect(container).toBeTruthy();
+  });
+});
+
+describe("Inbox owner to-dos", () => {
+  const ACTION = {
+    id: "WEB-7#q2",
+    anchor: "WEB-7-q2",
+    reference: "WEB-7",
+    project: "WEB",
+    title: "Rotate the deploy key",
+    action: "Rotate the production key.",
+    context_html: "<p>Step <strong>one</strong>.</p>",
+    options: [
+      { id: "done", label: "Done", detail_html: null, recommended: true },
+      {
+        id: "wont",
+        label: "Not doing this",
+        detail_html: null,
+        recommended: false,
+      },
+    ],
+    recommendation: "done",
+    allow_other: true,
+    asked_by: "alice/claude-code",
+    asked: "2026-12-26 10:00",
+    asked_age: "1 hour ago",
+    client_applied: false,
+  };
+
+  it("lists an open action as one line with its two answers", () => {
+    const { container } = render(Inbox, {
+      data: { ...DATA, waiting: [ACTION] },
+    });
+    expect(screen.getByText("Waiting on you")).toBeTruthy();
+    const items = container.querySelectorAll("ul.waiting li");
+    expect(items).toHaveLength(1);
+    const row = items[0];
+    expect(row.id).toBe("WEB-7-q2");
+    expect(row.querySelector("a")!.getAttribute("href")).toBe("/t/WEB-7");
+    expect(row.textContent).toContain("Rotate the production key.");
+    // The context is folded; the answers are the question's options.
+    expect(row.querySelector("details")!.textContent).toContain("Step one.");
+    const buttons = [...row.querySelectorAll("button")].map(
+      (b) => b.textContent,
+    );
+    expect(buttons).toEqual(["Done", "Not doing this"]);
+    expect(container.textContent).not.toContain("Unstructured");
+    expect(container.textContent).not.toContain("editing the task");
+  });
+
+  it("shows unconverted needs-owner tasks only as a count", () => {
+    const { container } = render(Inbox, {
+      data: { ...DATA, needs_conversion: 2 },
+    });
+    const note = container.querySelector("p.needs-conversion")!;
+    const text = note.textContent!.replace(/\s+/g, " ");
+    expect(text).toContain("2 needs-owner tasks carry no open question");
+    expect(text).toContain("Nothing for you to read");
+    // A count, not a list: no task links and no list items.
+    expect(note.querySelector("a")).toBeNull();
+    expect(container.querySelector("ul.waiting")).toBeNull();
+  });
+
+  it("renders neither section when there is nothing for the owner", () => {
+    const { container } = render(Inbox, { data: DATA });
+    expect(container.textContent).not.toContain("Waiting on you");
+    expect(container.querySelector("p.needs-conversion")).toBeNull();
+    expect(container.textContent).not.toContain("Unstructured");
   });
 });
 
