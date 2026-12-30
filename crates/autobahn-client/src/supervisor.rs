@@ -4317,7 +4317,7 @@ async fn stop(
             && blocked.is_none()
             && !sup.spec.no_push
         {
-            if let Some(w) = gc::cache_dirs_warning(sup.worktree()).await {
+            if let Some(w) = gc::cache_dirs_warning(sup.worktree(), sup.profile()).await {
                 let _ = sup.save(|s| s.job.warnings.push(w));
             }
             let pushed = push_side_branch(sup, &target, &side).await;
@@ -4604,7 +4604,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     let mut shared_notes = Vec::new();
     let bad_watched = blocked_watched(sup).await;
     if bad_watched.is_none() {
-        shared_notes.extend(gc::cache_dirs_warning(sup.worktree()).await);
+        shared_notes.extend(gc::cache_dirs_warning(sup.worktree(), sup.profile()).await);
     }
     if bad_watched.is_none()
         && let (Ok(repo), Some(before)) = (
@@ -5469,6 +5469,7 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         false,
         !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed),
         false,
+        sup.profile(),
     )
     .await;
     let mut notes: Vec<String> = items
@@ -6550,16 +6551,21 @@ async fn finishing_args(
 ) -> Result<FinishArgs> {
     // The dead owner's group and the worker's are dead, so no git process
     // holds it; a commit with it present fails. The git directory is found
-    // from the files, not by git in the tree, whose `.git` the worker could
-    // have pointed at another repository (AB-2546).
+    // from the files and checked, not asked of git in the tree, whose `.git`
+    // the worker could have pointed at another repository (AB-2546).
     if sup.worktree().exists() {
         let common = match Repo::open(&sup.spec.repo_root).await {
             Ok(repo) => shared_state::common_dir(&repo).await.ok(),
             Err(_) => None,
         };
-        let note = match crate::git::job_tree_git_dir(sup.worktree(), common.as_deref()) {
-            Ok(gd) => {
-                let p = gd.join("index.lock");
+        let dirs = crate::git::job_tree_git_dir(
+            sup.worktree(),
+            common.as_deref(),
+            sup.profile().is_some(),
+        );
+        let note = match dirs {
+            Ok(dirs) => {
+                let p = dirs.git_dir.join("index.lock");
                 // Not followed: a symlink named `index.lock` is removed
                 // itself, and holds a commit off as a file does.
                 match std::fs::symlink_metadata(&p) {

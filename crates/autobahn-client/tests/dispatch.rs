@@ -7502,8 +7502,8 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     let wt = state.join("jobs").join(&job.id).join("worktree");
     if wt.exists() {
         let _ = autobahn_client::gc::unpushed_work(&wt, None).await;
-        let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
-        let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
+        let _ = autobahn_client::gc::cargo_cache_dirs(&wt, None).await;
+        let _ = autobahn_client::gc::ignored_cache_dirs(&wt, None).await;
     }
     let marker = state.join("fsmonitor-ran");
     assert!(
