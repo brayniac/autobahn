@@ -62,8 +62,9 @@ that three of the cases were untested:
   outcome of the pending request's next slot, and that a dispatch of the
   group or the resume pass may have run that slot since. The comment on
   `GroupFile::pending_add` says the same.
-- `docs/design.md`, the group-file note on `add_group_jobs`, and the
-  CHANGELOG entry of AB-4059 say which groups take more slots.
+- `docs/design.md`, the group-file note on `add_group_jobs`, says which
+  groups take no more slots and which adds the server may refuse; the
+  CHANGELOG entry of AB-4059 points to this change.
 
 Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
 

@@ -14784,11 +14784,11 @@ file, which the client cannot tell apart. An error for a group with no slot
 to dispatch says the request is cleared. For a group that is abandoning,
 abandoned or has a selection, it says the group takes no more slots. For
 another group, it says the next call with the same arguments gets a new id
-and is a new add, which the server may refuse: `add_group_jobs`
-also refuses one under a lease, for a done or canceled task, for a
-finished group whose task has another live or a newer group, for a
-`replaces` whose slot is already replaced, and past the slot limit, and
-the client does not check these first (AB-4397). A
+and is a new add, which the server may refuse: `add_group_jobs` also refuses
+one under a lease, for a done or canceled task, for a finished group whose
+task has another live or a newer group, for a `replaces` whose slot is
+already replaced, and past the slot limit, and the client does not check
+these first (AB-4397). A
 `dispatch(task, group, workers)` whose arguments differ from a pending
 `request` is refused, naming the pending request and its arguments,
 because that request may have added slots on the server; the lead repeats

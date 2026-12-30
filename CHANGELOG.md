@@ -216,8 +216,8 @@ package when that version is new.
   ones; that call was refused. For another group, the error and the
   warning of a call that reused a pending request say the next identical
   call is a new add, which the server may refuse, where they said it adds
-  slots once the task has no lease; with `replaces`, or for a finished
-  group whose task has another live group, it was refused. The warning
+  new slots; under a lease, with `replaces`, or for a finished group whose
+  task has another live group, it was refused. The warning
   says whether the request's slots were added before the call began,
   found by comparing them with the group's slots before the call. The
   refusal of an add with other arguments no longer says the pending
