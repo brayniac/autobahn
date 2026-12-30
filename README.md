@@ -902,8 +902,9 @@ for a machine where no session stays open. It takes the worker, repository
 and SystemsLab settings from the project's table (`--worker`, `--repo`,
 `--systemslab`, `--systemslab-url` override them), needs `AUTOBAHN_TOKEN`
 and the worker's token variable and `env` variables like `maintain` (it
-exits with status 1 when one is unset). `--dry-run` prints each parked task
-and what it waits on. For a timer, follow `maintain` above with
+exits with status 1 when one is unset). `--dry-run` prints each parked task,
+what it waits on, and whether a check would refuse it for its role. For a
+timer, follow `maintain` above with
 `resume <PROJECT>` in place of `maintain <PROJECT>`; every 5 minutes is
 enough for experiments that run for tens of minutes.
 
@@ -912,11 +913,16 @@ A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Set
 `SYSTEMSLAB_URL` in the unit (`Environment=` for systemd,
 `EnvironmentVariables` in the launchd plist); without it every state is unreadable. A run exits 1 when any
 experiment's state could not be read, a dispatch failed, a task parked by a
-job with a role was refused because that role cannot be used here, or a
-task's handoffs or note could not be read or written; after 3 consecutive
+job with a role was refused because that role cannot be used here or
+because a later handoff has no role, or a task's handoffs or note could not
+be read or written; after 3 consecutive
 unreadable runs on one parked handoff the task gets a progress note. To
 stop a parked task from resuming, remove its `experiment` label or record a
-handoff with no park lines.
+handoff with no park lines. A later handoff with no role does not end the
+role of a job that parked the task, and `dispatch` with no role refuses
+such a task; a trusted actor that may accept tasks lets the role go with a
+handoff that has the line `autobahn-role: none` (docs/design.md, "Resuming
+a parked role job").
 
 
 ### Automatic lead sessions
