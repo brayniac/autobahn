@@ -2142,6 +2142,108 @@ async fn a_command_no_configured_subscription_serves_is_not_launched() {
     }
 }
 
+/// AB-3983: a project's launch notices (`lead-route` here, from a real
+/// round, and the others written as their round would) are cleared once the
+/// project is removed from the config, and once `[leads]` is turned off; its
+/// `keeps-dying` notice, which waits on the owner, stays.
+#[tokio::test]
+async fn launch_notices_are_cleared_when_their_project_is_unlisted() {
+    let base = "[leads]\nenabled = true\nsubscriptions = [\"a\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n\
+         [subscriptions.a]\nvendor = \"claude\"\n";
+    let removed = base.replace(
+        "[leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n",
+        "",
+    );
+    let off = base.replace("enabled = true", "enabled = false");
+    for next in [removed, off] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        w.demand("AB", 20 * MIN);
+        lp.round(&cfg(base)).await;
+        let now = w.clock.now();
+        for kind in [
+            "unsandboxed",
+            "lead-tools",
+            "preflight",
+            "launch",
+            "keeps-dying",
+        ] {
+            super::set_notice(w.tmp.path(), "AB", kind, Some("held"), now);
+        }
+        let kinds = || -> Vec<String> {
+            read_notices(w.tmp.path())
+                .into_iter()
+                .filter(|n| n.project == "AB")
+                .map(|n| n.kind)
+                .collect()
+        };
+        assert_eq!(kinds().len(), 6, "{:?}", kinds());
+        w.clock.advance(MIN);
+        lp.round(&cfg(&next)).await;
+        assert_eq!(kinds(), vec!["keeps-dying".to_string()], "{next}");
+    }
+}
+
+/// AB-3983: a service started with `[leads]` off, no registration and no
+/// session on record runs no round, yet [`run_every`] clears the notices
+/// only a round clears: every project's launch notices and the host gate
+/// notices, and the tmux, socket and lead-login notices. `keeps-dying`
+/// (AB-4263's subject) and the budget notices stay.
+#[tokio::test]
+async fn run_every_with_leads_off_clears_the_round_notices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+    let now = SystemClock.now_ms();
+    for kind in LAUNCH_NOTICES.iter().chain(["keeps-dying"].iter()) {
+        set_notice(&state_dir, "AB", kind, Some("held"), now);
+    }
+    for kind in [
+        "host-max_agent_jobs",
+        "host-min_available_mib",
+        "tmux",
+        "socket",
+        "credentials",
+        "credentials-expiring",
+        "budget-a-spent",
+    ] {
+        set_notice(&state_dir, "", kind, Some("held"), now);
+    }
+    let kinds = || -> Vec<String> {
+        let mut k: Vec<String> = read_notices(&state_dir)
+            .into_iter()
+            .map(|n| format!("{}/{}", n.project, n.kind))
+            .collect();
+        k.sort();
+        k
+    };
+    assert_eq!(kinds().len(), 13, "{:?}", kinds());
+    let d = crate::dispatch::Dispatcher::new(
+        Config::default(),
+        "http://127.0.0.1:9".into(),
+        state_dir.clone(),
+        Vec::new(),
+        None,
+    );
+    assert!(!d.current_config().leads.enabled);
+    let task = tokio::spawn(run_every(
+        d,
+        "token".into(),
+        state_dir.clone(),
+        Duration::from_millis(20),
+        Timing::default(),
+    ));
+    let want = vec!["/budget-a-spent".to_string(), "AB/keeps-dying".to_string()];
+    let t0 = std::time::Instant::now();
+    while kinds() != want && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.abort();
+    assert_eq!(kinds(), want);
+}
+
 /// AB-3041: `leads check` prints the route line `launch_lines` writes: no
 /// subscription configured (launched under none, said so), and a command
 /// no configured subscription serves (no launch, a fault of the setup).
