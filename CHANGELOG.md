@@ -7,13 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: a worker that exits with a failing status and whose
-  stream (`trajectory_stdout`) ends with a Claude Code result event that
-  reports an error, such as a reached model limit, has that text added to
-  its job error: `worker exited with exit status: 1: You've hit your limit
-  …` (AB-4295). The text is made one line, with control characters removed,
-  and cut to 300 characters. `job_status`, the notices and the handoff's
-  "did not finish cleanly" line show it.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -127,6 +120,13 @@ package when that version is new.
   skipped by the routing (the `lead-tools` notice and `leads check` name
   the file and what is missing), and with none left nothing launches. A
   second profile needs a login, both servers and the plugin set up in it.
+- autobahn-client: a worker that exits with a failing status and whose
+  stream (`trajectory_stdout`) ends with a Claude Code result event that
+  reports an error, such as a reached model limit, has that text added to
+  its job error: `worker exited with exit status: 1: You've hit your limit
+  …` (AB-4295). The text is made one line, with control characters removed,
+  and cut to 300 characters. `job_status`, the notices and the handoff's
+  "did not finish cleanly" line show it.
 - autobahn-server: with web sign-in configured, an issuer spelled
   `HTTPS://` no longer skips the check that the provider's token endpoint
   and JWKS are https; the scheme is compared parsed (AB-4136).
