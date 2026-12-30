@@ -2132,7 +2132,13 @@ async fn launch_notices_are_cleared_when_their_project_is_unlisted() {
         w.demand("AB", 20 * MIN);
         lp.round(&cfg(base)).await;
         let now = w.clock.now();
-        for kind in ["unsandboxed", "lead-tools", "preflight", "launch", "keeps-dying"] {
+        for kind in [
+            "unsandboxed",
+            "lead-tools",
+            "preflight",
+            "launch",
+            "keeps-dying",
+        ] {
             super::set_notice(w.tmp.path(), "AB", kind, Some("held"), now);
         }
         let kinds = || -> Vec<String> {

@@ -7,6 +7,13 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the API-credit guard counts an ended job of a
+  credit-backed worker whose spec names no credit (dispatched before the
+  worker got `api_credit`) against the credit that backs the worker now,
+  rather than waiting for the cost endpoint (AB-3983). The `lead-route`,
+  `unsandboxed`, `lead-tools`, `preflight` and `launch` notices of a
+  project are cleared once it is removed from the config or disabled, or
+  `[leads]` is turned off.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,

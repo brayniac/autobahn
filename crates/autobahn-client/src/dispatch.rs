@@ -4345,9 +4345,9 @@ pub(crate) fn record_credit_job(
 /// whatever credit its spec names (none, for a job dispatched before
 /// AB-3041 or before its worker got `api_credit`), or whose spec names this
 /// credit even when its worker has moved to another credit or is gone. A
-/// running job has reported no cost yet and is not counted. An unreadable ledger, or the unreadable spec of
-/// an ended job of a worker in `workers`, is an error, which refuses the
-/// dispatch. A job whose state cannot be read is left out: its worker is
+/// running job has reported no cost yet and is not counted. An unreadable
+/// ledger, or the unreadable spec of an ended job of a worker in `workers`,
+/// is an error, which refuses the dispatch. A job whose state cannot be read is left out: its worker is
 /// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
 /// limits).
 pub(crate) fn credit_jobs(

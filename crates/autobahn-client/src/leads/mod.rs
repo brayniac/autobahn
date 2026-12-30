@@ -162,7 +162,13 @@ fn notices_dir(state_dir: &Path) -> PathBuf {
 
 /// The per-project notices about a project's next launch, which only the
 /// launch pass of a round sets and clears.
-const LAUNCH_NOTICES: [&str; 5] = ["unsandboxed", "lead-tools", "lead-route", "preflight", "launch"];
+const LAUNCH_NOTICES: [&str; 5] = [
+    "unsandboxed",
+    "lead-tools",
+    "lead-route",
+    "preflight",
+    "launch",
+];
 
 /// Clear the launch notices of every project that is not in `enabled`
 /// (removed from the config, `enabled = false`, or `[leads]` off): no
