@@ -82,15 +82,22 @@ them with file operations that cannot follow the redirect.
 
 ## Measured
 
-On this Linux machine, git 2.x:
+On this Linux machine, git 2.47.3:
 
-- `cargo test -p autobahn-client --lib git::tests`: the new
-  `the_job_tree_git_dir_is_the_registered_one_or_none` and
-  `the_detach_moves_only_the_registered_worktrees_head` pass.
-- `cargo test -p autobahn-client --test complete
-  a_job_worktree_whose_git_file_was_redirected_runs_no_git`, and
-  `--test supervisor recovery_removes_no_index_lock_a_redirected_git_file_names`:
-  pass. See the handoff of AB-2546 for the controls run against the old code.
+- `cargo test -p autobahn-client --lib git::tests`: 3 passed, among them
+  the new `the_job_tree_git_dir_is_the_registered_one_or_none` and
+  `the_detach_moves_only_the_registered_worktrees_head`. Control: with the
+  check in `detach_job_head` removed, the second failed with `Ok(true)`
+  (the decoy clone's HEAD was detached).
+- `cargo test -p autobahn-client --test complete`: 22 passed, with the new
+  `a_job_worktree_whose_git_file_was_redirected_runs_no_git`. Control:
+  with `complete.rs` from 005ace5c it failed. The warning read "was kept:
+  it has uncommitted changes", the decoy's status.
+- `cargo test -p autobahn-client --test supervisor` with the new
+  `recovery_removes_no_index_lock_a_redirected_git_file_names` and
+  `recovery_kills_the_dead_owners_git_in_flight`: 2 passed. Control: with
+  `supervisor.rs` from 005ace5c the new test failed, with the warning
+  "recovery removed a leftover <tmp>/decoy/.git/index.lock".
 
 ## Ruled out
 

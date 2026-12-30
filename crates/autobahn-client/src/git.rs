@@ -1648,9 +1648,19 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
+        // A clone, so it has the job's commits and an `update-ref` to one
+        // of them would succeed there.
         let decoy = d.join("decoy");
-        std::fs::create_dir_all(&decoy).unwrap();
-        sh_git(&decoy, &["init", "-q", "-b", "task/a"]);
+        sh_git(
+            d,
+            &[
+                "clone",
+                "-q",
+                shared.to_str().unwrap(),
+                decoy.to_str().unwrap(),
+            ],
+        );
+        sh_git(&decoy, &["switch", "-q", "-c", "task/a"]);
         std::fs::write(decoy.join("g"), "g").unwrap();
         sh_git(&decoy, &["add", "g"]);
         sh_git(&decoy, &["commit", "-qm", "decoy"]);
