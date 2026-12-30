@@ -5193,7 +5193,10 @@ impl ProjectRepos {
     pub fn foreign(&self, url: &str) -> Option<String> {
         let want = normalize_url(url);
         let github = |r: &str| format!("github.com/{}", r.trim().trim_end_matches(".git"));
-        if self.repo.as_deref().is_some_and(|r| normalize_url(r) == want)
+        if self
+            .repo
+            .as_deref()
+            .is_some_and(|r| normalize_url(r) == want)
             || self
                 .repos
                 .iter()
