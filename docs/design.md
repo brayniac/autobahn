@@ -3913,8 +3913,8 @@ skipped: S9 leaves the lock, branch cleanup keeps the local branch and
 own clone's config, so gc's git there runs under the job's sandbox. When
 the sandbox is not known or cannot start, gc runs no git there, keeps the
 tree and skips its build output (AB-2546). The other git commands in a job
-tree do not have the check yet (AB-4850). Every git command in a job tree runs with
-`GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
+tree do not have the check yet (AB-4850). Every git command in a job tree runs
+with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
 asked for a missing object.
 
 For a sandboxed job, `status` and `diff` also run with
