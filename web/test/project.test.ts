@@ -612,9 +612,9 @@ describe("Project pipeline", () => {
   it("links the legend to the pipeline filtered to the workstream", () => {
     const { container } = render(Project, { data: PIPELINE_DATA });
     const legend = container.querySelectorAll("section")[2];
-    expect(
-      legend.querySelector("a.tag.ws3")!.getAttribute("href"),
-    ).toBe("/p/WEB?ws=log-in");
+    expect(legend.querySelector("a.tag.ws3")!.getAttribute("href")).toBe(
+      "/p/WEB?ws=log-in",
+    );
   });
 
   it("switches views: the pipeline is current, the board a link", () => {
