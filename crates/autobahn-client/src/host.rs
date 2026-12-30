@@ -567,7 +567,12 @@ mod tests {
         let hangs = script(bin.path(), "exec sleep 60");
         let t = std::time::Instant::now();
         let (n, why) = running_leads(d.path(), &hangs);
-        assert!(t.elapsed() < LEADS_COUNT_TIMEOUT * 3, "{:?}", t.elapsed());
+        // An absolute bound, so a longer timeout fails the test.
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
         assert_eq!(n, 1);
         assert!(why.unwrap().contains("timed out"));
     }
