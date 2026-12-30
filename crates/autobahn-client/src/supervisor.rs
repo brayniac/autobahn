@@ -48,7 +48,7 @@ use crate::progress::{
 use crate::push_repo::BundlePush;
 use crate::roles::JobAuth;
 use crate::shared_state::{self, Snapshot};
-use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
+use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unauthorized, is_unreachable};
 
 /// Test hooks the supervisor and recovery processes honour in debug builds
 /// (subsection 8). They travel on stdin, never in a file a worker could
@@ -1754,8 +1754,10 @@ impl Sup {
             }
             lease::Secured::NoResponse(e) => {
                 return (
-                    Rel::NoResponse,
-                    format!("released nothing: the server did not respond before the release: {e}"),
+                    Rel::NoResponse {
+                        token_refused: e.token_refused,
+                    },
+                    format!("released nothing: {}: {e}", e.before("the release")),
                 );
             }
         }
@@ -1781,7 +1783,9 @@ impl Sup {
             }
             Err(e) if is_refusal(&e) => (Rel::No, format!("the release failed: {e:#}")),
             Err(e) => (
-                Rel::NoResponse,
+                Rel::NoResponse {
+                    token_refused: is_unauthorized(&e),
+                },
                 format!("released nothing: the server did not respond to the release: {e:#}"),
             ),
         }
@@ -4242,7 +4246,7 @@ async fn stop(
     // The server gave no response before the release or the side-branch
     // handoff: the job is left in `stopping` for the next recovery (S2
     // step 5), after the side-branch push, which needs no server.
-    let mut no_response: Option<String> = None;
+    let mut no_response: Option<lease::NoAnswer> = None;
     if !st.released {
         if in_worker {
             let target = prep.push_target.clone();
@@ -4286,7 +4290,7 @@ async fn stop(
             match released {
                 Rel::Released => sup.exit_point("after_stop_released"),
                 Rel::No => not_released = Some(what),
-                Rel::NoResponse => no_response = Some(what),
+                r @ Rel::NoResponse { .. } => no_response = r.no_answer(&what),
             }
         } else {
             let (released, what) = sup
@@ -4303,7 +4307,7 @@ async fn stop(
             match released {
                 Rel::Released => {}
                 Rel::No => not_released = Some(what),
-                Rel::NoResponse => no_response = Some(what),
+                r @ Rel::NoResponse { .. } => no_response = r.no_answer(&what),
             }
         }
     }
@@ -4357,13 +4361,15 @@ async fn stop(
                             None => n,
                         })
                     }
-                    Err(e) => no_response = Some(format!("the side-branch handoff: {e}")),
+                    Err(e) => {
+                        no_response = Some(format!("the side-branch handoff: {e}").as_str().into())
+                    }
                 };
             }
         }
     }
     if let Some(what) = no_response {
-        exit_no_response(sup, "the stop path finished", &what)?;
+        exit_no_response(sup, "the stop path finished", what)?;
         return Ok(());
     }
     if in_worker {
@@ -4783,16 +4789,39 @@ enum Rel {
     Released,
     /// Not released: no token, the lease was lost, or the server refused.
     No,
-    /// The server gave no response within the retry budget.
-    NoResponse,
+    /// The server gave no response within the retry budget, or refused the
+    /// token ([`lease::NoAnswer`]).
+    NoResponse {
+        token_refused: bool,
+    },
+}
+
+impl Rel {
+    /// For a [`Rel::NoResponse`], the [`lease::NoAnswer`] with `what` it
+    /// returned with.
+    fn no_answer(self, what: &str) -> Option<lease::NoAnswer> {
+        match self {
+            Rel::NoResponse { token_refused } => Some(lease::NoAnswer {
+                error: what.to_string(),
+                token_refused,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Record that the server did not respond before `what`, and leave the job
 /// at its resume point (S2 step 5).
-fn exit_no_response(sup: &Sup, what: &str, e: &str) -> Result<Ended> {
-    let w = format!("the server did not respond before {what}; the next recovery retries ({e})");
+fn exit_no_response(sup: &Sup, what: &str, e: impl Into<lease::NoAnswer>) -> Result<Ended> {
+    let e: lease::NoAnswer = e.into();
+    let w = format!("{}; the next recovery retries ({e})", e.before(what));
     tracing::warn!("job {}: {w}", sup.id);
-    sup.save(|s| s.job.warnings.push(w))?;
+    sup.save(|s| {
+        // The `supervisor_gone` notice reads it: a refused token is the
+        // owner's to correct, so the notice says so.
+        s.token_refused = e.token_refused.then(|| w.clone());
+        s.job.warnings.push(w)
+    })?;
     Ok(Ended::Exit)
 }
 
@@ -5064,7 +5093,7 @@ async fn finish_job(
                             break Err(None);
                         }
                         lease::Secured::NoResponse(e) if sup.hooks.stage1_keep_release => {
-                            keep_release_as_stage1(sup, &a, &p, &e)?;
+                            keep_release_as_stage1(sup, &a, &p, &e.error)?;
                             break Err(None);
                         }
                         lease::Secured::NoResponse(e) => {
@@ -5096,11 +5125,7 @@ async fn finish_job(
                                 && tries < 3 =>
                         {
                             if is_unreachable(&fe.err) {
-                                return exit_no_response(
-                                    sup,
-                                    "the release",
-                                    &format!("{:#}", fe.err),
-                                );
+                                return exit_no_response(sup, "the release", &fe.err);
                             }
                             continue;
                         }
@@ -5383,7 +5408,7 @@ async fn fallback(
                     break;
                 }
                 Err(e) if is_unreachable(&e) => {
-                    return exit_no_response(sup, "the fallback release", &format!("{e:#}"));
+                    return exit_no_response(sup, "the fallback release", &e);
                 }
                 // Sent with no response: classify again (S2 step 4).
                 Err(e) if !first => {
@@ -5896,8 +5921,8 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                         With::NoRun(JobOutcome::NotStarted),
                     )
                     .await;
-                if r == Rel::NoResponse {
-                    exit_no_response(&sup, "the release", &what)?;
+                if let Some(e) = r.no_answer(&what) {
+                    exit_no_response(&sup, "the release", e)?;
                     return Ok(());
                 }
                 did.push(what);
@@ -5918,8 +5943,8 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                     With::NoRun(JobOutcome::NotStarted),
                 )
                 .await;
-            if r == Rel::NoResponse {
-                exit_no_response(&sup, "the release", &what)?;
+            if let Some(e) = r.no_answer(&what) {
+                exit_no_response(&sup, "the release", e)?;
                 return Ok(());
             }
             did.push(what);
@@ -5938,8 +5963,8 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                         With::NoRun(JobOutcome::NotStarted),
                     )
                     .await;
-                if r == Rel::NoResponse {
-                    exit_no_response(&sup, "the release", &what)?;
+                if let Some(e) = r.no_answer(&what) {
+                    exit_no_response(&sup, "the release", e)?;
                     return Ok(());
                 }
                 did.push(what);
@@ -6006,8 +6031,8 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                         With::Handoff(&h),
                     )
                     .await;
-                if r == Rel::NoResponse {
-                    exit_no_response(&sup, "the release", &w)?;
+                if let Some(e) = r.no_answer(&w) {
+                    exit_no_response(&sup, "the release", e)?;
                     return Ok(());
                 }
                 what.push(if r == Rel::Released {
@@ -6634,7 +6659,7 @@ async fn recover_stopping(
     let name = st.stopped_by.clone().unwrap_or_else(|| "a signal".into());
     let body_tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
     sup.pause_point("recovery_before_stop_release").await?;
-    let mut no_response: Option<String> = None;
+    let mut no_response: Option<lease::NoAnswer> = None;
     if !st.released && sup.tracker.is_some() {
         let h = NewHandoff {
             body: cap(format!(
@@ -6660,8 +6685,8 @@ async fn recover_stopping(
                 With::Handoff(&h),
             )
             .await;
-        if r == Rel::NoResponse {
-            no_response = Some(what);
+        if let Some(e) = r.no_answer(&what) {
+            no_response = Some(e);
         } else {
             did.push(what);
         }
@@ -6723,11 +6748,11 @@ async fn recover_stopping(
         let commit = code.as_ref().map(|c| c.commit.clone());
         match side_handoff(sup, t, side, commit.as_deref(), &body_tail).await {
             Ok(n) => did.push(n),
-            Err(e) => no_response = Some(format!("the side-branch handoff: {e}")),
+            Err(e) => no_response = Some(format!("the side-branch handoff: {e}").as_str().into()),
         }
     }
     if let Some(what) = no_response {
-        return exit_no_response(sup, "recovery from stopping finished", &what);
+        return exit_no_response(sup, "recovery from stopping finished", what);
     }
     if sup.tracker.is_some() {
         let r = if sup.pending_attempt().is_file() {

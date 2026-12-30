@@ -5033,6 +5033,102 @@ async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
     wait_done(&d, &a.id, 60).await;
 }
 
+/// Wait until job `id`'s supervisor has exited with the job left to the next
+/// recovery, and return that warning and the job's notice for its
+/// dispatcher's profile.
+async fn left_to_recovery(s: &Setup, id: &str) -> (String, String) {
+    let lock = ctl(s, id).join("supervisor.lock");
+    let t0 = std::time::Instant::now();
+    loop {
+        let st = state(s, id);
+        let w = st["job"]["warnings"].as_array().and_then(|w| {
+            w.iter()
+                .filter_map(|w| w.as_str())
+                .find(|w| w.contains("the next recovery retries"))
+                .map(str::to_string)
+        });
+        let free = autobahn_client::procs::try_lock_existing(&lock)
+            .unwrap()
+            .is_some();
+        if let Some(w) = w
+            && free
+        {
+            assert_eq!(st["phase"], "finishing", "{st}");
+            let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+            let scope = autobahn_client::notices::Scope::Profile(profile_a(s));
+            let now = autobahn_client::jobfiles::now_ms();
+            let n = autobahn_client::notices::collect(&layout, &scope, now);
+            assert_eq!(n.len(), 1, "{n:?}");
+            assert_eq!(n[0].state, "supervisor_gone", "{n:?}");
+            return (w, autobahn_client::notices::render(&n));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the job was not left to recovery: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// AB-4042: a server that refuses the supervisor's token (401) before the
+/// push leaves the job to the next recovery, as one that does not respond
+/// does, but the warning and the `supervisor_gone` notice say that the token
+/// was refused and name client.toml, without the token.
+#[tokio::test]
+async fn a_token_refused_before_the_push_is_named_with_client_toml() {
+    let s = setup().await;
+    let mut d = D::new(gated(&s));
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(&s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    // The token in client.toml is revoked, as a rotated one is.
+    let tokens = s.svc.list_tokens(Some("alice"), false).await.unwrap();
+    let t = tokens.iter().find(|t| t.actor == "pi-local").unwrap();
+    s.svc.revoke_token_by_id(&t.id).await.unwrap();
+    std::fs::write(jd.join("go"), "").unwrap();
+    let (w, notice) = left_to_recovery(&s, &job.id).await;
+    for text in [&w, &notice] {
+        assert!(
+            text.contains("the server refused the token before the push (HTTP 401)"),
+            "{text}"
+        );
+        assert!(text.contains("client.toml"), "{text}");
+        assert!(!text.contains("did not respond"), "{text}");
+        assert!(!text.contains(&s.token), "{text}");
+    }
+    assert!(w.contains("the next recovery retries"), "{w}");
+}
+
+/// AB-4042, the control: a server that does not respond before the push
+/// keeps the warning it had, and the notice names no token.
+#[tokio::test]
+async fn an_unreachable_server_before_the_push_keeps_its_message() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let mut d = D::new(gated(&s));
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(&s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    proxy.stop().await;
+    std::fs::write(jd.join("go"), "").unwrap();
+    let (w, notice) = left_to_recovery(&s, &job.id).await;
+    assert!(
+        w.starts_with("the server did not respond before the push; the next recovery retries ("),
+        "{w}"
+    );
+    for text in [&w, &notice] {
+        assert!(!text.contains("refused the token"), "{text}");
+        assert!(!text.contains("client.toml"), "{text}");
+    }
+    proxy.restart().await;
+}
+
 /// Dispatch a gated job, stop the server, let the worker finish, and wait
 /// for the job to end with its release kept. Returns the job id.
 async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {

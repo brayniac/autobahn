@@ -249,6 +249,11 @@ pub struct State {
     pub stopped_by_sender: Option<crate::procs::SignalSender>,
     #[serde(default)]
     pub kill_reason: Option<String>,
+    /// The warning of an owner that stopped because the server refused its
+    /// token (HTTP 401), naming client.toml; `None` once an owner stops for
+    /// another reason. The `supervisor_gone` notice adds it (AB-4042).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_refused: Option<String>,
     #[serde(default)]
     pub owner: Option<Owner>,
     #[serde(default)]
@@ -423,6 +428,7 @@ impl State {
             stopped_by: None,
             stopped_by_sender: None,
             kill_reason: None,
+            token_refused: None,
             owner: None,
             worker: None,
             push_target: None,
