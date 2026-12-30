@@ -81,6 +81,14 @@ Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
   "has no planned slot" and "were already added", and `pending_add` is
   gone. This covers the "no planned slot" clear.
 
+Checked by mutation, one at a time: removing the "running here" clear in
+`dispatch_next` fails `a_repeat_while_a_slot_runs_here_clears_the_request`;
+removing the "no planned slot" clear fails
+`a_repeat_with_no_planned_slot_clears_the_request`; pushing the reuse
+warning on every add fails `slots_are_added_to_an_open_group`. With no
+mutation, `cargo test --locked -p autobahn-client --test supervisor groups::`
+passes 52 tests.
+
 ## Decisions
 
 - Compare slot numbers, not request ids: the server's slot view
