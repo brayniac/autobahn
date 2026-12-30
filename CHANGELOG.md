@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the messages of a repeated `dispatch(task, group,
+  workers)` say what happened (AB-4397). After an interrupted add, an
+  error for a group that is abandoning, abandoned or has a selection says
+  it takes no more slots, where it said another identical call adds new
+  ones; that call was refused. The warning of a call that reused a
+  pending request says whether the earlier call had added its slots,
+  found by comparing them with the group's slots before the call, and
+  that a new identical call adds slots once the task has no lease. The
+  refusal of an add with other arguments no longer says the pending
+  request's next slot has no dispatch outcome, which a `dispatch(task,
+  group)` or the resume pass may have given it.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
@@ -421,7 +432,8 @@ package when that version is new.
   says to repeat the dispatch with the same arguments.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
-  dispatch says the request is cleared, so the next identical call adds.
+  dispatch says the request is cleared (the next identical call adds, for
+  an open or finished group with no selection; AB-4397).
 
 ## 0.1.36 - 2026-12-28
 

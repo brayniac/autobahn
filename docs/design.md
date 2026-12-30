@@ -14633,10 +14633,15 @@ arguments into the group file before the call, and reuses it when a retried
 the server refuses the call, and otherwise only once the next slot's
 dispatch has an outcome (AB-4059; see the `dispatch(task, group, workers,
 replaces?)` note). The client cannot tell a repeat from a deliberate call
-with the same arguments: a call that reuses a pending id says in its
-warnings that it added no new slots if the request had added them, and an
-error for a group with no slot to dispatch says the request is cleared, so
-the next call with the same arguments gets a new id and adds slots. A
+with the same arguments, so a call that reuses a pending id says so in its
+warnings. It compares the slots the server says the request added with the
+group's slots fetched before the call: if they were all there, the earlier
+call had added them and this one added none; if not, this call added them.
+An error for a group with no slot to dispatch says the request is cleared.
+For a group that is open, or finished with no selection, it adds that the
+next call with the same arguments gets a new id and adds slots once the
+task has no lease; for one that is abandoning, abandoned or has a
+selection, it says the group takes no more slots (AB-4397). A
 `dispatch(task, group, workers)` whose arguments differ from a pending
 `request` is refused, naming the pending request and its arguments,
 because that request may have added slots on the server; the lead repeats
