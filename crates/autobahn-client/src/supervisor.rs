@@ -3560,7 +3560,7 @@ async fn worker_stage(
 /// `": <text>"` ([`dispatch::stream_error`]), for a worker that failed on
 /// its own, by exiting with a failing status or by printing a failing
 /// result and then being stopped (`stopped_after_result`), and whose
-/// stream (`trajectory_stdout`) holds a Claude Code result event that
+/// last Claude Code result event in its stream (`trajectory_stdout`)
 /// reports an error, such as a reached model limit; else `error` as it is.
 /// The text is also kept in `worker_error_text`, so that nothing decides
 /// on it (the credit guard, [`dispatch::credit_entry_of`]). Not for an
