@@ -68,6 +68,11 @@ pub struct Current {
     /// The lead's own claim converted the launch reservation into the lease.
     #[serde(default)]
     pub converted: bool,
+    /// The tasks the server's demand reasons named, of any kind, when the
+    /// session was launched (AB-4867), sorted. `None` in a record written
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_for: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_down: Option<WindDown>,
     /// When the client typed `/exit` into a session that had released its
@@ -187,20 +192,34 @@ pub struct LastEnd {
     pub reason: Option<String>,
     /// When the ended session was launched. A clean end filters demand
     /// reasons against this, so a reason that arose while the session ran
-    /// is not presumed handled (AB-3981); `ready_dispatch` is filtered
-    /// against `at_ms`. Either holds for `[leads] stale_demand_minutes`
+    /// is not presumed handled (AB-3981); a `ready_dispatch` for a task in
+    /// `launched_for` is filtered against `at_ms`. Either holds for `[leads] stale_demand_minutes`
     /// after `at_ms` only (AB-4263). See [`super::decide::sort_reasons`]. A
     /// record written before AB-3981 lacks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<i64>,
+    /// [`Current::launched_for`] of the ended session: the tasks its
+    /// launch's demand named (AB-4867). `None` in a record written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_for: Option<Vec<String>>,
 }
 
 impl LastEnd {
     /// The demand filter's boundary after a clean end, for every reason but
-    /// `ready_dispatch` (which uses `at_ms`): the ended session's launch, or
-    /// its end for a record written before AB-3981.
+    /// a `ready_dispatch` for a task the session was launched for (which
+    /// uses `at_ms`, see [`Self::was_launched_for`]): the ended session's
+    /// launch, or its end for a record written before AB-3981.
     pub fn filter_from(&self) -> i64 {
         self.started_ms.unwrap_or(self.at_ms)
+    }
+
+    /// Whether a demand reason named `task` when the ended session was
+    /// launched (AB-4867). A record that does not say counts every task,
+    /// the filter before AB-4867.
+    pub fn was_launched_for(&self, task: &str) -> bool {
+        self.launched_for
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|t| t == task))
     }
 }
 
@@ -409,6 +428,7 @@ mod tests {
             subscription_reason: Some("the only pool".into()),
             profile: None,
             converted: false,
+            launched_for: Some(vec!["AB-2".into()]),
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,

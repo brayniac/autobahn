@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: after a clean lead end, a task the suspend's own handoff
+  doc lists under Next dispatches starts the next lead after
+  `min_gap_minutes` when the ended session was not launched for it
+  (AB-4867). lead-suspend writes the doc seconds before it releases, so the
+  listing was dated before the end and held for `[leads]
+  stale_demand_minutes`. A launch now records the tasks its demand named
+  (`launched_for` in `current` and `last_end`), and a listing of one of
+  those again is held as before, so a task that waits all day costs no
+  more launches. A record written before this counts every task as one the
+  session was launched for. A task left in `review` after a clean end
+  already launches a lead once that window ends; no `review_aged` option
+  was added.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body

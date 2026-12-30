@@ -987,8 +987,10 @@ row the client stops, and asks you on a task "automatic lead for AB keeps
 dying" whether to reset or disable.
 
 After a clean suspend, demand that lead was launched for, and the tasks
-its own handoff lists, launch no new lead for `stale_demand_minutes`
-(60); a reason still there after that launches one. So a task that waits
+it was launched for that its own handoff lists again, launch no new lead
+for `stale_demand_minutes` (60); a reason still there after that launches
+one. A task its handoff lists that it was not launched for starts the
+next lead after `min_gap_minutes`. So a task that waits
 all day starts a lead about an hour after each one ends. Such launches
 leave the day's last one under `max_sessions_per_day` for new demand,
 such as your answer, unless the cap is 1; `leads` says so in the

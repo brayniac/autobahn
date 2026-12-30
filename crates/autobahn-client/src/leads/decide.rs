@@ -36,11 +36,16 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 /// end (AB-3981, AB-4263).
 ///
 /// After a clean end the session is presumed to have handled a reason
-/// that became true before its launch, or before its end for
-/// `ready_dispatch`. The server dates that one from the newest handoff doc
-/// version, and each lead writes a new one listing a still-waiting task
-/// again, so filtering it by the launch would relaunch a lead for the same
-/// task at every cooldown. Demand that arose while it ran counts, because
+/// that became true before its launch, or before its end for a
+/// `ready_dispatch` whose task a reason named when it was launched
+/// ([`LastEnd::was_launched_for`]). The server dates that one from the
+/// newest handoff doc version, and each lead writes a new one listing a
+/// still-waiting task again, so filtering it by the launch would relaunch
+/// a lead for the same task at every cooldown. A task the session was not
+/// launched for, which its own handoff lists, is filtered by the launch
+/// like any other reason, so a suspend's Next dispatches start the next
+/// lead (AB-4867); that lead is launched for the task, and its listing of
+/// it again is held. Demand that arose while it ran counts, because
 /// a suspend takes minutes and a reason arriving between the lead's last
 /// demand check and its clean end goes unseen (AB-3981; 48 seconds were
 /// enough). The server's times are whole seconds, so a reason of the
@@ -90,9 +95,10 @@ pub fn sort_reasons<'a>(
     let expires = e.at_ms.saturating_add(stale_ms);
     out.expires_ms = Some(expires);
     for r in &d.reasons {
-        // The session's own handoff doc dates these: its listing is not
-        // news to the next lead.
-        let from = if r.kind == "ready_dispatch" {
+        // A task the session was launched for that its handoff doc lists
+        // (again) is not news to the next lead; one it was not launched
+        // for is (AB-4867).
+        let from = if r.kind == "ready_dispatch" && e.was_launched_for(&r.task) {
             e.at_ms
         } else {
             e.filter_from()
@@ -427,6 +433,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: None,
+            launched_for: None,
         });
         c.waits("min_gap");
         c.last_end.as_mut().unwrap().at_ms = NOW - 30 * MIN;
@@ -442,6 +449,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: Some(NOW - 50 * MIN),
+            launched_for: None,
         });
         // The reason the last lead was launched for.
         c.demand = demand(&[NOW - 60 * MIN]);
@@ -484,6 +492,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: Some(end - 40 * MIN),
+            launched_for: None,
         };
         let older_than_launch = demand(&[end - 50 * MIN]);
         let mut listed = demand(&[end - 5_000]);
@@ -519,6 +528,118 @@ mod tests {
         assert_eq!(cfg.stale_demand(), Duration::from_secs(900));
     }
 
+    /// A clean end at `end` of a session launched 40 minutes before it,
+    /// with `launched_for` the tasks its launch's demand named.
+    fn clean_end(end: i64, launched_for: Option<&[&str]>) -> LastEnd {
+        LastEnd {
+            at_ms: end,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(end - 40 * MIN),
+            launched_for: launched_for.map(|l| l.iter().map(|t| t.to_string()).collect()),
+        }
+    }
+
+    fn listing(task: &str, since: i64) -> Demand {
+        let mut d = demand(&[since]);
+        d.reasons[0].kind = "ready_dispatch".into();
+        d.reasons[0].task = task.into();
+        d
+    }
+
+    /// AB-4867, the lead-suspend shape: the suspend writes its handoff doc
+    /// and releases 4 seconds later, so the server dates the doc's Next
+    /// dispatches before the end. A task the session was not launched
+    /// for is news to the next lead: it launches once `min_gap_minutes`
+    /// has passed, with no doc amendment.
+    #[test]
+    fn a_suspends_own_next_dispatches_launch_the_next_lead() {
+        let end = NOW - 30 * MIN;
+        let mut c = Case::new();
+        c.demand = listing("AB-2", end - 4_000);
+        for launched_with in [&[][..], &["AB-1"], &["AB-3", "AB-5"]] {
+            c.last_end = Some(clean_end(end, Some(launched_with)));
+            let s = sort_reasons(&c.demand, c.last_end.as_ref(), c.now, HOUR);
+            assert_eq!((s.fresh.len(), s.held.len()), (1, 0), "{launched_with:?}");
+            assert_eq!(c.run(), Verdict::Launch, "{launched_with:?}");
+            // Not inside the cooldown, as for any reason.
+            c.now = end + 29 * MIN;
+            c.waits("min_gap");
+            c.now = NOW;
+        }
+        // A listing older than the session's launch is not the session's
+        // own: held as before, though the task is new to that list.
+        c.demand = listing("AB-2", end - 41 * MIN);
+        c.waits("no demand");
+    }
+
+    /// AB-4867: a task a reason named when the session was launched (a
+    /// listing, a review, an aged task) that its handoff lists (it still
+    /// waits) is held for the window from the end, as before (AB-4263),
+    /// and so is any listing after a record from before AB-4867, which
+    /// does not say what the launch was for. Only a doc version after the
+    /// end counts at once.
+    #[test]
+    fn a_task_the_session_was_launched_for_and_lists_is_held_as_before() {
+        let end = NOW - 30 * MIN;
+        for last in [
+            clean_end(end, Some(&["AB-1", "AB-2"])),
+            clean_end(end, None),
+        ] {
+            let mut c = Case::new();
+            c.last_end = Some(last.clone());
+            c.demand = listing("AB-2", end - 4_000);
+            let s = sort_reasons(&c.demand, c.last_end.as_ref(), c.now, HOUR);
+            assert_eq!((s.fresh.len(), s.held.len()), (0, 1), "{last:?}");
+            c.waits("no demand");
+            c.now = end + 60 * MIN;
+            assert_eq!(c.run(), Verdict::Launch, "past the window: {last:?}");
+            // A doc amended after the end dates it after the end.
+            c.now = NOW;
+            c.demand = listing("AB-2", end);
+            assert_eq!(c.run(), Verdict::Launch, "{last:?}");
+            // After a death every listing counts.
+            c.demand = listing("AB-2", end - 4_000);
+            c.last_end.as_mut().unwrap().clean = false;
+            assert_eq!(c.run(), Verdict::Launch, "{last:?}");
+        }
+    }
+
+    /// AB-4867 case 1, a task left in review that waits on CI: the lead
+    /// launched for it reviewed and accepted the attempt, released the
+    /// task to wait on rack-ci, and ended clean. `decide` sees only the
+    /// `review` reason (the accepted attempt and the open pull request are
+    /// not in the demand). The reason predates the launch, so it is held
+    /// for `stale_demand_minutes` after the end and then launches a lead,
+    /// with no option to set: the window is the aging window. A reason
+    /// dated from the release while the session ran counts at once.
+    #[test]
+    fn a_review_that_waits_on_ci_after_a_clean_end_launches_after_the_window() {
+        let end = NOW - 30 * MIN;
+        let mut c = Case::new();
+        c.last_end = Some(clean_end(end, Some(&[])));
+        // In review since before the launch, unleased.
+        c.demand = demand(&[end - 50 * MIN]);
+        for at in [end + 30 * MIN, end + 59 * MIN, end + 60 * MIN - 1] {
+            c.now = at;
+            c.waits("no demand");
+        }
+        c.now = end + 60 * MIN;
+        assert_eq!(c.run(), Verdict::Launch);
+        // Not before the window ends, however long the default window.
+        c.stale = Duration::from_secs(120 * 60);
+        c.waits("no demand");
+        c.now = end + 120 * MIN;
+        assert_eq!(c.run(), Verdict::Launch);
+        // Released into review while the session ran (21:04 in a session
+        // that ended at 21:36): the next lead's, after the cooldown.
+        c.stale = Duration::from_secs(3600);
+        c.demand = demand(&[end - 32 * MIN]);
+        c.now = end + 30 * MIN;
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
     /// AB-4263: a huge `stale_demand_minutes`, meant as "never expire",
     /// saturates instead of wrapping to a window that has already ended.
     #[test]
@@ -539,6 +660,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: Some(NOW - 70 * MIN),
+            launched_for: None,
         });
         c.demand = demand(&[NOW - 80 * MIN]);
         for at in [NOW, NOW + 365 * 24 * HOUR] {
@@ -561,6 +683,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: Some(NOW - 70 * MIN),
+            launched_for: None,
         });
         c.demand = demand(&[NOW - 80 * MIN]);
         for i in 0..4 {
@@ -584,6 +707,7 @@ mod tests {
             session: "s".into(),
             reason: None,
             started_ms: Some(NOW - 70 * MIN),
+            launched_for: None,
         });
         c.demand = demand(&[NOW - 80 * MIN]);
         assert_eq!(c.run(), Verdict::Launch);

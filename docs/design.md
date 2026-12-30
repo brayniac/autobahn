@@ -9308,10 +9308,17 @@ only reasons whose `since` is at or after that session's launch count
 not a reason that arose while it ran, which can arrive between its last
 demand check and its suspend and go unseen; `ready_aged` is one of
 these, as its `since` is the task's crossing of the threshold, which no
-lead's handoff moves. `ready_dispatch` is the
-exception: it counts only if its `since` is at or after the session's
-end, because the server dates it from the newest handoff doc version and
-every lead's doc lists a still-waiting task again. The filter holds a
+lead's handoff moves. A `ready_dispatch` for a task that a demand reason
+of any kind named when the session was launched is the exception: it
+counts only if its `since` is at or after the session's end, because the
+server dates it from the newest handoff doc version and every lead's doc
+lists a still-waiting task again. A `ready_dispatch` for a task the
+session was not launched for is filtered by the launch like the rest, so
+a suspend's own Next dispatches, dated seconds before its release, start
+the next lead after `min_gap_minutes` (AB-4867); that lead is launched for
+the task, and its own listing of it again is held. The launch records the
+tasks it was launched for (`launched_for` in `current` and `last_end`); a
+record without it counts every task as one. The filter holds a
 reason back for `[leads] stale_demand_minutes` (default 60) after the clean
 end and no longer (AB-4263): a lead may defer a reason on purpose, and an
 hour keeps it from launching lead after lead for it, but a lead may also
@@ -9463,9 +9470,9 @@ cleared, and the end is dated at the release, or the second after the doc
 when the doc was found by `list_docs` and written later
 (`min_gap_minutes` counts from the session's last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
-except for `ready_dispatch`, which it compares with the end: the doc's own
-listing launches no lead until `stale_demand_minutes` after that end
-(AB-4263). Died: the client
+except for a `ready_dispatch` for a task the session was launched for,
+which it compares with the end: the doc's listing of such a task again
+launches no lead until `stale_demand_minutes` after that end (AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
