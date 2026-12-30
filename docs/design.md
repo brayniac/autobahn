@@ -2539,6 +2539,10 @@ again every 50 ms for up to 1 s (`RESUME_LOCK_WAIT`), since a child forked
 while the pass's earlier steps held the lock keeps a copy until its exec
 (AB-3651). A job that is not done is skipped at once: its owner revokes.
 
+The experiment resume pass dispatches a task parked by a role job with the
+handoff's `role`, and refuses it rather than dispatching it with no role when
+the role cannot be used ("Resuming a parked role job", AB-2258).
+
 ## Intake gate
 
 Agents the owner did not start (a paper finder, the maintainer's triage
@@ -11053,6 +11057,57 @@ with no role uses the worker's own token, as today, and its rows are derived
 the same way. A trusted actor with no role (the owner's) may name a role, as
 a `lead` actor does.
 
+#### Resuming a parked role job
+
+A job dispatched with a role can park its task on SystemsLab experiments.
+When they finish, the client's resume pass (`[resume.projects]`,
+`crates/autobahn-client/src/experiment.rs`) dispatches the task again. With
+no role the second run would use the worker's own token, which is not
+limited to the job (AB-2258). The rule:
+
+- The resumed job has the role of the job that wrote the parked handoff,
+  with job tokens minted for it, as any dispatch with that role.
+- The role comes from the server. A handoff written with a job token stores
+  the token's role (`handoffs.role`, migration 0034), and `list_handoffs`
+  returns it as `role`; any other handoff has none. It is stored when the
+  handoff is written rather than read from the actor at resume time, because
+  `actor-role` may have changed the actor's role since. The job's own
+  `state.json` was the alternative and is ruled out: the pass may run on
+  another machine than the job, and `autobahn-client gc` removes a parked
+  job's directory after `job_dir_retention_days` (14 by default), which an
+  experiment can outlast. Reopen if the server stops recording handoffs per
+  job.
+- Only the latest handoff counts. When an actor that may claim tasks records
+  a later one without a job token and repeats the park lines (a lead, or a
+  worker running with no role under its own token, that claims the parked
+  task and releases it to `blocked` again), that handoff has no role, and the
+  task is dispatched with none. A lead's own `dispatch` of a parked task also
+  has only the role it names. A role job's worker can do neither: the server
+  refuses its job token `claim_task`, `release_task` and `write_handoff`, and
+  its client refuses `dispatch`. Both are left to AB-4670.
+- When that role cannot be used where the pass runs, the task is refused:
+  the role has no `[roles.<role>]` table or `token_env`, the variable is not
+  set, or the `[resume.projects]` worker does not meet the role's
+  requirements (the checks of "How the worker gets its token", made before
+  anything is minted). It is never dispatched with no role in place of its
+  own. The pass reports it with one progress note on the task per parked
+  handoff (per state directory, as its other notes), a warning in the client's
+  log each pass, and exit status 1 from `autobahn-client resume`. No try is
+  counted and nothing is claimed, minted or started, so another client, the
+  service, or this one once the token is set, dispatches it with the role on
+  its next pass; the lead may also dispatch it with the role.
+- A refusal the pre-check does not see (a mint the server refuses, a
+  `whoami` role other than the dispatched one) is a failed dispatch, counted
+  against `MAX_TRIES` as before.
+- A task parked by a job with no role is dispatched with no role, as before.
+- A server before migration 0034 returns no `role`, and the pass reads that
+  as no role. A client before this change ignores `role` and dispatches with
+  none. Rolling back 0034 drops the stored roles. So before roles are
+  deployed, upgrade the server and every client that resumes tasks, and
+  before a rollback let no task stay parked by a role job. No role job has
+  run outside tests: this change comes first, and the deploy of stage 1
+  waits until the owner says so (2026-12-30, `AB-2258#q1`).
+
 #### Permission profiles
 
 Seven profiles cover every role's reach outside the tracker. The rows are
@@ -14792,10 +14847,20 @@ arguments into the group file before the call, and reuses it when a retried
 the server refuses the call, and otherwise only once the next slot's
 dispatch has an outcome (AB-4059; see the `dispatch(task, group, workers,
 replaces?)` note). The client cannot tell a repeat from a deliberate call
-with the same arguments: a call that reuses a pending id says in its
-warnings that it added no new slots if the request had added them, and an
-error for a group with no slot to dispatch says the request is cleared, so
-the next call with the same arguments gets a new id and adds slots. A
+with the same arguments, so a call that reuses a pending id says so in its
+warnings. It compares the slots the server says the request added with the
+group's slots fetched before the call: if they were all there, an earlier
+call had added them and this one added none; if not, they were added after
+this call began, by this call or by a concurrent one that shares the group
+file, which the client cannot tell apart. An error for a group with no slot
+to dispatch says the request is cleared. For a group that is abandoning,
+abandoned or has a selection, it says the group takes no more slots. For
+another group, it says the next call with the same arguments gets a new id
+and is a new add, which the server may refuse: `add_group_jobs` also refuses
+one under a lease, for a done or canceled task, for a finished group whose
+task has another live or a newer group, for a `replaces` whose slot is
+already replaced, and past the slot limit, and the client does not check
+these first (AB-4397). A
 `dispatch(task, group, workers)` whose arguments differ from a pending
 `request` is refused, naming the pending request and its arguments,
 because that request may have added slots on the server; the lead repeats

@@ -7079,6 +7079,9 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
     let t = s.svc.resolve_task(&s.admin, &exp).await.unwrap();
     assert_eq!(t.state, "blocked");
     assert_eq!(t.lease_holder, None);
+    // A job with no role leaves a handoff with none (AB-2258).
+    let h = s.svc.list_handoffs(&s.admin, &exp, 1).await.unwrap();
+    assert_eq!(h[0].role, None);
 
     // 2. The experiment is still running: nothing is dispatched.
     let state_file = s.tmp.path().join("lab-state");
@@ -7123,6 +7126,8 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
     assert_eq!(task, &exp);
     let job = d.wait(job, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // Resumed with no role, as it was dispatched.
+    assert_eq!(job.role, None);
     let body = job.handoff.unwrap().body;
     assert!(
         body.contains(&format!("Measured: experiment {id}")),

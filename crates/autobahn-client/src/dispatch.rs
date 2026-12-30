@@ -1171,18 +1171,9 @@ impl Dispatcher {
                 "an attempt group takes no role; dispatch {task} to one worker"
             )));
         }
-        let mut passed = self.worker_env(&w);
-        passed.extend(fixed_env.iter().cloned());
-        let checked = RoleDispatch::check(
-            cfg,
-            worker,
-            &role,
-            server,
-            &self.parent_env,
-            &passed,
-            self.own_token.as_deref(),
-        )
-        .map_err(Refusal::of)?;
+        let checked = self
+            .check_role(cfg, server, worker, &w, &fixed_env, &role)
+            .map_err(Refusal::of)?;
         // The role's token may only mint and revoke, so the job's tokens
         // come before every other call.
         let minter = Tracker::new(server, &checked.role_token);
@@ -1222,6 +1213,49 @@ impl Dispatcher {
             roles::revoke(server, &auth, RetryPolicy::INTERACTIVE, &id, &ctl, None).await;
         }
         r
+    }
+
+    /// The checks of a dispatch of `worker` with `role` that need no request
+    /// ([`RoleDispatch::check`]). `fixed_env` is the worker's `set_env` and
+    /// `set_env_from_file` values.
+    fn check_role(
+        &self,
+        cfg: &Config,
+        server: &str,
+        worker: &str,
+        w: &WorkerConfig,
+        fixed_env: &[(String, String)],
+        role: &str,
+    ) -> Result<RoleDispatch> {
+        let mut passed = self.worker_env(w);
+        passed.extend(fixed_env.iter().cloned());
+        RoleDispatch::check(
+            cfg,
+            worker,
+            role,
+            server,
+            &self.parent_env,
+            &passed,
+            self.own_token.as_deref(),
+        )
+    }
+
+    /// Why a dispatch of `worker` with `role` would be refused before
+    /// anything is minted or claimed, if it would: the role has no token in
+    /// this client's environment, or the worker does not meet the role's
+    /// requirements. The experiment resume pass asks before it counts a try
+    /// (docs/design.md, "Resuming a parked role job").
+    pub fn role_refusal(&self, worker: &str, role: &str) -> Option<String> {
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
+        let cfg = self.current();
+        let server = self.server_of(&cfg);
+        let r = cfg.check_dispatch(worker).and_then(|w| {
+            let fixed_env = w.fixed_env(worker)?;
+            self.check_role(&cfg, &server, worker, w, &fixed_env, role)
+        });
+        r.err().map(|e| format!("{e:#}"))
     }
 
     /// [`Self::dispatch_with`] once a role's tokens are minted, or with no
@@ -5360,6 +5394,7 @@ pub fn prompt_template_version_of(name: &str) -> String {
         code: None,
         agent: None,
         group: None,
+        role: None,
         created_at: String::new(),
     };
     // An optional field is absent (None), whitespace only, or a padded value.
