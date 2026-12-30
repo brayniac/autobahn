@@ -840,13 +840,21 @@ async fn held_then_relaunched(w: &World, lp: &mut L<'_>, c: &Config, before: usi
     while w.clock.now() < end + 59 * MIN {
         w.clock.advance(MIN);
         lp.round(c).await;
-        assert_eq!(w.mux.launches().len(), before, "relaunched inside the window");
+        assert_eq!(
+            w.mux.launches().len(),
+            before,
+            "relaunched inside the window"
+        );
     }
     for _ in 0..3 {
         w.clock.advance(MIN);
         lp.round(c).await;
     }
-    assert_eq!(w.mux.launches().len(), before + 1, "the suppression did not expire");
+    assert_eq!(
+        w.mux.launches().len(),
+        before + 1,
+        "the suppression did not expire"
+    );
 }
 
 #[tokio::test]
@@ -935,7 +943,8 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
             lp.round(&c).await;
             if answered {
                 // This lead applies the answer.
-                w.server.set("AB", |d| d.reasons.retain(|r| r.kind != "owner_answered"));
+                w.server
+                    .set("AB", |d| d.reasons.retain(|r| r.kind != "owner_answered"));
             }
             lists_waiting_task_and_suspends(&w, &mut lp, &c).await;
             ends.push(w.pd("AB").last_end().unwrap().at_ms);
@@ -982,7 +991,11 @@ async fn the_suppression_line_names_its_expiry_and_the_launch_says_it_expired() 
             .map(|n| Reason {
                 kind: if n == 9 { "review" } else { "ready_dispatch" }.into(),
                 task: format!("AB-{n}"),
-                since: if n == 9 { T0 - 30 * MIN } else { doc_at - 5_000 },
+                since: if n == 9 {
+                    T0 - 30 * MIN
+                } else {
+                    doc_at - 5_000
+                },
             })
             .collect()
     });
@@ -1032,7 +1045,13 @@ async fn reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listi
                 ..Default::default()
             })
             .unwrap();
-        set_notice(sd, "AB", "keeps-dying", Some(&format!("{notice} the owner answers")), 0);
+        set_notice(
+            sd,
+            "AB",
+            "keeps-dying",
+            Some(&format!("{notice} the owner answers")),
+            0,
+        );
     };
     dying();
     assert!(super::cli::list(&c, sd, w.clock.now()).contains(notice));
@@ -1073,7 +1092,11 @@ async fn reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listi
         }))
         .unwrap();
     assert!(!super::cli::list(&c, sd, w.clock.now()).contains(notice));
-    assert!(!crate::leads::current_notices(sd, w.clock.now()).iter().any(|n| n.kind == "keeps-dying"));
+    assert!(
+        !crate::leads::current_notices(sd, w.clock.now())
+            .iter()
+            .any(|n| n.kind == "keeps-dying")
+    );
     w.pd("AB").set_current(None).unwrap();
     assert!(super::cli::list(&c, sd, w.clock.now()).contains(notice));
 }

@@ -116,7 +116,13 @@ pub fn effective_reasons<'a>(
 }
 
 /// The debounce counter after a pass that saw `d`.
-pub fn next_count(prev: u32, d: &Demand, last: Option<&LastEnd>, now_ms: i64, stale_ms: i64) -> u32 {
+pub fn next_count(
+    prev: u32,
+    d: &Demand,
+    last: Option<&LastEnd>,
+    now_ms: i64,
+    stale_ms: i64,
+) -> u32 {
     if effective_reasons(d, last, now_ms, stale_ms).is_empty() {
         0
     } else {
@@ -430,7 +436,10 @@ mod tests {
         });
         // The reason the last lead was launched for.
         c.demand = demand(&[NOW - 60 * MIN]);
-        assert_eq!(next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR), 0);
+        assert_eq!(
+            next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR),
+            0
+        );
         c.waits("no demand");
         // One that arose while it ran (launched -50, ended -40) counts:
         // the suspending lead may never have seen it (AB-3981).
@@ -439,7 +448,10 @@ mod tests {
         // A record from before AB-3981 has no launch time and filters
         // against the end.
         c.last_end.as_mut().unwrap().started_ms = None;
-        assert_eq!(next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR), 0);
+        assert_eq!(
+            next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR),
+            0
+        );
         c.waits("no demand");
         // A new reason after the end, old enough.
         c.demand = demand(&[NOW - 60 * MIN, NOW - 15 * MIN]);

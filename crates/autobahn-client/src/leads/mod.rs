@@ -188,13 +188,11 @@ pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
 /// of that session still finds it. Otherwise it stays until the owner's
 /// answer is applied.
 pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> {
-    let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir)
-        .into_iter()
-        .partition(|n| {
-            n.expires_ms.is_some_and(|t| now_ms >= t)
-                || (n.kind == "keeps-dying"
-                    && ProjectDir::new(state_dir, &n.project).deaths().count < MAX_DEATHS)
-        });
+    let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir).into_iter().partition(|n| {
+        n.expires_ms.is_some_and(|t| now_ms >= t)
+            || (n.kind == "keeps-dying"
+                && ProjectDir::new(state_dir, &n.project).deaths().count < MAX_DEATHS)
+    });
     for n in expired {
         set_notice(state_dir, &n.project, &n.kind, None, now_ms);
     }
