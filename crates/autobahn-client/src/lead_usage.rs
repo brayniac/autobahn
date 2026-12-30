@@ -234,9 +234,9 @@ impl std::error::Error for NoAnswer {}
 /// without an answer. A refusal, a result with no structured content and a
 /// result of the wrong shape are answers.
 fn tag_no_answer(e: anyhow::Error, recent: Option<i64>) -> anyhow::Error {
-    let shape = e.chain().any(|c| {
-        c.is::<serde_json::Error>() || c.is::<crate::tracker::Unstructured>()
-    });
+    let shape = e
+        .chain()
+        .any(|c| c.is::<serde_json::Error>() || c.is::<crate::tracker::Unstructured>());
     if crate::tracker::is_unreachable(&e) || !(shape || crate::tracker::is_answered(&e)) {
         e.context(NoAnswer { recent })
     } else {
@@ -1395,8 +1395,16 @@ mod tests {
             tool: "lead_usage_mark".into(),
         });
         for (name, e, want) in [
-            ("502", failed(PostRejected::for_test(502).into()), Some(Some(7))),
-            ("504", failed(PostRejected::for_test(504).into()), Some(Some(7))),
+            (
+                "502",
+                failed(PostRejected::for_test(502).into()),
+                Some(Some(7)),
+            ),
+            (
+                "504",
+                failed(PostRejected::for_test(504).into()),
+                Some(Some(7)),
+            ),
             ("tool error", ToolError("refused".into()).into(), None),
             ("404", failed(PostRejected::for_test(404).into()), None),
             ("wrong shape", shape, None),
