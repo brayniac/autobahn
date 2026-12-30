@@ -139,7 +139,7 @@ package when that version is new.
   leftover `index.lock` there with no git. Branch cleanup's `update-ref`
   runs under the job's sandbox, when it has one. A worker that rewrote
   `.git` could make recovery remove another repository's `index.lock`, or
-  make branch cleanup detach its HEAD; now the tree is kept with a
+  make branch cleanup detach its HEAD. Now that step is skipped with a
   warning. gc runs no git in an own clone whose sandbox is not known or
   cannot start: it keeps the tree and skips its build output. git in a job
   tree runs with `GIT_NO_LAZY_FETCH=1`.

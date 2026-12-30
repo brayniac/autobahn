@@ -3887,7 +3887,8 @@ so a worktree of the shared repository would let a worker change what
 Every git command the client runs in a job's worktree (the supervisor's
 commit, status and branch reads, the handoff-history check, the attempt
 diff, the side-branch push, `complete`, gc and the progress watcher) opens
-it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+it with `Repo::open_job_tree` or, after the check described below,
+`Repo::open_checked_job_tree`. Both set `-c core.fsmonitor=false`,
 `submodule.recurse=false`, `push.recurseSubmodules=no`,
 `fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
 the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
@@ -3906,11 +3907,13 @@ names it back.
 git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
 the checked directories (`Repo::open_checked_job_tree`), so it does not
 read `.git` or `core.worktree` again. S9 removes `index.lock` from the
-checked directory with no git. A refused tree is kept with a warning.
-gc's git in a sandboxed job's clone runs under the job's sandbox, whose
-config the worker can write; when the sandbox is not known or cannot
-start, gc runs no git there, keeps the tree and skips its build output
-(AB-2546). Every git command in a job tree runs with
+checked directory with no git. When the check refuses, that step is
+skipped: S9 leaves the lock, branch cleanup keeps the local branch and
+`complete` keeps the tree, each with a warning. The worker can write its
+own clone's config, so gc's git there runs under the job's sandbox. When
+the sandbox is not known or cannot start, gc runs no git there, keeps the
+tree and skips its build output (AB-2546). The other git commands in a job
+tree do not have the check yet (AB-4850). Every git command in a job tree runs with
 `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
 asked for a missing object.
 
@@ -3976,9 +3979,9 @@ nanoseconds), a checked-out nested submodule, an untracked file git would
 ignore, a HEAD it cannot resolve, a reftable repository, an unborn HEAD with
 entries, and a `diff-index` that fails or runs past 60 s (a FIFO the worker
 left among the objects would block it; it is killed then). Such a submodule
-counts as one uncommitted change. A job directory with no spec gets the same
-check when its worktree is a sandboxed job's own clone; it needs no profile,
-because it starts no git in a submodule.
+counts as one uncommitted change. A job directory with no spec whose
+worktree is a sandboxed job's own clone gets no git at all: its work is
+unknown, so it is kept.
 
 A job with no sandbox gets neither the submodule setting nor the profile:
 its worker can already run any program, and gc and `complete` must see a

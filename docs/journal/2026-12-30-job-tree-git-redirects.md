@@ -161,7 +161,8 @@ On this Linux machine, git 2.47.3:
 
 ## Left to do
 
-- Other read-only git commands in job trees remain; tracked in AB-4850.
+- Other git commands in job trees do not have this check yet; tracked in
+  AB-4850.
 - macOS: the changed sites are `finishing_args` (via
   `git::remove_leftover_index_lock`), `forget_group_branch` (via
   `git::detach_job_head`), `complete.rs`'s `registered_job_tree`, and gc's
