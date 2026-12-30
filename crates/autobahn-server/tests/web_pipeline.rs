@@ -205,7 +205,12 @@ async fn accepted(w: &World, title: &str, n: u32) -> String {
                 claims: vec![],
                 corrected_handoff: None,
                 corrected_by: None,
-                agent: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude".into()),
+                    session_id: None,
+                    machine: None,
+                }),
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
@@ -288,7 +293,11 @@ async fn the_pipeline_is_the_default_and_the_board_is_unchanged_under_view_board
     let acc = accepted(&w, "accepted, unmerged", 2).await;
     let rdy = task(&w, "ready task", TaskState::Ready, &[]).await;
 
-    for path in ["/p/WEB", "/p/WEB?view=pipeline", "/p/WEB?view=%20Pipeline%20"] {
+    for path in [
+        "/p/WEB",
+        "/p/WEB?view=pipeline",
+        "/p/WEB?view=%20Pipeline%20",
+    ] {
         let d = data(&w, path).await;
         assert_eq!(d["view"], "pipeline", "{path}");
         assert!(d["view_note"].is_null(), "{path}: {d}");
@@ -314,10 +323,7 @@ async fn the_pipeline_is_the_default_and_the_board_is_unchanged_under_view_board
         assert_eq!(p["done_days"], 30);
         // A parked experiment is measuring, with its experiment id.
         let m = row(stage(&d, "measuring"), &exp).unwrap_or_else(|| panic!("{d}"));
-        assert!(
-            m["detail"].as_str().unwrap().contains(EXP),
-            "{path}: {m}"
-        );
+        assert!(m["detail"].as_str().unwrap().contains(EXP), "{path}: {m}");
         assert!(row(stage(&d, "blocked"), &exp).is_none(), "{d}");
         // An accepted, unmerged task is merge, with its branch.
         let g = row(stage(&d, "merge"), &acc).unwrap_or_else(|| panic!("{d}"));
@@ -343,7 +349,14 @@ async fn the_pipeline_is_the_default_and_the_board_is_unchanged_under_view_board
         .collect();
     assert_eq!(
         titles,
-        ["Inbox", "Backlog", "Ready", "In progress", "Review", "Blocked"]
+        [
+            "Inbox",
+            "Backlog",
+            "Ready",
+            "In progress",
+            "Review",
+            "Blocked"
+        ]
     );
     let col = |title: &str| {
         b["columns"]
@@ -497,7 +510,10 @@ async fn a_stage_shows_twenty_rows_and_links_to_the_rest() {
     assert_eq!(d["view"], "pipeline");
     assert_eq!(stage(&d, "ready")["count"], 0);
     assert_eq!(stage(&d, "backlog")["count"], 1);
-    assert_eq!(stage(&d, "backlog")["href"], "/p/WEB?ws=login&stage=backlog");
+    assert_eq!(
+        stage(&d, "backlog")["href"],
+        "/p/WEB?ws=login&stage=backlog"
+    );
     assert_eq!(
         row(stage(&d, "backlog"), &t).unwrap()["ws"]["slug"],
         "login"
@@ -510,11 +526,19 @@ async fn a_stage_shows_twenty_rows_and_links_to_the_rest() {
 #[tokio::test]
 async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() {
     let w = world().await;
-    // An open question on a ready task: listed beside its own stage, with
-    // the question as its detail and a link to the inbox.
+    // An open question on a task being worked: listed beside its own stage
+    // (work in hand wins, row 6), with the question as its detail and a
+    // link to the inbox.
     let asked = task(&w, "asked", TaskState::Ready, &[]).await;
+    w.svc.claim_task(&w.pi, &asked, None, None).await.unwrap();
     w.svc
         .ask_owner(&w.lead, &asked, &question("which cache?"))
+        .await
+        .unwrap();
+    // An open question on a ready task: needs-you, its detail the question.
+    let ready_q = task(&w, "asked, not worked", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &ready_q, &question("which queue?"))
         .await
         .unwrap();
     // An open question on a canceled task: listed, so it can be withdrawn.
@@ -564,10 +588,10 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
 
     let d = data(&w, "/p/WEB").await;
     let you = stage(&d, "needs-you");
-    assert_eq!(you["count"], 3, "{d}");
+    assert_eq!(you["count"], 4, "{d}");
     assert_eq!(you["href"], "/p/WEB?stage=needs-you");
     let a = row(you, &asked).unwrap_or_else(|| panic!("{d}"));
-    assert_eq!(a["stage"], "ready");
+    assert_eq!(a["stage"], "development");
     assert!(
         a["detail"]
             .as_str()
@@ -575,12 +599,25 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
             .starts_with("question #q1 open"),
         "{a}"
     );
-    assert!(a["detail"].as_str().unwrap().contains("which cache?"), "{a}");
+    assert!(
+        a["detail"].as_str().unwrap().contains("which cache?"),
+        "{a}"
+    );
     assert_eq!(a["question"]["id"], format!("{asked}#q1"));
     assert_eq!(a["question"]["href"], format!("/inbox#{asked}-q1"));
+    let r = row(you, &ready_q).unwrap_or_else(|| panic!("{d}"));
+    assert_eq!(r["stage"], "needs-you");
+    assert!(
+        r["detail"].as_str().unwrap().contains("which queue?"),
+        "{r}"
+    );
+    assert_eq!(r["question"]["id"], format!("{ready_q}#q1"));
     let c = row(you, &closed).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(c["stage"], "canceled");
-    assert!(c["detail"].as_str().unwrap().contains("still needed?"), "{c}");
+    assert!(
+        c["detail"].as_str().unwrap().contains("still needed?"),
+        "{c}"
+    );
     let p = row(you, &person).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(p["stage"], "needs-you");
     assert!(p["question"].is_null());
@@ -591,8 +628,13 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
             .contains("blocked on a person"),
         "{p}"
     );
-    // The asked task stays in its own stage on the strip too.
-    assert!(row(stage(&d, "ready"), &asked).is_some(), "{d}");
+    // The asked task stays in its own stage on the strip too, with that
+    // stage's detail.
+    let dev = row(stage(&d, "development"), &asked).unwrap_or_else(|| panic!("{d}"));
+    assert!(
+        dev["detail"].as_str().unwrap().contains("holds the lease"),
+        "{dev}"
+    );
     let b = stage(&d, "blocked");
     assert_eq!(b["count"], 1);
     assert!(row(b, &external).is_some(), "{d}");
@@ -606,7 +648,7 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
     // ?stage=needs-you lists exactly what the group counts.
     let d = data(&w, "/p/WEB?stage=needs-you").await;
     let you = stage(&d, "needs-you");
-    assert_eq!(you["count"], 3);
-    assert_eq!(you["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(you["count"], 4);
+    assert_eq!(you["rows"].as_array().unwrap().len(), 4);
     assert!(row(you, &label).is_none(), "{d}");
 }

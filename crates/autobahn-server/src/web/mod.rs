@@ -1187,11 +1187,10 @@ async fn pipeline_section(
             if project != scope.key {
                 continue;
             }
-            let number = q
-                .id
-                .rsplit_once("#q")
-                .and_then(|(_, n)| n.parse().ok())
-                .unwrap_or(0);
+            let number =
+                q.id.rsplit_once("#q")
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(0);
             let signal = QuestionSignal {
                 number,
                 question: q.question,
