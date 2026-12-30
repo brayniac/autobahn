@@ -14649,13 +14649,18 @@ dispatch has an outcome (AB-4059; see the `dispatch(task, group, workers,
 replaces?)` note). The client cannot tell a repeat from a deliberate call
 with the same arguments, so a call that reuses a pending id says so in its
 warnings. It compares the slots the server says the request added with the
-group's slots fetched before the call: if they were all there, the earlier
-call had added them and this one added none; if not, this call added them.
-An error for a group with no slot to dispatch says the request is cleared.
-For a group that is open, or finished with no selection, it adds that the
-next call with the same arguments gets a new id and adds slots once the
-task has no lease; for one that is abandoning, abandoned or has a
-selection, it says the group takes no more slots (AB-4397). A
+group's slots fetched before the call: if they were all there, an earlier
+call had added them and this one added none; if not, they were added after
+this call began, by this call or by a concurrent one that shares the group
+file, which the client cannot tell apart. An error for a group with no slot
+to dispatch says the request is cleared. For a group that is abandoning,
+abandoned or has a selection, it says the group takes no more slots. For
+another group, it says the next call with the same arguments gets a new id
+and is a new add, which the server may refuse: `add_group_jobs`
+also refuses one under a lease, for a done or canceled task, for a
+finished group whose task has another live or a newer group, for a
+`replaces` whose slot is already replaced, and past the slot limit, and
+the client does not check these first (AB-4397). A
 `dispatch(task, group, workers)` whose arguments differ from a pending
 `request` is refused, naming the pending request and its arguments,
 because that request may have added slots on the server; the lead repeats

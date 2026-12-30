@@ -1231,14 +1231,16 @@ impl Dispatcher {
         };
         // An error for a group with no slot to dispatch: with `pending`, the
         // request's slots were added and it is cleared, which the lead needs
-        // to know before repeating the call. Only an open group, or a
-        // finished one with no selection, takes more slots (AB-4397).
+        // to know before repeating the call. An abandoning or abandoned
+        // group, or one with a selection, takes no more slots; for another
+        // group the next call is a new add, which `add_group_jobs` may
+        // still refuse for reasons this client does not check (AB-4397).
         let takes_more = !g.selected && matches!(g.state.as_str(), "open" | "finished");
         let added = |m: String| match pending {
             Some(request) if takes_more => anyhow!(
                 "{m}; the slots of request {request} were already added, and the request is \
-                 cleared, so another dispatch with the same arguments adds new slots once \
-                 the task has no lease"
+                 cleared, so another dispatch with the same arguments is a new add, which \
+                 the server may refuse (for example while the task has a lease)"
             ),
             Some(request) => anyhow!(
                 "{m}; the slots of request {request} were already added, and the request is \
@@ -1961,32 +1963,31 @@ pub async fn sweep(dispatcher: &Dispatcher, token: &str) -> Vec<String> {
 /// The warning of an `add_slots` call that sent the pending request
 /// `request` again. `answer` is the server's `add_group_jobs` answer, whose
 /// `slots` are the slots the request added; `before` is the group's slots
-/// before the call, when they were fetched.
+/// fetched before the call. Slots among `before` were added before this call
+/// began; others were added after, by this call or by a concurrent one that
+/// sent the same request, which the client cannot tell apart.
 fn reuse_warning(group: &str, request: &str, answer: &Value, before: Option<&[i64]>) -> String {
     let added: Option<Vec<i64>> = answer["slots"]
         .as_array()
         .map(|a| a.iter().filter_map(Value::as_i64).collect());
     let head = format!(
-        "this call repeated the pending add_group_jobs request {request} of group {group}, as \
-         an earlier call with these arguments was interrupted"
+        "this call repeated the pending add_group_jobs request {request} of group {group}, \
+         left by an earlier call with these arguments"
     );
-    let next = "another call with the same arguments adds new slots once the task has no lease";
+    let next = "another call with the same arguments is a new add, which the server may refuse";
     match (added, before) {
         (Some(added), Some(before)) if !added.is_empty() => {
             if added.iter().all(|s| before.contains(s)) {
                 format!(
-                    "{head}; the earlier call had added its slots {added:?}, so no new slots \
+                    "{head}; an earlier call had added its slots {added:?}, so no new slots \
                      were added; {next}"
                 )
             } else {
-                format!(
-                    "{head}; the earlier call had not added its slots, so this call added \
-                     slots {added:?}; {next}"
-                )
+                format!("{head}; its slots {added:?} were added after this call began; {next}")
             }
         }
         _ => format!(
-            "{head}; if the earlier call had already added its slots, this call added no new \
+            "{head}; if an earlier call had already added its slots, this call added no new \
              slots; {next}"
         ),
     }
