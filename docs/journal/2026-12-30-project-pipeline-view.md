@@ -57,7 +57,12 @@ one click away. Built in the layout rules of `docs/web-ui-redesign.md`
   `a_state_change_by_update_task_ends_the_job_stretch`,
   `an_edit_without_a_state_change_does_not_end_the_job_stretch` (the
   `task_updated` arm of `newest_job_claims`) and
-  `a_needs_owner_label_on_an_accepted_task_keeps_merge`.
+  `a_needs_owner_label_on_an_accepted_task_keeps_merge`. Mutation-checked
+  on `newest_job_claims`: with the `task_updated` arm ignoring every edit
+  (`"task_updated" => {}`) the first fails, and with every edit ending the
+  stretch (`"task_updated" if false => {}`) the second fails
+  (`cargo test -p autobahn-server --test stage job_stretch`, one failure
+  each).
 - Tests: `crates/autobahn-server/tests/web_pipeline.rs` (router: the
   default view, the board unchanged under `?view=board`, measuring with the
   experiment id, merge with the branch, `?state=` and `?proposed=` opening
