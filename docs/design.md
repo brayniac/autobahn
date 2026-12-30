@@ -732,8 +732,9 @@ out of `attention` and "Needs you". The creator test alone is not enough
 either: the triage worker could rewrite an open flag, or edit an accepted
 one, which re-proposes it, and the task would match again. So any
 `task_updated` event on the task by an actor other than its creator that
-set the title, body or acceptance (even to the same text) or changed the
-labels makes it an ordinary proposed task from then on. `accept_task`
+changed the title, body, acceptance or labels makes it an ordinary
+proposed task from then on (sending the same text again does not, since
+AB-3909). `accept_task`
 records `task_accepted`, and a priority, state, assignee or workstream
 change is not a text change, so neither counts. A decline that adds a label
 does count, but a declined task is not open. Tested in
