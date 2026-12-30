@@ -41,7 +41,12 @@ whose discovery document is wrong or hostile.
 
 ## Verification
 
-VERIFY
+- `cargo test --locked -p autobahn-server --lib --test web_login` at
+  a375a3d: 133 and 18 passed.
+- With `authorization_endpoint` taken out of the checked list, both new tests
+  failed.
+- With any http endpoint accepted for an http issuer (the loopback host test
+  dropped), `loopback_issuer_endpoints_are_https_or_loopback_http` failed.
 
 ## Left to do
 
