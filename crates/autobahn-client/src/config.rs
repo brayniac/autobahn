@@ -449,6 +449,8 @@ pub const MAX_LEAD_READY_AGED_MINUTES: u32 = 30 * 24 * 60;
 pub const DEFAULT_LEAD_MIN_GAP_MINUTES: u64 = 30;
 /// `max_sessions_per_day` when unset.
 pub const DEFAULT_LEAD_MAX_SESSIONS_PER_DAY: u32 = 6;
+/// `[leads] stale_demand_minutes` when unset (AB-4263).
+pub const DEFAULT_LEADS_STALE_DEMAND_MINUTES: u64 = 60;
 /// `suspend_grace_minutes` when unset.
 pub const DEFAULT_LEAD_SUSPEND_GRACE_MINUTES: u64 = 15;
 /// `idle_minutes` when unset.
@@ -508,6 +510,12 @@ pub struct LeadsConfig {
     /// tells the owner (AB-3647); launches go on until it expires. Default
     /// 48.
     pub credentials_warn_hours: Option<u64>,
+    /// How long after a clean end a demand reason that session is presumed
+    /// to have handled still holds a launch back (AB-4263): a reason older
+    /// than the session's launch, or a `ready_dispatch` older than its end.
+    /// Past it the reason launches a lead again. Default 60. Clients from
+    /// before AB-4263 refuse a client.toml with it.
+    pub stale_demand_minutes: Option<u64>,
     /// Per project key, matched without regard to case. A project not listed
     /// is never led automatically by this client.
     #[serde(default)]
@@ -562,6 +570,14 @@ fn default_lead_command() -> Vec<String> {
 impl LeadsConfig {
     pub fn max_concurrent(&self) -> u32 {
         self.max_concurrent.unwrap_or(DEFAULT_LEADS_MAX_CONCURRENT)
+    }
+
+    /// [`Self::stale_demand_minutes`] as a duration.
+    pub fn stale_demand(&self) -> Duration {
+        minutes(
+            self.stale_demand_minutes
+                .unwrap_or(DEFAULT_LEADS_STALE_DEMAND_MINUTES),
+        )
     }
 
     /// The preflight's warning before the lead login expires.

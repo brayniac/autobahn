@@ -542,6 +542,22 @@ package when that version is new.
   refused when client.toml is read; clients from before this refuse a
   client.toml with `[host]`. Without `[host]` nothing else changes (README,
   "Headless workers").
+- autobahn-client: a demand reason the leads loop presumes a clean-ended
+  lead handled holds a launch back for `[leads] stale_demand_minutes`
+  (default 60) after that end, and no longer (AB-4263). Before, an owner's
+  answer the lead carried out without `apply_answer`, a review that lead
+  never reached, or the tasks its own handoff listed (dated seconds before
+  its release) suppressed every later launch until someone touched a task.
+  A task that waits all day, listed again by each lead, now launches a lead
+  about once per window; a launch for such reasons alone does not take the
+  day's last launch under `max_sessions_per_day` (unless the cap is 1),
+  which is kept for new demand, and `leads` says so in the project's row.
+  That last launch can still go to a retry after a lead that died, or to
+  other new demand that comes first. The suppression's log line names when
+  it expires, and a launch at expiry says so. `leads` and `notices` no
+  longer show the "died 3 times in a row" notice after `leads reset` or
+  while the project's own session runs. A client.toml with
+  `stale_demand_minutes` is refused by older clients.
 - autobahn-client: a `dispatch(task, group, workers)` interrupted after
   the server added the slots, by a kill or a failed `fetch` before the next
   slot was dispatched, no longer adds the slots a second time when it is
