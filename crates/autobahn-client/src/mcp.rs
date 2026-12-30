@@ -385,8 +385,9 @@ impl Mcp {
         }
     }
 
-    /// Record `session` every `LEAD_USAGE_INTERVAL`, for the project of
-    /// the latest call that recorded it, until this process exits or a
+    /// Record `session` every `LEAD_USAGE_INTERVAL`, which also renews its
+    /// lead lease, for the project of the latest call that recorded it,
+    /// until this process exits or a
     /// call without a session id switches away from `asked` (the session it
     /// asked for) to another session ([`crate::lead_usage::LeadCadence::follow`]).
     /// One timer per session. Runs in its own task, so no tool call waits
@@ -398,21 +399,23 @@ impl Mcp {
         };
         let this = self.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(crate::lead_usage::LEAD_USAGE_INTERVAL).await;
-                let Some(project) = this.lead_cadence.project(&session, generation) else {
-                    return;
-                };
-                if let Err(e) = this
-                    .client()
-                    .record_lead_usage(&profile, &project, &session)
-                    .await
-                {
-                    eprintln!(
-                        "autobahn-client: recording lead usage of {session} for {project}: {e:#}"
-                    );
-                }
-            }
+            crate::lead_usage::record_on_cadence(
+                &this.lead_cadence,
+                &session,
+                generation,
+                crate::lead_usage::LEAD_USAGE_INTERVAL,
+                &profile,
+                || this.client(),
+                |project, r| {
+                    if let Err(e) = r {
+                        eprintln!(
+                            "autobahn-client: recording lead usage of {session} for {project}: \
+                             {e:#}"
+                        );
+                    }
+                },
+            )
+            .await
         });
     }
 
