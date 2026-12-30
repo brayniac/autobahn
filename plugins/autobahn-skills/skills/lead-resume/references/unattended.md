@@ -17,11 +17,49 @@ with `lead-suspend` at once, then end your turn (see "When to stop").
 
 ## Owner questions
 
-Never use AskUserQuestion: the session would block on it. File every owner
-question with `ask_owner` on the task it concerns:
-`question` stated in full, `context` (what you saw and why you ask), 2 to 8
-`options` each with a short `id` (`a`-`z`, `0`-`9`, `-`) and a `label`, and
-a `recommendation` naming one of them. The owner answers in the web inbox.
+Never use AskUserQuestion: the session would block on it. This section is
+the owner-question contract (AB-3986); the lead skills point here, and its
+rules hold attended too, except where a line says what an attended session
+does instead.
+
+- A **decision** the owner makes: `ask_owner` with the `question` stated
+  in full, `context` (what you saw and why you ask), 2 to 8 `options` each
+  with a short `id` (`a`-`z`, `0`-`9`, `-`) and a `label`, and a
+  `recommendation` naming one of them. The owner answers in the web inbox.
+  Attended, ask in the session instead (AskUserQuestion in Claude Code)
+  and record the answer; file a deferred one with `ask_owner`.
+- An **action** only the owner can do (sign a login in, rotate a key,
+  spend money): `ask_owner` with `kind: "action"`. `question` is one plain
+  line of at most 200 characters saying what the owner does, the steps go
+  in `context`, and `options` and `recommendation` are left out — they
+  default to done ("Done") and wont ("Not doing this"), recommending done.
+  The web inbox lists an open action as a "Waiting on you" to-do the owner
+  ticks off where questions are answered.
+- Never the label alone: `ask_owner` adds `needs-owner` itself, and adding
+  the label without an open question is forbidden, attended or not.
+- A **dated reminder** ("check again in February") is no owner question
+  and takes no label: set the task `blocked` with `blocked_on: "external"`
+  and the date in the body.
+- Applying an answer that leaves the owner something only they can do:
+  ask that action with `ask_owner` (`kind: "action"`) first, then
+  `apply_answer` with a `note` saying what you did and what you asked.
+- An **answered action**: `done` — check the result as far as you can
+  (`get_question` gives the answer and its note), then go on with the
+  task; `wont` — record the answer in the task body and close or change
+  the task so nothing waits on that action any more.
+- Attended, an owner who answers an open question in the session (an
+  action done, a decision made): they answer it in the inbox, or you
+  `withdraw_question` it with their answer as the reason, so it leaves
+  the inbox. The server lets you withdraw only a question your own actor
+  asked. Never withdraw one with `applied_by: "client"`: its client acts on
+  the answer and would lose it, so the owner answers that one in the
+  inbox. Record the answer in the task body either way.
+- A labelled task with **no open question** is converted on sight: a
+  decision becomes an `ask_owner` question with options and a
+  recommendation; an owner action becomes an `ask_owner` action; a dated
+  reminder loses the label as above. Attended, ask the owner at once
+  instead and record the answer.
+
 Do not dispatch work that depends on an open question. Never answer your
 own question, and never `apply_answer` one that has no answer.
 
@@ -32,14 +70,17 @@ own question, and never `apply_answer` one that has no answer.
    their state.
 2. **Answered** (not yet applied): carry the answer out (record it in the
    task body, dispatch or merge what it allows), then `apply_answer` with
-   a `note` saying what you did. An answer you cannot act on yet stays
-   unapplied; say why in the handoff.
-3. **Open**: do not ask. List it in the handoff's "Tasks labelled
+   a `note` saying what you did — asking first, with `kind: "action"`,
+   for anything the answer leaves to the owner. An answer you cannot act
+   on yet stays unapplied; say why in the handoff.
+3. **Open**: do not ask again. List it in the handoff's "Tasks labelled
    needs-owner" with its question id.
 4. A question written only in a task body or the doc's "Questions for the
    person", with no question record: file it with `ask_owner` on the task
    it concerns or the task whose work waits on it. One with neither stays
    listed in the handoff.
+5. A needs-owner task with no open question is converted on sight, as the
+   contract above says.
 
 An owner question that comes up during the session (in a review's Open
 questions, `lead-resume` step 4) is filed the same way, not asked.
@@ -67,7 +108,8 @@ The "Groom the backlog" step of `lead-resume` step 5 is the full
 procedure and holds if this summary differs. Unattended it applies with the
 same judgment: the same gate checklist (an unmerged dependency named in the
 body or the project summary, an owner gate such as spend, hardware or the
-`needs-owner` label (a question or an action), phase ordering, an explicit
+`needs-owner` label (an open question: a decision or an action), phase
+ordering, an explicit
 decision to defer), the same limits (five promotions, 20 tasks checked,
 three owner questions about gates per session), and never a `proposed`
 task (accepting one is `accept_task`, a different act that needs

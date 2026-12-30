@@ -501,6 +501,57 @@ fn attempt_group_skills_state_their_tools_and_rules() {
     );
 }
 
+/// Every decision is a structured question and every owner action an
+/// `ask_owner` question of kind `action` (AB-3986): the full contract
+/// lives once, in the unattended reference's "Owner questions", and each
+/// lead skill states the rule in a sentence and points there, instead of
+/// carrying the same paragraph four times.
+#[test]
+fn the_skills_state_the_needs_owner_contract() {
+    for (name, skill) in [
+        ("delegate", DELEGATE),
+        ("lead-resume", LEAD_RESUME),
+        ("lead-suspend", LEAD_SUSPEND),
+        ("research", RESEARCH),
+    ] {
+        let s = collapse_ws(skill);
+        for must in [
+            "never leaves `needs-owner` on a task without an open question",
+            "converts a labelled task without one on sight",
+            "\"Owner questions\"",
+            "`references/unattended.md`",
+        ] {
+            let must = collapse_ws(must);
+            assert!(s.contains(&must), "{name} lacks {must:?}");
+        }
+    }
+    let unattended = collapse_ws(LEAD_UNATTENDED);
+    for must in [
+        // The ask: a decision with options, an action as one line with
+        // defaulted answers, never the bare label, reminders unlabelled.
+        "`ask_owner` with `kind: \"action\"`",
+        "one plain line of at most 200 characters saying what the owner does",
+        "default to done (\"Done\") and wont (\"Not doing this\")",
+        "adding the label without an open question is forbidden",
+        "takes no label: set the task `blocked` with `blocked_on: \"external\"`",
+        // Applying an answer that leaves the owner work asks first; an
+        // answered action is checked or recorded; conversion on sight.
+        "ask that action with `ask_owner` (`kind: \"action\"`) first, then `apply_answer`",
+        "`done` — check the result as far as you can",
+        "`wont` — record the answer in the task body and close or change the task",
+        "A labelled task with **no open question** is converted on sight",
+        "an owner action becomes an `ask_owner` action",
+        "Attended, ask the owner at once instead",
+        "\"Waiting on you\" to-do",
+    ] {
+        let must = collapse_ws(must);
+        assert!(
+            unattended.contains(&must),
+            "lead-resume references/unattended.md lacks {must:?}"
+        );
+    }
+}
+
 /// A task lease belongs to a session, not an actor: an attended lead and an
 /// unattended one share an actor token, and `pickup` refuses a lease another
 /// session of the caller's actor holds unless `take_over` is passed

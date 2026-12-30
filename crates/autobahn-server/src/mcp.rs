@@ -1504,7 +1504,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Ask the project's owner a question on a task, instead of AskUserQuestion when nobody watches the session. question and context are markdown; options are 2 to 8 choices, each {id, label, detail?} with id 1-16 characters of a-z, 0-9 or '-' (not \"other\"), unique; recommendation names the option you recommend; allow_other (default true) lets the owner answer \"other\" with a note. Adds the needs-owner label to the task if missing and records owner_question_asked. Returns the question with its id (\"<task ref>#q<n>\"); the same question text asked again while it is open on the task returns the existing one, with created false. The owner answers in the web inbox; an answered question shows in lead_demand as owner_answered until you mark it with apply_answer. Do not dispatch work that depends on the answer. applied_by \"client\" with client (the asking autobahn-client's id) is for a question the client applies itself: it wakes no lead, and only that client sees it in lead_demand and may apply it."
+        description = "Ask the project's owner a question on a task, instead of AskUserQuestion when nobody watches the session. kind is \"decision\" (default: the owner picks an option) or \"action\" (something only the owner can do; question is then one plain line of at most 200 characters saying what, the steps go in context, and options and recommendation are left out — they default to done \"Done\" / wont \"Not doing this\", recommending done; the web inbox lists it as a \"Waiting on you\" to-do). For a decision, question and context are markdown; options are 2 to 8 choices, each {id, label, detail?} with id 1-16 characters of a-z, 0-9 or '-' (not \"other\"), unique; recommendation names the option you recommend. allow_other (default true) lets the owner answer \"other\" with a note. Adds the needs-owner label to the task if missing and records owner_question_asked; never add that label without an open question. Returns the question with its id (\"<task ref>#q<n>\"); the same question text asked again while it is open on the task returns the existing one, with created false. The owner answers in the web inbox; an answered question shows in lead_demand as owner_answered until you mark it with apply_answer. Do not dispatch work that depends on the answer. applied_by \"client\" with client (the asking autobahn-client's id) is for a question the client applies itself: it wakes no lead, and only that client sees it in lead_demand and may apply it."
     )]
     async fn ask_owner(
         &self,
@@ -1516,7 +1516,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Read one owner question by id (\"<task ref>#q<n>\"), with its state and answer. get_task lists a task's questions."
+        description = "Read one owner question by id (\"<task ref>#q<n>\"), with its kind (decision or action), state and answer. get_task lists a task's questions."
     )]
     async fn get_question(
         &self,

@@ -92,8 +92,11 @@ describe("{@html}", () => {
   // The exact expressions allowed on each file's {@html} lines, one per
   // line. A line count is not enough: a second {@html data.title} on the
   // same line would pass it and be stored XSS. QuestionCard.svelte inserts
-  // an owner question's markdown, rendered by the server (AB-2529).
+  // an owner question's markdown, rendered by the server (AB-2529);
+  // ActionRow.svelte an owner action's context, rendered the same way
+  // (AB-3986).
   const ALLOWED: Record<string, string[]> = {
+    "lib/ActionRow.svelte": ["{@html w.context_html}"],
     "lib/QuestionCard.svelte": [
       "{@html q.question_html}",
       "{@html q.context_html}",

@@ -29,6 +29,7 @@ is for the lead's view across tasks.
 | `list_handoffs` | autobahn | a parked experiment task's latest handoff, for its park lines |
 | `whoami` | autobahn | your own actor, to tell your leases from workers' |
 | `get_task` | autobahn | a task's state, latest handoff and history |
+| `update_task` | autobahn | convert a needs-owner task: unlabel a dated reminder and set it `blocked` on `external` (`labels` replaces the whole list: pass the others) |
 | `checkpoint` | autobahn-client | only to release a task this session holds with uncommitted work |
 | `list_docs` | autobahn | find an earlier lead handoff |
 | `read_doc` | autobahn | read it, and its version |
@@ -36,7 +37,7 @@ is for the lead's view across tasks.
 | `record_lead_usage` | autobahn-client | record this session's token usage for the project, up to now |
 | `renew_lead` | autobahn | keep the lead lease while suspending; a refusal means it is lost |
 | `release_lead` | autobahn | release the lead lease, the last step |
-| `ask_owner` | autobahn | unattended: the one "Ready to merge" owner question |
+| `ask_owner` | autobahn | convert a needs-owner task with no open question (step 12); unattended, also the one "Ready to merge" owner question |
 | `withdraw_question` | autobahn | unattended: withdraw an earlier suspend's open merge question |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
@@ -152,14 +153,17 @@ From the moment the person asks to suspend, or the session decides to:
 11. Questions that are the person's to decide and are still open.
 12. Tasks labelled `needs-owner`: `search_tasks` with
     `label: "needs-owner"` and no `states` (it then returns only open
-    tasks). For each, its state, and the question as the owner should read
-    it, with its options and the lead's recommendation, taken from the task
-    body or its latest handoff (`get_task`). A blocked one is listed too, so
-    it is not lost, but the next lead does not ask about it until it is
-    unblocked. The label stays until the owner answers; do not remove it to
-    tidy up. `get_task` lists the task's owner questions: give each one's
-    id and state (`open`, or `answered` and not yet applied, with the
-    answer).
+    tasks). A lead never leaves `needs-owner` on a task without an open
+    question, and converts a labelled task without one on sight; the
+    contract (decisions, actions with `kind: "action"`, dated reminders,
+    conversion) is "Owner questions" in the `lead-resume` skill's
+    `references/unattended.md`. For each task still labelled, record its
+    state, and the question as the owner should read it, with its options
+    and the lead's recommendation (`get_task`). A blocked one is listed
+    too, so it is not lost. The label stays while its question is open; do
+    not remove it to tidy up. `get_task` lists the task's owner questions:
+    give each one's id, kind and state (`open`, or `answered` and not yet
+    applied, with the answer).
 13. Unattended, PRs reviewed and accepted but not merged because the
     project's `allow_merge` is false: list each (task, PR, attempt, head,
     CI) for "Ready to merge", and ask the owner about them in one question

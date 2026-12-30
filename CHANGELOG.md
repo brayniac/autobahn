@@ -23,6 +23,58 @@ package when that version is new.
   shut while the newest dispatched job's attempt is not yet uploaded,
   except for a job its holder released without a handoff, which never
   ran.
+- The web inbox's "Unstructured" owner-question section is gone, and an
+  owner's own to-do is a question the owner ticks off (AB-3986).
+  `ask_owner` takes `kind`: `decision` (the default; everything as before)
+  or `action` — something only the owner can do, stated as one plain line
+  of at most 200 characters (the steps go in `context`), with `options`
+  and `recommendation` left out, defaulting to `done` ("Done") and `wont`
+  ("Not doing this"), recommending `done`. The kind shows in
+  `get_question`, `get_task`, `lead_demand`'s `client_questions` and the
+  push notification's payload. The inbox lists an open decision as a
+  question card and an open action under "Waiting on you" as one line with
+  its answers, context folded, through the same answer path — never
+  "answer by editing the task"; a task with both shows each once. A
+  labelled task with no open question shows only as a "needs conversion"
+  count: lead hygiene debt, not something the owner reads. `/inbox.json`
+  drops `unstructured` and adds `waiting`, the open actions (`id`,
+  `anchor`, `reference`, `project`, `title`, `action`, `context_html`,
+  `options`, `recommendation`, `allow_other`, `asked_by`, `asked`,
+  `asked_age`, `client_applied`), and `needs_conversion`, the count of
+  open labelled tasks with no open question. The overview badge counts
+  open questions per kind ("1 owner decision, 1 owner action" under
+  "Needs you", whatever state the task is in) and labelled tasks without one
+  as the lead's ("1 to convert" under "With lead"), matching the inbox instead
+  of the bare label. The derived `stage` agrees: the label with no open
+  question sets `needs_owner` and leaves the task in its own stage, not in
+  `needs-you`.
+  autobahn-client asks the owner's step on its credentials task as an
+  action (`applied_by: "client"`, explicit done/wont options so an older
+  server without `kind` files a decision with the same answers), applies
+  an answer with a note saying it keeps checking, and withdraws an open
+  one when a later check passes and it closes the task. A failed ask, a
+  `done` while the login still fails, and a task held by an older client's
+  state file are asked again on the same task the next round; a `wont` is
+  not asked again. The lead skills
+  (delegate, lead-resume, lead-suspend, research) state the contract in a
+  sentence and point at "Owner questions" in lead-resume's
+  `references/unattended.md`: a decision is `ask_owner`, an owner action
+  is `ask_owner` with `kind: "action"`, never the label alone; applying an
+  answer that leaves the owner work asks the action first; a dated
+  reminder takes no label and goes `blocked` on `external`; a labelled
+  task with no open question is converted on sight. autobahn-skills goes
+  to 0.4.28.
+  Migration 0033 adds `owner_questions.kind` with a `decision` default.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE owner_questions DROP COLUMN kind;
+  DELETE FROM _sqlx_migrations WHERE version = 33;
+  COMMIT;
+  ```
+
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's

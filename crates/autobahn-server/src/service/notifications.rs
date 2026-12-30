@@ -68,6 +68,10 @@ pub struct Payload {
 pub struct PayloadQuestion {
     /// `KEY-N#qM`.
     pub id: String,
+    /// "decision" or "action" (AB-3986); a payload stored before the kind
+    /// existed reads as decision.
+    #[serde(default = "default_kind")]
+    pub kind: String,
     /// The question's task, `KEY-N`.
     pub task: String,
     /// The question's first [`QUESTION_EXCERPT_CHARS`] characters, cut
@@ -125,6 +129,11 @@ impl Payload {
             _ => "/inbox".to_string(),
         };
     }
+}
+
+/// The kind of a question stored before kinds existed.
+fn default_kind() -> String {
+    crate::service::questions::KIND_DECISION.to_string()
 }
 
 /// The first `n` characters of `s`, with an ellipsis when cut.
@@ -210,6 +219,8 @@ const SELECT: &str = "SELECT n.id, n.kind, p.key AS project, \
 /// The question an `ask_owner` call just created, for the outbox.
 pub(crate) struct QueuedQuestion<'a> {
     pub question_row_id: &'a str,
+    /// "decision" or "action".
+    pub kind: &'a str,
     pub project_id: &'a str,
     pub project_key: &'a str,
     pub task_id: &'a str,
@@ -234,6 +245,7 @@ impl Service {
         let now = self.clock.now();
         let pq = PayloadQuestion {
             id: q.id.to_string(),
+            kind: q.kind.to_string(),
             task: q.task_ref.to_string(),
             question: q
                 .question
@@ -508,6 +520,7 @@ mod tests {
             questions: (1..=n)
                 .map(|i| PayloadQuestion {
                     id: format!("AB-1#q{i}"),
+                    kind: default_kind(),
                     task: "AB-1".into(),
                     question: "q".into(),
                     options: vec!["a: A".into()],

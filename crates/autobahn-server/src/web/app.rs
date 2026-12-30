@@ -111,18 +111,24 @@ pub(super) fn shell<T: Serialize>(
 // ---- Page data ------------------------------------------------------------
 
 /// `/inbox` and `/inbox.json`: the open owner questions, newest first; the
-/// tasks labelled `needs-owner` with no open question; the proposed tasks of
-/// every project the UI shows, newest first, research flags left out; the
-/// open research flags as one row per project; and the push notifications
-/// that failed in the last week.
+/// tasks waiting on the owner's own action; the count of `needs-owner`
+/// tasks a lead left without a question; the proposed tasks of every
+/// project the UI shows, newest first, research flags left out; the open
+/// research flags as one row per project; and the push notifications that
+/// failed in the last week.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
-    /// Open owner questions (ask_owner), newest first.
+    /// Open owner questions (ask_owner) of kind `decision`, newest first.
     pub questions: Vec<InboxQuestion>,
-    /// Open tasks labelled `needs-owner` with no open question: a question
-    /// written in the task body, answered by editing the task.
-    pub unstructured: Vec<InboxUnstructured>,
+    /// Open owner questions of kind `action` (AB-3986), newest first: the
+    /// owner's own to-dos, answered (done / not doing this) through the
+    /// same path as a question.
+    pub waiting: Vec<InboxWaiting>,
+    /// Open tasks labelled `needs-owner` with no open question: lead
+    /// hygiene debt (AB-3986), counted, not listed. A lead converts each
+    /// into an `ask_owner` question or removes the label.
+    pub needs_conversion: i64,
     pub items: Vec<InboxItem>,
     /// Projects with open research flags, by key.
     pub flags: Vec<InboxFlags>,
@@ -353,15 +359,39 @@ pub(super) struct InboxOption {
     pub recommended: bool,
 }
 
-/// A task labelled `needs-owner` with no open structured question.
+/// One open `action` question on the inbox's "Waiting on you" list: the
+/// owner's own to-do, one line, ticked off through the same answer path as
+/// a question (`POST /api/questions/<id>/answer`).
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-pub(super) struct InboxUnstructured {
+pub(super) struct InboxWaiting {
+    /// The question's id, `KEY-N#qM`.
+    pub id: String,
+    /// The row's element id and URL fragment, `KEY-N-qM`.
+    pub anchor: String,
     /// The task's reference, `KEY-N`.
     pub reference: String,
     /// The project key.
     pub project: String,
     pub title: String,
+    /// The one-line action, plain text (the question of the `action`).
+    pub action: String,
+    /// The context (the steps), rendered like `question_html`, if any.
+    pub context_html: Option<String>,
+    /// The answers, usually done ("Done") and wont ("Not doing this").
+    pub options: Vec<InboxOption>,
+    /// The recommended option's id.
+    pub recommendation: String,
+    /// Whether "other" with a note is accepted.
+    pub allow_other: bool,
+    /// The asking actor, `user/agent`.
+    pub asked_by: String,
+    /// When it was asked, formatted by `ts::fmt` (UTC).
+    pub asked: String,
+    /// `rel_age` of `asked`.
+    pub asked_age: String,
+    /// True when the asking client, not a lead, applies the answer.
+    pub client_applied: bool,
 }
 
 /// `/inbox/token`: the page that keeps an answer token in the browser's
@@ -1295,7 +1325,7 @@ mod tests {
             SignedIn::decl(&cfg),
             InboxQuestion::decl(&cfg),
             InboxOption::decl(&cfg),
-            InboxUnstructured::decl(&cfg),
+            InboxWaiting::decl(&cfg),
             InboxNotification::decl(&cfg),
             InboxTokenData::decl(&cfg),
             InboxItem::decl(&cfg),
@@ -1423,7 +1453,8 @@ mod tests {
     fn the_shell_escapes_the_data_and_fills_the_marker() {
         let data = InboxData {
             questions: vec![],
-            unstructured: vec![],
+            waiting: vec![],
+            needs_conversion: 0,
             items: vec![InboxItem {
                 reference: "WEB-1".into(),
                 project: "WEB".into(),
