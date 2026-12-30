@@ -138,6 +138,9 @@ package when that version is new.
   skipped by the routing (the `lead-tools` notice and `leads check` name
   the file and what is missing), and with none left nothing launches. A
   second profile needs a login, both servers and the plugin set up in it.
+- autobahn-server: with web sign-in configured, an issuer spelled
+  `HTTPS://` no longer skips the check that the provider's token endpoint
+  and JWKS are https; the scheme is compared parsed (AB-4136).
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
