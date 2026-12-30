@@ -3692,7 +3692,9 @@ a longer one is not used and the fallback body is written instead, starting
 worker with `trajectory_stdout` the log holds only stderr, and its tail
 follows the `result` text of the last `result` line in `stdout.jsonl`,
 or that line's `subtype` if it has no `result`, or the tail of
-`stdout.jsonl` if there is no `result` line.
+`stdout.jsonl` if there is no `result` line. The same search gives the
+job's `error` the worker's own reason when it failed: see "The final
+result" below.
 
 The handoff file lives at the top of the job's worktree, and the worker
 must not commit it. When the supervisor creates the worktree it adds the
@@ -6873,6 +6875,19 @@ deadline or the cap comes first, the supervisor stops it after its result
 instead, and the job is not `timed_out`. A worker that exits on its own
 within the grace period ends by its exit status.
 
+The worker's error text (AB-4295). A worker that fails on its own, by
+exiting with a failing status or by being stopped after a failing result,
+and whose last `result` line in the last MiB of `stdout.jsonl` reports an
+error (`is_error` true, or a `subtype` starting with `error`) has that
+line's error text appended to its `error` as ": <text>": its `result`,
+else its `errors` strings joined with "; ". For example "worker exited
+with exit status: 1: You've hit your <model> limit · resets <time>". The
+text is the worker's data: it is made one line, each run of whitespace or
+control characters one space, and cut to 300 characters with "…". It is
+not added for a timeout, a cancel, a signal or an Antigravity worker. The
+text decides nothing: `state.json` keeps it in `worker_error_text` too,
+and the credit guard reads the job's `error` without it.
+
 Background tasks. Claude Code writes a result at the end of a turn even
 while a background task runs. A capture of `claude -p` (Claude Code
 2.1.335, `tests/fixtures/claude-p-background-bash.jsonl`)
@@ -9938,9 +9953,11 @@ admin key, is no reading. A job of the cycle whose agent ended on the
 API's "credit balance is too low" error (a stream-json `result` with
 `is_error`, or a message Claude Code wrote for an API error), or that
 failed with it, makes the credit exhausted until the cycle ends; text the
-job only read or quoted never counts. Those records live in a per-credit
-ledger in the state directory (`credit/<hex name>.json`: job id, end
-time, cost and the error flag, one entry per job, kept two cycles),
+job only read or quoted never counts, nor does the worker's error text
+added to the job's `error` ("The worker's error text"). Those records
+live in a per-credit ledger in the state directory (`credit/<hex
+name>.json`: job id, end time, cost and the error flag, one entry per job,
+kept two cycles),
 written when the job's supervisor ends and by gc before it removes
 anything of a job, so they outlive gc's removal of the job directory; a
 ledger that cannot be read refuses the dispatch. The request follows no
