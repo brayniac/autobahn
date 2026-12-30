@@ -2723,8 +2723,8 @@ fn assert_reads_whole(msg: &str, phrases: &[&str]) {
 /// it, the group is made: its creation's result carries the warning, each
 /// job's record carries the per-job one exactly once, the claim the fix
 /// starts with is refused while the group is open, between its jobs, and
-/// once the group is abandoned with cancel_job the steps correct the handoff and a new group
-/// starts from it, with no warning (AB-188).
+/// once the group is abandoned with cancel_job the steps correct the
+/// handoff and a new group starts from it, with no warning (AB-188).
 #[tokio::test]
 async fn a_group_from_a_handoff_of_another_repository() {
     let s = setup().await;

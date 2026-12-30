@@ -89,9 +89,9 @@ followed the handoff into the wrong repository and gave no sign of it.
 
 ## What shipped
 
-Commit 1b29d4c on `task/ab-188`, with the review's fixes in 9431d5e: `choose_base` and `group_base` in
-`crates/autobahn-client/src/dispatch.rs`, `project_repos` in
-`crates/autobahn-client/src/lib.rs`, the group call in
+Commit 1b29d4c on `task/ab-188`, with the review's fixes in 9431d5e:
+`choose_base` and `group_base` in `crates/autobahn-client/src/dispatch.rs`,
+`project_repos` in `crates/autobahn-client/src/lib.rs`, the group call in
 `crates/autobahn-client/src/groups.rs`, and the rule in `docs/design.md`
 under the AB-192 remote rules.
 
