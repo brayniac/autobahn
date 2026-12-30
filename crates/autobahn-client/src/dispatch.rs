@@ -4341,15 +4341,16 @@ pub(crate) fn record_credit_job(
 /// subscription `name` on this machine at or after `since_ms`, for the
 /// API-credit guard (AB-3041; AB-3275, "Measured spend, covering the lag"):
 /// the credit's ledger, which outlives the job directories gc removes, and
-/// any ended job directory that the ledger lacks, of a worker in `workers`
-/// whatever credit its spec names (none, for a job dispatched before
-/// AB-3041 or before its worker got `api_credit`), or whose spec names this
-/// credit even when its worker has moved to another credit or is gone. A
-/// running job has reported no cost yet and is not counted. An unreadable
-/// ledger, or the unreadable spec of an ended job of a worker in `workers`,
-/// is an error, which refuses the dispatch. A job whose state cannot be read is left out: its worker is
-/// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
-/// limits).
+/// any ended job directory that the ledger lacks: of a worker in `workers`
+/// whatever credit its spec names, or, when its spec names none (a job
+/// dispatched before AB-3041 or before its worker got `api_credit`), if
+/// the job was API-billed; or whose spec names this credit even when its
+/// worker has moved to another credit or is gone. A running job has
+/// reported no cost yet and is not counted. An unreadable ledger, or the
+/// unreadable spec of an ended job of a worker in `workers`, is an error,
+/// which refuses the dispatch. A job whose state cannot be read is left
+/// out: its worker is not known
+/// (docs/journal/2026-12-29-route-across-subscriptions.md, Known limits).
 pub(crate) fn credit_jobs(
     state_dir: &Path,
     name: &str,
@@ -4382,12 +4383,13 @@ pub(crate) fn credit_jobs(
             }
             Err(_) => continue,
         };
-        // A backed worker's job whose spec names no credit (one dispatched
-        // before AB-3041, or before its worker got `api_credit`) is counted
-        // against this credit, which backs its worker now (AB-3983).
+        // A backed worker's API-billed job whose spec names no credit (one
+        // dispatched before AB-3041, or before its worker got `api_credit`)
+        // is counted against this credit, which backs its worker now
+        // (AB-3983). A job the worker ran on a subscription spent no credit.
         let counts = match &spec.api_credit {
             Some(n) => backed || n == name,
-            None => backed,
+            None => backed && st.job.billing == Billing::Api,
         };
         if counts && let Some(entry) = job_entry(&id, &st, &spec) {
             out.push(entry.cost());

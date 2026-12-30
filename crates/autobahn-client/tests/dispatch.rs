@@ -8514,6 +8514,45 @@ async fn a_backed_workers_job_whose_spec_names_no_credit_spends_the_credit() {
     );
 }
 
+/// AB-3983: an ended job whose spec names no credit, of a worker the credit
+/// backs now, does not count when the worker ran it on a subscription: its
+/// notional cost spent no credit.
+#[tokio::test]
+async fn a_backed_workers_subscription_job_leaves_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.billing = Billing::Subscription;
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
+/// AB-3983: an ended API-billed job whose spec names no credit, of a worker
+/// the credit does not back, does not count against the credit.
+#[tokio::test]
+async fn an_unbacked_workers_job_whose_spec_names_no_credit_leaves_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.worker = "gone".into();
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
 /// AB-3041, AB-3983: the spec of a credit-backed worker's ended job that
 /// cannot be read, with no ledger entry for the job, refuses the dispatch:
 /// its cost and credit error are not known.
