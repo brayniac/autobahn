@@ -576,6 +576,36 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
         "{:?}",
         own.events
     );
+    // Recent activity (`GET /api/activity`) over every project, or over the
+    // customer, leaves them out as well; events with no project stay.
+    for customer in [None, Some("acme")] {
+        let all = w
+            .svc
+            .recent_activity(&w.alice, customer, None, 500, false)
+            .await
+            .unwrap();
+        assert!(
+            all.iter()
+                .all(|e| e.project.as_deref() != Some("OLD_MERGED")),
+            "{customer:?}: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|e| e.kind == "customer_created" && e.project.is_none()),
+            "{customer:?}: {all:?}"
+        );
+        assert!(all.iter().any(|e| e.kind == "project_merged"));
+    }
+    let own = w
+        .svc
+        .recent_activity(&w.alice, None, Some("OLD_MERGED"), 500, false)
+        .await
+        .unwrap();
+    assert!(
+        own.iter()
+            .any(|e| e.kind == "project_created" && e.project.as_deref() == Some("OLD_MERGED")),
+        "{own:?}"
+    );
     let e = w
         .svc
         .recent_activity(&w.alice, None, Some("NEW"), 100, false)
