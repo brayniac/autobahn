@@ -14,7 +14,7 @@ Its "Left to do" asks for a count of how often reviews still reject for the
 journal, the CHANGELOG, fmt or clippy. The task came from the tracker doc
 `research/ab-2339-verification-stopping` ("What to try", item 1). The full
 results, with the command or script behind each number, are in the tracker
-doc `experiments/ab-pre-handoff-gate-audit` (version 2). This entry records
+doc `experiments/ab-pre-handoff-gate-audit` (version 3). This entry records
 the outcome and the decisions. No code changed.
 
 ## Outcome
@@ -30,7 +30,8 @@ the outcome and the decisions. No code changed.
   commits: 165/364 (45.3%) before, 48/102 (47.1%) after. The difference is
   -1.7 points (-12.6 to 9.0, 95%), with 99% power to see a halving. The first
   refuting result is met: the gate is not shown to reduce such findings.
-  Opus alone: 68/151 to 29/71, no fall either.
+  Opus alone: 68/151 (45.0%) to 29/71 (40.8%); the interval (-9.8 to 17.5)
+  includes zero, so no fall is shown there either.
 - What that does and does not say: the findings that remain are almost all
   about content (a wrong claim, a stale row text, a missing reopen
   condition), which the script does not check. What it checks did change. The
@@ -41,8 +42,11 @@ the outcome and the decisions. No code changed.
 - The before side is not free of the gate. 45 of its attempts were made after
   the merge, on a tree with the script and its AGENTS.md section, and none of
   their heads fails. All 66 failures are among the 319 attempts made before
-  the merge (20.7%). So the failures stop at the merge, not at the prompt
-  sentence.
+  the merge (20.7%). So no failure is seen after the merge, with or without
+  the prompt sentence. This is a before-and-after comparison and does not
+  show that the script caused it: the tasks, the reviewers and the worker
+  models changed too (local and Gemini workers made 85 of the 364 attempts
+  before and 1 of the 102 after).
 - A narrow count, added after the data was seen, counts a finding only when
   the script's check also fails on that head: 27/364 before, 0/102 after.
   With no head failing after, only a fmt or clippy finding could count there,
@@ -51,9 +55,10 @@ the outcome and the decisions. No code changed.
   (the branch had the entry anyway) and 6 do not hold under the task's
   definition. Those 6 are the lead's, on a README-only change and a
   journal-only change, where the gate asks for nothing. 53 more lines are on
-  branch commits that the squash messages dropped: 15 hold, 36 unnecessary
-  and 2 do not hold (#239, a worker's journal waivers on a docs change that
-  touched one doc comment under `crates/`). Together, 8/95 (8.4%) do not
+  branch commits that the squash messages dropped: 11 hold, 36 unnecessary
+  and 6 do not hold (#239, a worker's journal waivers on a docs change that
+  touched one doc comment under `crates/`; #238, a test and a design-doc
+  change, where the gate asks for nothing). Together, 12/95 (12.6%) do not
   hold, under the 20% line.
 - Gate edits: only AB-1242's own two attempts changed `.autobahn/pre-handoff`
   or `scripts/test-pre-handoff`. Every attempt's commits could be fetched.
@@ -90,13 +95,14 @@ the outcome and the decisions. No code changed.
 
 ## Left to do
 
-- The narrow count has 21% power at 102 attempts after; it would reach 80% at
-  about 1,300. It matters only if the narrow question is asked again.
-- Most unnecessary waivers (64 of 95) come from adding a waiver to each
-  review-fix or merge commit on a branch that already has the entry. The
-  waiver is read only when the whole branch lacks the change, so these lines
-  do nothing. A sentence in the lead skills could stop the habit. It has not
-  been filed.
+- The narrow count has about 21% power at 102 attempts after; it would reach
+  80% at about 1,100 to 1,200. It matters only if the narrow question is asked again.
+- Of the 95 waiver lines, 64 are unnecessary, 40 by the lead and 24 by
+  workers. Most come from adding a waiver to a review-fix or merge commit on
+  a branch that already has the entry. The waiver is read only when the whole
+  branch lacks the change, so these lines do nothing. A sentence in the lead
+  skills could stop the lead's part, and one in AGENTS.md the workers'.
+  Neither has been filed.
 
 ## Verification
 
