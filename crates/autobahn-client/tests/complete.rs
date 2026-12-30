@@ -318,12 +318,81 @@ async fn a_job_branch_with_an_uncommitted_worktree_is_kept() {
     assert_eq!(g.removed_worktrees.len(), 1);
 }
 
-/// A job worktree whose `.git` the worker rewrote to name a decoy
-/// repository is kept, and `complete` runs no git in it (AB-2546): the
-/// decoy's index, which `git status` there would refresh, is unchanged,
-/// and its status (dirty) is not what keeps the worktree.
-#[tokio::test]
-async fn a_job_worktree_whose_git_file_was_redirected_runs_no_git() {
+/// A decoy repository outside the job, with a committed file, a stat
+/// change with the same contents (so `git status` there would rewrite its
+/// index) and an untracked file (so it would report dirty). Returns it and
+/// its index.
+fn decoy_repo(s: &Setup) -> (PathBuf, Vec<u8>) {
+    let decoy = s._tmp.path().join("decoy");
+    git(
+        s._tmp.path(),
+        &["init", "--quiet", "-b", "main", decoy.to_str().unwrap()],
+    );
+    std::fs::write(decoy.join("d.txt"), "d\n").unwrap();
+    git(&decoy, &["add", "d.txt"]);
+    git(
+        &decoy,
+        &[
+            "-c",
+            "user.name=d",
+            "-c",
+            "user.email=d@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "d",
+        ],
+    );
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(decoy.join("d.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::write(decoy.join("untracked.txt"), "u\n").unwrap();
+    let index = std::fs::read(decoy.join(".git/index")).unwrap();
+    (decoy, index)
+}
+
+/// Point the job worktree `wt`'s `.git` at `decoy` in the way `kind`
+/// names (AB-2546): `plain`, a `gitdir:` line naming it; `space`, a
+/// trailing space after a name that, without it, links to the registered
+/// directory; `two lines`, a second line after such a name.
+fn redirect(kind: &str, wt: &Path, decoy: &Path) {
+    let dot = wt.join(".git");
+    let original = std::fs::read_to_string(&dot).unwrap();
+    let registered = PathBuf::from(original.trim_end().strip_prefix("gitdir: ").unwrap());
+    let job = wt.parent().unwrap();
+    let text = match kind {
+        "plain" => format!("gitdir: {}\n", decoy.join(".git").display()),
+        "space" => {
+            std::os::unix::fs::symlink(&registered, job.join("l")).unwrap();
+            std::os::unix::fs::symlink(decoy.join(".git"), job.join("l ")).unwrap();
+            format!("gitdir: {} \n", job.join("l").display())
+        }
+        "two lines" => {
+            std::os::unix::fs::symlink(&registered, job.join("l")).unwrap();
+            std::os::unix::fs::symlink(decoy.join(".git"), job.join("l\nx")).unwrap();
+            format!("gitdir: {}\nx\n", job.join("l").display())
+        }
+        other => panic!("{other}"),
+    };
+    std::fs::write(&dot, text).unwrap();
+    // Plain git in the tree now reads the decoy.
+    assert_eq!(
+        git(wt, &["rev-parse", "HEAD"]),
+        git(decoy, &["rev-parse", "HEAD"]),
+        "{kind}"
+    );
+}
+
+/// A job worktree whose `.git` the worker rewrote, by `kind`
+/// ([`redirect`]), to name a decoy repository is kept, and `complete` runs
+/// no git in the decoy (AB-2546): the decoy's index, which `git status`
+/// there would refresh, is unchanged, and its status (dirty) is not what
+/// keeps the worktree.
+async fn a_redirected_job_worktree_runs_no_git(kind: &str, why: &str) {
     let s = setup().await;
     work(&s, "a.txt").await;
     git(
@@ -345,49 +414,30 @@ async fn a_job_worktree_whose_git_file_was_redirected_runs_no_git() {
             "main",
         ],
     );
-    let decoy = s._tmp.path().join("decoy");
-    git(
-        s._tmp.path(),
-        &["init", "--quiet", "-b", "main", decoy.to_str().unwrap()],
-    );
-    std::fs::write(decoy.join("d.txt"), "d\n").unwrap();
-    git(&decoy, &["add", "d.txt"]);
-    git(
-        &decoy,
-        &[
-            "-c",
-            "user.name=d",
-            "-c",
-            "user.email=d@example.com",
-            "commit",
-            "--quiet",
-            "-m",
-            "d",
-        ],
-    );
-    // A stat change with the same contents: `git status` there would
-    // rewrite the index. And an untracked file: it would report dirty.
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    std::fs::File::options()
-        .write(true)
-        .open(decoy.join("d.txt"))
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    std::fs::write(decoy.join("untracked.txt"), "u\n").unwrap();
-    let index = std::fs::read(decoy.join(".git/index")).unwrap();
-    std::fs::write(
-        wt.join(".git"),
-        format!("gitdir: {}\n", decoy.join(".git").display()),
-    )
-    .unwrap();
+    let (decoy, index) = decoy_repo(&s);
+    redirect(kind, &wt, &decoy);
     let g = complete(&s).await.git.unwrap();
     let w = g.warnings.join("\n");
     assert!(wt.exists(), "{w}");
-    assert!(w.contains("is not in"), "{w}");
+    assert!(w.contains(why), "{w}");
     assert!(!w.contains("uncommitted"), "{w}");
     assert!(g.removed_worktrees.is_empty(), "{w}");
     assert_eq!(std::fs::read(decoy.join(".git/index")).unwrap(), index);
+}
+
+#[tokio::test]
+async fn a_job_worktree_whose_git_file_was_redirected_runs_no_git() {
+    a_redirected_job_worktree_runs_no_git("plain", "is not in").await;
+}
+
+#[tokio::test]
+async fn a_job_worktree_whose_gitdir_has_a_trailing_space_runs_no_git() {
+    a_redirected_job_worktree_runs_no_git("space", "is not in").await;
+}
+
+#[tokio::test]
+async fn a_job_worktree_whose_git_file_has_two_lines_runs_no_git() {
+    a_redirected_job_worktree_runs_no_git("two lines", "more than one line").await;
 }
 
 #[tokio::test]
@@ -1383,6 +1433,45 @@ async fn complete_keeps_detached_group_worktree_with_unpushed_commit() {
         w.contains("detached HEAD") && w.contains(&wip_tip),
         "warning should name detached HEAD commit: {w}"
     );
+}
+
+/// The chosen attempt's detached worktree, whose `.git` the worker rewrote
+/// to name a decoy, is kept: its detached HEAD is read only after the
+/// check (AB-2546), so the warning says the read failed, not what the
+/// decoy's HEAD holds.
+#[tokio::test]
+async fn complete_reads_no_detached_head_through_a_redirected_git_file() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+    let (decoy, _) = decoy_repo(&s);
+    let decoy_head = git(&decoy, &["rev-parse", "HEAD"]);
+    redirect("plain", &wt1, &decoy);
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(wt1.exists(), "{w}");
+    assert!(w.contains("reading detached HEAD failed"), "{w}");
+    assert!(!w.contains(&decoy_head), "{w}");
 }
 
 /// Call `select_attempt` through the real `autobahn-client` stdio MCP binary
