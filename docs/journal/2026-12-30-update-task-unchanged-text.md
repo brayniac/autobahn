@@ -34,6 +34,17 @@ Test: `update_records_title_body_and_acceptance_only_when_changed` in
 spaces, body and acceptance with a label change record only `labels`; then a
 changed title, body and acceptance in turn each record only their own key).
 
+Verification on 2026-12-30, on a host at load average about 210:
+`.autobahn/pre-handoff` printed `pre-handoff: ok`.
+`cargo test --locked --workspace --no-fail-fast` passed every target except
+the client's `supervisor` (4 failed) and the researcher's `autobahn` (2) and
+`write` (3). Each failure was a deadline, retry or elapsed-time assertion, and
+reruns failed on different tests. The failed tests passed when rerun by name
+with `--test-threads=1` (researcher) and `--test-threads=2` (supervisor). In
+the first run the client's `dispatch` target passed its 190 tests but its
+test-hygiene check found a leaked temp `credit` dir; it passed cleanly in the
+second run.
+
 ## Readers of these keys
 
 - `lease.rs` (`Who::allowed`, `RESCOPE`): a `task_updated` with none of
