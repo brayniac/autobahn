@@ -3684,6 +3684,61 @@ ln -s "$AUTOBAHN_JOB_DIR/../secret.txt" "$AUTOBAHN_JOB_DIR/trajectory/stdout.jso
     assert!(!h.body.contains("secret outside the job"), "{}", h.body);
 }
 
+/// A worker that ends on a model limit and exits 1 has the limit's text
+/// from its final result event in the job error, made one line, and in the
+/// handoff's "did not finish cleanly" line (AB-4295).
+#[tokio::test]
+async fn a_failed_worker_error_has_its_result_error_text() {
+    let s = setup().await;
+    let body = r#"printf '{"type":"assistant"}\n{"type":"result","subtype":"success","is_error":true,"result":"You\047ve hit your limit\\n\\u001b[1m\\u00b7 resets 3pm"}\n'
+exit 1"#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("claude", w)]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    let want = "worker exited with exit status: 1: You've hit your limit [1m· resets 3pm";
+    assert_eq!(job.error.as_deref(), Some(want));
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    let first = h.body.lines().next().unwrap_or_default();
+    assert!(first.contains("did not finish cleanly"), "{}", h.body);
+    assert!(
+        first.contains("You've hit your limit [1m· resets 3pm"),
+        "{}",
+        h.body
+    );
+}
+
+/// A worker that exits 1 with no result event, or with a result event that
+/// is not an error, keeps the bare exit status as its error.
+#[tokio::test]
+async fn a_failed_worker_without_an_error_result_keeps_its_error() {
+    for body in [
+        r#"printf '{"type":"assistant"}\n'
+exit 1"#,
+        r#"printf '{"type":"result","subtype":"success","is_error":false,"result":"done"}\n'
+exit 1"#,
+    ] {
+        let s = setup().await;
+        let sj = script(&s, "sj.sh", body);
+        let mut w = worker(&sj);
+        w.trajectory_format = Some("claude-stream-json".into());
+        w.trajectory_stdout = true;
+        let d = dispatcher(&s, vec![("claude", w)]);
+        let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(
+            job.error.as_deref(),
+            Some("worker exited with exit status: 1"),
+            "{body}"
+        );
+    }
+}
+
 /// A worker that leaves a FIFO at the handoff path must not block the
 /// client in open(); the job finishes with the fallback handoff.
 #[test]

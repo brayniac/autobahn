@@ -3546,6 +3546,7 @@ async fn worker_stage(
             }
         }
     };
+    let error = with_stream_error(sup, &worker_end, exit_code, error);
     Ok(Next::Go(LoopResult {
         worker_end,
         exit_code,
@@ -3553,6 +3554,30 @@ async fn worker_stage(
         duration: started.elapsed(),
         stop_note,
     }))
+}
+
+/// `error` with the error text of the worker's last result event added,
+/// for a worker that exited on its own with a failing status and whose
+/// stream (`trajectory_stdout`) ends with a Claude Code result event that
+/// reports an error, such as a reached model limit; else `error` as it is.
+/// Not for an Antigravity worker, whose free text is never passed on.
+fn with_stream_error(
+    sup: &Sup,
+    end: &End,
+    exit_code: Option<i32>,
+    error: Option<String>,
+) -> Option<String> {
+    let Some(e) = error else { return None };
+    if *end != End::Failed
+        || exit_code.is_none()
+        || sup.fallback_kind() != dispatch::FallbackKind::Standard
+    {
+        return Some(e);
+    }
+    match sup.stdout_file().and_then(|p| dispatch::stream_error(&p)) {
+        Some(text) => Some(format!("{e}: {text}")),
+        None => Some(e),
+    }
 }
 
 /// Clean up the worker's process group after it exited and turn its wait
