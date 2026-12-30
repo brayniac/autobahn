@@ -48,16 +48,21 @@ job".
   from the server (the mint, the `whoami` role) is a failed dispatch counted
   against `MAX_TRIES`, as any other.
 - A handoff without `role` is read as no role, also from a server before
-  0034. No server has run role jobs outside tests: stage 1's deploy waits for
-  this change (owner's answer to `AB-2258#q1`, 2026-12-30).
+  0034. No role job has run outside tests: this change comes first, and
+  stage 1's deploy waits until the owner says so (answer to `AB-2258#q1`,
+  2026-12-30).
+- Only the latest handoff counts, so a trusted actor's later handoff that
+  repeats the park lines resumes the task with no role, and a lead's own
+  `dispatch` has only the role it names. A worker can do neither. Found by
+  the review of PR #333 and left to AB-4670.
 
 ## Ruled out
 
 - The parked job's `state.json`, found by the handoff's session id (the job
-  id): `gc` removes an uploaded job's directory after
-  `DEFAULT_UPLOADED_RETENTION_DAYS` (1, `src/config.rs`), which an experiment
-  can outlast, and the pass may run on another machine. Reopen if the server
-  stops recording handoffs per job.
+  id): the pass may run on another machine, and `gc` removes a parked job's
+  directory after `job_dir_retention_days` (`DEFAULT_JOB_DIR_RETENTION_DAYS`
+  is 14, `src/config.rs`), which an experiment can outlast. Reopen if the
+  server stops recording handoffs per job.
 - A park line naming the role in the handoff body: the worker writes the
   body, so it could name any role.
 
@@ -84,7 +89,9 @@ of 280 to 360 from other jobs.
   among them the rollback test (fixed). The other 24 are timing assertions.
   Re-run alone, 9 in `tests/dispatch.rs` passed. These failed again: 3 in
   `tests/supervisor.rs`, 1 in `sandbox_run.rs` and 3 in researcher's
-  `write.rs`, a crate this change does not touch. None of them reads
-  handoffs, roles or the resume pass. They were not run on `main` for
-  comparison.
+  `write.rs`, a crate this change does not touch. A rerun of the other 8 is
+  not on record. None of them reads handoffs, roles or the resume pass. They
+  were not run on `main` for comparison. In the review of PR #333, on
+  0815e1b, the 3 in `tests/supervisor.rs` and the one in `sandbox_run.rs`
+  passed, and one in researcher's `write.rs` failed on its time limit.
 - `.autobahn/pre-handoff` prints ok.

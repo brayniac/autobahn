@@ -40,9 +40,10 @@ package when that version is new.
   is not dispatched at all: it gets one progress note per parked handoff,
   the log a warning per pass, `autobahn-client resume` exits 1, and no try
   is counted, so a client with the token dispatches it. A task parked by a
-  job with no role is resumed as before. To go back, stop the service, then
-  run on the database as root with sqlite3 and install the previous
-  version:
+  job with no role is resumed as before. A client from before this ignores
+  the role, so upgrade every client that resumes tasks before you deploy
+  roles. To go back, which drops the stored roles, stop the service, then run
+  on the database as root with sqlite3 and install the previous version:
 
   ```sql
   BEGIN;

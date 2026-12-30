@@ -830,8 +830,9 @@ pub fn exit_status(outcomes: &[Outcome]) -> i32 {
 }
 
 /// `autobahn-client resume`. Exit status 0 when the pass ran or was
-/// skipped; 1 when it failed, a dispatch failed, an experiment's state could
-/// not be read, or a task's handoffs or note failed.
+/// skipped; 1 when it failed, a dispatch failed, the role of a parked job
+/// cannot be used here, an experiment's state could not be read, or a task's
+/// handoffs or note failed.
 pub fn main(args: &[String]) -> i32 {
     use clap::Parser;
     /// Dispatch a project's parked experiment tasks again once SystemsLab
