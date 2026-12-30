@@ -877,7 +877,7 @@ impl Dispatcher {
             );
         }
         if let Some(f) = &chosen.foreign {
-            // The group holds the task's slot while it is open, so the
+            // The server refuses the claim while the group is open, so the
             // correction comes after it is abandoned (AB-188).
             warnings.push(format!(
                 "{f}. If the handoff names the wrong repository, abandon the group with \

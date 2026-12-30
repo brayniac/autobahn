@@ -1602,7 +1602,7 @@ impl Dispatcher {
             // The project's repositories also decide whether a handoff from
             // another repository gets a warning (AB-188); a dispatch that
             // names its repository has chosen it, and so has a group made
-            // with `repo_url`. A group job made this call only for the
+            // with `repo_url`. A group job makes this call only for the
             // warning, so a failure leaves the check out and the job starts:
             // an error here would release its slot as `not_started`, which
             // the resume pass does not start again. A single dispatch
@@ -5259,9 +5259,10 @@ pub struct ProjectRepos {
 
 impl ProjectRepos {
     /// The project's repositories, as a message names them, when `url` is
-    /// none of them; `None` when it is one, compared with [`normalize_url`]
-    /// (an HTTPS and an SSH URL of one repository are the same), or when the
-    /// project records no repository.
+    /// none of them; `None` when it is one, or when the project records no
+    /// repository. URLs are compared after [`normalize_url`] (an HTTPS and an
+    /// SSH URL of one repository are the same), and `repos` entries after
+    /// `normalize_project_repo`.
     pub fn foreign(&self, url: &str) -> Option<String> {
         let want = normalize_url(url);
         if self

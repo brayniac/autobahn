@@ -143,7 +143,8 @@ package when that version is new.
   dispatches when a remote fetches from it, with a warning in the job's
   `warnings` whose fix starts with `cancel_job` for the job. Attempt groups
   get the same refusal and a warning whose fix starts with abandoning the
-  group; a failed project lookup no longer stops a group job from starting.
+  group; a group job that cannot look up the project's repositories starts
+  without the check, with a note in its `warnings`.
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
