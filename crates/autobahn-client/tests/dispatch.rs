@@ -1864,6 +1864,125 @@ async fn repo_url_differing_from_the_handoffs_repository_is_refused() {
     assert_eq!(git(&other, &["branch", "--list"]), "");
 }
 
+/// Record a handoff on WEB-1 whose code names `repo` at `commit`, with no
+/// branch: the claim, write_handoff and release_task that AB-188's error
+/// names as the way to correct a handoff. Returns the handoff's id.
+async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    let h = s
+        .svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: "## Goal\nx\n".into(),
+                code: Some(autobahn_types::CodeRef {
+                    repo: repo.to_string(),
+                    branch: None,
+                    commit: commit.to_string(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    h.id
+}
+
+/// A task whose latest handoff names a repository the checkout has no remote
+/// for (written from another project's checkout) is refused: no worker runs,
+/// the task is back in `ready`, and the error names the handoff, its
+/// repository, the project's, and the fixes. The fix it names (a handoff
+/// with the right repository and no branch) then dispatches (AB-188).
+#[tokio::test]
+async fn a_handoff_from_a_repository_with_no_remote_here_is_refused_naming_it() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let marker = s.tmp.path().join("worker-ran");
+    let w = script(
+        &s,
+        "marker.sh",
+        &format!("touch {}\n{GOOD}", marker.display()),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [
+        handoff.as_str(),
+        other_url,
+        s.remote.to_str().unwrap(),
+        "repo_path",
+        "write_handoff",
+        "no code.branch",
+        "release_task",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert!(!marker.exists(), "the worker ran");
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    let task = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(task.task.state, "ready");
+    assert_eq!(task.task.lease_holder, None);
+
+    // The correction the error names.
+    record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+}
+
+/// A handoff whose repository is not the project's, with a remote for it in
+/// the checkout, is followed, and the job record carries a warning naming
+/// both repositories; a handoff naming the project's repository in another
+/// form (`file://`) gets none (AB-188).
+#[tokio::test]
+async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    git(&s.repo, &["remote", "add", "other", other_url]);
+    git(&s.repo, &["push", "--quiet", "other", "main"]);
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&other, &["branch", "--list", "task/web-1"]), "");
+    let job = d.job(&job.id).await.unwrap();
+    let warned = |w: &String| {
+        w.contains(&handoff) && w.contains(other_url) && w.contains(s.remote.to_str().unwrap())
+    };
+    assert!(job.warnings.iter().any(warned), "{:?}", job.warnings);
+
+    let same = format!("file://{}", s.remote.display());
+    let handoff = record_handoff(&s, &same, &head).await;
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let job = d.job(&job.id).await.unwrap();
+    assert!(
+        !job.warnings.iter().any(|w| w.contains(&handoff)),
+        "{:?}",
+        job.warnings
+    );
+}
+
 /// A `no_push` job (a maintainer sweep's triage) is not anchored to the
 /// project's `repo`: `maintain --repo` need not be a clone of it, and the job
 /// pushes nothing. With a project `repo` that no remote fetches from, the job

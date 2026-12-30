@@ -3454,7 +3454,24 @@ worker left in the repository's config is what the next job's remote reads,
 so the remote is chosen by URL where dispatch has one (AB-192):
 
 - A task with a handoff uses the remote whose fetch URL is the handoff's
-  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+  `code.repo` (`find_remote`), and the dispatch is refused when none is. A
+  handoff can name another project's repository, written from the wrong
+  checkout, and the server allows it (AB-188). Dispatch does not fall back
+  to HEAD or to the project's repository, because work is pushed only to a
+  repository someone named. The refusal names the handoff (id, author,
+  time), its repository and the project's, and the two fixes: if the work is
+  in that repository, dispatch with `repo_path` set to a checkout of it; if
+  the handoff is wrong, `claim_task`, then `write_handoff` with the right
+  `code.repo`, a commit pushed there and no `code.branch`, then
+  `release_task`, and dispatch again. When a remote does fetch from the
+  handoff's repository but it is none of the project's (its `repo`, or a
+  GitHub repository in its `repos`, after `normalize_url`, so an HTTPS and
+  an SSH URL of one repository match), the job starts and its `warnings`
+  name the handoff and both repositories. A project with no repository gives
+  no warning, nor does a dispatch with `repo_url`, which names the
+  repository itself. An attempt group gets the same refusal and warning when
+  it is made, and each of its jobs gets the warning again when the group's
+  repository came from a handoff and is none of the project's.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
