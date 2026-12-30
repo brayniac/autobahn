@@ -28,7 +28,7 @@ method to autobahn-client:
 
 This applies a method. It did not start from a known bug. The refuting
 result would be that every surface already had a loader-level test. That is
-not the outcome: 14 keys and one copy path had none (below).
+not the outcome: 15 keys and two copy paths had none (below).
 
 ## Outcome
 
