@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{
-    Billing, Config, GatewayConfig, HostConfig, RoleConfig, SweepConfig, WorkerConfig,
+    Billing, Config, GatewayConfig, HostConfig, LeadsConfig, RoleConfig, SweepConfig, WorkerConfig,
 };
 use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
 use autobahn_client::supervisor::Hooks;
@@ -473,6 +473,7 @@ struct D {
     own_token: Option<String>,
     gateway: GatewayConfig,
     host: HostConfig,
+    leads: LeadsConfig,
 }
 
 impl D {
@@ -493,6 +494,7 @@ impl D {
             own_token: None,
             gateway: GatewayConfig::default(),
             host: HostConfig::default(),
+            leads: LeadsConfig::default(),
         }
     }
 
@@ -502,6 +504,7 @@ impl D {
             roles: self.roles,
             gateway: self.gateway,
             host: self.host,
+            leads: self.leads,
             ..Config::default()
         };
         for (n, w) in self.workers {
@@ -10142,14 +10145,15 @@ async fn a_tmux_that_hangs_does_not_hold_a_queued_cancel() {
     let tmux = bin.join("tmux");
     std::fs::write(&tmux, "#!/bin/sh\nexec sleep 60\n").unwrap();
     std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let meminfo = s.tmp.path().join("meminfo");
     write_meminfo(&meminfo, 4096);
     let wa = gated(&s);
     let wb = wa.clone();
     let mut b = D::new(wa);
     b.workers.push(("pi-b".into(), wb));
-    b.extra_env.push(("PATH".into(), path));
+    // The job spec carries it to the supervisor; `extra_env` reaches only
+    // the worker.
+    b.leads.tmux = Some(tmux);
     b.hooks.meminfo = Some(meminfo.clone());
     b.host.min_available_mib = Some(8192);
     b.host.max_agent_jobs = Some(4);
@@ -10159,7 +10163,7 @@ async fn a_tmux_that_hangs_does_not_hold_a_queued_cancel() {
     wait_log(
         &s,
         &a.id,
-        "counting 0 lead session(s) from the lead records",
+        "timed out after 2s; killed; counting 0 lead session(s) from the lead records",
         30,
     )
     .await;
@@ -10382,7 +10386,8 @@ async fn a_job_leaving_the_queue_holds_the_host_lock() {
 
 /// M2 and M5 of the AB-4231 review: a live lead session on the state
 /// directory's tmux server counts toward `max_agent_jobs` for a dispatch;
-/// once its pane is gone it does not.
+/// once its server is gone it does not, though tmux leaves the socket file
+/// and nobody has marked the lead's record ended (P1 of the third review).
 #[tokio::test]
 async fn a_live_lead_session_counts_toward_the_agent_cap() {
     if Command::new("tmux").arg("-V").output().is_err() {
@@ -10414,6 +10419,15 @@ async fn a_live_lead_session_counts_toward_the_agent_cap() {
     )
     .await;
     assert!(!job_dir(&s, &a.id).join("started").exists());
+    let lead = s.tmp.path().join("state/leads/AB");
+    std::fs::create_dir_all(&lead).unwrap();
+    let pd = autobahn_client::leads::state::ProjectDir::new(&s.tmp.path().join("state"), "AB");
+    let record = json!({
+        "session": "s-AB", "started_ms": 1, "argv": ["claude"], "client": "c",
+        "converted": false,
+    });
+    pd.set_current(Some(&serde_json::from_value(record).unwrap()))
+        .unwrap();
     tmux(&["kill-server"]);
     wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
     std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();

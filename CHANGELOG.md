@@ -413,15 +413,6 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
-- autobahn-client: a `dispatch(task, group, workers)` interrupted after
-  the server added the slots, by a kill or a failed `fetch` before the next
-  slot was dispatched, no longer adds the slots a second time when it is
-  repeated (AB-4059). The group file keeps the call's request id
-  (`pending_add`) until the slot's dispatch has an outcome, and the error
-  says to repeat the dispatch with the same arguments.
-  A call that reuses a pending request warns that it added no new slots
-  if the request had added them, and a refusal for a group with no slot to
-  dispatch says the request is cleared, so the next identical call adds.
 - autobahn-client: an optional `[host]` table bounds the agent load of a
   shared host (AB-4231). `min_available_mib` (a floor of `MemAvailable`
   from `/proc/meminfo`) and `max_agent_jobs` (live lead sessions plus jobs
@@ -438,13 +429,22 @@ package when that version is new.
   --user --scope` with `OOMPolicy=continue`; where the scope cannot be
   started the lead or the job runs bare, as before. On macOS only the cap
   gates. The lead count's tmux call is bounded at 2 s, and falls back to
-  the lead records, logged once, when tmux fails or times out; a lead
-  launch's tmux call is bounded at 10 s. A zero (but
-  `admission_settle_secs = 0`, which turns the settle time off), a floor
-  at or above `MemTotal` or a max under its high is refused when
-  client.toml is read; clients from before this refuse a
-  client.toml with `[host]`. Without `[host]` nothing changes (README,
+  the lead records, logged once, when tmux fails with its server up or
+  times out. A lead launch's tmux call is bounded at 10 s, also without
+  `[host]`. A zero (but `admission_settle_secs = 0`, which turns the settle
+  time off), a floor at or above `MemTotal` or a max under its high is
+  refused when client.toml is read; clients from before this refuse a
+  client.toml with `[host]`. Without `[host]` nothing else changes (README,
   "Headless workers").
+- autobahn-client: a `dispatch(task, group, workers)` interrupted after
+  the server added the slots, by a kill or a failed `fetch` before the next
+  slot was dispatched, no longer adds the slots a second time when it is
+  repeated (AB-4059). The group file keeps the call's request id
+  (`pending_add`) until the slot's dispatch has an outcome, and the error
+  says to repeat the dispatch with the same arguments.
+  A call that reuses a pending request warns that it added no new slots
+  if the request had added them, and a refusal for a group with no slot to
+  dispatch says the request is cleared, so the next identical call adds.
 
 ## 0.1.36 - 2026-12-28
 

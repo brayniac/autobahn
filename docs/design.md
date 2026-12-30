@@ -6304,29 +6304,31 @@ read as "just admitted", it would hold every admission until the clock
 caught up. The cap is exact under the lock while tmux answers: the next
 decision counts the last admission. The lead count runs `tmux
 list-panes` under the lock, bounded at 2 s (`LEADS_COUNT_TIMEOUT`) and on
-a blocking thread of the job's runtime; when the socket exists but tmux
-is missing, fails or times out, it counts the lead records not marked
-ended instead (they can count a dead session but not miss a live one, so
-the cap errs toward holding), and a held job logs that once, `leads check`
-on each run. Without `max_agent_jobs`, no agent is counted and tmux is not
-run. A lead launch's tmux call is bounded at 10 s (`LAUNCH_TIMEOUT`,
-`leads/tmux.rs`), since it too runs under the lock; one that times out may
-still have started its session, so the launch kills the session by name
-(itself bounded) and fails, and the next round launches again. If that
-kill fails too, the session runs with no record: the round counts it
-toward `max_concurrent` and the cap and leaves it alone, as any session it
-does not know, until the owner ends it. The
-floor is not: `MemAvailable` shows a new agent's memory only once it has
-loaded, so at exactly the floor a burst of three dispatches and two leads
-all passed on one reading (the AB-4231 review). The settle time closes
-that: after an admission, the next waits until the settle time has passed
-and then reads the floor again. Decided: a settle time, not a reservation
-per recent admission, because a reservation needs an estimate of an
-agent's memory, which ranges from a few hundred MiB for a local-model
-agent to many GiB for one running builds, while the settle time reads the
-last admission's own effect. Its cost is that a burst near the floor
-starts one agent per settle time. Reopen if bursts on hosts with room to
-spare are held for long; a reservation could then let them through.
+a blocking thread of the job's runtime. tmux leaves its socket file behind
+when the server exits, so when the call fails and a connection to the
+socket is refused, there is no server and no lead. When tmux is missing,
+times out, or fails with the server up, it counts the lead records not
+marked ended instead (they can count a dead session but not miss a live
+one the service launched, so the cap errs toward holding), and a held job
+logs that once, `leads check` on each run. Without `max_agent_jobs`, no
+agent is counted and tmux is not run. A lead launch's tmux call is bounded
+at 10 s (`LAUNCH_TIMEOUT`, `leads/tmux.rs`), since it too runs under the
+lock; one that times out may still have started its session, so the launch
+kills the session by name (itself bounded) and fails, and the next round
+launches again. If that kill fails too, the session runs with no record: the
+round counts it toward `max_concurrent` and the cap and leaves it alone, as
+any session it does not know, until the owner ends it. The floor is not:
+`MemAvailable` shows a new agent's memory only once it has loaded, so at
+exactly the floor a burst of three dispatches and two leads all passed on
+one reading (the AB-4231 review). The settle time closes that: after an
+admission, the next waits until the settle time has passed and then reads
+the floor again. Decided: a settle time, not a reservation per recent
+admission, because a reservation needs an estimate of an agent's memory,
+which ranges from a few hundred MiB for a local-model agent to many GiB for
+one running builds, while the settle time reads the last admission's own
+effect. Its cost is that a burst near the floor starts one agent per settle
+time. Reopen if bursts on hosts with room to spare are held for long; a
+reservation could then let them through.
 
 Decided: opt-in, with no built-in floor; a default floor would queue
 dispatches on a small or loaded host with no word from its owner, and

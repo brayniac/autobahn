@@ -123,13 +123,30 @@ cf22926 for two findings, with five more to fix:
   leads with no word. It now counts the lead records not marked ended,
   which can count a dead session but not miss a live one the service
   launched, and a held job logs the reason once (`GateLog`), `leads check`
-  on each run.
+  on each run. (A server that is gone counts none: see the third review.)
 - N4: without `[host]` a round read every job's state and `/proc/meminfo`;
   it now reads nothing and clears old host notices. Test:
   `without_host_a_round_clears_the_host_notices`.
 - N5: no test failed if `host.lock` was dropped before the lead launch.
   Test: `a_launch_holds_the_host_lock_through_the_launch` (the fake mux
   tries the lock during the launch).
+
+## Third review fixes
+
+A third T2 review on 2026-12-30 confirmed N1 to N6 and rejected b8bf071:
+
+- P1, a tmux server that is gone counted as one that cannot say: tmux
+  leaves its socket file behind when the server exits, so `list-panes`
+  failed and the fallback counted a record nobody had ended (the leads
+  service off, or a reboot), which held a slot of the cap for good. After a
+  failed call `running_leads` now connects to the socket; refused or absent
+  means no server, so no leads and no warning. Tests:
+  `a_tmux_server_that_is_gone_has_no_leads` (`host.rs`) and
+  `a_live_lead_session_counts_toward_the_agent_cap`, which now leaves such
+  a record behind.
+- P2, `a_tmux_that_hangs_does_not_hold_a_queued_cancel` put its hanging
+  tmux on the worker's PATH, not the supervisor's, so nothing hung. It now
+  sets `[leads] tmux` and asserts that the count timed out.
 
 ## Decisions
 

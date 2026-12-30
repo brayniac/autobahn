@@ -90,10 +90,12 @@ pub fn running_jobs(state_dir: &Path, exclude: Option<&str>) -> u32 {
 /// is not enough: with the leads service stopped nobody marks a dead
 /// session's record ended, and it would hold a slot of the cap for good.
 /// A session the service does not know (no record) counts too, as it
-/// counts toward `max_concurrent`. No tmux server (no socket): none.
+/// counts toward `max_concurrent`. No tmux server: none. tmux leaves its
+/// socket file behind when the server exits, so a failed call asks the
+/// socket itself ([`no_server`]), not only whether the file is there.
 ///
-/// When the socket exists but tmux cannot say (it is missing, fails, or
-/// takes over [`LEADS_COUNT_TIMEOUT`]), the count falls back to the lead
+/// When tmux cannot say (it is missing, fails with the server up, or takes
+/// over [`LEADS_COUNT_TIMEOUT`]), the count falls back to the lead
 /// records not marked ended, and the second value says why, for the caller
 /// to log. The records can count a dead session, never miss a live one the
 /// service launched, so the cap errs toward holding.
@@ -110,6 +112,7 @@ pub fn running_leads(state_dir: &Path, tmux: &Path) -> (u32, Option<String>) {
         Ok(out) if out.status.success() => {
             return (live_leads(&String::from_utf8_lossy(&out.stdout)), None);
         }
+        Ok(_) if no_server(&socket) => return (0, None),
         Ok(out) => format!(
             "{} list-panes failed: {}",
             tmux.display(),
@@ -124,6 +127,15 @@ pub fn running_leads(state_dir: &Path, tmux: &Path) -> (u32, Option<String>) {
             "{why}; counting {n} lead session(s) from the lead records instead"
         )),
     )
+}
+
+/// Whether nothing listens on `socket`: a connection is refused (the
+/// server exited and left the file) or the file is gone. Read from the
+/// socket, not from tmux's message, which its version and locale change.
+fn no_server(socket: &Path) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    std::os::unix::net::UnixStream::connect(socket)
+        .is_err_and(|e| matches!(e.kind(), ConnectionRefused | NotFound))
 }
 
 /// The lead records with a session not marked ended.
@@ -549,17 +561,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(crate::leads::state::root(d.path())).unwrap();
-        std::fs::write(crate::leads::state::socket(d.path()), "").unwrap();
+        // A server that is up: something listens on the socket.
+        let _server =
+            std::os::unix::net::UnixListener::bind(crate::leads::state::socket(d.path())).unwrap();
         lead_record(d.path(), "AB", false);
         lead_record(d.path(), "WEB", true);
         let ok = script(bin.path(), "echo 'lead-AB 0'; echo 'lead-X 0'");
         assert_eq!(running_leads(d.path(), &ok), (2, None));
-        let fails = script(bin.path(), "echo no server >&2; exit 1");
+        let fails = script(bin.path(), "echo protocol mismatch >&2; exit 1");
         let (n, why) = running_leads(d.path(), &fails);
         assert_eq!(n, 1);
         let why = why.unwrap();
         assert!(
-            why.contains("no server") && why.contains("lead records"),
+            why.contains("protocol mismatch") && why.contains("lead records"),
             "{why}"
         );
         let (n, why) = running_leads(d.path(), Path::new("/nonexistent/tmux"));
@@ -575,6 +589,25 @@ mod tests {
         );
         assert_eq!(n, 1);
         assert!(why.unwrap().contains("timed out"));
+    }
+
+    /// P1 of the third AB-4231 review: a tmux server that exited leaves
+    /// its socket file, and a record nobody ended must not hold a slot of
+    /// the cap then.
+    #[test]
+    fn a_tmux_server_that_is_gone_has_no_leads() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::leads::state::root(d.path())).unwrap();
+        let socket = crate::leads::state::socket(d.path());
+        lead_record(d.path(), "AB", false);
+        let fails = script(bin.path(), "echo gone >&2; exit 1");
+        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(running_leads(d.path(), &fails).0, 1);
+        // Dropping a listener keeps its file, as tmux does.
+        drop(server);
+        assert!(socket.exists());
+        assert_eq!(running_leads(d.path(), &fails), (0, None));
     }
 
     /// N1 of the second AB-4231 review: with only the floor set, the
