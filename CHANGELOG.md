@@ -7,6 +7,11 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: a `ready_aged` lead-demand reason dates from the later
+  of the task's update and the end of its newest attempt group (AB-4157).
+  A group abandoned before any slot was claimed does not update the task,
+  so the reason dated from before the group, and after a lead's clean end
+  the client ignored it and started no lead for the task.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's

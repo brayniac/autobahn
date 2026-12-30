@@ -445,15 +445,24 @@ impl Service {
         // launch. A task labelled needs-owner waits on the owner, not a lead.
         if let Some(m) = q.ready_aged_minutes {
             let age = i64::from(m) * 60_000;
+            // A task dates from the later of its update and the end of its
+            // newest group: abandoning a group before any slot was claimed
+            // leaves the task's updated_at as it was (AB-4157). Every group
+            // of a task counted here has ended, so the newest end is the
+            // largest updated_at.
             let sql = format!(
-                "SELECT {REF} AS task, NULL AS group_id, t.updated_at + ?3 AS since, \
-                 NULL AS body FROM tasks t JOIN projects p ON p.id = t.project_id \
+                "SELECT task, NULL AS group_id, at + ?3 AS since, NULL AS body FROM \
+                 (SELECT {REF} AS task, MAX(t.updated_at, COALESCE((SELECT \
+                     MAX(g.updated_at) FROM attempt_groups g WHERE g.task_id = t.id), 0)) \
+                     AS at \
+                 FROM tasks t JOIN projects p ON p.id = t.project_id \
                  WHERE t.project_id = ?1 AND t.state = 'ready' AND t.proposed = 0 \
-                 AND {UNHELD} AND t.updated_at + ?3 <= ?2 \
+                 AND {UNHELD} \
                  AND NOT EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = t.id \
                      AND l.label = '{NEEDS_OWNER_LABEL}') \
                  AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.task_id = t.id \
-                     AND g.state IN ('open', 'abandoning'))"
+                     AND g.state IN ('open', 'abandoning'))) \
+                 WHERE at + ?3 <= ?2"
             );
             let rows: Vec<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(&p.id)

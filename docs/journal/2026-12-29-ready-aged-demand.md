@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 task: AB-3694
 branch: task/ab-3694
 prs: []
@@ -139,6 +139,30 @@ exempting it from the filter failed both. Verification:
 
 Reopen either if `ready_aged` causes launch churn on projects with
 deliberately parked backlogs despite the opt-in.
+
+## Follow-up: AB-4157
+
+From AB-3694's review, in the `ready_aged` query in
+`crates/autobahn-server/src/service/lead_demand.rs`:
+
+- Abandoning a group before any slot was claimed (`abandon_now` in
+  `service/groups.rs`) sets the group's `updated_at` but not the task's, so
+  `since` was the crossing from before the group. If a lead launched in
+  between and ended clean, the client filtered the task out and no lead
+  started for it. The query now dates from the later of the task's
+  `updated_at` and the largest `updated_at` of its groups; every group of a
+  counted task has ended (none is `open` or `abandoning`), so that is the
+  newest group's end. Touching the task's `updated_at` in `abandon_now` was
+  not chosen: it would change what every other reader of the task sees for
+  a group-only event.
+- No test covered the `abandoning` state in the group condition.
+
+Tests: `ready_aged_dates_from_the_end_of_an_abandoned_group` (a group
+abandoned at T0+180 min gives `since` T0+225 min; it failed on the old
+query, which reported T0+45 min) and
+`ready_aged_skips_a_task_in_an_abandoning_group` (it fails with the
+condition narrowed to `('open')`). `docs/design.md`'s `ready_aged` row says
+the new `since`.
 
 ## Left to do
 

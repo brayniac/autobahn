@@ -782,6 +782,52 @@ async fn ready_aged_also_reports_a_ready_dispatch() {
     assert_eq!(kinds, ["ready_dispatch", "ready_aged", "ready_aged"]);
 }
 
+#[tokio::test]
+async fn ready_aged_dates_from_the_end_of_an_abandoned_group() {
+    // AB-4157: abandoning a group before any slot was claimed leaves the
+    // task's updated_at alone, so dating from it alone gave the old
+    // crossing, which the client filters out after a lead's clean end.
+    let w = world().await;
+    let t = task(&w, "grouped then abandoned").await;
+    create_group(&w, &t, 1).await;
+    w.clock.advance(180 * MIN);
+    w.svc
+        .abandon_group(&w.lead, &gid(1), "wrong base")
+        .await
+        .unwrap();
+    assert_eq!(
+        w.svc.get_task(&w.alice, &t).await.unwrap().task.updated_at,
+        T0,
+        "abandon_now leaves the task's updated_at"
+    );
+    // Not yet aged since the abandon.
+    w.clock.advance(44 * MIN);
+    assert!(of(&demand_with(&w, &aged(45)).await, "ready_aged").is_empty());
+    w.clock.advance(MIN);
+    assert_eq!(
+        of(&demand_with(&w, &aged(45)).await, "ready_aged"),
+        [(t, T0 + 225 * MIN)]
+    );
+}
+
+#[tokio::test]
+async fn ready_aged_skips_a_task_in_an_abandoning_group() {
+    let w = world().await;
+    let t = task(&w, "abandoning").await;
+    create_group(&w, &t, 1).await;
+    // A group waits in abandoning while the task's lease is held; set the
+    // state directly so the group condition, not the lease, leaves it out.
+    sqlx::query("UPDATE attempt_groups SET state = 'abandoning' WHERE id = ?")
+        .bind(gid(1))
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let plain = task(&w, "plain").await;
+    w.clock.advance(60 * MIN);
+    let d = demand_with(&w, &aged(45)).await;
+    assert_eq!(of(&d, "ready_aged"), [(plain, T0 + 45 * MIN)]);
+}
+
 // ---- research_flag --------------------------------------------------------
 
 async fn flag(w: &World) -> String {
