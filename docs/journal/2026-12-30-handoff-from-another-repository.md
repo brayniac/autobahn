@@ -90,4 +90,12 @@ integration tests use local bare repositories, which have no HTTPS or SSH
 form.
 
 Verification on 2026-12-30: the three tests pass, and each fails under its
-mutation (listed in the task's handoff).
+mutation (listed in the task's handoff). `.autobahn/pre-handoff` printed
+`pre-handoff: ok`. `cargo test --locked -p autobahn-client` passed every
+target except `supervisor`, where 4 of 301 tests failed at a host load
+average of about 220. The failing tests were
+`a_burst_at_the_floor_starts_one_job_per_settle_time`,
+`extend_job_while_recovery_watches_moves_the_deadline`,
+`gateway::a_failed_gateway_job_end_does_not_change_the_outcome` and
+`recovery_kills_a_dead_workers_leftover_group`. All four passed when rerun
+on their own.
