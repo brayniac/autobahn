@@ -43,10 +43,11 @@ package when that version is new.
   `asked_age`, `client_applied`), and `needs_conversion`, the count of
   open labelled tasks with no open question. The overview badge counts
   open questions per kind ("1 owner decision, 1 owner action" under
-  "Needs you", whatever state the task is in) and labelled tasks without one as the lead's ("1 to convert"
-  under "With lead"), matching the inbox instead of the bare label. The
-  derived `stage` agrees: the label with no open question sets
-  `needs_owner` and leaves the task in its own stage, not in `needs-you`.
+  "Needs you", whatever state the task is in) and labelled tasks without one
+  as the lead's ("1 to convert" under "With lead"), matching the inbox instead
+  of the bare label. The derived `stage` agrees: the label with no open
+  question sets `needs_owner` and leaves the task in its own stage, not in
+  `needs-you`.
   autobahn-client asks the owner's step on its credentials task as an
   action (`applied_by: "client"`, explicit done/wont options so an older
   server without `kind` files a decision with the same answers), applies
