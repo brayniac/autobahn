@@ -198,8 +198,8 @@ pub trait LeadServer {
     /// (`lead_usage_mark` has a mark).
     async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool>;
     /// Record a dead session's usage from its transcript, in `profile` (the
-    /// `CLAUDE_CONFIG_DIR` it ran under, AB-3041) or else the service's
-    /// own.
+    /// `CLAUDE_CONFIG_DIR` it ran under, AB-3041) or else `$HOME/.claude`
+    /// (AB-4113).
     async fn record_usage(
         &self,
         project: &str,
