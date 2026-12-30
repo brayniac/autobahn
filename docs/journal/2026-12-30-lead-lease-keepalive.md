@@ -47,7 +47,11 @@ from doing so in time:
   session's own stream, so their `last` is known when the empty call is
   decided. A message stamped after now does not count: Claude Code stamps
   messages with the clock the client reads, so a future stamp is a wrong
-  one, and counting it as now would hold the lease until its date. Past the
+  one, and counting it as now would hold the lease until its date. The
+  latest message at or before now is the one that counts
+  (`LeadWindows::until`, `crates/autobahn-types/src/lead.rs`), so one
+  message stamped ahead, after a clock step, does not hide the recent ones
+  and let the lease lapse while the lead works. Past the
   bound the empty call is not sent, `lease_renewed` is false and the note
   says why; the loop goes on, and the next message starts the renewals
   again if the lease is still held. A call the lead makes always renews,
@@ -55,6 +59,14 @@ from doing so in time:
 - `record_on_cadence` takes a clock (`now_ms` in `mcp.rs`, the server's
   manual clock in the tests) and reads `LEAD_QUIET_LIMIT` itself, so the
   bound the tests exercise is the one the MCP server runs.
+- With the subagents recorded first, a server that does not answer would
+  cost one retry budget per subagent (measured against a closed port with a
+  3 s budget: 3.0 s with no subagents, 18.6 s with 5). A subagent call the
+  server did not answer (`tracker::is_unreachable`, or an error
+  `tracker::is_answered` does not call an answer, other than a result of
+  the wrong shape) now ends the call (`NoAnswer`, `record_one`); a refusal
+  or an unreadable subagent file is still only collected in
+  `subagent_errors`.
 - `LeadUsageResult` gains `lease_renewed`, the server's answer for the
   session's own call, so the tool's result says it, as the skill already
   assumed.
@@ -66,8 +78,8 @@ from doing so in time:
   most 30 minutes more, as on main, and never for a lease already lost.
 - The timer loop moved from `Mcp::start_lead_cadence`
   (`crates/autobahn-client/src/mcp.rs`) to `lead_usage::record_on_cadence`,
-  which takes the interval, the quiet bound and a callback, so a test can
-  drive it. A failed recording is reported and the loop goes on.
+  which takes the interval, a clock and a callback, so a test can drive
+  it. A failed recording is reported and the loop goes on.
 - `lease_renewed` is also false for a session that never claimed a lease,
   as on lead-resume's first `record_lead_usage`, which comes before
   `claim_lead`; its doc comment says so.
@@ -108,8 +120,19 @@ a manual clock that the recorder also reads:
   an appended message, expired once quiet again. It pins the bound: it fails
   with the bound at 1 hour or at 3 hours.
 - `a_message_in_the_future_does_not_renew`: a recorded message stamped 15
-  minutes ahead renews nothing until its time has come. Fails when a future
+  minutes ahead, the only one in the transcript, renews nothing until its
+  time has come. Fails when a future
   stamp counts as now.
+- `a_message_ahead_of_the_clock_does_not_hide_a_recent_one`: a message
+  stamped 50 minutes ahead beside one 20 minutes old; renewed. Fails with
+  the latest message of all compared with now.
+- `an_unanswering_server_costs_one_retry_budget_for_all_subagents`: five
+  subagents against a closed port with a 2 s budget; the call ends in about
+  2 s. Fails (13 s) when a subagent's unanswered call is only collected. A
+  server that accepts and never answers ends it the same way, after the
+  tracker's 30 s connect timeout; that case is not in the test, for its
+  length. `a_server_without_subagent_marks_is_refused_per_subagent` now has
+  two subagents, both refused: an answered error does not stop the rest.
 - `a_leads_own_call_renews_with_no_new_message`: with nothing new and a
   latest message 3 hours old, a call naming the session, a default call
   without a tool-use id and one whose call the session's transcript holds
@@ -135,9 +158,9 @@ Verification: `cargo test --locked -p autobahn-client`.
   if reading large transcripts every 10 minutes shows up as a cost.
 - The bound is on the session's activity, not its age: the case this task
   fixes is a lead whose own transcript is still while a subagent works, and
-  a working reviewer writes messages to its own transcript. The lead chose 2 hours in
-  the T2 review of 311508d (finding F1). Reopen if a lead loses its lease
-  while a subagent is still working.
+  a working reviewer writes messages to its own transcript. The lead chose
+  2 hours in the T2 review of 311508d (finding F1). Reopen if a lead loses
+  its lease while a subagent is still working.
 - An empty `record_lead_usage` rather than `renew_lead`: the client does
   not know the lease's scope, and `renew_for_usage` renews every lease the
   session holds in the project, as the recorder did before. It needs no

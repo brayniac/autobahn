@@ -567,6 +567,11 @@ async fn a_server_without_subagent_marks_is_refused_per_subagent() {
         sub_msg("w1", "2026-12-10T01:01:00Z", 100),
     )
     .unwrap();
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1/subagents/agent-xray.jsonl"),
+        sub_msg("x1", "2026-12-10T01:02:00Z", 100),
+    )
+    .unwrap();
 
     let r = client
         .record_lead_usage(&profile, "WEB", "lead-1")
@@ -574,13 +579,15 @@ async fn a_server_without_subagent_marks_is_refused_per_subagent() {
         .unwrap();
     assert_eq!(r.recorded, 1, "the session's own transcript is recorded");
     assert!(r.subagents.is_empty(), "{:?}", r.subagents);
-    assert_eq!(r.subagent_errors.len(), 1, "{:?}", r.subagent_errors);
-    assert!(
-        r.subagent_errors[0].contains("agent watch")
-            && r.subagent_errors[0].contains("Upgrade autobahn-server"),
-        "{:?}",
-        r.subagent_errors
-    );
+    // The server answered, so one subagent's refusal does not stop the next.
+    assert_eq!(r.subagent_errors.len(), 2, "{:?}", r.subagent_errors);
+    for (e, agent) in r.subagent_errors.iter().zip(["agent watch", "agent xray"]) {
+        assert!(
+            e.contains(agent) && e.contains("Upgrade autobahn-server"),
+            "{:?}",
+            r.subagent_errors
+        );
+    }
     let p = svc.project_usage(&alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 5, "no subagent window stored");
 }
@@ -1679,8 +1686,9 @@ async fn a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message() {
 async fn a_message_in_the_future_does_not_renew() {
     let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
     let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
-    // Within the server's skew, so it is recorded.
-    append(&path, &msg("m2", &stamp(LEASE_T0 + 15 * MINUTE), 1));
+    // Within the server's skew, so it is recorded. The earlier message is
+    // removed: it is recent, so it would renew.
+    std::fs::write(&path, msg("m2", &stamp(LEASE_T0 + 15 * MINUTE), 1)).unwrap();
     let r = client
         .record_lead_usage(&profile, "WEB", "lead-1")
         .await
@@ -1693,6 +1701,23 @@ async fn a_message_in_the_future_does_not_renew() {
         Some(LEASE_T0 + 30 * MINUTE)
     );
     // Once that time has come, the message counts.
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+}
+
+/// A message stamped ahead of the clock does not hide the recent ones: the
+/// latest message at or before now is the one that counts.
+#[tokio::test]
+async fn a_message_ahead_of_the_clock_does_not_hide_a_recent_one() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    append(&path, &msg("m2", &stamp(LEASE_T0 + 50 * MINUTE), 1));
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1);
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    // The message of 02:50 is 20 minutes old.
     advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
 }
 
@@ -1777,4 +1802,58 @@ async fn a_failed_recording_does_not_end_the_recorder() {
         while next_result(&mut rx).await != Ok((0, true)) || lease(&svc, &alice).await != want {}
     })
     .await;
+}
+
+/// A recording with several subagents against a server that does not
+/// answer ends after one retry budget, not one per subagent. (A server that
+/// accepts and never answers ends it the same way, after the tracker's
+/// 30-second connect timeout.)
+#[tokio::test]
+async fn an_unanswering_server_costs_one_retry_budget_for_all_subagents() {
+    use autobahn_client::tracker::RetryPolicy;
+    use std::time::{Duration, Instant};
+
+    let budget = Duration::from_secs(2);
+    let policy = RetryPolicy {
+        first_delay: Duration::from_millis(100),
+        max_delay: Duration::from_millis(500),
+        budget,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(dir.join("lead-1/subagents")).unwrap();
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 5),
+    )
+    .unwrap();
+    for a in 0..5 {
+        std::fs::write(
+            dir.join(format!("lead-1/subagents/agent-a{a}.jsonl")),
+            sub_msg(&format!("s{a}"), "2026-12-10T01:01:00Z", 1),
+        )
+        .unwrap();
+    }
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    {
+        let client = Client {
+            tracker: Tracker::with_policy(&format!("http://{addr}"), "tok", policy),
+            agent: "claude-code".into(),
+            default_dir: tmp.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        let started = Instant::now();
+        let e = client
+            .record_lead_usage_at(&profile, "WEB", "lead-1", None)
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(took < budget * 2, "{addr}: {took:?} for 5 subagents: {e:#}");
+        assert!(format!("{e:#}").contains("did not answer"), "{addr}: {e:#}");
+    }
 }
