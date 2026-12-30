@@ -2071,6 +2071,11 @@ async fn slots_are_added_to_an_open_group() {
         .await
         .unwrap();
     assert_eq!(slots(&s, &g).await.len(), 4, "{v:?}");
+    // A first add repeated no request, so it says nothing of one (AB-4397).
+    assert!(
+        !v.warnings.iter().any(|w| w.contains("repeated the pending")),
+        "{v:?}"
+    );
     // The call dispatched slot 1; the pass runs the rest after it.
     assert_eq!(v.jobs.len(), 2, "{v:?}");
     wait_done(&d, &v.jobs[1].id, 60).await;
@@ -2336,8 +2341,10 @@ async fn repeat_the_add(s: &Setup, cfg: &Path, g: &str) {
         .await;
     let all = slots(s, g).await;
     assert_eq!(all.len(), 3, "each slot once: {all:?} {v}");
+    let w = v["warnings"].to_string();
     assert!(
-        v["warnings"].to_string().contains("repeated the pending"),
+        w.contains("repeated the pending")
+            && w.contains("had added its slots [2], so no new slots were added"),
         "the repeat says it added no new slots: {v}"
     );
     assert!(
@@ -2529,6 +2536,142 @@ async fn a_repeat_on_a_finished_group_clears_the_request() {
     go(&s, &job);
     c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
         .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on a group abandoned in between,
+/// clears the request and says the group takes no more slots, not that
+/// another identical call adds new ones; the next add is refused
+/// (AB-4397).
+#[tokio::test]
+async fn a_repeat_on_an_abandoned_group_promises_no_more_slots() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let _: Value = other_tracker(&s)
+        .call("abandon_group", json!({ "group": g, "reason": "test" }))
+        .await
+        .unwrap();
+    assert_eq!(group(&s, &g).await["state"], "abandoned");
+    let mut c = McpProc::start(&s, &cfg).await;
+    let call = json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] });
+    let r = c.call_raw("dispatch", call.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("is abandoned")
+            && m.contains("were already added")
+            && m.contains("the group takes no more slots")
+            && !m.contains("adds new slots"),
+        "{m}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .is_none_or(|f| f.pending_add.is_none())
+    );
+    let r = c.call_raw("dispatch", call).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("takes no more slots"), "{r}");
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, while the added slot's job runs
+/// here, returns the group view and clears the request (AB-4397). Keeping
+/// it left the group refusing every other add.
+#[tokio::test]
+async fn a_repeat_while_a_slot_runs_here_clears_the_request() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    let v = c
+        .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+        .await;
+    let job = v["jobs"][1]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_some(),
+        "dispatch(task, group) leaves the request"
+    );
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(slots(&s, &g).await.len(), 3, "{v}");
+    assert!(
+        v["warnings"].to_string().contains("no new slots were added"),
+        "{v}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "a slot running here clears the request"
+    );
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on an open group whose last slot is
+/// claimed elsewhere, finds no planned slot: it clears the request and
+/// says the slots were already added (AB-4397).
+#[tokio::test]
+async fn a_repeat_with_no_planned_slot_clears_the_request() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    run_next_slot(&mut c, &s, &g).await;
+    // Slot 2 is claimed by a job of no client of this state directory.
+    let _: Value = other_tracker(&s)
+        .call(
+            "claim_task",
+            json!({ "task": "WEB-1", "group": g, "slot": 2,
+                    "agent": { "agent": "claude-code", "model": "opus",
+                               "session_id": "0123456789abcdef" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group(&s, &g).await["state"], "open");
+    let r = c
+        .call_raw(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("has no planned slot") && m.contains("were already added"),
+        "{m}"
+    );
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "no planned slot clears the request"
+    );
     c.stdin = None;
     let _ = c.child.wait().await;
 }
