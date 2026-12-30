@@ -44,10 +44,13 @@ Follow-up of [`2026-12-29-web-oidc-login.md`](2026-12-29-web-oidc-login.md)
 
 ## Verification
 
-`cargo test --locked -p autobahn-server --lib --test web_login`; see the
-handoff of AB-4136 for the result and the mutation checks (each new test
-failed with the old check, or with `session_id` also accepting
-`autobahn_session`).
+- `cargo test --locked -p autobahn-server --lib --test web_login` at 471735a:
+  131 and 18 passed.
+- With the old `issuer.starts_with("https://")` put back,
+  `uppercase_https_issuer_needs_https_endpoints` failed.
+- With `session_id` also accepting `autobahn_session`
+  (`.or_else(|| cookie_from_header(h, COOKIE_INSECURE))`),
+  `with_secure_cookies_only_the_prefixed_cookie_counts` failed: 200, not 401.
 
 ## Left to do
 
