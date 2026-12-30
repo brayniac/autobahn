@@ -334,6 +334,28 @@ pub struct Task {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
+    /// The derived SDLC stage (docs/pipeline.md): inbox, backlog, research,
+    /// ready, development, measuring, review, merge, needs-you, blocked,
+    /// done or canceled. The blocked stage is narrower than the blocked task
+    /// state: a parked experiment is measuring and a task waiting for a
+    /// person is needs-you. Derived at read time, never stored; set by
+    /// get_task, search_tasks and project_brief, null elsewhere.
+    /// Presentation only: no behaviour reads it.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// One line on what the task is doing or waiting on, derived with
+    /// `stage` (null in project_brief, for size). Presentation, not
+    /// contract: do not parse it.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_detail: Option<String>,
+    /// Whether the owner must act: an open owner question (ask_owner), or an
+    /// open task labelled needs-owner. Derived with `stage` and set on the
+    /// same reads; true on a task being worked on too, whatever its stage.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_owner: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

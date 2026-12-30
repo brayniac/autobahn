@@ -7,6 +7,74 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: task reads carry a derived SDLC stage (AB-4044;
+  `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
+  return `stage` (one of inbox, backlog, research, ready, development,
+  measuring, review, merge, needs-you, blocked, done, canceled — the
+  `blocked` stage is narrower than the `blocked` state: a parked
+  experiment is `measuring`, a task waiting for a person is `needs-you`)
+  and `needs_owner` (an open owner question, or an open task labelled
+  `needs-owner`); `get_task` and a full `search_tasks` also return
+  `stage_detail`, one line on what the task is doing or waiting on,
+  which is presentation, not contract. The fields are derived at read
+  time from existing data (`crates/autobahn-server/src/service/stage.rs`)
+  and never stored; no behaviour reads them, no tool takes them, and
+  other reads omit them. The merge stage ("accepted, unmerged") stays
+  shut while the newest dispatched job's attempt is not yet uploaded,
+  except for a job its holder released without a handoff, which never
+  ran.
+- The web inbox's "Unstructured" owner-question section is gone, and an
+  owner's own to-do is a question the owner ticks off (AB-3986).
+  `ask_owner` takes `kind`: `decision` (the default; everything as before)
+  or `action` — something only the owner can do, stated as one plain line
+  of at most 200 characters (the steps go in `context`), with `options`
+  and `recommendation` left out, defaulting to `done` ("Done") and `wont`
+  ("Not doing this"), recommending `done`. The kind shows in
+  `get_question`, `get_task`, `lead_demand`'s `client_questions` and the
+  push notification's payload. The inbox lists an open decision as a
+  question card and an open action under "Waiting on you" as one line with
+  its answers, context folded, through the same answer path — never
+  "answer by editing the task"; a task with both shows each once. A
+  labelled task with no open question shows only as a "needs conversion"
+  count: lead hygiene debt, not something the owner reads. `/inbox.json`
+  drops `unstructured` and adds `waiting`, the open actions (`id`,
+  `anchor`, `reference`, `project`, `title`, `action`, `context_html`,
+  `options`, `recommendation`, `allow_other`, `asked_by`, `asked`,
+  `asked_age`, `client_applied`), and `needs_conversion`, the count of
+  open labelled tasks with no open question. The overview badge counts
+  open questions per kind ("1 owner decision, 1 owner action" under
+  "Needs you", whatever state the task is in) and labelled tasks without one
+  as the lead's ("1 to convert" under "With lead"), matching the inbox instead
+  of the bare label. The derived `stage` agrees: the label with no open
+  question sets `needs_owner` and leaves the task in its own stage, not in
+  `needs-you`.
+  autobahn-client asks the owner's step on its credentials task as an
+  action (`applied_by: "client"`, explicit done/wont options so an older
+  server without `kind` files a decision with the same answers), applies
+  an answer with a note saying it keeps checking, and withdraws an open
+  one when a later check passes and it closes the task. A failed ask, a
+  `done` while the login still fails, and a task held by an older client's
+  state file are asked again on the same task the next round; a `wont` is
+  not asked again. The lead skills
+  (delegate, lead-resume, lead-suspend, research) state the contract in a
+  sentence and point at "Owner questions" in lead-resume's
+  `references/unattended.md`: a decision is `ask_owner`, an owner action
+  is `ask_owner` with `kind: "action"`, never the label alone; applying an
+  answer that leaves the owner work asks the action first; a dated
+  reminder takes no label and goes `blocked` on `external`; a labelled
+  task with no open question is converted on sight. autobahn-skills goes
+  to 0.4.28.
+  Migration 0033 adds `owner_questions.kind` with a `decision` default.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE owner_questions DROP COLUMN kind;
+  DELETE FROM _sqlx_migrations WHERE version = 33;
+  COMMIT;
+  ```
+
 - autobahn-client: the background recorder of a lead session's usage runs
   every 10 minutes instead of 30, and renews the session's lead lease also
   when the session has no new message, by sending `record_lead_usage` with
@@ -422,6 +490,11 @@ package when that version is new.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
   dispatch says the request is cleared, so the next identical call adds.
+- autobahn-server: a `ready_aged` lead-demand reason dates from the later
+  of the task's update and the end of its newest attempt group (AB-4157).
+  A group abandoned before any slot was claimed does not update the task,
+  so the reason dated from before the group, and after a lead's clean end
+  the client ignored it and started no lead for the task.
 
 ## 0.1.36 - 2026-12-28
 
