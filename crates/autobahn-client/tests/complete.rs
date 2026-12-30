@@ -318,6 +318,78 @@ async fn a_job_branch_with_an_uncommitted_worktree_is_kept() {
     assert_eq!(g.removed_worktrees.len(), 1);
 }
 
+/// A job worktree whose `.git` the worker rewrote to name a decoy
+/// repository is kept, and `complete` runs no git in it (AB-2546): the
+/// decoy's index, which `git status` there would refresh, is unchanged,
+/// and its status (dirty) is not what keeps the worktree.
+#[tokio::test]
+async fn a_job_worktree_whose_git_file_was_redirected_runs_no_git() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let wt = s._tmp.path().join("state/jobs/redir/worktree");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "task/web-1-redir",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let decoy = s._tmp.path().join("decoy");
+    git(
+        s._tmp.path(),
+        &["init", "--quiet", "-b", "main", decoy.to_str().unwrap()],
+    );
+    std::fs::write(decoy.join("d.txt"), "d\n").unwrap();
+    git(&decoy, &["add", "d.txt"]);
+    git(
+        &decoy,
+        &[
+            "-c",
+            "user.name=d",
+            "-c",
+            "user.email=d@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "d",
+        ],
+    );
+    // A stat change with the same contents: `git status` there would
+    // rewrite the index. And an untracked file: it would report dirty.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(decoy.join("d.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::write(decoy.join("untracked.txt"), "u\n").unwrap();
+    let index = std::fs::read(decoy.join(".git/index")).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", decoy.join(".git").display()),
+    )
+    .unwrap();
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(wt.exists(), "{w}");
+    assert!(w.contains("is not in"), "{w}");
+    assert!(!w.contains("uncommitted"), "{w}");
+    assert!(g.removed_worktrees.is_empty(), "{w}");
+    assert_eq!(std::fs::read(decoy.join(".git/index")).unwrap(), index);
+}
+
 #[tokio::test]
 async fn a_local_branch_with_an_unpushed_commit_is_kept() {
     let s = setup().await;

@@ -2308,6 +2308,39 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
     );
 }
 
+/// S9 with a `.git` the worker rewrote to name a decoy repository outside
+/// the job (AB-2546): the dead owner's git left `index.lock` in the decoy,
+/// and recovery, which finds the git directory from the files and not by
+/// git in the tree, leaves it there and says why.
+#[tokio::test]
+async fn recovery_removes_no_index_lock_a_redirected_git_file_names() {
+    let s = setup().await;
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "{QUICK}\ngit init --quiet {d}\nprintf 'gitdir: {d}/.git\\n' > .git\n",
+        d = decoy.display()
+    );
+    let mut b = D::new(worker(&script(&s, "redirect.sh", &body)));
+    b.hooks.exit_after = Some("in_finishing_git".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    let lock = decoy.join(".git/index.lock");
+    wait_file(&lock, 30).await;
+    d.job(&id).await.unwrap();
+    let j = wait_done(&d, &id, 60).await;
+    assert!(lock.exists(), "recovery removed {}: {j:?}", lock.display());
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("did not look for a leftover index.lock")),
+        "{:?}",
+        j.warnings
+    );
+}
+
 /// Row 20 and row 49: dying after `released`; recovery completes the
 /// upload and removes the pushed job's worktree.
 #[tokio::test]

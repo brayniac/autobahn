@@ -351,21 +351,30 @@ async fn resolve_group_remote(repo: &Repo, fallback: &str, url: &str) -> Result<
     }
 }
 
+/// The job tree at `path`, a worktree `git worktree list` in `repo` named,
+/// opened once its `.git` is checked to be the one `repo` registered for it
+/// ([`crate::git::job_tree_git_dir`]), so git here reads the shared
+/// repository and the tree's files, not a repository a worker's rewritten
+/// `.git` names (AB-2546). The job may be gone, and with it its sandbox, so
+/// no git runs in a tree that is not a linked worktree of `repo`: a
+/// sandboxed job's own clone is not, and is never listed here unless its
+/// path once held another worktree. Its worker could run any program, so
+/// its status sees changes inside submodules, as `git status` does (AB-87).
+async fn registered_job_tree(repo: &Repo, path: &Path) -> Result<Repo> {
+    if crate::dispatch::is_own_clone(path) {
+        bail!("it is a job's own clone, not a worktree of this repository");
+    }
+    let common = crate::shared_state::common_dir(repo).await?;
+    crate::git::job_tree_git_dir(path, Some(&common))?;
+    Ok(Repo::open_job_tree(path).await?.for_job(None))
+}
+
 async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c: &mut Cleanup) {
-    // A sandboxed job's own clone is not a worktree of `repo`, so it is not
-    // listed here; [`dispatch::is_own_clone`] is a second guard. Any other
-    // job's worker could run any program, so its status sees changes inside
-    // submodules, as `git status` does (AB-87).
-    let dirty = match Repo::open_job_tree(path).await {
-        Ok(wt) => {
-            let wt = match crate::dispatch::is_own_clone(path) {
-                true => wt,
-                false => wt.for_job(None),
-            };
-            wt.git(&["status", "--porcelain", "--untracked-files=normal"])
-                .await
-                .map(|s| !s.is_empty())
-        }
+    let dirty = match registered_job_tree(repo, path).await {
+        Ok(wt) => wt
+            .git(&["status", "--porcelain", "--untracked-files=normal"])
+            .await
+            .map(|s| !s.is_empty()),
         Err(e) => Err(e),
     };
     let label = match branch {
@@ -857,7 +866,7 @@ impl<'a> GroupCleanupCtx<'a> {
                         let Some(target) = detached_targets.get(&canon(path)) else {
                             continue;
                         };
-                        let head = match Repo::open_job_tree(path).await {
+                        let head = match registered_job_tree(self.repo, path).await {
                             Ok(wt) => wt.git(&["rev-parse", "HEAD"]).await,
                             Err(e) => Err(e),
                         };

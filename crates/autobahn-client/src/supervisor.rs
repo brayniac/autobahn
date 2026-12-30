@@ -4687,6 +4687,8 @@ fn in_finishing_git_hook(sup: &Sup) {
     {
         let _ = std::fs::write(sup.ctl.join("hook-sleep.pid"), c.id().to_string());
     }
+    // The dead owner's git ran wherever the tree's `.git` pointed, so this
+    // stand-in asks git too (debug builds only; recovery does not).
     if let Ok(out) = std::process::Command::new("git")
         .args(["rev-parse", "--git-path", "index.lock"])
         .current_dir(sup.worktree())
@@ -5547,11 +5549,15 @@ async fn forget_group_branch(sup: &Sup) -> Option<String> {
                 bail!("its tip {t} was not pushed");
             }
             if spec.worktree.exists() {
-                let wt = Repo::open_job_tree(&spec.worktree).await?;
-                if wt.branch().await.ok().as_deref() == Some(spec.branch.as_str()) {
-                    // Detaches HEAD without touching the files.
-                    wt.git(&["update-ref", "--no-deref", "HEAD", t]).await?;
-                }
+                let common = shared_state::common_dir(&repo).await?;
+                crate::git::detach_job_head(
+                    &spec.worktree,
+                    &common,
+                    sup.profile(),
+                    &spec.branch,
+                    t,
+                )
+                .await?;
             }
             shared_state::delete_job_branch(&repo, &spec.branch).await?;
             shared_state::forget_job_branch(&repo, &spec.branch).await;
@@ -6543,24 +6549,32 @@ async fn finishing_args(
     written: &(Option<String>, Option<String>),
 ) -> Result<FinishArgs> {
     // The dead owner's group and the worker's are dead, so no git process
-    // holds it; a commit with it present fails.
-    if let Ok(out) = tokio::process::Command::new("git")
-        .args(["rev-parse", "--git-path", "index.lock"])
-        .current_dir(sup.worktree())
-        .output()
-        .await
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            let p = sup.worktree().join(p);
-            if p.is_file() {
-                let _ = std::fs::remove_file(&p);
-                let _ = sup.save(|s| {
-                    s.job
-                        .warnings
-                        .push(format!("recovery removed a leftover {}", p.display()))
-                });
+    // holds it; a commit with it present fails. The git directory is found
+    // from the files, not by git in the tree, whose `.git` the worker could
+    // have pointed at another repository (AB-2546).
+    if sup.worktree().exists() {
+        let common = match Repo::open(&sup.spec.repo_root).await {
+            Ok(repo) => shared_state::common_dir(&repo).await.ok(),
+            Err(_) => None,
+        };
+        let note = match crate::git::job_tree_git_dir(sup.worktree(), common.as_deref()) {
+            Ok(gd) => {
+                let p = gd.join("index.lock");
+                // Not followed: a symlink named `index.lock` is removed
+                // itself, and holds a commit off as a file does.
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) if !m.is_dir() => std::fs::remove_file(&p)
+                        .ok()
+                        .map(|_| format!("recovery removed a leftover {}", p.display())),
+                    _ => None,
+                }
             }
+            Err(e) => Some(format!(
+                "recovery did not look for a leftover index.lock: {e:#}"
+            )),
+        };
+        if let Some(n) = note {
+            let _ = sup.save(|s| s.job.warnings.push(n));
         }
     }
     let succeeded = if fi.recovered {
