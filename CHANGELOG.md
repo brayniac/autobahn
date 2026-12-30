@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.37 - 2026-12-30
+
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -230,7 +232,7 @@ package when that version is new.
   1,000 pairs exits 1 on any failed pair. On success the run's last line
   is now a summary with attempted, judged and failed counts (on failure
   the error follows it), so the next incident is diagnosable from the
-  daily log's tail.
+  daily log's tail. researcher goes to 0.9.10.
 - Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
   audit in `docs/web-ui-audit.md`, taken against the committed
   `seed_ui_fixture` example). The task page shows every time, History
@@ -581,6 +583,22 @@ package when that version is new.
   so the reason dated from before the group, and after a lead's clean end
   the client ignored it and started no lead for the task.
 
+- autobahn-client: an unattended lead session may dispatch only workers on
+  the subscription it was launched under or `billing = "local"` workers
+  (AB-3126). `dispatch` refuses any other worker before claiming the task,
+  with an error naming the worker's subscription and the lead's; an attempt
+  group with such a worker is refused whole. A dispatch from any other
+  caller of a worker off `[leads] subscription` carries a warning and runs.
+  A lead launch records its subscription in the session's
+  `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
+  older client has no such variable and may dispatch only local workers
+  until it is relaunched. An unattended lead's client leaves a group slot
+  or a parked experiment task off its subscription for the service or an
+  attended client: no `stopped` in the group file and no try counted.
+  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
+  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
+  Codex profile, whose lead is otherwise treated as attended.
+
 ## 0.1.36 - 2026-12-28
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
@@ -906,21 +924,6 @@ researcher to 0.9.9.
   paced limit and when the burn window opens. A reading whose reset has
   passed is now unknown (a notice, no pause) rather than a fresh window.
   Older clients refuse a client.toml with the new keys.
-- autobahn-client: an unattended lead session may dispatch only workers on
-  the subscription it was launched under or `billing = "local"` workers
-  (AB-3126). `dispatch` refuses any other worker before claiming the task,
-  with an error naming the worker's subscription and the lead's; an attempt
-  group with such a worker is refused whole. A dispatch from any other
-  caller of a worker off `[leads] subscription` carries a warning and runs.
-  A lead launch records its subscription in the session's
-  `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
-  older client has no such variable and may dispatch only local workers
-  until it is relaunched. An unattended lead's client leaves a group slot
-  or a parked experiment task off its subscription for the service or an
-  attended client: no `stopped` in the group file and no try counted.
-  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
-  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
-  Codex profile, whose lead is otherwise treated as attended.
 
 ### Changed
 
