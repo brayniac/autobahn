@@ -5091,8 +5091,7 @@ fn gone_notice(s: &Setup) -> String {
 
 /// What client.toml's worker pi-local with `token_env = "WORKER_TOKEN"` is
 /// told to correct.
-const ENV_ADVICE: &str =
-    "correct the variable WORKER_TOKEN that client.toml names for worker pi-local, and restart \
+const ENV_ADVICE: &str = "correct the variable WORKER_TOKEN that client.toml names for worker pi-local, and restart \
      the client";
 
 /// Dispatch a gated job with `w`, revoke its token while the worker runs,

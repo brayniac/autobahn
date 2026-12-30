@@ -84,14 +84,13 @@ warning and the rendered `supervisor_gone` notice name the 401 and
 client.toml, do not say "did not respond", and do not contain the token.
 `an_unreachable_server_before_the_push_keeps_its_message` stops the test
 proxy and checks the old warning and no mention of the token.
-`a_refused_inline_token_is_named_as_client_tomls_token` checks the advice
-for an inline token. `a_token_refused_for_whoami_is_named_once_and_cleared_after`
-kills the supervisor, lets the worker finish, revokes the token, runs
-recovery twice (one whoami warning, `token_refused` and the notice name the
-variable), then once with the server unreachable (`token_refused` cleared,
-the notice no longer blames the token).
-`a_token_refused_at_the_side_handoff_is_named` revokes the token at the
-`before_side_handoff` pause.
+`a_refused_inline_token_is_named_as_client_tomls_token` checks the advice for an
+inline token. `a_token_refused_for_whoami_is_named_once_and_cleared_after` kills
+the supervisor, lets the worker finish, revokes the token, runs recovery twice
+(one whoami warning, `token_refused` and the notice name the variable), then
+once with the server unreachable (`token_refused` cleared, the notice no longer
+blames the token). `a_token_refused_at_the_side_handoff_is_named` revokes the
+token at the `before_side_handoff` pause.
 
 Verification on 2026-12-30, on a host at load average 170 to 220:
 `.autobahn/pre-handoff` printed `pre-handoff: ok`.

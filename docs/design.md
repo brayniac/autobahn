@@ -7907,20 +7907,19 @@ fallback after a failed `finish`, recovery, the stop path):
      the newest handoff over that session's own.
 
    A server that does not respond is not a refusal. `get_task` and
-   `write_handoff` are both repeated within the retry budget
-   (`repeat_for_tool`, `tracker.rs:217-226`, lists both as safe to send
-   twice). If the budget runs out on either, the owner applies S2 step 5:
-   it records no error about the handoff, adds the warning "the server did
-   not respond before the side-branch handoff; the next recovery retries",
-   or for a 401 for its token the warning of S2 step 5 that names the
-   refused token, and exits at its resume point. `side_branch` is already recorded, so the
-   next recovery's step 1 pushes a tip the remote has, and its step 2 runs
-   the three tests above again; the second test finds a `write_handoff`
-   that was applied but whose response was lost, so it is not written
-   twice. A `write_handoff` repeated within one budget after a lost
-   response can store a second handoff with the same body and code; stage
-   1 accepts that ("Retrying server calls"), since the newest handoff a
-   reader takes is the same.
+   `write_handoff` are both repeated within the retry budget (`repeat_for_tool`,
+   `tracker.rs:217-226`, lists both as safe to send twice). If the budget runs
+   out on either, the owner applies S2 step 5: it records no error about the
+   handoff, adds the warning "the server did not respond before the side-branch
+   handoff; the next recovery retries", or for a 401 for its token the warning
+   of S2 step 5 that names the refused token, and exits at its resume point.
+   `side_branch` is already recorded, so the next recovery's step 1 pushes a tip
+   the remote has, and its step 2 runs the three tests above again; the second
+   test finds a `write_handoff` that was applied but whose response was lost, so
+   it is not written twice. A `write_handoff` repeated within one budget after a
+   lost response can store a second handoff with the same body and code; stage 1
+   accepts that ("Retrying server calls"), since the newest handoff a reader
+   takes is the same.
 3. Keep the worktree.
 4. Upload the attempt with `outcome = failed`, an error naming the lost
    lease and the side branch, and `code` set to the side branch's commit,
