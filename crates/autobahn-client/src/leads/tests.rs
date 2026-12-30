@@ -160,6 +160,10 @@ struct FakeMux {
     oom: Mutex<Vec<(String, tmux::Oom)>>,
     /// The units each journal read asked for.
     journal_reads: Mutex<Vec<Vec<String>>>,
+    /// A state directory whose `locks/host.lock` each launch tries, and
+    /// whether the lock was free then, one entry per launch.
+    host_lock_probe: Mutex<Option<PathBuf>>,
+    host_lock_free_at_launch: Mutex<Vec<bool>>,
 }
 
 impl FakeMux {
@@ -204,6 +208,10 @@ impl Mux for &FakeMux {
         self.panes.lock().unwrap().keys().cloned().collect()
     }
     fn launch(&self, l: &Launch) -> Result<()> {
+        if let Some(sd) = self.host_lock_probe.lock().unwrap().as_ref() {
+            let free = crate::host::try_lock(sd).unwrap().is_some();
+            self.host_lock_free_at_launch.lock().unwrap().push(free);
+        }
         self.launched.lock().unwrap().push(l.clone());
         self.panes.lock().unwrap().insert(
             l.session.clone(),
@@ -2158,10 +2166,17 @@ async fn leads_check_prints_the_route() {
         login.repo.to_str().unwrap()
     );
     let none = cfg(&project.replace("{subs}", ""));
-    let (text, _) =
-        super::cli::check_with(&args, &none, sd.path(), Some("AB"), &budget, &login.env)
-            .await
-            .unwrap();
+    let (text, _) = super::cli::check_with(
+        &args,
+        &none,
+        sd.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        Path::new("/nonexistent/meminfo"),
+    )
+    .await
+    .unwrap();
     assert!(
         text.contains("route: under no subscription (no [leads] subscription is configured"),
         "{text}"
@@ -2170,10 +2185,17 @@ async fn leads_check_prints_the_route() {
         "{}[subscriptions.a]\nvendor = \"claude\"\n",
         project.replace("{subs}", "subscriptions = [\"a\"]\n")
     ));
-    let (text, code) =
-        super::cli::check_with(&args, &unserved, sd.path(), Some("AB"), &budget, &login.env)
-            .await
-            .unwrap();
+    let (text, code) = super::cli::check_with(
+        &args,
+        &unserved,
+        sd.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        Path::new("/nonexistent/meminfo"),
+    )
+    .await
+    .unwrap();
     assert!(
         text.contains("route: no launch: no [leads] subscription applies")
             && text.contains("vendor \"claude-lead\""),
@@ -3595,4 +3617,308 @@ async fn the_services_own_login_without_the_lead_tools_is_not_launched() {
         "{}",
         pf.message
     );
+}
+
+/// A meminfo file under `w`'s tmp dir with `avail_mib` MiB available.
+fn fake_meminfo(w: &World, avail_mib: u64) -> PathBuf {
+    let p = w.tmp.path().join("meminfo");
+    std::fs::write(
+        &p,
+        format!(
+            "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+            128 * 1024 * 1024,
+            avail_mib * 1024
+        ),
+    )
+    .unwrap();
+    p
+}
+
+/// AB-4231: under `[host] min_available_mib` a launch is deferred with a
+/// notice naming the gate; over it the launch proceeds, its scope carries
+/// the configured memory bounds, and the notice clears.
+#[tokio::test]
+async fn the_host_floor_defers_a_launch_until_memory_frees() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nlead_memory_high_mib = 2048\n\
+         lead_memory_max_mib = 3072\n{AB}"
+    ));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(|n| n.kind == "host-min_available_mib"
+            && n.message.contains("min_available_mib: 4096 MiB available")),
+        "{n:?}"
+    );
+    lp.meminfo = fake_meminfo(&w, 16384);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(
+        w.mux.launches()[0].props,
+        ["--property=MemoryHigh=2048M", "--property=MemoryMax=3072M"]
+    );
+    assert!(
+        !read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind.starts_with("host")),
+        "the host notice clears"
+    );
+}
+
+/// AB-4231: `[host] max_agent_jobs` counts lead sessions; at the cap the
+/// next project's launch waits.
+#[tokio::test]
+async fn the_agent_cap_defers_a_second_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    let c = cfg(&format!(
+        "[host]\nmax_agent_jobs = 1\n{AB}[leads.projects.CD]\nrepo = \"/src/cd\"\n"
+    ));
+    w.demand("AB", 20 * MIN);
+    w.demand("CD", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    let up = ["AB", "CD"].iter().filter(|k| w.mux.exists(k)).count();
+    assert_eq!(up, 1, "one lead under a cap of one");
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "host-max_agent_jobs" && n.message.contains("max_agent_jobs")),
+        "{n:?}"
+    );
+}
+
+/// AB-4231: `leads check` prints the host gate with the current reading,
+/// and the scope bounds; at the floor it names the gate, and that is not a
+/// fault of the setup.
+#[tokio::test]
+async fn leads_check_prints_the_host_gate_and_reading() {
+    let login = Login::new();
+    let w = World::new();
+    let args = super::cli::Args {
+        config: None,
+        state_dir: None,
+        server: None,
+        token: None,
+        command: None,
+    };
+    let budget =
+        crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(|_, _| {
+            anyhow::bail!("no reading")
+        }))));
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nmax_agent_jobs = 4\n\
+         job_memory_max_mib = 4096\n\
+         [leads]\nenabled = true\ntmux = \"/nonexistent/tmux\"\n\
+         [leads.projects.AB]\nrepo = {:?}\ncommand = [\"/opt/claude-lead\"]\n",
+        login.repo.to_str().unwrap()
+    ));
+    let low = fake_meminfo(&w, 4096);
+    let (text, _) = super::cli::check_with(
+        &args,
+        &c,
+        w.tmp.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        &low,
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("host: 4096 MiB available (floor 8192 MiB)")
+            && text.contains("0 agent session(s) and job(s) running (cap 4)")
+            && text.contains(
+                "launches wait and dispatches queue: min_available_mib: 4096 MiB available"
+            ),
+        "{text}"
+    );
+    assert!(
+        text.contains("host: job scopes get --property=MemoryMax=4096M"),
+        "{text}"
+    );
+    let high = fake_meminfo(&w, 16384);
+    let (text, _) = super::cli::check_with(
+        &args,
+        &c,
+        w.tmp.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        &high,
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("host: 16384 MiB available (floor 8192 MiB)") && !text.contains("wait"),
+        "{text}"
+    );
+}
+
+/// B2 of the AB-4231 review: while the floor holds, a new reading updates
+/// the notice's text in place and keeps its `since_ms`, so the sessions
+/// are not told again at each reading; a change of gate is a new notice.
+#[tokio::test]
+async fn the_host_notice_keeps_its_since_while_the_reading_moves() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nmax_agent_jobs = 1\n{AB}"
+    ));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let floor = |w: &World| {
+        read_notices(w.tmp.path())
+            .into_iter()
+            .find(|n| n.kind == "host-min_available_mib")
+    };
+    let first = floor(&w).unwrap();
+    w.clock.advance(MIN);
+    lp.meminfo = fake_meminfo(&w, 4000);
+    lp.round(&c).await;
+    let second = floor(&w).unwrap();
+    assert!(second.message.contains("4000 MiB available"), "{second:?}");
+    assert_eq!(second.since_ms, first.since_ms);
+    // The cap holds instead: the floor's notice goes, the cap's comes.
+    let _job = crate::host::fake_running_job(w.tmp.path(), "j1");
+    lp.meminfo = fake_meminfo(&w, 16384);
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(floor(&w).is_none());
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "host-max_agent_jobs"),
+        "{:?}",
+        read_notices(w.tmp.path())
+    );
+    assert!(!w.mux.exists("AB"));
+}
+
+/// B3 of the AB-4231 review: at exactly the floor, one round used to
+/// launch every lead on one reading. Now a launch starts the settle time,
+/// and the next lead waits for it to pass and for a fresh reading.
+#[tokio::test]
+async fn a_launch_at_the_floor_holds_the_next_for_the_settle_time() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 8192);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nadmission_settle_secs = 2\n\
+         {AB}[leads.projects.CD]\nrepo = \"/src/cd\"\n"
+    ));
+    w.demand("AB", 20 * MIN);
+    w.demand("CD", 20 * MIN);
+    // Launches, not live sessions: the fake clock's minutes end a session
+    // that never claims its lease.
+    let up = |w: &World| w.mux.launches().len();
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(up(&w), 1, "one launch per settle time");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    // The first lead's memory shows now: under the floor, so still one.
+    lp.meminfo = fake_meminfo(&w, 8000);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    assert_eq!(up(&w), 1);
+    lp.meminfo = fake_meminfo(&w, 8192);
+    lp.round(&c).await;
+    assert_eq!(up(&w), 2);
+}
+
+/// M3 and M7 of the AB-4231 review: a round counts the jobs running on
+/// the state directory against the cap, and does not launch while another
+/// admission holds `locks/host.lock`.
+#[tokio::test]
+async fn a_round_counts_jobs_and_waits_for_the_host_lock() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    let c = cfg(&format!("[host]\nmax_agent_jobs = 1\n{AB}"));
+    w.demand("AB", 20 * MIN);
+    let _job = crate::host::fake_running_job(w.tmp.path(), "j1");
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "a running job fills the cap of one");
+    crate::host::end_fake_job(w.tmp.path(), "j1");
+    let lock = crate::host::try_lock(w.tmp.path()).unwrap().unwrap();
+    for _ in 0..2 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "another admission holds the lock");
+    drop(lock);
+    // A child another test thread forked before its exec may hold the
+    // lock's descriptor a moment longer (AB-1281): retry the round.
+    for _ in 0..200 {
+        lp.round(&c).await;
+        if w.mux.exists("AB") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(w.mux.exists("AB"));
+}
+
+/// N5 of the second AB-4231 review: a lead launch holds `locks/host.lock`
+/// through the launch, so no queued job passes the gate on a count that
+/// does not have the new lead yet.
+#[tokio::test]
+async fn a_launch_holds_the_host_lock_through_the_launch() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    *w.mux.host_lock_probe.lock().unwrap() = Some(w.tmp.path().to_path_buf());
+    let c = cfg(&format!("[host]\nmax_agent_jobs = 4\n{AB}"));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.exists("AB"));
+    assert_eq!(*w.mux.host_lock_free_at_launch.lock().unwrap(), vec![false]);
+}
+
+/// N4 of the second AB-4231 review: without `[host]`, a round reads no
+/// gate, and a host notice left from a config that had one is cleared.
+#[tokio::test]
+async fn without_host_a_round_clears_the_host_notices() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    w.demand("AB", 20 * MIN);
+    let gated = cfg(&format!("[host]\nmin_available_mib = 8192\n{AB}"));
+    for _ in 0..3 {
+        lp.round(&gated).await;
+        w.clock.advance(MIN);
+    }
+    let host_notice = |w: &World| {
+        read_notices(w.tmp.path())
+            .into_iter()
+            .any(|n| n.kind.starts_with("host-"))
+    };
+    assert!(host_notice(&w));
+    assert!(!w.mux.exists("AB"));
+    for _ in 0..3 {
+        lp.round(&cfg(AB)).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!host_notice(&w));
+    assert!(w.mux.exists("AB"));
 }

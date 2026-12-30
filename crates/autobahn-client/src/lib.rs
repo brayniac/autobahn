@@ -30,6 +30,7 @@ pub mod gateway;
 pub mod gc;
 pub mod git;
 pub mod groups;
+pub mod host;
 pub mod jobfiles;
 pub mod journal_sync;
 pub mod lead_usage;

@@ -778,15 +778,25 @@ impl Service {
         let mut qb = QueryBuilder::<Sqlite>::new("UPDATE tasks SET updated_at = ");
         qb.push_bind(stamp);
         let mut changed = serde_json::Map::new();
-        if let Some(v) = &patch.title {
+        // The title, body and acceptance go in the event only when they
+        // change, as labels and workstream do: the client's job supervisor
+        // reads any of these keys as a re-scope of the task, and so as a lost
+        // lease (AB-3909).
+        if let Some(v) = &patch.title
+            && v.trim() != before.title
+        {
             qb.push(", title = ").push_bind(v.trim().to_string());
             changed.insert("title".into(), json!(v.trim()));
         }
-        if let Some(v) = &patch.body {
+        if let Some(v) = &patch.body
+            && *v != before.body
+        {
             qb.push(", body = ").push_bind(v.clone());
             changed.insert("body".into(), json!(true));
         }
-        if let Some(v) = &patch.acceptance {
+        if let Some(v) = &patch.acceptance
+            && *v != before.acceptance
+        {
             qb.push(", acceptance = ").push_bind(v.clone());
             changed.insert("acceptance".into(), json!(true));
         }

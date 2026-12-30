@@ -18,6 +18,11 @@ package when that version is new.
   conversion. The board is at `?view=board`; a URL with `?state=` or
   `?proposed=` and no `?view=` still opens the board, so existing links
   keep working. An unknown `?view=` or `?stage=` shows a note.
+- autobahn-server: `update_task` records `title`, `body` and `acceptance` in
+  its `task_updated` event only when the value changes, as it already did for
+  `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
+  with a label edit on a running job's task made the job's supervisor read a
+  re-scope and report a lost lease.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
@@ -476,6 +481,29 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
+- autobahn-client: an optional `[host]` table bounds the agent load of a
+  shared host (AB-4231). `min_available_mib` (a floor of `MemAvailable`
+  from `/proc/meminfo`) and `max_agent_jobs` (live lead sessions plus jobs
+  on this client, across workers) queue a dispatch, attended or from a
+  lead, behind the gate as behind `max_jobs`, with a supervisor log line
+  naming the gate and the reading and the reason in `job_status`, and
+  defer a lead launch (the round retries, with a notice per gate); `leads
+  check` prints a `host:` line with the reading. With the floor set, each
+  admission holds the next for `admission_settle_secs` (default 30), so a
+  burst cannot pass the floor on one stale reading.
+  `lead_memory_high_mib`/`lead_memory_max_mib` and
+  `job_memory_high_mib`/`job_memory_max_mib` set `MemoryHigh=` and
+  `MemoryMax=` on each lead's scope and on a new per-job `systemd-run
+  --user --scope` with `OOMPolicy=continue`; where the scope cannot be
+  started the lead or the job runs bare, as before. On macOS only the cap
+  gates. The lead count's tmux call is bounded at 2 s, and falls back to
+  the lead records, logged once, when tmux fails with its server up or
+  times out. A lead launch's tmux call is bounded at 10 s, also without
+  `[host]`. A zero (but `admission_settle_secs = 0`, which turns the settle
+  time off), a floor at or above `MemTotal` or a max under its high is
+  refused when client.toml is read; clients from before this refuse a
+  client.toml with `[host]`. Without `[host]` nothing else changes (README,
+  "Headless workers").
 - autobahn-client: a `dispatch(task, group, workers)` interrupted after
   the server added the slots, by a kill or a failed `fetch` before the next
   slot was dispatched, no longer adds the slots a second time when it is
@@ -485,6 +513,11 @@ package when that version is new.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
   dispatch says the request is cleared, so the next identical call adds.
+- autobahn-server: a `ready_aged` lead-demand reason dates from the later
+  of the task's update and the end of its newest attempt group (AB-4157).
+  A group abandoned before any slot was claimed does not update the task,
+  so the reason dated from before the group, and after a lead's clean end
+  the client ignored it and started no lead for the task.
 
 ## 0.1.36 - 2026-12-28
 
