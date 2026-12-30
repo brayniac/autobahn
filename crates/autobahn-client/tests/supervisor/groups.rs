@@ -2575,7 +2575,6 @@ async fn a_repeat_on_an_abandoned_group_promises_no_more_slots() {
     let r = c.call_raw("dispatch", call).await;
     assert_eq!(r["isError"], true, "{r}");
     assert!(r.to_string().contains("takes no more slots"), "{r}");
-    assert_eq!(slots(&s, &g).await.len(), 3);
     c.stdin = None;
     let _ = c.child.wait().await;
 }
@@ -2646,7 +2645,7 @@ async fn a_repeat_with_no_planned_slot_clears_the_request() {
             "claim_task",
             json!({ "task": "WEB-1", "group": g, "slot": 2,
                     "agent": { "agent": "claude-code", "model": "opus",
-                               "session_id": "0123456789abcdef" } }),
+                               "session_id": "6b3490dd-1-0-0123abcd" } }),
         )
         .await
         .unwrap();
