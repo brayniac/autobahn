@@ -7,15 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: a job supervisor whose token the server refuses (HTTP
-  401) before the push or a release says so (AB-4042). Its warning was "the
-  server did not respond before the push", which sent the reader looking for
-  a network fault. It now reads "the server refused the token before the push
-  (HTTP 401); correct the token for this server in client.toml; the next
-  recovery retries (...)", and the job's `supervisor_gone` notice adds that
-  warning. The job is still left to the next recovery, as before, so a
-  corrected token lets it finish. An unreachable server keeps the old
-  message.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -124,6 +115,15 @@ package when that version is new.
   once it is removed from the config or disabled, or `[leads]` is turned
   off, also when the service starts with `[leads]` off; so are the `host-*`,
   `tmux`, `socket` and lead-login notices then.
+- autobahn-client: a job supervisor whose token the server refuses (HTTP
+  401) before the push or a release says so (AB-4042). Its warning was "the
+  server did not respond before the push", which sent the reader looking for
+  a network fault. It now reads "the server refused the token before the push
+  (HTTP 401); correct the token for this server in client.toml; the next
+  recovery retries (...)", and the job's `supervisor_gone` notice adds that
+  warning. The job is still left to the next recovery, as before, so a
+  corrected token lets it finish. An unreachable server keeps the old
+  message.
 - autobahn-client: a lead whose subscription's `profile` is `~/.claude`
   launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
