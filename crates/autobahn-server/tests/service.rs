@@ -1029,6 +1029,109 @@ async fn update_respects_lease_unless_forced() {
     ));
 }
 
+/// The data of the newest event on a task.
+async fn last_event(w: &World, r: &str) -> serde_json::Value {
+    w.svc
+        .get_task(&w.alice, r)
+        .await
+        .unwrap()
+        .history
+        .pop()
+        .unwrap()
+        .data
+}
+
+/// A title, body or acceptance passed unchanged is not recorded in the
+/// `task_updated` event, as labels and workstream are not: the client's job
+/// supervisor reads each of these keys as a re-scope, and so a lost lease
+/// (AB-3909). A changed value is recorded.
+#[tokio::test]
+async fn update_records_title_body_and_acceptance_only_when_changed() {
+    let w = world().await;
+    let r = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "T".into(),
+                body: "B".into(),
+                acceptance: "A".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let same = TaskPatch {
+        title: Some(" T ".into()),
+        body: Some("B".into()),
+        acceptance: Some("A".into()),
+        labels: Some(vec!["ui".into()]),
+        ..Default::default()
+    };
+    w.svc.update_task(&w.alice, &r, same).await.unwrap();
+    let d = last_event(&w, &r).await;
+    for k in ["title", "body", "acceptance"] {
+        assert!(d[k].is_null(), "{k} recorded unchanged: {d}");
+    }
+    assert_eq!(d["labels"]["to"], serde_json::json!(["ui"]), "{d}");
+
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                title: Some("T2".into()),
+                body: Some("B".into()),
+                acceptance: Some("A".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.title, "T2");
+    let d = last_event(&w, &r).await;
+    assert_eq!(d["title"], "T2", "{d}");
+    assert!(d["body"].is_null() && d["acceptance"].is_null(), "{d}");
+
+    w.svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                title: Some("T2".into()),
+                body: Some("B2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let d = last_event(&w, &r).await;
+    assert_eq!(d["body"], true, "{d}");
+    assert!(d["title"].is_null() && d["acceptance"].is_null(), "{d}");
+
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                body: Some("B2".into()),
+                acceptance: Some("A2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((t.body.as_str(), t.acceptance.as_str()), ("B2", "A2"));
+    let d = last_event(&w, &r).await;
+    assert_eq!(d["acceptance"], true, "{d}");
+    assert!(d["title"].is_null() && d["body"].is_null(), "{d}");
+}
+
 #[tokio::test]
 async fn assignee_must_have_access_to_the_customer() {
     let w = world().await;

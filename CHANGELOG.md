@@ -7,6 +7,11 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: `update_task` records `title`, `body` and `acceptance` in
+  its `task_updated` event only when the value changes, as it already did for
+  `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
+  with a label edit on a running job's task made the job's supervisor read a
+  re-scope and report a lost lease.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
