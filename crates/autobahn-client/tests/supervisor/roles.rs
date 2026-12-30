@@ -1232,15 +1232,13 @@ impl Roles {
     /// The job ids that have job tokens on the server, with how many each.
     async fn tokens_by_job(&self) -> BTreeMap<String, i64> {
         use sqlx::Row;
-        sqlx::query(
-            "SELECT job_id, COUNT(*) FROM tokens WHERE job_id IS NOT NULL GROUP BY job_id",
-        )
-        .fetch_all(self.s.svc.pool())
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect()
+        sqlx::query("SELECT job_id, COUNT(*) FROM tokens WHERE job_id IS NOT NULL GROUP BY job_id")
+            .fetch_all(self.s.svc.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
     }
 
     /// The task's progress notes.
