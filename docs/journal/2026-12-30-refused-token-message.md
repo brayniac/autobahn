@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-30
 updated: 2026-12-30
 task: AB-4042
@@ -22,7 +22,8 @@ reader looked for a network fault when the token in client.toml was wrong,
 expired or rotated. Retrying stays: the token can be corrected in
 client.toml. Only the message changes.
 
-Outcome open.
+Outcome: shipped. The warning and the notice name the 401 and client.toml;
+the job is still left to the next recovery.
 
 ## What changed
 
@@ -49,6 +50,27 @@ Outcome open.
   non-listening socket on Linux instead of dropping a listener, so no other
   process can take the port before the call, as AB-3773 did for the test
   proxy.
+
+Tests (`crates/autobahn-client/tests/supervisor.rs`):
+`a_token_refused_before_the_push_is_named_with_client_toml` revokes the
+job's token on the server after the worker starts, and checks that the
+warning and the rendered `supervisor_gone` notice name the 401 and
+client.toml, do not say "did not respond", and do not contain the token.
+`an_unreachable_server_before_the_push_keeps_its_message` stops the test
+proxy and checks the old warning and no mention of the token.
+
+Verification on 2026-12-30, on a host at load average 170 to 220:
+`.autobahn/pre-handoff` printed `pre-handoff: ok`.
+`cargo test --locked -p autobahn-client --test supervisor before_the_push`
+passed its 3 tests. `cargo test --locked -p autobahn-client --no-fail-fast`
+failed 9 tests in three targets: `dispatch` (1), `sandbox_run` (1) and
+`supervisor` (7). Rerun by name with `--test-threads=2` (or 1), 7 passed.
+Two failed again, both on wall-clock assertions in code this change does
+not touch: `gateway::a_failed_gateway_job_end_does_not_change_the_outcome`
+(`tests/supervisor/gateway.rs:253`, the job's duration against 15 s) and
+`exit_status_and_signals_pass_through` (`tests/sandbox_run.rs:579`, exit 143
+for 9: the SIGTERM came 500 ms after the spawn, before the shell's trap was
+set). Neither was run on main on this host.
 
 ## Decisions
 
