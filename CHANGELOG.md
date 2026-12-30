@@ -106,13 +106,15 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
-- autobahn-client: the API-credit guard counts an ended job of a
-  credit-backed worker whose spec names no credit (dispatched before the
+- autobahn-client: the API-credit guard counts an ended API-billed job of
+  a credit-backed worker whose spec names no credit (dispatched before the
   worker got `api_credit`) against the credit that backs the worker now,
-  rather than waiting for the cost endpoint (AB-3983). The `lead-route`,
-  `unsandboxed`, `lead-tools`, `preflight` and `launch` notices of a
-  project are cleared once it is removed from the config or disabled, or
-  `[leads]` is turned off.
+  rather than waiting for the cost endpoint; a job the worker ran on a
+  subscription is not counted (AB-3983). The `lead-route`, `unsandboxed`,
+  `lead-tools`, `preflight` and `launch` notices of a project are cleared
+  once it is removed from the config or disabled, or `[leads]` is turned
+  off, also when the service starts with `[leads]` off; so are the `host-*`,
+  `tmux`, `socket` and lead-login notices then.
 - autobahn-client: a lead whose subscription's `profile` is `~/.claude`
   launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`

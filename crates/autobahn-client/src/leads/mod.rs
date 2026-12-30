@@ -173,9 +173,10 @@ const LAUNCH_NOTICES: [&str; 5] = [
 /// Clear the launch notices of every project that is not in `enabled`
 /// (removed from the config, `enabled = false`, or `[leads]` off): no
 /// launch pass evaluates it again, so its notice would otherwise stay for
-/// good (AB-3983). A project's other notices are left: `keeps-dying` holds
-/// until the owner answers or runs `leads reset`, and the credentials
-/// notices are about a login, not a project.
+/// good (AB-3983). A project's other notices are left: `keeps-dying` is
+/// left out here and is AB-4263's subject, and the credentials notices are
+/// about a login, not a project. With `[leads]` off and nothing on record
+/// no round runs at all, and [`clear_idle_notices`] clears them instead.
 fn clear_unlisted_launch_notices(state_dir: &Path, enabled: &[(String, &LeadProject)], now: i64) {
     for n in read_notices(state_dir) {
         if !n.project.is_empty()
@@ -215,6 +216,21 @@ pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> 
         set_notice(state_dir, &n.project, &n.kind, None, now_ms);
     }
     current
+}
+
+/// Clear the notices that only a round sets and clears, for a pass of
+/// [`run_every`] that runs no round (`[leads]` off, no registration held
+/// and no session on record): every project's launch notices, the
+/// client-wide host gate notices, and the tmux, socket and lead-login
+/// notices. Without this, the notices of a service started with `[leads]`
+/// off would stay for good (AB-3983). The budget notices are left: dispatch
+/// writes them too, and each expires at its window's reset.
+fn clear_idle_notices(state_dir: &Path, now: i64) {
+    clear_unlisted_launch_notices(state_dir, &[], now);
+    host_notices(state_dir, None, now);
+    for kind in ["tmux", "socket", "credentials", "credentials-expiring"] {
+        set_notice(state_dir, "", kind, None, now);
+    }
 }
 
 /// The client-wide host gate notices (AB-4231): one kind per gate, so a
@@ -2585,6 +2601,8 @@ pub async fn run_every(
             for line in lp.round(&cfg).await {
                 tracing::info!("leads {line}");
             }
+        } else {
+            clear_idle_notices(&state_dir, SystemClock.now_ms());
         }
         tokio::time::sleep(every).await;
     }
