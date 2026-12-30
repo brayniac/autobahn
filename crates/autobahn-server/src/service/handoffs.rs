@@ -13,7 +13,7 @@ use crate::service::projects::normalize_repo;
 use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
 
 const HANDOFF_SELECT: &str = "SELECT h.id, p.key || '-' || t.number AS task, an.display AS author, \
-    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.group_id, h.role, h.created_at \
+    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.group_id, h.role, h.drops_role, h.created_at \
     FROM handoffs h JOIN tasks t ON t.id = h.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = h.actor_id WHERE 1=1";
 
@@ -32,6 +32,7 @@ struct HandoffRow {
     machine: Option<String>,
     group_id: Option<String>,
     role: Option<String>,
+    drops_role: bool,
     created_at: i64,
 }
 
@@ -60,6 +61,7 @@ impl From<HandoffRow> for Handoff {
             agent,
             group: r.group_id,
             role: r.role,
+            drops_role: r.drops_role,
             created_at: ts::fmt(r.created_at),
         }
     }
@@ -176,7 +178,9 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 /// Insert a validated handoff for `task` and record a `handoff_written`
 /// event. The caller checks the lease and owns the transaction. A handoff
 /// written with a job token is stored with the job's id as its session id,
-/// and with the job's role (the actor's) as its `role`.
+/// and with the job's role (the actor's) as its `role`. It is stored with
+/// `drops_role` set when it has the line `autobahn-role: none` and its actor
+/// may say so ([`may_drop_role`]).
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
 /// the task's attempt groups: the job is `agent.session_id`, or, when that
@@ -202,8 +206,8 @@ pub(crate) async fn insert_handoff(
     let now = svc.clock.now();
     sqlx::query(
         "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
-         session_id, machine, created_at, group_id, role) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         session_id, machine, created_at, group_id, role, drops_role) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&task.id)
@@ -225,6 +229,7 @@ pub(crate) async fn insert_handoff(
             .and(actor.role)
             .map(|r| r.as_str()),
     )
+    .bind(may_drop_role(actor) && autobahn_types::experiment::has_drop_role_line(&h.body))
     .execute(&mut *conn)
     .await?;
     // A group handoff is never a task's current handoff; only non-group
@@ -239,6 +244,15 @@ pub(crate) async fn insert_handoff(
     svc.record(conn, Some(actor), scope(task), "handoff_written", data)
         .await?;
     fetch_handoff(conn, &id).await
+}
+
+/// Whether `actor`'s handoff may say that a parked task's factory role
+/// should go (docs/design.md, "Resuming a parked role job"): a trusted actor
+/// that may accept tasks, with no job token. Not a held actor, nor a worker
+/// actor (`can_accept` off), which a worker running with no role under its
+/// own token is, nor a job of any role.
+fn may_drop_role(actor: &Actor) -> bool {
+    !actor.is_held() && actor.can_accept && actor.job.is_none()
 }
 
 /// The first of `jobs` that fills a slot of one of the task's groups, and

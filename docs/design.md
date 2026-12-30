@@ -11086,14 +11086,47 @@ limited to the job (AB-2258). The rule:
   job's directory after `job_dir_retention_days` (14 by default), which an
   experiment can outlast. Reopen if the server stops recording handoffs per
   job.
-- Only the latest handoff counts. When an actor that may claim tasks records
-  a later one without a job token and repeats the park lines (a lead, or a
-  worker running with no role under its own token, that claims the parked
-  task and releases it to `blocked` again), that handoff has no role, and the
-  task is dispatched with none. A lead's own `dispatch` of a parked task also
-  has only the role it names. A role job's worker can do neither: the server
-  refuses its job token `claim_task`, `release_task` and `write_handoff`, and
-  its client refuses `dispatch`. Both are left to AB-4670.
+- A later handoff does not end the role (AB-4670). An actor that may claim
+  tasks can record a later handoff without a job token that repeats the
+  park lines: a lead, or a worker running with no role under its own token,
+  also a held one (`claim_task` checks `can_claim`, not trust), that claims
+  the parked task and releases it to `blocked` again. That handoff has no
+  role. So the pass reads the task's handoffs, newest first, up to 100 (the
+  most one `list_handoffs` returns), and takes the newest one that parks
+  (has park lines, on any ids) and has a role
+  (`experiment::parked_role`). When the latest has no role and such an
+  earlier one exists, the task is refused as for a role that cannot be used
+  (below), with a note naming both handoffs (`Outcome::RoleMissing`). The
+  ids are not compared: a later handoff that adds an id, leaves one out or
+  parks on others entirely would otherwise be a way around it, and a
+  handoff in between with no park lines does not end the look either. A
+  role job's handoff that does not park names no role, since only a parked
+  task is resumed. When all 100 handoffs read neither park from a role job
+  nor drop the role, an older one might, and the task is refused the same
+  way; reopen when `list_handoffs` pages.
+- A trusted actor lets the role go on purpose with a handoff that has the
+  line `autobahn-role: none` (outside a fence, as park lines are read). The
+  server stores it as `drops_role` (migration 0035; `list_handoffs` returns
+  it) only for an actor that is not held, may accept tasks, and writes with
+  no job token: a lead or the owner's own agent. For a held actor, a worker
+  actor (`can_accept` off, so also a trusted worker running with no role)
+  or a job of any role the line is text. It is stored when written, as
+  `role` is, because `actor-intake` may change the actor later. The look
+  back stops at the newest such handoff, so the handoff that drops the role
+  may also park, and a role job that parks after it names its role again.
+  Ruled out: a task label, whose setter the client cannot see when it reads
+  the task; and reading the author's trust at resume time, which a later
+  change of intake would rewrite.
+- A `dispatch` with no role of a task whose handoffs name a role this way
+  is refused before the claim, naming the role and the handoff (also for an
+  attempt group slot, which takes no role). Refused rather than warned: a
+  warning on the job comes after the worker has been given its own token,
+  which is the thing to prevent, and the dispatching session may be a
+  worker's. The lead dispatches with `role`, or drops the role as above. An
+  `experiment` task whose 100 latest handoffs say neither is refused too;
+  any other task is dispatched. A role job's worker cannot get around the
+  pass either way: the server refuses its job token `claim_task`,
+  `release_task` and `write_handoff`, and its client refuses `dispatch`.
 - When that role cannot be used where the pass runs, the task is refused:
   the role has no `[roles.<role>]` table or `token_env`, the variable is not
   set, or the `[resume.projects]` worker does not meet the role's
@@ -11105,6 +11138,8 @@ limited to the job (AB-2258). The rule:
   counted and nothing is claimed, minted or started, so another client, the
   service, or this one once the token is set, dispatches it with the role on
   its next pass; the lead may also dispatch it with the role.
+  `autobahn-client resume --dry-run` prints the refusal a pass would give
+  each parked task, whatever its experiments' states.
 - A refusal the pre-check does not see (a mint the server refuses, a
   `whoami` role other than the dispatched one) is a failed dispatch, counted
   against `MAX_TRIES` as before.

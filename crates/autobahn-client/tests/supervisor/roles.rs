@@ -1386,3 +1386,229 @@ async fn a_resume_whose_role_has_no_token_is_refused_and_starts_no_worker() {
     r.assert_revoked(job).await;
     wait_supervisor_exit(s, job, 30).await;
 }
+
+/// A second experiment, for a later handoff that parks on other ids.
+const PARK_ID2: &str = "01a251f1-2222-7333-8444-555566667777";
+
+impl Roles {
+    /// alice's actor `name` with `settings`, as its token authenticates.
+    async fn actor_with(&self, name: &str, settings: ActorSettings) -> Actor {
+        let (_, tok) = self
+            .s
+            .svc
+            .create_token_with("alice", Some(name), "", settings)
+            .await
+            .unwrap();
+        self.s.svc.authenticate(&tok).await.unwrap()
+    }
+
+    /// `a` claims the parked task `t` and releases it to `blocked` with a
+    /// handoff of its own, with no job token: `body` and the latest
+    /// handoff's code, as a lead or a worker with no role can. Its id.
+    async fn repark(&self, a: &Actor, t: &str, body: &str) -> String {
+        let svc = &self.s.svc;
+        let code = svc.list_handoffs(&self.s.admin, t, 1).await.unwrap()[0]
+            .code
+            .clone();
+        svc.claim_task(a, t, None, None).await.unwrap();
+        let h = autobahn_server::model::NewHandoff {
+            body: body.into(),
+            code,
+            agent: None,
+        };
+        svc.release_task(a, t, Some(TaskState::Blocked), None, Some(&h), false)
+            .await
+            .unwrap();
+        let latest = svc.list_handoffs(&self.s.admin, t, 1).await.unwrap();
+        assert_eq!(latest[0].role, None);
+        latest[0].id.clone()
+    }
+
+    /// The job ids with a supervisor directory.
+    fn jobs(&self) -> Vec<String> {
+        std::fs::read_dir(self.s.tmp.path().join("state/supervisors"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect()
+    }
+
+    /// The resume pass refuses `t`, whose latest handoff `latest` has no
+    /// role, for the role of the job that wrote `parked_by`: no claim, no
+    /// mint, no job, and one note naming both handoffs, also after more
+    /// passes than `MAX_TRIES`. `--dry-run` says so as well.
+    async fn assert_role_missing(&self, d: &Arc<Dispatcher>, t: &str, latest: &str, by: &str) {
+        use autobahn_client::experiment::{MissingRole, Outcome, exit_status};
+        let s = &self.s;
+        let jobs = self.jobs();
+        let tokens = self.job_tokens().await;
+        let want = Outcome::RoleMissing {
+            task: t.to_string(),
+            handoff: latest.to_string(),
+            missing: MissingRole::Earlier {
+                role: "integrator".into(),
+                handoff: by.to_string(),
+            },
+        };
+        let dry = autobahn_client::experiment::dry_run(&Finished, &self.live(d), "WEB")
+            .await
+            .unwrap();
+        assert!(dry.contains(&want), "{dry:?}");
+        for _ in 0..autobahn_client::experiment::MAX_TRIES + 1 {
+            let out = self.resume(d).await;
+            assert_eq!(out, vec![want.clone()]);
+            assert_eq!(exit_status(&out), 1);
+        }
+        let v = task(s, t).await;
+        assert_eq!(v["task"]["state"], "blocked", "{v}");
+        assert!(v["task"]["lease_holder"].is_null(), "{v}");
+        assert_eq!(self.jobs(), jobs, "a job was made");
+        assert_eq!(self.job_tokens().await, tokens, "something was minted");
+        let notes = self.notes(t).await;
+        let named: Vec<_> = notes
+            .iter()
+            .filter(|n| n.contains(latest) && n.contains(by))
+            .collect();
+        assert_eq!(named.len(), 1, "{notes:?}");
+    }
+}
+
+/// AB-4670, path 1, a trusted actor: a lead claims the task a role job
+/// parked and releases it to `blocked` with a handoff of its own that keeps
+/// the park line. The pass refuses it rather than dispatch it with no role.
+/// Once a trusted actor's handoff drops the role on purpose, it is
+/// dispatched with none.
+#[tokio::test]
+async fn a_trusted_actors_later_handoff_does_not_drop_a_parked_role() {
+    use autobahn_client::experiment::{DROP_ROLE_LINE, Outcome};
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    r.park(&d, &t).await;
+    let by = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    let lead = s.svc.authenticate(&s.other_token).await.unwrap();
+    assert!(!lead.is_held() && lead.can_accept);
+    let park = format!("## Done\nkept parked\n\nautobahn-park: systemslab {PARK_ID}\n");
+    let latest = r.repark(&lead, &t, &park).await;
+    r.assert_role_missing(&d, &t, &latest, &by).await;
+
+    let dropped = r
+        .repark(&lead, &t, &format!("{park}{DROP_ROLE_LINE}\n"))
+        .await;
+    let h = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap();
+    assert_eq!(h[0].id, dropped);
+    assert!(h[0].drops_role, "{h:?}");
+    let out = r.resume(&d).await;
+    let [Outcome::Dispatched { job, .. }] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    r.started(job).await;
+    assert!(state(s, job)["role"].is_null());
+    r.go(job);
+    let j = wait_done(&d, job, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    wait_supervisor_exit(s, job, 30).await;
+}
+
+/// AB-4670, path 1, a held worker actor running with no role under its own
+/// token: its later handoff is refused the same way, and its drop line is
+/// text, since a held actor may not drop a role.
+#[tokio::test]
+async fn a_held_workers_later_handoff_does_not_drop_a_parked_role() {
+    use autobahn_client::experiment::DROP_ROLE_LINE;
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    r.park(&d, &t).await;
+    let by = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    let held = r
+        .actor_with(
+            "held-pi",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: true,
+            },
+        )
+        .await;
+    assert!(held.is_held() && held.role.is_none());
+    let body =
+        format!("## Done\nkept parked\n\nautobahn-park: systemslab {PARK_ID}\n{DROP_ROLE_LINE}\n");
+    let latest = r.repark(&held, &t, &body).await;
+    let h = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap();
+    assert!(!h[0].drops_role, "{h:?}");
+    r.assert_role_missing(&d, &t, &latest, &by).await;
+}
+
+/// AB-4670, path 1, a changed list of ids: a later handoff that adds an id,
+/// and then one that leaves the role job's id out, are refused the same way,
+/// each with a note of its own.
+#[tokio::test]
+async fn a_later_handoff_on_other_ids_does_not_drop_a_parked_role() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    r.park(&d, &t).await;
+    let by = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    let lead = s.svc.authenticate(&s.other_token).await.unwrap();
+    let added = format!(
+        "## Done\nmore\n\nautobahn-park: systemslab {PARK_ID}\nautobahn-park: systemslab {PARK_ID2}\n"
+    );
+    let latest = r.repark(&lead, &t, &added).await;
+    r.assert_role_missing(&d, &t, &latest, &by).await;
+    let other = format!("## Done\nother\n\nautobahn-park: systemslab {PARK_ID2}\n");
+    let latest = r.repark(&lead, &t, &other).await;
+    r.assert_role_missing(&d, &t, &latest, &by).await;
+}
+
+/// AB-4670, path 2: a dispatch with no role of a task a role job parked is
+/// refused before the claim, also after a later handoff with no role, and
+/// names the role; with the role it is dispatched.
+#[tokio::test]
+async fn a_dispatch_with_no_role_of_a_role_parked_task_is_refused() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    let first = r.park(&d, &t).await;
+    let by = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    let lead = s.svc.authenticate(&s.other_token).await.unwrap();
+    for later in [false, true] {
+        if later {
+            let park = format!("## Done\nkept\n\nautobahn-park: systemslab {PARK_ID}\n");
+            r.repark(&lead, &t, &park).await;
+        }
+        let e = d
+            .dispatch_opts(&t, "pi-local", &s.repo, JobOptions::default())
+            .await
+            .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("parked by a job with role integrator") && msg.contains(&by),
+            "{msg}"
+        );
+        let v = task(s, &t).await;
+        assert_eq!(v["task"]["state"], "blocked", "{v}");
+        assert!(v["task"]["lease_holder"].is_null(), "{v}");
+        assert_eq!(r.jobs(), vec![first.clone()], "a job was made");
+    }
+    let job = r.start(&d, &t).await;
+    r.started(&job).await;
+    r.go(&job);
+    let j = wait_done(&d, &job, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    r.assert_revoked(&job).await;
+    wait_supervisor_exit(s, &job, 30).await;
+}
