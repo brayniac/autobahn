@@ -22,29 +22,55 @@ reader looked for a network fault when the token in client.toml was wrong,
 expired or rotated. Retrying stays: the token can be corrected in
 client.toml. Only the message changes.
 
-Outcome: shipped. The warning and the notice name the 401 and client.toml;
-the job is still left to the next recovery.
+Outcome: shipped. The warning and the notice name the 401, the worker or
+role, and where in client.toml its token is corrected; the job is still
+left to the next recovery.
 
 ## What changed
 
 - `lease::NoAnswer` (`crates/autobahn-client/src/lease.rs`) is what
   `Secured::NoResponse` now carries: the error text and `token_refused`,
-  from `tracker::is_unauthorized`. `NoAnswer::before(what)` gives "the server
-  did not respond before {what}" or "the server refused the token before
-  {what} (HTTP 401); correct the token for this server in client.toml".
-- `exit_no_response` (`crates/autobahn-client/src/supervisor.rs`) takes a
-  `NoAnswer` and builds its warning from `before`, so every exit that leaves
-  the job to the next recovery tells the two apart. Its callers that had an
-  `anyhow::Error` pass it, so a 401 there is detected too.
+  from `tracker::is_unauthorized`. `NoAnswer::before(what, advice)` gives
+  "the server did not respond before {what}" or "the server refused the
+  token before {what} (HTTP 401); {advice}". It has no conversion from a
+  string, so a caller cannot drop the flag by passing text.
+- `Sup::token_advice` (`crates/autobahn-client/src/supervisor.rs`) is the
+  advice. A worker job with `token_env` in the spec's `worker_config`:
+  "correct the variable <NAME> that client.toml names for worker <name>, and
+  restart the client"; with an inline `token`: "correct the token
+  client.toml gives worker <name>"; a role job: "correct the variable that
+  [roles.<role>].token_env names in client.toml, and restart the client",
+  since its supervisor token is minted again on a 401 and a 401 left means
+  the role's token is refused. It names a variable, never a value.
+- `exit_no_response` takes a `NoAnswer` and builds its warning from
+  `before`. Its callers that had an `anyhow::Error` pass it, so a 401 there
+  is detected too. `side_handoff` returns a `NoAnswer` as its error, so a
+  401 at the side-branch handoff (the side path, the stop path and recovery
+  from `stopping`) keeps the flag.
+- Recovery's `whoami` (`exit_whoami`) words a 401 "the server refused the
+  token for whoami (HTTP 401); {advice}; the next recovery retries", and
+  replaces an earlier whoami warning of either wording, so repeated
+  recoveries leave one. The log line of a `whoami` that is asked again after
+  the worker is watched tells the two apart too.
+- A 401 on `release_task` itself reads "released nothing: the server refused
+  the token for the release", and the inner text of a release that
+  `lease::Secure` stopped no longer carries the advice, so the stop path's
+  warning gives it once. The kept-release completion's release and handoff
+  (`complete_pending_release`) and the log lines of a lease renewal or
+  re-securing that got a 401 say so too.
 - `Rel::NoResponse` (the release's result in `supervisor.rs`) carries
   `token_refused`, so the recovery paths that release and then exit say it
   too.
 - `State::token_refused` (`crates/autobahn-client/src/jobfiles.rs`) keeps
-  the warning of an owner that exited on a refused token, and is cleared
-  when an owner exits through `exit_no_response` for another reason. The
-  `supervisor_gone` notice (`crates/autobahn-client/src/notices.rs`) adds
-  it. The notice read only `job.error` before, which an exit with no answer
-  does not set.
+  the warning's sentence, without the error (which can carry the server's
+  URL or a proxy's 401 body), of an owner that exited on a refused token.
+  `exit_no_response` and `exit_whoami` set or clear it, and every recovery
+  clears it when it starts, so a recovery that dies, or stops for another
+  reason, does not leave stale advice. The `supervisor_gone` notice
+  (`crates/autobahn-client/src/notices.rs`) adds it. The notice read only
+  `job.error` before, which an exit with no answer does not set.
+- `docs/design.md`: S2 step 5, the side-branch handoff and the notices
+  reader name the 401 wording and the field.
 - `a_connection_failure_gives_its_cause`
   (`crates/autobahn-client/src/gateway.rs`) held its port with a bound,
   non-listening socket on Linux instead of dropping a listener, so no other
@@ -58,6 +84,14 @@ warning and the rendered `supervisor_gone` notice name the 401 and
 client.toml, do not say "did not respond", and do not contain the token.
 `an_unreachable_server_before_the_push_keeps_its_message` stops the test
 proxy and checks the old warning and no mention of the token.
+`a_refused_inline_token_is_named_as_client_tomls_token` checks the advice
+for an inline token. `a_token_refused_for_whoami_is_named_once_and_cleared_after`
+kills the supervisor, lets the worker finish, revokes the token, runs
+recovery twice (one whoami warning, `token_refused` and the notice name the
+variable), then once with the server unreachable (`token_refused` cleared,
+the notice no longer blames the token).
+`a_token_refused_at_the_side_handoff_is_named` revokes the token at the
+`before_side_handoff` pause.
 
 Verification on 2026-12-30, on a host at load average 170 to 220:
 `.autobahn/pre-handoff` printed `pre-handoff: ok`.
@@ -94,6 +128,9 @@ run on main on this host.
 
 ## Left to do
 
-- `LeaseCheck::NoResponse` (`supervisor.rs`, the queue's lease check) still
-  reads a 401 as no response; it only bails with "the lease check got no
-  response". Not part of this task's message.
+- `LeaseCheck::NoResponse` (`supervisor.rs`, `lease_check_task`, used by the
+  kept-release completion `complete_pending_release`) still reads a 401 as
+  no response and bails with "the lease check got no response; kept". The
+  queue's own lease check drops the error of a 401 and keeps waiting. Both
+  are left to a separate task the lead files; neither goes through
+  `exit_no_response`, so neither adds the warning this task changes.

@@ -5607,6 +5607,9 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 `autobahn-client notices` (AB-78) is a reader that never recovers. It takes
 a free lock only to probe it, re-reads `state.json` under it, reports the
 job as `supervisor_gone` if it is still not `done`, and unlocks at once.
+The notice adds the job's error and, when the last owner stopped because
+the server refused its token, `token_refused` from `state.json`, which
+names the place in client.toml to correct it (AB-4042).
 While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
 owner as alive. `wait_job` and the queue's `find_if_dead` and `try_slots`
 try again on their next poll; a single `job_status` call returns the
@@ -7799,7 +7802,18 @@ push to the task branch and again before each `release_task`:
    nothing, adds the warning "the server did not respond before <push |
    release>; the next recovery retries", and exits with the job at its
    resume point (`finishing` for a supervisor, `recovering` with its
-   `recovering_from` for a recovery). Its exit frees `supervisor.lock`, so
+   `recovering_from` for a recovery). A 401 for the owner's token is handled
+   the same way, since the token can be corrected in client.toml, but the
+   warning reads "the server refused the token before <push | release>
+   (HTTP 401); <where the token is corrected>; the next recovery retries",
+   and the same sentence, without the error, goes to `token_refused` in
+   `state.json` (AB-4042). Where the token is corrected names the worker and
+   `token`, or the variable that `token_env` names and a restart of the
+   client, or for a role job `[roles.<role>].token_env`; it never holds a
+   token. Recovery's first call, `whoami`, words a 401 the same way ("the
+   server refused the token for whoami (HTTP 401); ..."). Every recovery
+   clears `token_refused` when it starts, and an owner that exits here
+   sets it or clears it. Its exit frees `supervisor.lock`, so
    the next finder (`job_status`, `wait_job` or the client's startup scan)
    starts a recovery that runs S2 again. This replaces, for these two
    steps, stage 1's side-branch push and `release.pending.json` ("A
@@ -7898,7 +7912,8 @@ fallback after a failed `finish`, recovery, the stop path):
    twice). If the budget runs out on either, the owner applies S2 step 5:
    it records no error about the handoff, adds the warning "the server did
    not respond before the side-branch handoff; the next recovery retries",
-   and exits at its resume point. `side_branch` is already recorded, so the
+   or for a 401 for its token the warning of S2 step 5 that names the
+   refused token, and exits at its resume point. `side_branch` is already recorded, so the
    next recovery's step 1 pushes a tip the remote has, and its step 2 runs
    the three tests above again; the second test finds a `write_handoff`
    that was applied but whose response was lost, so it is not written

@@ -5070,36 +5070,210 @@ async fn left_to_recovery(s: &Setup, id: &str) -> (String, String) {
     }
 }
 
-/// AB-4042: a server that refuses the supervisor's token (401) before the
-/// push leaves the job to the next recovery, as one that does not respond
-/// does, but the warning and the `supervisor_gone` notice say that the token
-/// was refused and name client.toml, without the token.
-#[tokio::test]
-async fn a_token_refused_before_the_push_is_named_with_client_toml() {
-    let s = setup().await;
-    let mut d = D::new(gated(&s));
-    d.hooks.retry_first_delay_ms = Some(50);
-    d.hooks.retry_budget_ms = Some(500);
-    let d = d.build(&s);
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let jd = job_dir(&s, &job.id);
-    wait_file(&jd.join("started"), 30).await;
-    // The token in client.toml is revoked, as a rotated one is.
+/// Revoke the token `s` gives worker pi-local, as a rotated one is.
+async fn revoke_pi_local(s: &Setup) {
     let tokens = s.svc.list_tokens(Some("alice"), false).await.unwrap();
     let t = tokens.iter().find(|t| t.actor == "pi-local").unwrap();
     s.svc.revoke_token_by_id(&t.id).await.unwrap();
+}
+
+/// The rendered notice of the one job in `s`'s state directory, which must
+/// be `supervisor_gone`.
+fn gone_notice(s: &Setup) -> String {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let scope = autobahn_client::notices::Scope::Profile(profile_a(s));
+    let now = autobahn_client::jobfiles::now_ms();
+    let n = autobahn_client::notices::collect(&layout, &scope, now);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].state, "supervisor_gone", "{n:?}");
+    autobahn_client::notices::render(&n)
+}
+
+/// What client.toml's worker pi-local with `token_env = "WORKER_TOKEN"` is
+/// told to correct.
+const ENV_ADVICE: &str =
+    "correct the variable WORKER_TOKEN that client.toml names for worker pi-local, and restart \
+     the client";
+
+/// Dispatch a gated job with `w`, revoke its token while the worker runs,
+/// and return the warning and notice of the supervisor left to recovery.
+async fn refused_before_the_push(s: &Setup, w: WorkerConfig) -> (String, String) {
+    let mut d = D::new(w);
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    let d = d.build(s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    revoke_pi_local(s).await;
     std::fs::write(jd.join("go"), "").unwrap();
-    let (w, notice) = left_to_recovery(&s, &job.id).await;
-    for text in [&w, &notice] {
+    let (w, notice) = left_to_recovery(s, &job.id).await;
+    let st = state(s, &job.id);
+    for text in [&w, &notice, &st.to_string()] {
         assert!(
             text.contains("the server refused the token before the push (HTTP 401)"),
             "{text}"
         );
-        assert!(text.contains("client.toml"), "{text}");
         assert!(!text.contains("did not respond"), "{text}");
         assert!(!text.contains(&s.token), "{text}");
     }
     assert!(w.contains("the next recovery retries"), "{w}");
+    // The sentence only: not the error, which names the server.
+    let tr = st["token_refused"].as_str().unwrap();
+    assert!(!tr.contains(&s.base), "{tr}");
+    assert!(w.starts_with(tr), "{w} / {tr}");
+    (w, notice)
+}
+
+/// AB-4042: a server that refuses the supervisor's token (401) before the
+/// push leaves the job to the next recovery, as one that does not respond
+/// does, but the warning and the `supervisor_gone` notice say that the token
+/// was refused, which worker's it is and the variable client.toml takes it
+/// from, without the token.
+#[tokio::test]
+async fn a_token_refused_before_the_push_is_named_with_client_toml() {
+    let s = setup().await;
+    let (w, notice) = refused_before_the_push(&s, gated(&s)).await;
+    for text in [&w, &notice] {
+        assert!(text.contains(ENV_ADVICE), "{text}");
+    }
+}
+
+/// AB-4042: for a worker whose token is inline in client.toml, the advice
+/// names that token, not a variable or a restart.
+#[tokio::test]
+async fn a_refused_inline_token_is_named_as_client_tomls_token() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.token = Some(s.token.clone());
+    w.token_env = None;
+    let (w, notice) = refused_before_the_push(&s, w).await;
+    for text in [&w, &notice] {
+        assert!(
+            text.contains("correct the token client.toml gives worker pi-local"),
+            "{text}"
+        );
+        assert!(!text.contains("restart"), "{text}");
+        assert!(!text.contains("WORKER_TOKEN"), "{text}");
+    }
+}
+
+/// AB-4042: a recovery whose `whoami` gets a 401 says that the token was
+/// refused, in one warning however many recoveries run, and in the notice.
+/// A later recovery that gets no response clears it: the notice then no
+/// longer blames the token.
+#[tokio::test]
+async fn a_token_refused_for_whoami_is_named_once_and_cleared_after() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    revoke_pi_local(&s).await;
+    let gone = s.tmp.path().join("unreachable");
+    let recover = |unreachable: bool| {
+        let mut b = D::new(gated(&s));
+        b.hooks.retry_budget_ms = Some(1000);
+        b.hooks.retry_first_delay_ms = Some(50);
+        if unreachable {
+            b.hooks.server_unreachable_while = Some(gone.clone());
+        }
+        b.build(&s)
+    };
+    let mut updated = state(&s, &job.id)["updated_at_ms"].as_u64().unwrap();
+    for pass in 0..2 {
+        let d2 = recover(false);
+        d2.job(&job.id).await.unwrap();
+        wait_lock_free(&s, &job.id, 30).await;
+        let st = state(&s, &job.id);
+        assert_eq!(st["phase"], "recovering", "pass {pass}: {st}");
+        assert_eq!(st["recovering_from"], "finishing", "pass {pass}: {st}");
+        let u = st["updated_at_ms"].as_u64().unwrap();
+        assert!(u > updated, "pass {pass}: no recovery ran: {st}");
+        updated = u;
+        let ws: Vec<&str> = st["job"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w.as_str())
+            .collect();
+        let refused: Vec<&&str> = ws
+            .iter()
+            .filter(|w| w.starts_with("the server refused the token for whoami (HTTP 401); "))
+            .collect();
+        assert_eq!(refused.len(), 1, "pass {pass}: {ws:?}");
+        assert!(refused[0].contains(ENV_ADVICE), "{}", refused[0]);
+        assert!(
+            !ws.iter().any(|w| w.contains("did not respond")),
+            "pass {pass}: {ws:?}"
+        );
+        let tr = st["token_refused"].as_str().unwrap();
+        assert!(tr.contains(ENV_ADVICE), "{tr}");
+        assert!(!tr.contains(&s.base), "{tr}");
+        let notice = gone_notice(&s);
+        assert!(notice.contains(ENV_ADVICE), "{notice}");
+        for text in [&notice, &st.to_string()] {
+            assert!(!text.contains(&s.token), "{text}");
+        }
+    }
+    // The server stops answering: the token is no longer what is wrong.
+    std::fs::write(&gone, "").unwrap();
+    let d3 = recover(true);
+    d3.job(&job.id).await.unwrap();
+    wait_lock_free(&s, &job.id, 30).await;
+    let st = state(&s, &job.id);
+    assert!(st["token_refused"].is_null(), "{st}");
+    let ws = st["job"]["warnings"].to_string();
+    assert!(ws.contains("the server did not respond to whoami"), "{ws}");
+    assert!(!ws.contains("refused the token for whoami"), "{ws}");
+    let notice = gone_notice(&s);
+    assert!(!notice.contains("refused the token"), "{notice}");
+    assert!(!notice.contains("client.toml"), "{notice}");
+    std::fs::remove_file(&gone).unwrap();
+}
+
+/// AB-4042: a 401 at the side-branch handoff leaves the job to the next
+/// recovery with the warning and notice of a refused token.
+#[tokio::test]
+async fn a_token_refused_at_the_side_handoff_is_named() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    sweep_leases(&s).await;
+    edit_body(&s).await;
+    let pause = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("before_side_handoff".into(), pause.clone()));
+    b.hooks.retry_budget_ms = Some(1000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    let d2 = b.build(&s);
+    find_until_paused(&d2, &s, &job.id, 30).await;
+    revoke_pi_local(&s).await;
+    std::fs::write(&pause, "").unwrap();
+    wait_lock_free(&s, &job.id, 10).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["phase"], "recovering", "{st}");
+    assert_eq!(st["side_branch"]["pushed"], true, "{st}");
+    let w = st["job"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.contains("the side-branch handoff"))
+        .unwrap_or_else(|| panic!("{st}"))
+        .to_string();
+    assert!(
+        w.starts_with(&format!(
+            "the server refused the token before the side-branch handoff (HTTP 401); \
+             {ENV_ADVICE}; the next recovery retries ("
+        )),
+        "{w}"
+    );
+    let tr = st["token_refused"].as_str().unwrap();
+    assert!(w.starts_with(tr), "{w} / {tr}");
+    let notice = gone_notice(&s);
+    assert!(notice.contains(ENV_ADVICE), "{notice}");
+    for text in [&notice, &st.to_string()] {
+        assert!(!text.contains(&s.token), "{text}");
+    }
 }
 
 /// AB-4042, the control: a server that does not respond before the push

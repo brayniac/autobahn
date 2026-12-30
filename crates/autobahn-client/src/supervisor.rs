@@ -923,6 +923,16 @@ pub enum LeaseCheck {
     NoResponse(String),
 }
 
+/// The context for a kept release's `call` that got no answer `e`: no
+/// response, or a refused token (AB-4042).
+fn no_answer_why(call: &str, e: &anyhow::Error) -> String {
+    if is_unauthorized(e) {
+        format!("{call}: the server refused the token (HTTP 401); kept")
+    } else {
+        format!("{call} got no response; kept")
+    }
+}
+
 /// Whether a release by job `job_id` would release the job's own lease,
 /// with the `get_task` response it read, when there was one.
 async fn lease_check_task(
@@ -1149,7 +1159,10 @@ pub async fn complete_pending_release(
                 Err(e) if is_refusal(&e) => {
                     return Err(set_aside(format!("the release was refused: {e:#}")));
                 }
-                Err(e) => return Err(e.context("the release got no response; kept")),
+                Err(e) => {
+                    let why = no_answer_why("the release", &e);
+                    return Err(e.context(why));
+                }
             }
         }
         LeaseCheck::OnlyExpired => {
@@ -1169,7 +1182,10 @@ pub async fn complete_pending_release(
                 Err(e) if is_refusal(&e) => {
                     return Err(set_aside(format!("the handoff was refused: {e:#}")));
                 }
-                Err(e) => return Err(e.context("the handoff got no response; kept")),
+                Err(e) => {
+                    let why = no_answer_why("the handoff", &e);
+                    return Err(e.context(why));
+                }
             }
         }
         LeaseCheck::Fail(r) => {
@@ -1495,6 +1511,26 @@ impl Sup {
             .join(dispatch::pending_attempt_name(self.st().role.is_some()))
     }
 
+    /// Where the token this process acts with is corrected, for a message
+    /// on a refused token (HTTP 401). Names a variable, never a value
+    /// (AB-4042).
+    fn token_advice(&self) -> String {
+        let worker = &self.spec.worker;
+        match (&self.st().role, &self.spec.worker_config.token_env) {
+            // The supervisor token is minted again with the role's token on
+            // a 401, so a 401 left means the role's token is refused.
+            (Some(role), _) => format!(
+                "correct the variable that [roles.{role}].token_env names in client.toml, \
+                 and restart the client"
+            ),
+            (None, Some(var)) => format!(
+                "correct the variable {var} that client.toml names for worker {worker}, and \
+                 restart the client"
+            ),
+            (None, None) => format!("correct the token client.toml gives worker {worker}"),
+        }
+    }
+
     fn st(&self) -> State {
         self.state
             .lock()
@@ -1757,7 +1793,14 @@ impl Sup {
                     Rel::NoResponse {
                         token_refused: e.token_refused,
                     },
-                    format!("released nothing: {}: {e}", e.before("the release")),
+                    format!(
+                        "released nothing: the server {} before the release: {e}",
+                        if e.token_refused {
+                            "refused the token"
+                        } else {
+                            "did not respond"
+                        }
+                    ),
                 );
             }
         }
@@ -1782,12 +1825,18 @@ impl Sup {
                 (Rel::Released, format!("released the task into {state}"))
             }
             Err(e) if is_refusal(&e) => (Rel::No, format!("the release failed: {e:#}")),
-            Err(e) => (
-                Rel::NoResponse {
-                    token_refused: is_unauthorized(&e),
-                },
-                format!("released nothing: the server did not respond to the release: {e:#}"),
-            ),
+            Err(e) => {
+                let token_refused = is_unauthorized(&e);
+                let why = if token_refused {
+                    "refused the token for"
+                } else {
+                    "did not respond to"
+                };
+                (
+                    Rel::NoResponse { token_refused },
+                    format!("released nothing: the server {why} the release: {e:#}"),
+                )
+            }
         }
     }
 
@@ -2074,8 +2123,8 @@ impl Renewer {
                     ),
                     lease::Secured::Released { .. } => {}
                     lease::Secured::NoResponse(e) => tracing::warn!(
-                        "job {job}: securing the lease got no response; the worker keeps \
-                         running: {e}"
+                        "job {job}: {}; the worker keeps running: {e}",
+                        e.of_call("securing the lease")
                     ),
                 }
             }
@@ -4361,9 +4410,7 @@ async fn stop(
                             None => n,
                         })
                     }
-                    Err(e) => {
-                        no_response = Some(format!("the side-branch handoff: {e}").as_str().into())
-                    }
+                    Err(e) => no_response = Some(e.during("the side-branch handoff")),
                 };
             }
         }
@@ -4814,12 +4861,17 @@ impl Rel {
 /// at its resume point (S2 step 5).
 fn exit_no_response(sup: &Sup, what: &str, e: impl Into<lease::NoAnswer>) -> Result<Ended> {
     let e: lease::NoAnswer = e.into();
-    let w = format!("{}; the next recovery retries ({e})", e.before(what));
+    let head = format!(
+        "{}; the next recovery retries",
+        e.before(what, &sup.token_advice())
+    );
+    let w = format!("{head} ({e})");
     tracing::warn!("job {}: {w}", sup.id);
     sup.save(|s| {
         // The `supervisor_gone` notice reads it: a refused token is the
-        // owner's to correct, so the notice says so.
-        s.token_refused = e.token_refused.then(|| w.clone());
+        // owner's to correct, so the notice says so. Without the error,
+        // which may carry the server's URL or a proxy's body.
+        s.token_refused = e.token_refused.then_some(head);
         s.job.warnings.push(w)
     })?;
     Ok(Ended::Exit)
@@ -4865,20 +4917,20 @@ async fn record_released(
 
 /// S3 step 2: write the handoff naming the side branch, unless one of the
 /// three tests says not to. `Ok` holds the note for the job's error; `Err`
-/// the server gave no response.
+/// the server gave no response, or refused the token.
 async fn side_handoff(
     sup: &Sup,
     target: &PushTarget,
     side: &str,
     commit: Option<&str>,
     body: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, lease::NoAnswer> {
     let Some(tracker) = sup.tracker.clone() else {
         return Ok("no handoff was written (no token)".into());
     };
     sup.pause_point("before_side_handoff")
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| lease::NoAnswer::of(&e))?;
     let st = sup.st();
     let v: Value = match tracker
         .call(
@@ -4891,7 +4943,7 @@ async fn side_handoff(
         Err(e) if is_refusal(&e) => {
             return Ok(format!("no handoff names it: get_task was refused: {e:#}"));
         }
-        Err(e) => return Err(format!("{e:#}")),
+        Err(e) => return Err(lease::NoAnswer::of(&e)),
     };
     let who = lease::Who::of(&sup.id, &st);
     if let Some(why) = lease::side_handoff_skip(&v, &who, st.lease_lost.as_ref()) {
@@ -4927,7 +4979,7 @@ async fn side_handoff(
         Err(e) if is_refusal(&e) => Ok(format!(
             "the handoff naming the side branch was refused: {e:#}"
         )),
-        Err(e) => Err(format!("{e:#}")),
+        Err(e) => Err(lease::NoAnswer::of(&e)),
     }
 }
 
@@ -5236,12 +5288,33 @@ async fn finish_job(
 /// The start of the warning a recovery adds when `whoami` gets no response.
 const WHOAMI_WARNING: &str = "the server did not respond to whoami";
 
-/// Put `w` in `warnings` in place of any earlier warning starting with
-/// `prefix`, so a recovery repeated while the server is down (by the
-/// service, every pass) leaves one warning, not one per try.
-fn replace_warning(warnings: &mut Vec<String>, prefix: &str, w: String) {
-    warnings.retain(|x| !x.starts_with(prefix));
-    warnings.push(w);
+/// The start of the warning a recovery adds when the server refuses the
+/// token for `whoami` (HTTP 401).
+const WHOAMI_REFUSED: &str = "the server refused the token for whoami";
+
+/// Record that `whoami` got no answer the recovery can act on (`e`), and
+/// leave the job for the next recovery (S2 step 5): one warning in place of
+/// the earlier ones of either kind, and the refused token, or none, for the
+/// `supervisor_gone` notice (AB-4042).
+fn exit_whoami(sup: &Sup, e: &anyhow::Error) -> Result<()> {
+    let e = lease::NoAnswer::of(e);
+    let head = if e.token_refused {
+        format!(
+            "{WHOAMI_REFUSED} (HTTP 401); {}; the next recovery retries",
+            sup.token_advice()
+        )
+    } else {
+        format!("{WHOAMI_WARNING}; the next recovery retries")
+    };
+    let w = format!("{head} ({e})");
+    tracing::warn!("job {}: {w}", sup.id);
+    sup.save(|s| {
+        s.job
+            .warnings
+            .retain(|x| !x.starts_with(WHOAMI_WARNING) && !x.starts_with(WHOAMI_REFUSED));
+        s.job.warnings.push(w);
+        s.token_refused = e.token_refused.then_some(head);
+    })
 }
 
 /// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`,
@@ -5649,6 +5722,12 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             }
         })?;
     }
+    // An earlier owner's refused token is not this recovery's: it is set
+    // again if this one stops on a 401, so a recovery that dies, or stops
+    // for another reason, leaves no stale advice in the notice (AB-4042).
+    if st.token_refused.is_some() {
+        sup.save(|s| s.token_refused = None)?;
+    }
     // A recovery that got a signal while it watched writes `kill_reason =
     // terminated` before it kills the worker, then runs the stop path, which
     // writes `stopping`. If it died in between, the job is still at
@@ -5772,9 +5851,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             // The server does not respond: leave the job for the next
             // recovery (S2 step 5), unless a worker must be watched first.
             Err(e) if from != Phase::Running => {
-                let w = format!("{WHOAMI_WARNING}; the next recovery retries ({e:#})");
-                tracing::warn!("job {id}: {w}");
-                sup.save(|s| replace_warning(&mut s.job.warnings, WHOAMI_WARNING, w))?;
+                exit_whoami(&sup, &e)?;
                 // No release can be made now, so the call delays none, and the
                 // endpoint does not wait for the server to come back.
                 if from == Phase::Stopping && st.worker.is_some() {
@@ -5783,10 +5860,12 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 return Ok(());
             }
             Err(e) => {
-                tracing::warn!(
-                    "job {id}: the server did not respond to whoami; watching the worker first \
-                     ({e:#})"
-                );
+                let why = if is_unauthorized(&e) {
+                    "the server refused the token for whoami (HTTP 401)"
+                } else {
+                    "the server did not respond to whoami"
+                };
+                tracing::warn!("job {id}: {why}; watching the worker first ({e:#})");
                 whoami_again = true;
             }
         }
@@ -5872,9 +5951,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 // Still no response: the job stays at `recovering_from =
                 // finishing` for the next recovery (S2 step 5).
                 Err(e) => {
-                    let w = format!("{WHOAMI_WARNING}; the next recovery retries ({e:#})");
-                    tracing::warn!("job {id}: {w}");
-                    sup.save(|s| replace_warning(&mut s.job.warnings, WHOAMI_WARNING, w))?;
+                    exit_whoami(&sup, &e)?;
                     return Ok(());
                 }
             }
@@ -6457,7 +6534,8 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
                 renewal.0 = Some(tokio::spawn(async move {
                     match sec.run(&note, false).await {
                         lease::Secured::NoResponse(e) => tracing::warn!(
-                            "job {id}: lease renewal got no response; the watch goes on: {e}"
+                            "job {id}: {}; the watch goes on: {e}",
+                            e.of_call("lease renewal")
                         ),
                         lease::Secured::Lost(l) => tracing::warn!(
                             "job {id}: the lease was lost ({}); the worker keeps running",
@@ -6748,7 +6826,7 @@ async fn recover_stopping(
         let commit = code.as_ref().map(|c| c.commit.clone());
         match side_handoff(sup, t, side, commit.as_deref(), &body_tail).await {
             Ok(n) => did.push(n),
-            Err(e) => no_response = Some(format!("the side-branch handoff: {e}").as_str().into()),
+            Err(e) => no_response = Some(e.during("the side-branch handoff")),
         }
     }
     if let Some(what) = no_response {

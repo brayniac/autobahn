@@ -250,8 +250,11 @@ pub struct State {
     #[serde(default)]
     pub kill_reason: Option<String>,
     /// The warning of an owner that stopped because the server refused its
-    /// token (HTTP 401), naming client.toml; `None` once an owner stops for
-    /// another reason. The `supervisor_gone` notice adds it (AB-4042).
+    /// token (HTTP 401), without the error: which token was refused and
+    /// where in client.toml it is corrected. Set by the last owner that
+    /// stopped with the job left to the next recovery, and cleared when a
+    /// recovery starts, so a recovery that dies or stops for another reason
+    /// leaves none. The `supervisor_gone` notice adds it (AB-4042).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_refused: Option<String>,
     #[serde(default)]

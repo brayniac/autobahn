@@ -115,15 +115,21 @@ package when that version is new.
   once it is removed from the config or disabled, or `[leads]` is turned
   off, also when the service starts with `[leads]` off; so are the `host-*`,
   `tmux`, `socket` and lead-login notices then.
-- autobahn-client: a job supervisor whose token the server refuses (HTTP
-  401) before the push or a release says so (AB-4042). Its warning was "the
-  server did not respond before the push", which sent the reader looking for
-  a network fault. It now reads "the server refused the token before the push
-  (HTTP 401); correct the token for this server in client.toml; the next
-  recovery retries (...)", and the job's `supervisor_gone` notice adds that
-  warning. The job is still left to the next recovery, as before, so a
-  corrected token lets it finish. An unreachable server keeps the old
-  message.
+- autobahn-client: a job supervisor or recovery whose token the server
+  refuses (HTTP 401) says so (AB-4042). Before the push, at a release, at
+  the side-branch handoff and at recovery's `whoami`, the warning was "the
+  server did not respond", which sent the reader looking for a network
+  fault. It now reads, for example, "the server refused the token before the
+  push (HTTP 401); correct the variable WORKER_TOKEN that client.toml names
+  for worker pi-local, and restart the client; the next recovery retries
+  (...)". A worker whose token is inline is told to "correct the token
+  client.toml gives worker <name>", and a role job to correct the variable
+  that `[roles.<role>].token_env` names. The sentence, without the error, is
+  kept in `token_refused` in `state.json`, and the job's `supervisor_gone`
+  notice adds it; every recovery clears it when it starts. A repeated
+  `whoami` refusal leaves one warning. The job is still left to the next
+  recovery, as before, so a corrected token lets it finish. An unreachable
+  server keeps the old message. No warning or notice holds a token.
 - autobahn-client: a lead whose subscription's `profile` is `~/.claude`
   launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`

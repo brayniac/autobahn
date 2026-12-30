@@ -389,15 +389,31 @@ impl NoAnswer {
         }
     }
 
-    /// What went wrong before `what`, for a message: "the server did not
-    /// respond before the push", or that it refused the token, naming
-    /// client.toml as the place to correct it. Without the error.
-    pub fn before(&self, what: &str) -> String {
+    /// What `call` got, for a log line: "<call> got no response", or that
+    /// the server refused the token.
+    pub fn of_call(&self, call: &str) -> String {
         if self.token_refused {
-            format!(
-                "the server refused the token before {what} (HTTP 401); correct the token \
-                 for this server in client.toml"
-            )
+            format!("{call}: the server refused the token (HTTP 401)")
+        } else {
+            format!("{call} got no response")
+        }
+    }
+
+    /// This answer, its error prefixed with the step it came from.
+    pub fn during(self, step: &str) -> NoAnswer {
+        NoAnswer {
+            error: format!("{step}: {}", self.error),
+            ..self
+        }
+    }
+
+    /// What went wrong before `what`, for a message: "the server did not
+    /// respond before the push", or that it refused the token, followed by
+    /// `advice`, which says where the token is corrected. Without the
+    /// error, so it carries no server URL or response body.
+    pub fn before(&self, what: &str, advice: &str) -> String {
+        if self.token_refused {
+            format!("the server refused the token before {what} (HTTP 401); {advice}")
         } else {
             format!("the server did not respond before {what}")
         }
@@ -407,21 +423,6 @@ impl NoAnswer {
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.error)
-    }
-}
-
-impl From<&str> for NoAnswer {
-    fn from(e: &str) -> NoAnswer {
-        NoAnswer {
-            error: e.to_string(),
-            token_refused: false,
-        }
-    }
-}
-
-impl From<&String> for NoAnswer {
-    fn from(e: &String) -> NoAnswer {
-        NoAnswer::from(e.as_str())
     }
 }
 
