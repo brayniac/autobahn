@@ -538,7 +538,7 @@ impl Service {
         let memories = self
             .project_memories(actor, &project.id, &mut inbox)
             .await?;
-        let open_tasks = self
+        let mut open_tasks = self
             .search_tasks(
                 actor,
                 &TaskFilter {
@@ -550,6 +550,11 @@ impl Service {
                 },
             )
             .await?;
+        // The brief returns only `stage` and `needs_owner`, without the
+        // detail, for size (docs/pipeline.md section 3).
+        for t in &mut open_tasks {
+            t.stage_detail = None;
+        }
         let recent_events = self
             .recent_activity(actor, None, Some(&project.key), 20, true)
             .await?;

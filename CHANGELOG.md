@@ -7,11 +7,22 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-server: a `ready_aged` lead-demand reason dates from the later
-  of the task's update and the end of its newest attempt group (AB-4157).
-  A group abandoned before any slot was claimed does not update the task,
-  so the reason dated from before the group, and after a lead's clean end
-  the client ignored it and started no lead for the task.
+- autobahn-server: task reads carry a derived SDLC stage (AB-4044;
+  `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
+  return `stage` (one of inbox, backlog, research, ready, development,
+  measuring, review, merge, needs-you, blocked, done, canceled — the
+  `blocked` stage is narrower than the `blocked` state: a parked
+  experiment is `measuring`, a task waiting for a person is `needs-you`)
+  and `needs_owner` (an open owner question, or an open task labelled
+  `needs-owner`); `get_task` and a full `search_tasks` also return
+  `stage_detail`, one line on what the task is doing or waiting on,
+  which is presentation, not contract. The fields are derived at read
+  time from existing data (`crates/autobahn-server/src/service/stage.rs`)
+  and never stored; no behaviour reads them, no tool takes them, and
+  other reads omit them. The merge stage ("accepted, unmerged") stays
+  shut while the newest dispatched job's attempt is not yet uploaded,
+  except for a job its holder released without a handoff, which never
+  ran.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
@@ -411,6 +422,11 @@ package when that version is new.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
   dispatch says the request is cleared, so the next identical call adds.
+- autobahn-server: a `ready_aged` lead-demand reason dates from the later
+  of the task's update and the end of its newest attempt group (AB-4157).
+  A group abandoned before any slot was claimed does not update the task,
+  so the reason dated from before the group, and after a lead's clean end
+  the client ignored it and started no lead for the task.
 
 ## 0.1.36 - 2026-12-28
 
