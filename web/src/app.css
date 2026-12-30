@@ -59,3 +59,41 @@ article.question textarea {
 .lead-row.lead-quiet {
   opacity: 0.7;
 }
+
+/* The pipeline view on the project page (AB-4045, docs/pipeline.md
+   section 4). The Waiting band sits above the strip; its "Needs you" group
+   takes the "needs you" badge colours, as a project that needs a lead does
+   in the lead rows. Rows are one line per task (rule L2,
+   docs/web-ui-redesign.md). */
+.waiting {
+  margin-bottom: var(--space-4);
+}
+.waiting h3 {
+  margin: 0 0 var(--space-2);
+}
+.stage-group {
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m);
+}
+.stage-group.stage-needs-you {
+  background: var(--badge-needs-you-bg);
+  color: var(--badge-needs-you-text);
+  border-color: var(--badge-needs-you-border);
+}
+.stage-group h4 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-s);
+}
+.stage-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.stage-rows li {
+  margin-bottom: var(--space-2);
+}
+.stage-rows .ref {
+  font-weight: 600;
+}

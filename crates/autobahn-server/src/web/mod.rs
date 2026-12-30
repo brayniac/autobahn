@@ -39,6 +39,7 @@ use crate::service::accounting::TaskUsage;
 use crate::service::lead_demand::LeadDemandQuery;
 use crate::service::leads::{LEAD_LEASE_MINUTES, LEAD_RESERVATION_MINUTES, LeadLease};
 use crate::service::questions::KIND_ACTION;
+use crate::service::stage::{QuestionSignal, Stage, question_detail};
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Every page links the theme
@@ -89,7 +90,26 @@ const BOARD_STATES: [(TaskState, &str); 5] = [
     (TaskState::Blocked, "Blocked"),
 ];
 
-/// Cards a board column shows before it links to the rest.
+/// The pipeline view's strip, in SDLC order (docs/pipeline.md section 4).
+/// `done` follows as a count; `canceled` is not shown.
+const PIPELINE_STRIP: [(Stage, &str); 8] = [
+    (Stage::Inbox, "Inbox"),
+    (Stage::Backlog, "Backlog"),
+    (Stage::Research, "Research"),
+    (Stage::Ready, "Ready"),
+    (Stage::Development, "Development"),
+    (Stage::Measuring, "Measuring"),
+    (Stage::Review, "Review"),
+    (Stage::Merge, "Merge"),
+];
+
+/// The pipeline view's Waiting band, above the strip: the interruptions of
+/// the flow, the one the owner acts on first.
+const PIPELINE_WAITING: [(Stage, &str); 2] =
+    [(Stage::NeedsYou, "Needs you"), (Stage::Blocked, "Blocked")];
+
+/// Cards a board column shows before it links to the rest; also the rows a
+/// pipeline stage shows.
 const BOARD_CARDS: i64 = 20;
 /// Cards `?state=` shows at most: the upper clamp of `search_tasks`' limit.
 const BOARD_STATE_CARDS: i64 = 500;
@@ -125,11 +145,22 @@ fn workstream_colors(workstreams: &[Workstream]) -> HashMap<String, usize> {
 /// leaves the Inbox column out; another value leaves the board empty with a
 /// note. The Inbox column is shown only with neither `?ws=` nor `?state=`,
 /// so its count and its cards cover the same tasks.
+///
+/// `?view=pipeline` (the default) shows the pipeline, `?view=board` the
+/// board; another value shows neither, with a note. Without `?view=`, a
+/// `?state=` or `?proposed=` opens the board, so the links that predate the
+/// pipeline view (the overview's counts, the inbox's research flags, the
+/// board's own "+N more") still open it. `?stage=<stage>` narrows the
+/// pipeline to one stage and lists up to [`BOARD_STATE_CARDS`] of its tasks;
+/// a value that names no stage it lists leaves it empty with a note. `?ws=`
+/// narrows the pipeline as it does the board.
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,
     state: Option<String>,
     proposed: Option<String>,
+    view: Option<String>,
+    stage: Option<String>,
     /// The usage section's period in days (default 30); see
     /// [`usage::lenient_days`].
     #[serde(default, deserialize_with = "usage::lenient_days")]
@@ -973,16 +1004,7 @@ impl app::BoardCard {
             (None, Some(l)) => Some(format!("lease: {l}")),
             _ => None,
         };
-        // A task's workstream slug always names a workstream of its project
-        // (the foreign key), so the name is found; the slug is the fallback.
-        let ws = t.workstream.as_deref().map(|slug| app::WsTag {
-            name: ws_names
-                .get(slug)
-                .cloned()
-                .unwrap_or_else(|| slug.to_string()),
-            slug: slug.to_string(),
-            color: colors.get(slug).copied().unwrap_or(0),
-        });
+        let ws = ws_tag(t.workstream.as_deref(), ws_names, colors);
         app::BoardCard {
             held_creator: held.contains(&t.created_by).then_some(t.created_by),
             reference: t.reference,
@@ -996,16 +1018,34 @@ impl app::BoardCard {
     }
 }
 
+/// A task's workstream label. A task's workstream slug always names a
+/// workstream of its project (the foreign key), so the name is found; the
+/// slug is the fallback.
+fn ws_tag(
+    slug: Option<&str>,
+    ws_names: &HashMap<String, String>,
+    colors: &HashMap<String, usize>,
+) -> Option<app::WsTag> {
+    slug.map(|slug| app::WsTag {
+        name: ws_names
+            .get(slug)
+            .cloned()
+            .unwrap_or_else(|| slug.to_string()),
+        slug: slug.to_string(),
+        color: colors.get(slug).copied().unwrap_or(0),
+    })
+}
+
 async fn held_set(svc: &Service) -> Result<HashSet<String>, Error> {
     Ok(svc.held_actor_names().await?.into_iter().collect())
 }
 
 /// `/p/KEY` with the parameters that are set. The callers pass only a known
-/// workstream slug, `-` or a column's state, none of which needs encoding.
-fn board_href(key: &str, ws: Option<&str>, state: Option<&str>, proposed: Option<bool>) -> String {
-    let proposed = proposed.map(|b| if b { "true" } else { "false" });
-    let params: Vec<String> = [("ws", ws), ("state", state), ("proposed", proposed)]
-        .into_iter()
+/// workstream slug, `-`, a column's state or a stage, none of which needs
+/// encoding.
+fn project_href(key: &str, params: &[(&str, Option<&str>)]) -> String {
+    let params: Vec<String> = params
+        .iter()
         .filter_map(|(name, value)| value.map(|v| format!("{name}={v}")))
         .collect();
     if params.is_empty() {
@@ -1015,12 +1055,274 @@ fn board_href(key: &str, ws: Option<&str>, state: Option<&str>, proposed: Option
     }
 }
 
+/// The board with the parameters that are set. `view=board` is added when
+/// neither `state` nor `proposed` is, since the page then opens the
+/// pipeline.
+fn board_href(key: &str, ws: Option<&str>, state: Option<&str>, proposed: Option<bool>) -> String {
+    let proposed = proposed.map(|b| if b { "true" } else { "false" });
+    let view = (state.is_none() && proposed.is_none()).then_some("board");
+    project_href(
+        key,
+        &[
+            ("view", view),
+            ("ws", ws),
+            ("state", state),
+            ("proposed", proposed),
+        ],
+    )
+}
+
+/// The pipeline view with the parameters that are set.
+fn pipeline_href(key: &str, ws: Option<&str>, stage: Option<&str>) -> String {
+    project_href(key, &[("ws", ws), ("stage", stage)])
+}
+
+/// Which view of `/p/KEY` a request shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectView {
+    Pipeline,
+    Board,
+    /// `?view=` names neither: the page shows neither, with a note.
+    Unknown,
+}
+
 /// A query value, trimmed and lower-cased; `None` when absent or blank.
 fn selection(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
+}
+
+/// What the pipeline section of `/p/KEY` reads: the project, its known
+/// workstream filter (the service's value: empty for no workstream), and
+/// `?stage=`.
+struct PipelineScope<'a> {
+    key: &'a str,
+    ws: Option<&'a str>,
+    /// The known `?ws=` as given in links (`-` for no workstream).
+    ws_known: Option<&'a str>,
+    /// `?ws=` names no workstream: the section is empty.
+    ws_unknown: bool,
+    stage: Option<&'a str>,
+    stage_known: Option<Stage>,
+    done_days: i64,
+}
+
+/// A task of the pipeline with what its rows need.
+struct PipelineTask {
+    task: Task,
+    stage: String,
+    /// The task's oldest open owner question: its id and line.
+    question: Option<(String, QuestionSignal)>,
+}
+
+/// The pipeline section (docs/pipeline.md section 4): every open task of
+/// the project (or of the `?ws=` workstream) by its derived stage, and the
+/// closed tasks with an open owner question.
+///
+/// The open tasks are read whole, 500 at a time, so the counts are not
+/// capped; each stage then shows [`BOARD_CARDS`] rows, or
+/// [`BOARD_STATE_CARDS`] under `?stage=`, by priority, then newest change
+/// first, as the board orders its cards.
+async fn pipeline_section(
+    svc: &Service,
+    v: &Actor,
+    scope: PipelineScope<'_>,
+    ws_names: &HashMap<String, String>,
+    colors: &HashMap<String, usize>,
+    now: i64,
+) -> Result<app::Pipeline, Error> {
+    let stage_note = match (scope.stage, scope.stage_known) {
+        (Some(s), None) => Some(format!("no pipeline stage {s:?}")),
+        _ => None,
+    };
+    let stage_filter = scope.stage.map(|s| {
+        PIPELINE_WAITING
+            .iter()
+            .chain(PIPELINE_STRIP.iter())
+            .find(|(st, _)| Some(*st) == scope.stage_known)
+            .map_or_else(|| s.to_string(), |(_, title)| title.to_string())
+    });
+    let mut out = app::Pipeline {
+        waiting: Vec::new(),
+        needs_conversion: 0,
+        strip: Vec::new(),
+        done: None,
+        done_days: scope.done_days,
+        stage_filter,
+        stage_clear_href: pipeline_href(scope.key, scope.ws_known, None),
+        stage_note,
+    };
+    if scope.stage.is_some() && scope.stage_known.is_none() {
+        return Ok(out);
+    }
+    let mut tasks: Vec<Task> = Vec::new();
+    if !scope.ws_unknown {
+        let filter = TaskFilter {
+            project: Some(scope.key.to_string()),
+            open_only: true,
+            workstream: scope.ws.map(str::to_string),
+            limit: Some(BOARD_STATE_CARDS),
+            ..TaskFilter::default()
+        };
+        let mut cursor = String::new();
+        loop {
+            let (page, next) = svc.search_tasks_page(v, &filter, &cursor).await?;
+            tasks.extend(page);
+            if next.is_empty() {
+                break;
+            }
+            cursor = next;
+        }
+    }
+    // The oldest open question per task of this project, from the query the
+    // inbox uses (newest first, so the last one seen is the oldest). It
+    // covers closed tasks too: a question left open on a closed task shows,
+    // so it can be withdrawn.
+    let mut questions: HashMap<String, (String, QuestionSignal)> = HashMap::new();
+    if !scope.ws_unknown {
+        for q in svc.open_questions(v).await? {
+            let project = q.task.rsplit_once('-').map_or("", |(k, _)| k);
+            if project != scope.key {
+                continue;
+            }
+            let number = q
+                .id
+                .rsplit_once("#q")
+                .and_then(|(_, n)| n.parse().ok())
+                .unwrap_or(0);
+            let signal = QuestionSignal {
+                number,
+                question: q.question,
+                created_at: q.created_at,
+            };
+            questions.insert(q.task, (q.id, signal));
+        }
+    }
+    let open: HashSet<String> = tasks.iter().map(|t| t.reference.clone()).collect();
+    let mut closed: Vec<Task> = Vec::new();
+    for reference in questions.keys().filter(|r| !open.contains(*r)) {
+        let t = svc.resolve_task(v, reference).await?;
+        // The workstream filter applies to them as to the open tasks.
+        let in_ws = match scope.ws {
+            None => true,
+            Some("") => t.workstream.is_none(),
+            Some(ws) => t.workstream.as_deref() == Some(ws),
+        };
+        if in_ws {
+            closed.push(t);
+        }
+    }
+    svc.fill_stages(&mut closed).await?;
+    out.needs_conversion = tasks
+        .iter()
+        .filter(|t| {
+            t.labels.iter().any(|l| l == NEEDS_OWNER_LABEL) && !questions.contains_key(&t.reference)
+        })
+        .count() as i64;
+    let mut all: Vec<PipelineTask> = tasks
+        .into_iter()
+        .chain(closed)
+        .map(|task| PipelineTask {
+            stage: task.stage.clone().unwrap_or_default(),
+            question: questions.remove(&task.reference),
+            task,
+        })
+        .collect();
+    all.sort_by(|a, b| {
+        (a.task.priority, -a.task.updated_at, &a.task.reference).cmp(&(
+            b.task.priority,
+            -b.task.updated_at,
+            &b.task.reference,
+        ))
+    });
+    let limit = if scope.stage_known.is_some() {
+        BOARD_STATE_CARDS
+    } else {
+        BOARD_CARDS
+    };
+    let column = |stage: Stage, title: &'static str| -> app::StageColumn {
+        let needs_you = stage == Stage::NeedsYou;
+        // "Needs you" lists the needs-you stage and every task with an open
+        // question beside its own stage; the other stages list their own.
+        let members: Vec<&PipelineTask> = all
+            .iter()
+            .filter(|t| t.stage == stage.as_str() || (needs_you && t.question.is_some()))
+            .collect();
+        let count = members.len() as i64;
+        let rows = members
+            .into_iter()
+            .take(limit as usize)
+            .map(|t| {
+                let question = t.question.as_ref().filter(|_| needs_you);
+                let detail = match question {
+                    Some((_, q)) if t.stage != stage.as_str() => question_detail(q, now),
+                    _ => t.task.stage_detail.clone().unwrap_or_default(),
+                };
+                app::StageRow {
+                    reference: t.task.reference.clone(),
+                    title: t.task.title.clone(),
+                    stage: t.stage.clone(),
+                    detail,
+                    question: question.map(|(id, _)| app::QuestionLink {
+                        href: format!("/inbox#{}", id.replace('#', "-")),
+                        id: id.clone(),
+                    }),
+                    ws: ws_tag(t.task.workstream.as_deref(), ws_names, colors),
+                }
+            })
+            .collect::<Vec<_>>();
+        let href = pipeline_href(scope.key, scope.ws_known, Some(stage.as_str()));
+        let rest = count - rows.len() as i64;
+        let more = (scope.stage_known.is_none() && rest > 0).then(|| app::MoreLink {
+            count: rest,
+            href: href.clone(),
+        });
+        app::StageColumn {
+            stage: stage.as_str(),
+            title,
+            count,
+            href,
+            rows,
+            more,
+        }
+    };
+    let wanted = |s: Stage| scope.stage_known.is_none_or(|k| k == s);
+    out.waiting = PIPELINE_WAITING
+        .iter()
+        .filter(|(s, _)| wanted(*s))
+        .map(|(s, title)| column(*s, title))
+        .collect();
+    out.strip = PIPELINE_STRIP
+        .iter()
+        .filter(|(s, _)| wanted(*s))
+        .map(|(s, title)| column(*s, title))
+        .collect();
+    if let Some(c) = out
+        .waiting
+        .iter()
+        .chain(out.strip.iter())
+        .find(|c| c.count > BOARD_STATE_CARDS && scope.stage_known.is_some())
+    {
+        out.stage_note = Some(format!(
+            "Only the first {BOARD_STATE_CARDS} of {} tasks are shown: \
+             that is the most the pipeline lists.",
+            c.count
+        ));
+    }
+    if scope.stage_known.is_none() {
+        out.done = Some(if scope.ws_unknown {
+            0
+        } else {
+            let today = now.div_euclid(DAY_MS);
+            let since = (today - (scope.done_days - 1)) * DAY_MS;
+            svc.done_since(v, scope.key, scope.ws, since).await?
+        });
+    } else {
+        out.needs_conversion = 0;
+    }
+    Ok(out)
 }
 
 async fn project(
@@ -1079,11 +1381,35 @@ async fn project_data(
         }
     });
     let state_sel = selection(q.state.as_deref());
+    // ?proposed=true: the Inbox column only; false: no Inbox column.
+    let proposed_sel = selection(q.proposed.as_deref());
+    let view_sel = selection(q.view.as_deref());
+    let stage_sel = selection(q.stage.as_deref());
+    let view = match view_sel.as_deref() {
+        Some("pipeline") => ProjectView::Pipeline,
+        Some("board") => ProjectView::Board,
+        Some(_) => ProjectView::Unknown,
+        // The links that predate the pipeline view, the overview's included,
+        // name a state or proposals and no view: they open the board.
+        None if state_sel.is_some() || proposed_sel.is_some() => ProjectView::Board,
+        None => ProjectView::Pipeline,
+    };
+    let show_board = view == ProjectView::Board;
+    let view_note = match (view, view_sel.as_deref()) {
+        (ProjectView::Unknown, Some(v)) => Some(format!(
+            "no project view {v:?}: the views are pipeline and board"
+        )),
+        (ProjectView::Pipeline, _) if state_sel.is_some() || proposed_sel.is_some() => {
+            Some("state and proposed filter the board, not the pipeline".to_string())
+        }
+        (ProjectView::Board, _) if stage_sel.is_some() => {
+            Some("stage filters the pipeline, not the board".to_string())
+        }
+        _ => None,
+    };
     let state_known: Option<(TaskState, &str)> = state_sel
         .as_deref()
         .and_then(|sel| BOARD_STATES.into_iter().find(|(s, _)| s.as_str() == sel));
-    // ?proposed=true: the Inbox column only; false: no Inbox column.
-    let proposed_sel = selection(q.proposed.as_deref());
     let proposed_known: Option<bool> = match proposed_sel.as_deref() {
         Some("true") => Some(true),
         Some("false") => Some(false),
@@ -1094,7 +1420,7 @@ async fn project_data(
         || (state_sel.is_some() && state_known.is_none())
         || (proposed_sel.is_some() && proposed_known.is_none());
     let inbox_only = proposed_known == Some(true);
-    let counts: BTreeMap<String, i64> = if no_tasks {
+    let counts: BTreeMap<String, i64> = if no_tasks || !show_board {
         BTreeMap::new()
     } else {
         match ws_filter_value.as_deref() {
@@ -1114,8 +1440,11 @@ async fn project_data(
     let mut columns = Vec::new();
     // The Inbox column: open proposed tasks, which are always in backlog and
     // are left out of the Backlog column. Not under ?ws= or ?state=.
-    let show_inbox =
-        !no_tasks && ws_sel.is_none() && state_sel.is_none() && proposed_known != Some(false);
+    let show_inbox = show_board
+        && !no_tasks
+        && ws_sel.is_none()
+        && state_sel.is_none()
+        && proposed_known != Some(false);
     let mut proposed_note = None;
     if show_inbox {
         let count = brief.inbox.tasks;
@@ -1159,11 +1488,11 @@ async fn project_data(
             more,
         });
     }
-    if let (Some(v), None) = (proposed_sel.as_deref(), proposed_known) {
+    if let (Some(v), None, true) = (proposed_sel.as_deref(), proposed_known, show_board) {
         proposed_note = Some(format!("no board filter proposed={v:?}"));
     }
     for (state, title) in BOARD_STATES {
-        if inbox_only || state_known.is_some_and(|(s, _)| s != state) {
+        if !show_board || inbox_only || state_known.is_some_and(|(s, _)| s != state) {
             continue;
         }
         let count = counts.get(state.as_str()).copied().unwrap_or(0);
@@ -1198,7 +1527,7 @@ async fn project_data(
             more,
         });
     }
-    let state_note = match (state_sel.as_deref(), state_known) {
+    let state_note = match (state_sel.as_deref().filter(|_| show_board), state_known) {
         (Some(s), None) => Some(format!("no board column for state {s:?}")),
         (Some(_), Some((state, _))) => counts
             .get(state.as_str())
@@ -1215,20 +1544,27 @@ async fn project_data(
         .as_deref()
         .filter(|_| !ws_known)
         .map(|s| format!("no workstream {s:?} in this project"));
-    // The period links keep a known ?ws=, ?state= and ?proposed= so changing the period
-    // does not drop the board's filters. A known slug is letters, digits and
-    // '-', and a state is letters and '_', so neither needs encoding.
+    // The period links keep the view and its known filters (?ws=, and
+    // ?state= and ?proposed= on the board, ?stage= on the pipeline) so
+    // changing the period does not drop them. A known slug is letters,
+    // digits and '-', a state letters and '_', and a stage letters and '-',
+    // so none needs encoding.
     let state_known_sel = state_known.map(|(s, _)| s.as_str());
-    let mut filter_params = String::new();
-    if let Some(s) = ws_known_sel {
-        filter_params.push_str(&format!("ws={s}&"));
-    }
-    if let Some(s) = state_known_sel {
-        filter_params.push_str(&format!("state={s}&"));
-    }
-    if let Some(b) = proposed_known {
-        filter_params.push_str(&format!("proposed={b}&"));
-    }
+    let stage_known: Option<Stage> = stage_sel.as_deref().and_then(|sel| {
+        PIPELINE_WAITING
+            .iter()
+            .chain(PIPELINE_STRIP.iter())
+            .map(|(s, _)| *s)
+            .find(|s| s.as_str() == sel)
+    });
+    let view_href = match view {
+        ProjectView::Board => board_href(&p.key, ws_known_sel, state_known_sel, proposed_known),
+        _ => pipeline_href(&p.key, ws_known_sel, stage_known.map(Stage::as_str)),
+    };
+    let filter_params = view_href
+        .split_once('?')
+        .map(|(_, q)| format!("{q}&"))
+        .unwrap_or_default();
     // Removing one filter keeps the others.
     let ws_clear_href = board_href(&p.key, None, state_known_sel, proposed_known);
     let state_clear_href = board_href(&p.key, ws_known_sel, None, proposed_known);
@@ -1242,6 +1578,32 @@ async fn project_data(
         &filter_params,
         usage_data.usage.period.days,
     );
+    let pipeline = if view == ProjectView::Pipeline {
+        let done_days = usage_data.usage.period.days;
+        Some(
+            pipeline_section(
+                svc,
+                &v,
+                PipelineScope {
+                    key: &p.key,
+                    ws: ws_filter_value.as_deref(),
+                    ws_known: ws_known_sel,
+                    ws_unknown: ws_sel.is_some() && !ws_known,
+                    stage: stage_sel.as_deref(),
+                    stage_known,
+                    done_days,
+                },
+                &ws_names,
+                &colors,
+                svc.clock().now(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let pipeline_view_href = pipeline_href(&p.key, ws_known_sel, None);
+    let board_view_href = board_href(&p.key, ws_known_sel, None, None);
     let ws_filter = ws_sel.map(|s| {
         if s == "-" {
             "(none)".to_string()
@@ -1302,6 +1664,15 @@ async fn project_data(
         status: p.status,
         repo: p.repo,
         has_summary: !p.summary.trim().is_empty(),
+        view: match view {
+            ProjectView::Pipeline => "pipeline".to_string(),
+            ProjectView::Board => "board".to_string(),
+            ProjectView::Unknown => view_sel.unwrap_or_default(),
+        },
+        pipeline_href: pipeline_view_href,
+        board_href: board_view_href,
+        view_note,
+        pipeline,
         columns,
         workstreams: workstreams
             .into_iter()

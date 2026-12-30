@@ -56,6 +56,12 @@ export function wsHref(key: string, slug: string): string {
   return `${projectHref(key)}?ws=${encodeURIComponent(slug)}`;
 }
 
+/** The project's board (not its default pipeline view) filtered to a
+ * workstream (`-` for none). */
+export function boardWsHref(key: string, slug: string): string {
+  return `${projectHref(key)}?view=board&ws=${encodeURIComponent(slug)}`;
+}
+
 /** The path of a research day page. */
 export function researchDayHref(day: string): string {
   return `/research/day/${encodeURIComponent(day)}`;
