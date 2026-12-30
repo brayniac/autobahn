@@ -13208,9 +13208,14 @@ until it exits; no tool call waits on it. Each recording renews the lead
 lease the session holds, also with no new message (it sends no window, and
 the server renews the lease), so a lead whose turn waits on a background
 agent keeps its 30-minute lease (AB-4294). A background recording with no
-new message renews only while the session's transcript or one of its
-subagents' changed within the last 2 hours (`LEAD_QUIET_LIMIT`), so a
-session nobody uses gives the lease up. The server refuses a renewal once
+new message renews only while the latest message of the session or of one
+of its subagents, by its timestamp, is at most 2 hours old
+(`LEAD_QUIET_LIMIT`); a message stamped after now does not count. So a
+session nobody uses gives the lease up, also when Claude Code refreshes its
+idle transcript's modification time. A lead's own call always renews. A
+call that switches away from the default session after `/clear` sends the
+default no empty call, but a default with a message not yet recorded is
+sent, which renews its lease once. The server refuses a renewal once
 the lease was released, expired or taken over by another session. There is
 one timer per session, and it records for the project of the session's
 latest `record_lead_usage` call. A call whose send is refused because

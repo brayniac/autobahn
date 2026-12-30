@@ -39,18 +39,31 @@ from doing so in time:
   which the client keeps. Subagent streams still skip an empty call: the
   session's own call renews.
 - The background recorder renews a session with no new message only while
-  its transcript or one of its subagents' changed within `LEAD_QUIET_LIMIT`,
-  2 hours, by file modification time (`changed_within`,
-  `crates/autobahn-client/src/lead_usage.rs`). Past that its empty call is
-  not sent, `lease_renewed` is false and the note says why; the loop goes
-  on, and the next change starts the renewals again. A call the lead makes
-  always renews, and new messages are recorded, so renew, as before.
+  the latest message of its transcript or of one of its subagents' is at
+  most `LEAD_QUIET_LIMIT`, 2 hours, old, by the message's own timestamp
+  (`Renew::IfMessageIn`, `crates/autobahn-client/src/lead_usage.rs`). That
+  is the `last` the transcript readers already return, recorded or not, so
+  the check stays stateless; the subagents are now recorded before the
+  session's own stream, so their `last` is known when the empty call is
+  decided. A message stamped after now does not count: Claude Code stamps
+  messages with the clock the client reads, so a future stamp is a wrong
+  one, and counting it as now would hold the lease until its date. Past the
+  bound the empty call is not sent, `lease_renewed` is false and the note
+  says why; the loop goes on, and the next message starts the renewals
+  again if the lease is still held. A call the lead makes always renews,
+  and new messages are recorded, so renew, as before.
+- `record_on_cadence` takes a clock (`now_ms` in `mcp.rs`, the server's
+  manual clock in the tests) and reads `LEAD_QUIET_LIMIT` itself, so the
+  bound the tests exercise is the one the MCP server runs.
 - `LeadUsageResult` gains `lease_renewed`, the server's answer for the
   session's own call, so the tool's result says it, as the skill already
   assumed.
 - A call that switches from the default session to the one holding the call
   (after `/clear`, AB-179) records the default without the empty call: that
   session is no longer in use, and renewing its lease would keep it alive.
+  This stops only the empty call: when the default has a message not yet
+  recorded, its window is sent and the server renews its lease once, at
+  most 30 minutes more, as on main, and never for a lease already lost.
 - The timer loop moved from `Mcp::start_lead_cadence`
   (`crates/autobahn-client/src/mcp.rs`) to `lead_usage::record_on_cadence`,
   which takes the interval, the quiet bound and a callback, so a test can
@@ -64,34 +77,50 @@ from doing so in time:
   `lease_renewed: false` once claimed. "After a long wait" stays because a
   background tick drops a `lease_renewed: false` result (`mcp.rs`), so
   after the machine slept or the server was away for over 30 minutes, or
-  with a client older than the plugin, nothing else tells the lead. The
-  section is 508 bytes, down from 511 on main. autobahn-skills 0.4.29
+  with a client older than the plugin, nothing else tells the lead. From
+  its heading to "**A refused renewal", the section is 428 bytes, down from
+  438 on main. autobahn-skills 0.4.29
   (AB-3986 takes 0.4.28). `docs/design.md` and the `record_lead_usage` tool
   description say the same.
 
 Tests, in `crates/autobahn-client/tests/lead_usage.rs`, against a server on
-a manual clock:
-`the_recorder_renews_a_quiet_sessions_lease_before_it_expires` (a session
-with no new message, the clock moved 10 minutes six times: the lease is
-renewed to each time plus 30 minutes and is held after an hour; nothing is
-stored), `the_recorder_renews_nothing_after_a_take_over_or_a_release`
-(after another session forces the lease over, the recorder's calls say
-`lease_renewed: false` and the holder's expiry does not move; after the
-session releases it, the lease stays released), and
-`the_recorder_runs_well_inside_the_lease` (twice the interval is under
-`LEAD_LEASE_MINUTES`). With the empty call removed, the first two fail with
-`(0, false)`. For the bound:
-`a_changing_subagent_transcript_keeps_the_lease_past_the_quiet_bound` (the
-session's own transcript older than the bound, a subagent's touched at each
-step, two and a half hours on the server's clock: renewed throughout) and
-`a_session_quiet_past_the_bound_is_not_renewed_until_it_changes` (not
-renewed, renewed again after a change, and expired once quiet again).
-`a_switching_call_does_not_renew_the_default_sessions_lease` and
-`a_failed_recording_does_not_end_the_recorder` cover the switch and the
-loop. Each of the four fails with its part of the change undone (the
-subagents left out of the bound, the bound always met, the switch renewing
-the default, the loop returning on an error). Verification:
-`cargo test --locked -p autobahn-client`.
+a manual clock that the recorder also reads:
+
+- `the_recorder_renews_a_quiet_sessions_lease_before_it_expires`: a session
+  with no new message, the clock moved 10 minutes six times; the lease is
+  renewed to each time plus 30 minutes and is held after an hour, and
+  nothing is stored. Fails with `(0, false)` without the empty call.
+- `the_recorder_renews_nothing_after_a_take_over_or_a_release`: after
+  another session forces the lease over, the recorder's calls say
+  `lease_renewed: false` and the holder's expiry does not move; after a
+  release, the lease stays released.
+- `the_recorder_runs_well_inside_the_lease`: twice the interval is under
+  `LEAD_LEASE_MINUTES`.
+- `a_subagents_messages_keep_the_lease_past_the_quiet_bound`: the lead's
+  own message goes past the bound while a subagent writes a message each
+  step, for two and a half hours; renewed throughout. Fails with the
+  subagents' `last` left out.
+- `a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message`:
+  renewed until the latest message is exactly 2 hours old, not a minute
+  later even with the transcript's mtime just refreshed, renewed again after
+  an appended message, expired once quiet again. It pins the bound: it fails
+  with the bound at 1 hour or at 3 hours, and with the mtime check back.
+- `a_message_in_the_future_does_not_renew`: a recorded message stamped 50
+  minutes ahead renews nothing until its time has come. Fails when a future
+  stamp counts as now.
+- `a_leads_own_call_renews_with_no_new_message`: with nothing new and a
+  latest message 3 hours old, a call naming the session, a default call
+  without a tool-use id and one whose call the session's transcript holds
+  each renew. Fails with the lead's calls set to `Renew::No` or to the
+  bound.
+- `a_switching_call_does_not_renew_the_default_sessions_lease` and
+  `a_failed_recording_does_not_end_the_recorder` cover the switch and the
+  loop.
+
+That the MCP server passes the wall clock (`now_ms`) is not tested; it is
+the one argument left that a test does not see.
+
+Verification: `cargo test --locked -p autobahn-client`.
 
 ## Decisions
 
@@ -105,7 +134,7 @@ the default, the loop returning on an error). Verification:
   if reading large transcripts every 10 minutes shows up as a cost.
 - The bound is on the session's activity, not its age: the case this task
   fixes is a lead whose own transcript is still while a subagent works, and
-  a working reviewer writes its own transcript. The lead chose 2 hours in
+  a working reviewer writes messages to its own transcript. The lead chose 2 hours in
   the T2 review of 311508d (finding F1). Reopen if a lead loses its lease
   while a subagent is still working.
 - An empty `record_lead_usage` rather than `renew_lead`: the client does
@@ -123,23 +152,31 @@ the default, the loop returning on an error). Verification:
 What the bound means:
 
 - An attended lead whose terminal is left open: its lease is renewed for at
-  most 2 hours after the last change to its transcripts, then expires 30
+  most 2 hours after the latest message in its transcripts, then expires 30
   minutes later. Without the bound a review saw it held after 12 simulated
   hours, and a held lease blocks every automatic lead of the project
   (`crates/autobahn-client/src/leads/decide.rs` waits on it) with nothing to
   tell the owner.
 - An unattended lead that hangs, writing nothing: the same, so within 2.5
   hours another client can start or take over a lead again.
-- The old session after `/clear`: its transcript no longer changes, so its
+- The old session after `/clear`: it writes no more messages, so its
   timer stops renewing within 2 hours, even with no later call to move the
   timer (AB-179).
 - A new pi session in the same client process: every call passes
   `session_id`, so `LeadCadence::follow` never stops the old session's
   timer, and the old one keeps recording while the process lives. With the
   bound, it renews the old session's lease only for 2 hours after the old
-  transcript last changed; a release or take-over is refused at once.
+  session's latest message; a release or take-over is refused at once.
 
 ## Ruled out
+
+- The transcripts' modification time as the sign of work (the bound as
+  first written, `changed_within`, in 19f2e84): an idle interactive Claude
+  Code session (2.1.358) refreshes its transcript's mtime every hour
+  without writing to it. A review saw it on two sessions: mtimes exactly
+  one hour apart, size and content unchanged, the latest entry hours old.
+  With mtime, a lead left open holds the lease as long as its terminal is
+  open. Reopen only if message timestamps prove unreliable.
 
 - Renewing from the client only while the session's own transcript
   changes: a lead waiting on one long background agent may write nothing

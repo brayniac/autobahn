@@ -100,8 +100,8 @@ below. Unattended, suspend instead.
 
 A lease lasts 30 minutes from its last claim or renewal. From the first
 `record_lead_usage`, the client renews it every 10 minutes, even while a
-turn waits on a subagent, until no transcript of this session or its
-subagents changes for 2 hours. Call `renew_lead` (project, session, scope if
+turn waits on a subagent, until this session and its subagents write no
+message for 2 hours. Call `renew_lead` (project, session, scope if
 any) before each merge, `select_attempt` and `dispatch`, after a long wait,
 and on `lease_renewed: false` once claimed.
 

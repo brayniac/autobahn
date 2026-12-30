@@ -14,9 +14,11 @@ package when that version is new.
   makes no call, so its lease expired after 30 minutes. The server refuses
   the renewal once the lease was released, expired or taken over, and the
   recorder ends with the client process. The background renewal stops once
-  neither the session's transcript nor any of its subagents' has changed
-  for 2 hours, and starts again at the next change, so a lead left open
-  does not hold the lease for good. `record_lead_usage`'s result gains
+  the latest message of the session and of its subagents is 2 hours old,
+  by the messages' timestamps, not the files' modification times, and
+  starts again at the next message if the lease is still held, so a lead
+  left open does not hold the lease for good. A message stamped after now
+  does not count. `record_lead_usage`'s result gains
   `lease_renewed`. autobahn-skills goes to 0.4.29: lead-resume's "Keeping
   the lease" says what the client renews and its bound; `renew_lead`
   before a merge, `select_attempt` and `dispatch`, after a long wait and on

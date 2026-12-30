@@ -65,12 +65,14 @@ pub const MAX_WINDOWS_PER_CALL: usize = 732;
 /// agent makes no call itself (AB-4294).
 pub const LEAD_USAGE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How long the background recorder goes on renewing the lead lease of a
-/// session with no new message: until neither its transcript nor any of
-/// its subagents' has changed for this long. A lead waiting on a working
-/// reviewer keeps its lease, as the reviewer writes its own transcript; a
+/// session with no new message: until the latest message in its transcript
+/// or in any of its subagents' is this old. A lead waiting on a working
+/// reviewer keeps its lease, as the reviewer writes messages of its own; a
 /// terminal left open, or a lead that hangs, loses it within this and the
-/// lease's 30 minutes, so other leads of the project can claim it
-/// (AB-4294).
+/// lease's 30 minutes, so other leads of the project can claim it. The
+/// messages' own timestamps count, not the files' modification times: an
+/// idle Claude Code session refreshes its transcript's mtime without
+/// writing to it (AB-4294).
 pub const LEAD_QUIET_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Whether a recording with no new message renews the lead lease.
@@ -80,9 +82,11 @@ enum Renew {
     No,
     /// Always: a call made by the lead.
     Yes,
-    /// The background recorder: only when a transcript of the session has
-    /// changed within the given time.
-    IfChangedWithin(Duration),
+    /// The background recorder: only when the latest message of the
+    /// session or of one of its subagents is in `from..=to` (Unix ms), `to`
+    /// being now. A message stamped after now does not count, so a wrong
+    /// timestamp cannot hold the lease until its date.
+    IfMessageIn { from: i64, to: i64 },
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -181,6 +185,8 @@ struct Recorded {
     more: bool,
     last: Option<i64>,
     lease_renewed: bool,
+    /// Nothing was sent: no window, and no renewal asked for.
+    held: bool,
 }
 
 /// Input, output, cache-read and cache-write tokens of `u`, summed.
@@ -272,7 +278,8 @@ impl LeadCadence {
 /// the project its timer of `generation` records for, until that timer is
 /// stopped ([`LeadCadence::project`] returns None). Each recording renews
 /// the session's lead lease, also when it has no new message as long as
-/// one of its transcripts changed within `quiet` ([`LEAD_QUIET_LIMIT`]).
+/// the latest message of the session or of one of its subagents is at
+/// most [`LEAD_QUIET_LIMIT`] before `now` (Unix ms, read at each tick).
 /// The server refuses a renewal once the lease was released, expired or
 /// taken over by another session, so this never revives a lease. The
 /// task runs in the client process and ends with it, so with the session
@@ -285,43 +292,34 @@ pub async fn record_on_cadence(
     session: &str,
     generation: u64,
     interval: Duration,
-    quiet: Duration,
+    now: impl Fn() -> i64,
     profile: &Path,
     client: impl Fn() -> std::sync::Arc<Client>,
     mut report: impl FnMut(&str, Result<LeadUsageResult>),
 ) {
     let pi = PiSessions::from_env();
+    let quiet = LEAD_QUIET_LIMIT.as_millis() as i64;
     loop {
         tokio::time::sleep(interval).await;
         let Some(project) = cadence.project(session, generation) else {
             return;
         };
+        let to = now();
+        let renew = Renew::IfMessageIn {
+            from: to - quiet,
+            to,
+        };
         let r = client()
-            .record_one(
-                profile,
-                &project,
-                session,
-                pi.as_ref(),
-                Renew::IfChangedWithin(quiet),
-            )
+            .record_one(profile, &project, session, pi.as_ref(), renew)
             .await
             .map(|r| r.1);
         report(&project, r);
     }
 }
 
-/// Whether the latest change to any of `paths` is within `within` of now.
-/// A file whose time cannot be read, or that is in the future, counts as
-/// changed now.
-fn changed_within(paths: &[PathBuf], within: Duration) -> bool {
-    let now = std::time::SystemTime::now();
-    paths.iter().any(|p| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .map_or(true, |t| {
-                now.duration_since(t).map_or(true, |d| d <= within)
-            })
-    })
+/// The time now, in Unix ms: the `now` of [`record_on_cadence`].
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 /// A session id: 1-64 of `[A-Za-z0-9_-]`, so it cannot leave the directory
@@ -1087,9 +1085,13 @@ impl Client {
 
     /// Record `session_id`'s own transcript and its subagents'. Per
     /// `renew`, a session with no new message is still sent, with no
-    /// window, so the server renews its lead lease; a call that switches
-    /// away from the default records the default without it, as that
-    /// session is no longer the one in use.
+    /// window, so the server renews its lead lease. The subagents are
+    /// recorded first, so that their latest message counts for
+    /// [`Renew::IfMessageIn`]. A call that switches away from the default
+    /// records the default with [`Renew::No`], as that session is no longer
+    /// the one in use: that only stops the call with no window, so a
+    /// default with a message not yet recorded is sent, and that renews its
+    /// lease once.
     async fn record_one(
         &self,
         profile: &Path,
@@ -1099,57 +1101,53 @@ impl Client {
         renew: Renew,
     ) -> Result<(PathBuf, LeadUsageResult)> {
         let (path, is_pi) = find_session_transcript_any(profile, session_id, pi)?;
-        let bound = match renew {
-            Renew::IfChangedWithin(d) => Some(d),
-            _ => None,
-        };
         let p = path.clone();
-        let (agents, renew) = tokio::task::spawn_blocking(move || {
-            let agents = subagent_transcripts(&p)?;
-            let renew = match renew {
-                Renew::No => false,
-                Renew::Yes => true,
-                Renew::IfChangedWithin(d) => {
-                    let mut all: Vec<PathBuf> = agents.iter().map(|a| a.1.clone()).collect();
-                    all.push(p);
-                    changed_within(&all, d)
-                }
-            };
-            anyhow::Ok((agents, renew))
-        })
-        .await??;
-        let main = self
-            .record_stream(&path, project, session_id, None, is_pi, renew)
-            .await?;
+        let agents = tokio::task::spawn_blocking(move || subagent_transcripts(&p)).await??;
         let mut subagents = Vec::new();
         let mut subagent_errors = Vec::new();
+        let mut seen = None;
         for (agent, apath) in agents {
             // Subagent transcripts are Claude Code's layout: pi writes
             // none, and `subagent_transcripts` finds none under a pi
             // session file.
             match self
-                .record_stream(&apath, project, session_id, Some(&agent), false, false)
+                .record_stream(
+                    &apath,
+                    project,
+                    session_id,
+                    Some(&agent),
+                    false,
+                    Renew::No,
+                    None,
+                )
                 .await
             {
-                Ok(r) if r.windows.is_empty() => {}
-                Ok(r) => subagents.push(SubagentLeadUsage {
-                    tokens: r.windows.iter().map(|w| window_tokens(&w.usage)).sum(),
-                    agent_id: agent,
-                    since: r.since,
-                    recorded: r.recorded,
-                    skipped: r.skipped,
-                    more: r.more,
-                }),
+                Ok(r) => {
+                    seen = seen.max(r.last);
+                    if !r.windows.is_empty() {
+                        subagents.push(SubagentLeadUsage {
+                            tokens: r.windows.iter().map(|w| window_tokens(&w.usage)).sum(),
+                            agent_id: agent,
+                            since: r.since,
+                            recorded: r.recorded,
+                            skipped: r.skipped,
+                            more: r.more,
+                        });
+                    }
+                }
                 Err(e) => subagent_errors.push(format!("agent {agent}: {e:#}")),
             }
         }
+        let main = self
+            .record_stream(&path, project, session_id, None, is_pi, renew, seen)
+            .await?;
         let transcript = path.display().to_string();
         let mut note = note(main.recorded, main.skipped, main.more, main.last);
-        if let Some(d) = bound.filter(|_| !renew && main.windows.is_empty()) {
+        if matches!(renew, Renew::IfMessageIn { .. }) && main.held {
             note.push_str(&format!(
-                "; no transcript of the session changed in the last {} minutes, so its lead \
-                 lease was not renewed",
-                d.as_secs() / 60
+                "; the session and its subagents have no message in the last {} minutes, so \
+                 its lead lease was not renewed",
+                LEAD_QUIET_LIMIT.as_secs() / 60
             ));
         }
         Ok((
@@ -1176,8 +1174,11 @@ impl Client {
     }
 
     /// Record one transcript, the session's own or subagent `agent`'s,
-    /// after its mark, reading it as a pi transcript when `pi`. With
-    /// `renew`, a transcript with nothing new is sent with no window.
+    /// after its mark, reading it as a pi transcript when `pi`. Per
+    /// `renew`, a transcript with nothing new is sent with no window; for
+    /// [`Renew::IfMessageIn`], `seen` is the latest message of the
+    /// session's other transcripts.
+    #[allow(clippy::too_many_arguments)]
     async fn record_stream(
         &self,
         path: &Path,
@@ -1185,7 +1186,8 @@ impl Client {
         session_id: &str,
         agent: Option<&str>,
         pi: bool,
-        renew: bool,
+        renew: Renew,
+        seen: Option<i64>,
     ) -> Result<Recorded> {
         // A recording that commits between this call's mark and its send (the
         // background timer, another call, or for a subagent a review) moves
@@ -1194,7 +1196,7 @@ impl Client {
         let mut retried = false;
         loop {
             let r = self
-                .record_from_mark(path, project, session_id, agent, pi, renew)
+                .record_from_mark(path, project, session_id, agent, pi, renew, seen)
                 .await;
             match r {
                 Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
@@ -1203,6 +1205,7 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_from_mark(
         &self,
         path: &Path,
@@ -1210,7 +1213,8 @@ impl Client {
         session_id: &str,
         agent: Option<&str>,
         pi: bool,
-        renew: bool,
+        renew: Renew,
+        seen: Option<i64>,
     ) -> Result<Recorded> {
         let mut args = json!({"project": project, "session_id": session_id});
         if let Some(a) = agent {
@@ -1236,7 +1240,13 @@ impl Client {
         })
         .await??;
         let (windows, more) = first_call(windows);
-        let (recorded, skipped, mark, lease_renewed) = if windows.is_empty() && !renew {
+        let renew = match renew {
+            Renew::No => false,
+            Renew::Yes => true,
+            Renew::IfMessageIn { from, to } => last.max(seen).is_some_and(|t| from <= t && t <= to),
+        };
+        let held = windows.is_empty() && !renew;
+        let (recorded, skipped, mark, lease_renewed) = if held {
             (0, 0, since, false)
         } else {
             let usage = NewLeadUsage {
@@ -1260,6 +1270,7 @@ impl Client {
             more,
             last,
             lease_renewed,
+            held,
         })
     }
 }
