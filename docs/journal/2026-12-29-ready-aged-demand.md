@@ -161,8 +161,15 @@ Tests: `ready_aged_dates_from_the_end_of_an_abandoned_group` (a group
 abandoned at T0+180 min gives `since` T0+225 min; it failed on the old
 query, which reported T0+45 min) and
 `ready_aged_skips_a_task_in_an_abandoning_group` (it fails with the
-condition narrowed to `('open')`). `docs/design.md`'s `ready_aged` row says
-the new `since`.
+condition narrowed to `('open')`).
+`ready_aged_dates_from_the_latest_of_several_groups_and_the_update` fails
+when the oldest group's end, or the group's end alone, dates the task.
+`docs/design.md` and the `lead_demand` tool text say the new `since`.
+
+`since` can now move without an update of the task: a lead that makes a
+group and abandons it moves it, so the task is demand once more after that
+lead's clean end. Abandoning an older `finished` group does the same, once.
+Both are bounded by `min_gap_minutes` and `max_sessions_per_day`.
 
 ## Left to do
 

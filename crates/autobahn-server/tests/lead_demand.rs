@@ -811,6 +811,44 @@ async fn ready_aged_dates_from_the_end_of_an_abandoned_group() {
 }
 
 #[tokio::test]
+async fn ready_aged_dates_from_the_latest_of_several_groups_and_the_update() {
+    let w = world().await;
+    let t = task(&w, "grouped twice").await;
+    for n in [1, 2] {
+        create_group(&w, &t, n).await;
+        w.clock.advance(10 * MIN);
+        w.svc
+            .abandon_group(&w.lead, &gid(n), "wrong base")
+            .await
+            .unwrap();
+    }
+    // The second group ended at T0+20: not the first group's end, T0+10.
+    w.clock.advance(45 * MIN);
+    assert_eq!(
+        of(&demand_with(&w, &aged(45)).await, "ready_aged"),
+        [(t.clone(), T0 + 65 * MIN)]
+    );
+    // An update after both groups' ends dates it instead.
+    w.svc
+        .update_task(
+            &w.alice,
+            &t,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(of(&demand_with(&w, &aged(45)).await, "ready_aged").is_empty());
+    w.clock.advance(45 * MIN);
+    assert_eq!(
+        of(&demand_with(&w, &aged(45)).await, "ready_aged"),
+        [(t, T0 + 110 * MIN)]
+    );
+}
+
+#[tokio::test]
 async fn ready_aged_skips_a_task_in_an_abandoning_group() {
     let w = world().await;
     let t = task(&w, "abandoning").await;
