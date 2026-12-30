@@ -664,7 +664,10 @@ async fn the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone() 
     let c = row(you, &closed).unwrap_or_else(|| panic!("{d}"));
     assert_eq!(c["stage"], "canceled");
     assert!(
-        c["detail"].as_str().unwrap().contains("Revoke the old deploy key"),
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Revoke the old deploy key"),
         "{c}"
     );
     assert_eq!(c["question"]["kind"], "action");
