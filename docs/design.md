@@ -13207,12 +13207,16 @@ client records that session again every 10 minutes in a background task
 until it exits; no tool call waits on it. Each recording renews the lead
 lease the session holds, also with no new message (it sends no window, and
 the server renews the lease), so a lead whose turn waits on a background
-agent keeps its 30-minute lease (AB-4294). The server refuses a renewal
-once the lease was released, expired or taken over by another session.
-There is one timer per session, and it records for the project of the
-session's latest `record_lead_usage` call. A call whose send is refused because another recording (the timer,
-or a second call) moved the mark after the call read it reads the
-transcript again from the new mark and sends once more.
+agent keeps its 30-minute lease (AB-4294). A background recording with no
+new message renews only while the session's transcript or one of its
+subagents' changed within the last 2 hours (`LEAD_QUIET_LIMIT`), so a
+session nobody uses gives the lease up. The server refuses a renewal once
+the lease was released, expired or taken over by another session. There is
+one timer per session, and it records for the project of the session's
+latest `record_lead_usage` call. A call whose send is refused because
+another recording (the timer, or a second call) moved the mark after the
+call read it reads the transcript again from the new mark and sends once
+more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note

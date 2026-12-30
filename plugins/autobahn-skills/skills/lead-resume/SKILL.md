@@ -98,12 +98,12 @@ below. Unattended, suspend instead.
 
 ### Keeping the lease
 
-The lease expires 30 minutes after the last claim or renewal. Once this
-session has called `record_lead_usage`, the client records it every 10
-minutes while it runs, which renews the lease even while a turn waits on a
-background agent. Still call `renew_lead` (project, session, scope if any)
-before each merge, `select_attempt` and `dispatch`, and when a result says
-`lease_renewed: false`.
+A lease lasts 30 minutes from its last claim or renewal. From the first
+`record_lead_usage`, the client renews it every 10 minutes, even while a
+turn waits on a subagent, until no transcript of this session or its
+subagents changes for 2 hours. Call `renew_lead` (project, session, scope if
+any) before each merge, `select_attempt` and `dispatch`, after a long wait,
+and on `lease_renewed: false` once claimed.
 
 **A refused renewal means the lease is lost**: another session forced it
 over, or it expired. Start nothing more, not even the step in hand: write
