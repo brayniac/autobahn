@@ -4401,7 +4401,7 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
 
 /// The ledger entry of an ended job of a credit-backed worker, from its job
 /// directory, with the name of the subscription whose credit it spent;
-/// `None` for a job that has not ended or whose worker names no credit.
+/// `None` for a job that has not ended or whose spec names no credit.
 /// The cost is what its agent reported in the trajectory. The credit error
 /// is the agent's own terminal error in the trajectory
 /// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job,
@@ -4411,10 +4411,21 @@ pub(crate) fn credit_entry_of(
     st: &jobfiles::State,
     spec: &jobfiles::Spec,
 ) -> Option<(String, crate::credit::LedgerEntry)> {
+    let name = spec.api_credit.clone()?;
+    Some((name, job_entry(id, st, spec)?))
+}
+
+/// The ledger entry of ended job `id`, read from its job directory whatever
+/// credit its spec names; `None` for a job that has not ended. See
+/// [`credit_entry_of`].
+fn job_entry(
+    id: &str,
+    st: &jobfiles::State,
+    spec: &jobfiles::Spec,
+) -> Option<crate::credit::LedgerEntry> {
     if st.phase != Phase::Done {
         return None;
     }
-    let name = spec.api_credit.clone()?;
     let dir = spec.job_dir.join(TRAJECTORY_DIR);
     let format = spec.worker_config.trajectory_format.as_deref();
     let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
@@ -4427,15 +4438,12 @@ pub(crate) fn credit_entry_of(
     feed_trajectory_files(&dir, None, &mut |l| {
         too_low |= crate::credit::is_terminal_too_low(l)
     });
-    Some((
-        name,
-        crate::credit::LedgerEntry {
-            job: id.to_string(),
-            ended_at_ms: st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64,
-            cost_usd,
-            too_low,
-        },
-    ))
+    Some(crate::credit::LedgerEntry {
+        job: id.to_string(),
+        ended_at_ms: st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64,
+        cost_usd,
+        too_low,
+    })
 }
 
 /// Write job `id`'s entry to its credit's ledger if it is an ended job of a
@@ -4465,14 +4473,16 @@ pub(crate) fn record_credit_job(
 /// subscription `name` on this machine at or after `since_ms`, for the
 /// API-credit guard (AB-3041; AB-3275, "Measured spend, covering the lag"):
 /// the credit's ledger, which outlives the job directories gc removes, and
-/// any ended job directory that the ledger lacks and whose spec names a
-/// credit, for a worker in `workers` or for this credit. A job whose spec
-/// names no credit is not counted. A running job has reported no cost yet
-/// and is not counted. An unreadable ledger, or the unreadable spec of
-/// an ended job of a worker in `workers`, is an error, which refuses the
-/// dispatch. A job whose state cannot be read is left out: its worker is
-/// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
-/// limits).
+/// any ended job directory that the ledger lacks: of a worker in `workers`
+/// whatever credit its spec names, or, when its spec names none (a job
+/// dispatched before AB-3041 or before its worker got `api_credit`), if
+/// the job was API-billed; or whose spec names this credit even when its
+/// worker has moved to another credit or is gone. A running job has
+/// reported no cost yet and is not counted. An unreadable ledger, or the
+/// unreadable spec of an ended job of a worker in `workers`, is an error,
+/// which refuses the dispatch. A job whose state cannot be read is left
+/// out: its worker is not known
+/// (docs/journal/2026-12-29-route-across-subscriptions.md, Known limits).
 pub(crate) fn credit_jobs(
     state_dir: &Path,
     name: &str,
@@ -4505,9 +4515,15 @@ pub(crate) fn credit_jobs(
             }
             Err(_) => continue,
         };
-        if let Some((n, entry)) = credit_entry_of(&id, &st, &spec)
-            && (backed || n == name)
-        {
+        // A backed worker's API-billed job whose spec names no credit (one
+        // dispatched before AB-3041, or before its worker got `api_credit`)
+        // is counted against this credit, which backs its worker now
+        // (AB-3983). A job the worker ran on a subscription spent no credit.
+        let counts = match &spec.api_credit {
+            Some(n) => backed || n == name,
+            None => backed && st.job.billing == Billing::Api,
+        };
+        if counts && let Some(entry) = job_entry(&id, &st, &spec) {
             out.push(entry.cost());
         }
     }
