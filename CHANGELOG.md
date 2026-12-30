@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the background recorder of a lead session's usage runs
+  every 10 minutes instead of 30, and renews the session's lead lease also
+  when the session has no new message, by sending `record_lead_usage` with
+  no window (AB-4294). A lead whose turn waits for a background reviewer
+  makes no call, so its lease expired after 30 minutes. The server refuses
+  the renewal once the lease was released, expired or taken over, and the
+  recorder ends with the client process. `record_lead_usage`'s result
+  gains `lease_renewed`. autobahn-skills goes to 0.4.29: lead-resume's
+  "Keeping the lease" says what the client renews and drops the renewal
+  after a long wait; `renew_lead` before a merge, `select_attempt` and
+  `dispatch` stays.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's

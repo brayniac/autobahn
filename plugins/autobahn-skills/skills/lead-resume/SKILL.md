@@ -98,12 +98,12 @@ below. Unattended, suspend instead.
 
 ### Keeping the lease
 
-The lease expires 30 minutes after the last claim or renewal.
-`record_lead_usage` renews it when it records the lease's session, and its
-result's `lease_renewed` says whether it did. Call `renew_lead` (project,
-session, scope if any) before each merge, `select_attempt` and `dispatch`,
-after any wait or review that took more than 20 minutes, and whenever a
-`record_lead_usage` result says `lease_renewed: false`.
+The lease expires 30 minutes after the last claim or renewal. Once this
+session has called `record_lead_usage`, the client records it every 10
+minutes while it runs, which renews the lease even while a turn waits on a
+background agent. Still call `renew_lead` (project, session, scope if any)
+before each merge, `select_attempt` and `dispatch`, and when a result says
+`lease_renewed: false`.
 
 **A refused renewal means the lease is lost**: another session forced it
 over, or it expired. Start nothing more, not even the step in hand: write
@@ -114,7 +114,7 @@ the handoff with `lead-suspend` at once and stop.
 First call `record_lead_usage` with the project key. It records this
 session's token usage so far as a project-level row, with that of its
 subagents (reviewers, watchers, searches) other than what a review has
-already recorded, and from then on the client records it again every 30
+already recorded, and from then on the client records it again every 10
 minutes without blocking a turn.
 
 Under pi, pass `session_id` on the call: run `echo $PI_SESSION_ID` with the

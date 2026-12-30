@@ -13203,10 +13203,14 @@ recording; the timer records for the project of the session's latest
 `record_lead_usage` call. A held actor cannot record lead usage.
 
 After a process's first successful `record_lead_usage` for a session, the
-client records that session again every 30 minutes in a background task
-until it exits; no tool call waits on it. There is one timer per session,
-and it records for the project of the session's latest `record_lead_usage`
-call. A call whose send is refused because another recording (the timer,
+client records that session again every 10 minutes in a background task
+until it exits; no tool call waits on it. Each recording renews the lead
+lease the session holds, also with no new message (it sends no window, and
+the server renews the lease), so a lead whose turn waits on a background
+agent keeps its 30-minute lease (AB-4294). The server refuses a renewal
+once the lease was released, expired or taken over by another session.
+There is one timer per session, and it records for the project of the
+session's latest `record_lead_usage` call. A call whose send is refused because another recording (the timer,
 or a second call) moved the mark after the call read it reads the
 transcript again from the new mark and sends once more.
 
@@ -13244,7 +13248,7 @@ case it was; under pi there is no default and the call fails. A transcript is
 never taken for being newer: two Claude Code sessions open in one directory are
 common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
-skill at the end, so a session's usage is in the tracker within 30 minutes
+skill at the end, so a session's usage is in the tracker within 10 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
 
