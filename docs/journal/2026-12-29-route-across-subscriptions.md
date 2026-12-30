@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 task: AB-3041
 branch: task/ab-3041
 prs: []
@@ -110,11 +110,14 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   guard fails closed, unlike the weekly budget's warn-and-proceed
   (AB-2514/AB-3693): API billing past the credit charges real money.
   `credit_jobs` reads the client's records for it: the credit's ledger,
-  and the ended job directories on this machine that the ledger lacks and
-  whose spec names a credit, for every worker backed by the same credit,
-  each counted whole at its end with the cost its agent reported. A running
-  job is not counted. An unreadable ledger, or the unreadable spec of an
-  ended job of a backed worker, refuses the dispatch. `credit_entry_of` and
+  and the ended job directories on this machine that the ledger lacks, of
+  every worker backed by the same credit (whatever credit the job's spec
+  names, or, for an API-billed job, none: AB-3983) or whose spec names this
+  credit, even when its worker has moved to another credit or is gone;
+  each is counted whole at
+  its end with the cost its agent reported. A running job is not counted.
+  An unreadable ledger, or the unreadable spec of an ended job of a backed
+  worker, refuses the dispatch. `credit_entry_of` and
   `record_credit_job` build and write a job's entry; the job's spec
   records its credit (`Spec.api_credit`, since the worker config in the
   spec never carries `api_credit`). The supervisor writes the entry when
@@ -319,13 +322,24 @@ with these changes:
   records (its worker is not known), and so is its cost; the ledger entry
   written when it ended still counts. Unreadable specs of a backed
   worker's ended jobs, and an unreadable ledger, refuse the dispatch.
-- A job dispatched before the upgrade, or before its worker got
-  `api_credit`, has a spec that names no credit. Its cost and its credit
-  error are not in the client's records; its spend counts once the cost
-  endpoint has it.
 - The ledger's file is named after the subscription. Renaming the
-  subscription starts an empty ledger, and what the old one held counts
-  only once the cost endpoint has it; rename the file with it.
+  subscription starts an empty ledger: the costs the old one held count
+  only once the cost endpoint has them, and a recorded too-low error is
+  lost for good, since the cost endpoint never reports one. Jobs whose
+  directory gc has not removed still count for a worker that is still
+  backed. Rename the file with the subscription.
+- Once gc has removed the directory of a job whose spec names no credit,
+  its cost counts only through the cost endpoint, and its too-low error is
+  lost: neither the supervisor nor gc writes a ledger entry for a job whose
+  spec names no credit, since they do not read the config.
+- A project's launch notices (`lead-route`, `unsandboxed`, `lead-tools`,
+  `preflight`, `launch`) are set and cleared only by a round's launch pass.
+  It skips a project with a session on record, one whose `lead_demand`
+  call failed, and one the owner's "disable" answer turned off; such a
+  project's notice can describe the last pass that evaluated it. A
+  project turned off by the owner's answer stays in `enabled_projects()`,
+  so its notices are never cleared. Once the project is unlisted, or
+  `[leads]` is off, they are cleared (AB-3983).
 - An idle second login whose access token expired reads as unknown, so
   routing skips it, and since no lead then runs under it, nothing
   refreshes the token: the pool stays skipped until the owner runs
@@ -386,6 +400,54 @@ with these changes:
   credit, not the worker, and the cost test dispatches on the other
   worker first.
 - `.autobahn/pre-handoff`: clean.
+
+## Follow-up (AB-3983)
+
+Leftovers from the last review of AB-3041:
+
+- **A backed worker's API-billed job whose spec names no credit counts**:
+  `credit_jobs` (`crates/autobahn-client/src/dispatch.rs`) reads the entry
+  of an ended job of a worker in `workers` from its directory through
+  `job_entry`, whatever its spec's `api_credit` says, as long as a spec
+  that names none belongs to a job whose state records `billing = "api"`;
+  before, a job whose spec named none (dispatched before AB-3041, or before
+  its worker got `api_credit`) was left out until the cost endpoint had its
+  spend (`a_backed_workers_job_whose_spec_names_no_credit_spends_the_credit`).
+  A job the worker ran while its billing was `subscription` names no
+  credit either, and spent none: counting its notional cost could refuse
+  every dispatch on the credit as exhausted once the owner moves the
+  worker to `api` (`a_backed_workers_subscription_job_leaves_the_credit`).
+  The state has held the job's billing since dispatch was added (91bd518),
+  without a serde default, so there is no state without it to read. A job
+  naming no credit, of a worker the credit does not back, does not count
+  (`an_unbacked_workers_job_whose_spec_names_no_credit_leaves_the_credit`).
+  `credit_entry_of` still needs the spec's credit: the supervisor and gc
+  write an entry only to the ledger the job names, since they do not read
+  the config.
+- **Fail-closed paths under test**: an unreadable spec of a backed
+  worker's ended job refuses the dispatch
+  (`an_unreadable_spec_of_a_backed_workers_job_refuses_the_dispatch`), a
+  failed job's "credit balance is too low" error exhausts the credit
+  (`a_failed_jobs_credit_too_low_error_exhausts_the_credit`), and gc keeps
+  a job whose ledger entry it cannot write
+  (`gc_keeps_a_job_whose_ledger_entry_cannot_be_written`, unix, skipped
+  as root). Each fails with its path reverted.
+- **Launch notices of an unlisted project are cleared**: `round`
+  (`crates/autobahn-client/src/leads/mod.rs`) calls
+  `clear_unlisted_launch_notices`, which removes the `lead-route`,
+  `unsandboxed`, `lead-tools`, `preflight` and `launch` notices of every
+  project not in `enabled_projects()`: removed from the config,
+  `enabled = false`, or `[leads]` off
+  (`launch_notices_are_cleared_when_their_project_is_unlisted`). With
+  `[leads]` off, no registration and no session on record, `run_every`
+  runs no round at all, so after a restart in that state these notices
+  would stay for good; each pass that runs no round calls
+  `clear_idle_notices`, which clears them for every project, with the
+  client-wide `host-<gate>` notices (AB-4231) and the `tmux`, `socket`,
+  `credentials` and `credentials-expiring` notices, all set only in a
+  round (`run_every_with_leads_off_clears_the_round_notices`). The budget
+  notices are left: dispatch writes them too, and each expires at its
+  window's reset. `keeps-dying` is left out here; it is AB-4263's subject.
 
 ## Left to do
 
