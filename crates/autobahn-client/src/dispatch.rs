@@ -4280,7 +4280,8 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
 /// `None` for a job that has not ended or whose spec names no credit.
 /// The cost is what its agent reported in the trajectory. The credit error
 /// is the agent's own terminal error in the trajectory
-/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job,
+/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job
+/// without the worker's text added to it (`State::worker_error_text`),
 /// never a line the job only read or quoted.
 pub(crate) fn credit_entry_of(
     id: &str,
@@ -4289,6 +4290,16 @@ pub(crate) fn credit_entry_of(
 ) -> Option<(String, crate::credit::LedgerEntry)> {
     let name = spec.api_credit.clone()?;
     Some((name, job_entry(id, st, spec)?))
+}
+
+/// Job error `error` without the worker's text `added` that the supervisor
+/// appended to it as `": <text>"` (`State::worker_error_text`), so that
+/// text from the worker decides nothing.
+fn own_error(error: &str, added: Option<&str>) -> String {
+    match added {
+        Some(t) => error.replacen(&format!(": {t}"), "", 1),
+        None => error.to_string(),
+    }
 }
 
 /// The ledger entry of ended job `id`, read from its job directory whatever
@@ -4310,7 +4321,8 @@ fn job_entry(
             .job
             .error
             .as_deref()
-            .is_some_and(crate::credit::says_too_low);
+            .map(|e| own_error(e, st.worker_error_text.as_deref()))
+            .is_some_and(|e| crate::credit::says_too_low(&e));
     feed_trajectory_files(&dir, None, &mut |l| {
         too_low |= crate::credit::is_terminal_too_low(l)
     });

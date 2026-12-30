@@ -3546,7 +3546,7 @@ async fn worker_stage(
             }
         }
     };
-    let error = with_stream_error(sup, &worker_end, exit_code, error);
+    let error = with_stream_error(sup, &worker_end, exit_code, stop_note.is_some(), error);
     Ok(Next::Go(LoopResult {
         worker_end,
         exit_code,
@@ -3556,28 +3556,35 @@ async fn worker_stage(
     }))
 }
 
-/// `error` with the error text of the worker's last result event added,
-/// for a worker that exited on its own with a failing status and whose
-/// stream (`trajectory_stdout`) ends with a Claude Code result event that
+/// `error` with the error text of the worker's last result event added as
+/// `": <text>"` ([`dispatch::stream_error`]), for a worker that failed on
+/// its own, by exiting with a failing status or by printing a failing
+/// result and then being stopped (`stopped_after_result`), and whose
+/// stream (`trajectory_stdout`) holds a Claude Code result event that
 /// reports an error, such as a reached model limit; else `error` as it is.
-/// Not for an Antigravity worker, whose free text is never passed on.
+/// The text is also kept in `worker_error_text`, so that nothing decides
+/// on it (the credit guard, [`dispatch::credit_entry_of`]). Not for an
+/// Antigravity worker, whose free text is never passed on.
 fn with_stream_error(
     sup: &Sup,
     end: &End,
     exit_code: Option<i32>,
+    stopped_after_result: bool,
     error: Option<String>,
 ) -> Option<String> {
     let e = error?;
-    if *end != End::Failed
-        || exit_code.is_none()
-        || sup.fallback_kind() != dispatch::FallbackKind::Standard
-    {
+    // A canceled or timed-out worker did not end on its own.
+    let own = *end == End::Failed && (exit_code.is_some() || stopped_after_result);
+    if !own || sup.fallback_kind() != dispatch::FallbackKind::Standard {
         return Some(e);
     }
-    match sup.stdout_file().and_then(|p| dispatch::stream_error(&p)) {
-        Some(text) => Some(format!("{e}: {text}")),
-        None => Some(e),
-    }
+    let Some(text) = sup.stdout_file().and_then(|p| dispatch::stream_error(&p)) else {
+        return Some(e);
+    };
+    // The field is set in memory whether or not this write succeeds, so
+    // every later write of the error carries it as well.
+    let _ = sup.save(|s| s.worker_error_text = Some(text.clone()));
+    Some(format!("{e}: {text}"))
 }
 
 /// Clean up the worker's process group after it exited and turn its wait
