@@ -91,8 +91,10 @@ package when that version is new.
   by the messages' timestamps, not the files' modification times, and
   starts again at the next message if the lease is still held, so a lead
   left open does not hold the lease for good. A message stamped after now
-  does not count, nor hides the earlier ones. A server that does not
-  answer ends the recording after one retry budget, not one per subagent.
+  does not count, nor hides the earlier ones. A subagent call the server
+  does not answer stops the later subagents but not the session's own
+  stream, so a dead server costs two retry budgets at most, not one per
+  subagent, and the next call records what was left.
   `record_lead_usage`'s result gains
   `lease_renewed`. autobahn-skills goes to 0.4.29: lead-resume's "Keeping
   the lease" says what the client renews and its bound; `renew_lead`

@@ -13415,13 +13415,17 @@ windows were recorded as lead usage deletes the windows it covers (see
 Review usage). This counts watcher and search agents, and reviewers of
 reviews that have no attempt (a re-review after the lead's own fixes, the
 pre-merge review of a release PR), which no review records. A subagent that
-fails to record is reported in the result's `subagent_errors` and does not
-stop the others; against a server older than migration 0016, whose
-`lead_usage_mark` returns no `agent_id`, every subagent fails this way with
-an error saying to upgrade the server first. A subagent's recording that
-races another is read again once, as the session's is: the server's refusal
-of a straddling window ends with `autobahn_types::lead::MARK_STRADDLE` for
-both kinds of stream, and the client matches on it. Subagent windows are
+fails to record is reported in the result's `subagent_errors`. A refusal or
+an unreadable file does not stop the others; against a server older than
+migration 0016, whose `lead_usage_mark` returns no `agent_id`, every
+subagent fails this way with an error saying to upgrade the server first. A
+call the server does not answer stops the later subagents, named there as
+not tried, but not the session's own stream, so a dead server costs two
+retry budgets at most; the next call records what was left. A subagent's
+recording that races another is read again once, as the session's is: the
+server's refusal of a straddling window ends with
+`autobahn_types::lead::MARK_STRADDLE` for both kinds of stream, and the
+client matches on it. Subagent windows are
 attributed to tasks by the same lease-interval rule as the session's own
 windows.
 

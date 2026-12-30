@@ -1805,11 +1805,12 @@ async fn a_failed_recording_does_not_end_the_recorder() {
 }
 
 /// A recording with several subagents against a server that does not
-/// answer ends after one retry budget, not one per subagent. (A server that
-/// accepts and never answers ends it the same way, after the tracker's
-/// 30-second connect timeout.)
+/// answer costs two retry budgets at most, not one per subagent: the first
+/// subagent's, which stops the others, and the session's own stream's.
+/// (A server that accepts and never answers ends it the same way, after
+/// the tracker's 30-second connect timeout.)
 #[tokio::test]
-async fn an_unanswering_server_costs_one_retry_budget_for_all_subagents() {
+async fn an_unanswering_server_costs_two_retry_budgets_for_all_subagents() {
     use autobahn_client::tracker::RetryPolicy;
     use std::time::{Duration, Instant};
 
@@ -1853,7 +1854,146 @@ async fn an_unanswering_server_costs_one_retry_budget_for_all_subagents() {
             .await
             .unwrap_err();
         let took = started.elapsed();
-        assert!(took < budget * 2, "{addr}: {took:?} for 5 subagents: {e:#}");
-        assert!(format!("{e:#}").contains("did not answer"), "{addr}: {e:#}");
+        assert!(took < budget * 3, "{addr}: {took:?} for 5 subagents: {e:#}");
+        // The session's own stream was tried after the first subagent.
+        assert!(took > budget * 3 / 2, "{addr}: {took:?}: {e:#}");
+        assert!(format!("{e:#}").contains("lead_usage_mark"), "{e:#}");
     }
+}
+
+/// A subagent call the server does not answer (a 502, not retried for
+/// `lead_usage_mark`) stops the later subagents but not the session's own
+/// stream, which is recorded and renews the lease. The next call records
+/// what was left, each window once (AB-4294).
+#[tokio::test]
+async fn a_subagent_with_no_answer_still_records_the_sessions_own_stream() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use axum::response::IntoResponse;
+    use serde_json::Value;
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed2 = failed.clone();
+    let (svc, alice, client, profile, _tmp) = serve_with(move |app, _, _| {
+        app.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let failed = failed2.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                        && v["params"]["name"] == "lead_usage_mark"
+                        && v["params"]["arguments"]["agent_id"] == "b"
+                        && !failed.swap(true, Ordering::SeqCst)
+                    {
+                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        ))
+    })
+    .await;
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 1000),
+    )
+    .unwrap();
+    for (a, input) in [("a", 1), ("b", 10), ("c", 100)] {
+        std::fs::write(
+            dir.join(format!("lead-1/subagents/agent-{a}.jsonl")),
+            sub_msg(&format!("{a}1"), "2026-12-10T01:01:00Z", input),
+        )
+        .unwrap();
+    }
+    svc.claim_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadClaim {
+            session: "lead-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(failed.load(Ordering::SeqCst));
+    assert_eq!(r.recorded, 1, "the session's own row: {}", r.note);
+    assert!(r.lease_renewed, "{}", r.note);
+    let agents: Vec<_> = r.subagents.iter().map(|s| s.agent_id.as_str()).collect();
+    assert_eq!(agents, ["a"]);
+    assert_eq!(r.subagent_errors.len(), 2, "{:?}", r.subagent_errors);
+    assert!(
+        r.subagent_errors[0].starts_with("agent b:")
+            && r.subagent_errors[0].contains("did not answer"),
+        "{:?}",
+        r.subagent_errors
+    );
+    assert!(
+        r.subagent_errors[1].starts_with("agent c: not tried"),
+        "{:?}",
+        r.subagent_errors
+    );
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 1001, "m1 and a1");
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(r.subagent_errors.is_empty(), "{:?}", r.subagent_errors);
+    let agents: Vec<_> = r
+        .subagents
+        .iter()
+        .map(|s| (s.agent_id.as_str(), s.recorded))
+        .collect();
+    assert_eq!(agents, [("b", 1), ("c", 1)]);
+    assert_eq!(r.recorded, 0);
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 1111, "each window once");
+    assert_eq!(p.lead.totals.records, 4);
+}
+
+/// A subagent's message stamped ahead of now does not hold the lease of a
+/// session whose own messages are past the quiet bound, as the session's
+/// own does not (AB-4294).
+#[tokio::test]
+async fn a_subagents_message_in_the_future_does_not_renew() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let dir = profile.join("projects/-Users-x-repo");
+    // The session's own message, 3 hours old, before its mark.
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m0", "2026-12-10T00:00:00Z", 1),
+    )
+    .unwrap();
+    let sub = dir.join("lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("agent-r1.jsonl"),
+        sub_msg("r1", &stamp(LEASE_T0 + 15 * MINUTE), 1),
+    )
+    .unwrap();
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.subagents.len(), 1, "{:?}", r.subagent_errors);
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    clock.advance(10 * MINUTE);
+    assert_eq!(
+        stop_renewing(&svc, &alice, &mut rx).await,
+        Some(LEASE_T0 + 30 * MINUTE)
+    );
+    // Once that time has come, the message counts.
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
 }

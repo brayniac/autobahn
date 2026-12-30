@@ -208,28 +208,37 @@ fn window_tokens(u: &autobahn_types::usage::Usage) -> i64 {
 /// session's own or a subagent's.
 const STRADDLE: &str = autobahn_types::lead::MARK_STRADDLE;
 
-/// A subagent's recording the server did not answer. The session's other
-/// recordings would wait out the same retry budget, so the call ends there.
+/// A subagent's recording the server did not answer. The session's later
+/// subagents would wait out the same retry budget, so they are not tried;
+/// the session's own stream still is, once.
 #[derive(Debug)]
-struct NoAnswer;
+struct NoAnswer {
+    /// The subagent's latest message at or before the call's bound, if its
+    /// transcript was read before the call that was not answered.
+    recent: Option<i64>,
+}
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "the server did not answer, so the session's other transcripts were not recorded",
+            "the server did not answer, so the later subagent transcripts were not tried; \
+             the next call records them",
         )
     }
 }
 
 impl std::error::Error for NoAnswer {}
 
-/// `e` with [`NoAnswer`] as its context if the server did not answer the
-/// call: it ran out of its retry budget, or failed without an answer. A
-/// refusal and a result of the wrong shape are answers.
-fn tag_no_answer(e: anyhow::Error) -> anyhow::Error {
-    let shape = e.chain().any(|c| c.is::<serde_json::Error>());
+/// `e` with [`NoAnswer`] (carrying `recent`) as its context if the server
+/// did not answer the call: it ran out of its retry budget, or failed
+/// without an answer. A refusal, a result with no structured content and a
+/// result of the wrong shape are answers.
+fn tag_no_answer(e: anyhow::Error, recent: Option<i64>) -> anyhow::Error {
+    let shape = e.chain().any(|c| {
+        c.is::<serde_json::Error>() || c.is::<crate::tracker::Unstructured>()
+    });
     if crate::tracker::is_unreachable(&e) || !(shape || crate::tracker::is_answered(&e)) {
-        e.context(NoAnswer)
+        e.context(NoAnswer { recent })
     } else {
         e
     }
@@ -1125,11 +1134,13 @@ impl Client {
     /// `renew`, a session with no new message is still sent, with no
     /// window, so the server renews its lead lease. The subagents are
     /// recorded first, so that their latest message counts for
-    /// [`Renew::IfMessageIn`]. A call that switches away from the default
-    /// records the default with [`Renew::No`], as that session is no longer
-    /// the one in use: that only stops the call with no window, so a
-    /// default with a message not yet recorded is sent, and that renews its
-    /// lease once.
+    /// [`Renew::IfMessageIn`]. A subagent call the server did not answer
+    /// stops the later subagents, named in `subagent_errors`, but not the
+    /// session's own stream; the call fails only if that is not answered
+    /// either. A call that switches away from the default records the
+    /// default with [`Renew::No`], as that session is no longer the one in
+    /// use: that only stops the call with no window, so a default with a
+    /// message not yet recorded is sent, and that renews its lease once.
     async fn record_one(
         &self,
         profile: &Path,
@@ -1148,7 +1159,8 @@ impl Client {
             Renew::IfMessageIn { to, .. } => Some(to),
             _ => None,
         };
-        for (agent, apath) in agents {
+        let mut agents = agents.into_iter();
+        while let Some((agent, apath)) = agents.next() {
             // Subagent transcripts are Claude Code's layout: pi writes
             // none, and `subagent_transcripts` finds none under a pi
             // session file.
@@ -1178,8 +1190,21 @@ impl Client {
                         });
                     }
                 }
-                Err(e) if e.downcast_ref::<NoAnswer>().is_some() => return Err(e),
-                Err(e) => subagent_errors.push(format!("agent {agent}: {e:#}")),
+                Err(e) => {
+                    let no_answer = e.downcast_ref::<NoAnswer>().map(|n| n.recent);
+                    subagent_errors.push(format!("agent {agent}: {e:#}"));
+                    // Its messages were read from its file, so they count as
+                    // work even though the server did not answer.
+                    if let Some(recent) = no_answer {
+                        seen = seen.max(recent);
+                        subagent_errors.extend(agents.by_ref().map(|(a, _)| {
+                            format!(
+                                "agent {a}: not tried, as the server did not answer agent \
+                                 {agent}; the next call records it"
+                            )
+                        }));
+                    }
+                }
             }
         }
         let main = self
@@ -1267,14 +1292,20 @@ impl Client {
         if let Some(a) = agent {
             args["agent_id"] = json!(a);
         }
-        // For a subagent, a call the server did not answer ends the session's
-        // recording (see [`NoAnswer`]); its other errors are only collected.
-        let tag = |e: anyhow::Error| if agent.is_some() { tag_no_answer(e) } else { e };
+        // For a subagent, a call the server did not answer stops the later
+        // subagents (see [`NoAnswer`]); its other errors are only collected.
+        let tag = |e: anyhow::Error, recent| {
+            if agent.is_some() {
+                tag_no_answer(e, recent)
+            } else {
+                e
+            }
+        };
         let mark: LeadMark = self
             .tracker
             .call("lead_usage_mark", args)
             .await
-            .map_err(tag)?;
+            .map_err(|e| tag(e, None))?;
         if let Some(a) = agent {
             // An older server would store the agent's windows as the
             // session's own.
@@ -1325,7 +1356,7 @@ impl Client {
                 .tracker
                 .call("record_lead_usage", args)
                 .await
-                .map_err(tag)?;
+                .map_err(|e| tag(e, recent))?;
             (r.recorded, r.skipped, r.mark, r.lease_renewed)
         };
         Ok(Recorded {
@@ -1346,6 +1377,34 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 502 is no answer; a tool error, a result with no structured
+    /// content and a result of the wrong shape are answers.
+    #[test]
+    fn only_a_call_with_no_answer_is_tagged() {
+        use crate::tracker::{PostRejected, ToolError, Unstructured};
+        let failed = |e: anyhow::Error| e.context("autobahn lead_usage_mark call failed");
+        let tagged = |e: anyhow::Error| {
+            tag_no_answer(e, Some(7))
+                .downcast_ref::<NoAnswer>()
+                .map(|n| n.recent)
+        };
+        let shape = serde_json::from_str::<LeadMark>("1").unwrap_err();
+        let shape = anyhow::Error::new(shape).context("unexpected lead_usage_mark result shape");
+        let unstructured = anyhow::Error::new(Unstructured {
+            tool: "lead_usage_mark".into(),
+        });
+        for (name, e, want) in [
+            ("502", failed(PostRejected::for_test(502).into()), Some(Some(7))),
+            ("504", failed(PostRejected::for_test(504).into()), Some(Some(7))),
+            ("tool error", ToolError("refused".into()).into(), None),
+            ("404", failed(PostRejected::for_test(404).into()), None),
+            ("wrong shape", shape, None),
+            ("no structured content", unstructured, None),
+        ] {
+            assert_eq!(tagged(e), want, "{name}");
+        }
+    }
 
     fn msg(id: &str, ts: &str) -> String {
         format!(

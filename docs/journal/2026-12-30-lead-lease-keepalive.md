@@ -41,17 +41,18 @@ from doing so in time:
 - The background recorder renews a session with no new message only while
   the latest message of its transcript or of one of its subagents' is at
   most `LEAD_QUIET_LIMIT`, 2 hours, old, by the message's own timestamp
-  (`Renew::IfMessageIn`, `crates/autobahn-client/src/lead_usage.rs`). That
-  is the `last` the transcript readers already return, recorded or not, so
-  the check stays stateless; the subagents are now recorded before the
-  session's own stream, so their `last` is known when the empty call is
-  decided. A message stamped after now does not count: Claude Code stamps
-  messages with the clock the client reads, so a future stamp is a wrong
-  one, and counting it as now would hold the lease until its date. The
-  latest message at or before now is the one that counts
-  (`LeadWindows::until`, `crates/autobahn-types/src/lead.rs`), so one
-  message stamped ahead, after a clock step, does not hide the recent ones
-  and let the lease lapse while the lead works. Past the
+  (`Renew::IfMessageIn`, `crates/autobahn-client/src/lead_usage.rs`). The
+  transcript readers return it beside their `last`, recorded or not, so the
+  check stays stateless; the subagents are now recorded before the
+  session's own stream, so theirs is known when the empty call is decided.
+  A message stamped after now does not count: Claude Code stamps messages
+  with the clock the client reads, so a future stamp is a wrong one, and
+  counting it as now would hold the lease until its date. So the value is
+  not `last` but the latest message at or before now, a separate one that
+  `LeadWindows::until` (`crates/autobahn-types/src/lead.rs`) keeps
+  (`recent` in `record_from_mark`), so one message stamped ahead, after a
+  clock step, does not hide the recent ones and let the lease lapse while
+  the lead works. Past the
   bound the empty call is not sent, `lease_renewed` is false and the note
   says why; the loop goes on, and the next message starts the renewals
   again if the lease is still held. A call the lead makes always renews,
@@ -64,9 +65,20 @@ from doing so in time:
   3 s budget: 3.0 s with no subagents, 18.6 s with 5). A subagent call the
   server did not answer (`tracker::is_unreachable`, or an error
   `tracker::is_answered` does not call an answer, other than a result of
-  the wrong shape) now ends the call (`NoAnswer`, `record_one`); a refusal
-  or an unreadable subagent file is still only collected in
-  `subagent_errors`.
+  the wrong shape or with no structured content, `tracker::Unstructured`)
+  now stops the later subagents (`NoAnswer`, `record_one`), which are named
+  in `subagent_errors`, but the session's own stream is still tried: one
+  quick 502 on one subagent (not retried for `lead_usage_mark`) would
+  otherwise skip the session's own row and the renewal. The call fails only
+  when the session's own call is not answered either, so a dead server
+  costs two retry budgets at most. The next call records what was left. A
+  refusal or an unreadable subagent file is still only collected in
+  `subagent_errors` and does not stop the others.
+- The unanswered subagent's latest message counts for the renewal when it
+  is known: its messages are read from its file before `record_lead_usage`
+  is sent, so a call unanswered there carries them (`NoAnswer::recent`);
+  one unanswered at `lead_usage_mark` was not read and counts for nothing.
+  The file shows the work whatever the server answers.
 - `LeadUsageResult` gains `lease_renewed`, the server's answer for the
   session's own call, so the tool's result says it, as the skill already
   assumed.
@@ -113,7 +125,11 @@ a manual clock that the recorder also reads:
   other 10-minute step, for two and a half hours; renewed throughout. A
   subagent's new window renews the lease by itself, so the steps between
   are the ones that need its latest message. Fails with the subagents'
-  `last` left out.
+  latest message at or before now (`recent`) left out.
+- `a_subagents_message_in_the_future_does_not_renew`: the session's own
+  message 3 hours old and a subagent's stamped 15 minutes ahead; nothing is
+  renewed until its time has come. Fails with the subagent's `last` used
+  in place of its `recent`.
 - `a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message`:
   renewed until the latest message is exactly 2 hours old, not a minute
   later even with the transcript's mtime just refreshed, renewed again after
@@ -126,13 +142,25 @@ a manual clock that the recorder also reads:
 - `a_message_ahead_of_the_clock_does_not_hide_a_recent_one`: a message
   stamped 50 minutes ahead beside one 20 minutes old; renewed. Fails with
   the latest message of all compared with now.
-- `an_unanswering_server_costs_one_retry_budget_for_all_subagents`: five
-  subagents against a closed port with a 2 s budget; the call ends in about
-  2 s. Fails (13 s) when a subagent's unanswered call is only collected. A
-  server that accepts and never answers ends it the same way, after the
-  tracker's 30 s connect timeout; that case is not in the test, for its
-  length. `a_server_without_subagent_marks_is_refused_per_subagent` now has
-  two subagents, both refused: an answered error does not stop the rest.
+- `an_unanswering_server_costs_two_retry_budgets_for_all_subagents`: five
+  subagents against a closed port with a 2 s budget; the call ends after
+  more than 3 s and under 6 s, so the session's own stream was tried after
+  the first subagent. Fails when a subagent's unanswered call is only
+  collected (six budgets). A server that accepts and never answers ends it
+  the same way, after the tracker's 30 s connect timeout; that case is not
+  in the test, for its length.
+- `a_subagent_with_no_answer_still_records_the_sessions_own_stream`: of
+  three subagents, the second's `lead_usage_mark` gets a 502 once; the
+  session's own row is recorded and the lease renewed, the third is named
+  as not tried, and the next call records the second and third, each
+  window once. Fails when the unanswered call ends the recording, and when
+  it does not stop the later subagents.
+- `only_a_call_with_no_answer_is_tagged` (unit test in `lead_usage.rs`): a
+  502 and a 504 are no answer; a tool error, a 404, a result of the wrong
+  shape and one with no structured content are answers. Fails for the last
+  one without `tracker::Unstructured`.
+- `a_server_without_subagent_marks_is_refused_per_subagent` now has two
+  subagents, both refused: an answered error does not stop the rest.
 - `a_leads_own_call_renews_with_no_new_message`: with nothing new and a
   latest message 3 hours old, a call naming the session, a default call
   without a tool-use id and one whose call the session's transcript holds
@@ -192,6 +220,13 @@ What the bound means:
   bound, it renews the old session's lease only for 2 hours after the old
   session's latest message; a release or take-over is refused at once.
 
+Known limits:
+
+- A subagent whose windows the server refuses is not a sign of work: its
+  error is collected and its messages do not count for the renewal. That is
+  rare and fails safe, as the lease then expires as it would without the
+  recorder.
+
 ## Ruled out
 
 - The transcripts' modification time as the sign of work (the bound as
@@ -201,6 +236,13 @@ What the bound means:
   one hour apart, size and content unchanged, the latest entry hours old.
   With mtime, a lead left open holds the lease as long as its terminal is
   open. Reopen only if message timestamps prove unreliable.
+- Ending the whole recording at the first subagent call the server did not
+  answer (d3474d6): one quick 502 on one subagent then skipped the session's
+  own row and the renewal, and a review saw two passes in a row record and
+  renew nothing. Reopen if trying the session's own stream after an
+  unanswered subagent is seen to cost more than the second budget.
+- One retry budget for each subagent: a dead server then costs a budget per
+  subagent before the session's own stream (the third review).
 
 - Renewing from the client only while the session's own transcript
   changes: a lead waiting on one long background agent may write nothing
