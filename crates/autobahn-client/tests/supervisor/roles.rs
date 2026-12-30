@@ -1145,3 +1145,244 @@ async fn a_live_supervisor_whose_token_is_revoked_mints_another() {
     r.assert_revoked(&id).await;
     assert!(r.job_tokens().await.0 > 2, "no token was minted");
 }
+
+/// The experiment the parked role jobs below wait on.
+const PARK_ID: &str = "01a251f1-1111-7222-8333-444455556666";
+
+/// SystemsLab with every experiment finished.
+struct Finished;
+
+impl autobahn_client::experiment::Lab for Finished {
+    fn state(&self, _: &str) -> anyhow::Result<String> {
+        Ok("success".into())
+    }
+}
+
+impl Roles {
+    /// A ready task labelled `experiment`.
+    async fn experiment_task(&self) -> String {
+        self.s
+            .svc
+            .create_task(
+                &self.s.admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: "Does the window need one CPU".into(),
+                    body: "## Question\nDoes it?".into(),
+                    state: Some(TaskState::Ready),
+                    labels: vec!["experiment".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .reference
+    }
+
+    /// A role worker that parks on [`PARK_ID`] the first time it runs, and
+    /// on later runs waits for `go`, as [`Self::gated`] does, and writes its
+    /// results.
+    fn parks_once(&self) -> WorkerConfig {
+        let marker = self.s.tmp.path().join("parked-once");
+        self.claude(&format!(
+            "if [ -f '{m}' ]; then\n\
+               touch \"$AUTOBAHN_JOB_DIR/started\"\n\
+               while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
+               printf '## Done\\nwrote the results\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             else\n\
+               touch '{m}'\n\
+               printf '## Done\\nsubmitted\\n\\nautobahn-park: systemslab {PARK_ID}\\n' \
+                 > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             fi",
+            m = marker.display()
+        ))
+    }
+
+    /// Dispatch `t` with the role and let its job park it.
+    async fn park(&self, d: &Arc<Dispatcher>, t: &str) -> String {
+        let id = self.start(d, t).await;
+        let j = wait_done(d, &id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+        let v = task(&self.s, t).await;
+        assert_eq!(v["task"]["state"], "blocked", "{v}");
+        assert!(v["task"]["lease_holder"].is_null(), "{v}");
+        self.assert_revoked(&id).await;
+        id
+    }
+
+    /// The resume pass's backend on `d`, with the client's own token, as
+    /// `resume_configured` makes it.
+    fn live(&self, d: &Arc<Dispatcher>) -> autobahn_client::experiment::Live {
+        autobahn_client::experiment::Live {
+            tracker: Tracker::new(&self.s.base, &self.s.token),
+            dispatcher: d.clone(),
+            worker: "pi-local".into(),
+            repo_dir: self.s.repo.clone(),
+        }
+    }
+
+    async fn resume(&self, d: &Arc<Dispatcher>) -> Vec<autobahn_client::experiment::Outcome> {
+        let state_dir = self.s.tmp.path().join("state");
+        autobahn_client::experiment::resume(&Finished, &self.live(d), &state_dir, "WEB")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The job ids that have job tokens on the server, with how many each.
+    async fn tokens_by_job(&self) -> BTreeMap<String, i64> {
+        use sqlx::Row;
+        sqlx::query("SELECT job_id, COUNT(*) FROM tokens WHERE job_id IS NOT NULL GROUP BY job_id")
+            .fetch_all(self.s.svc.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// The task's progress notes.
+    async fn notes(&self, t: &str) -> Vec<String> {
+        task(&self.s, t).await["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "progress")
+            .filter_map(|e| e["data"]["note"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+/// AB-2258: a role job parks its task on an experiment; when the experiment
+/// finishes, the resume pass dispatches the task again with the same role,
+/// and the resumed job runs under job tokens of its own, minted for it, not
+/// under the worker's own token.
+#[tokio::test]
+async fn a_parked_role_job_is_resumed_with_its_role_and_its_own_job_tokens() {
+    use autobahn_client::experiment::Outcome;
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    let first = r.park(&d, &t).await;
+    let h = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap();
+    assert_eq!(h[0].role.as_deref(), Some("integrator"), "{h:?}");
+    assert!(h[0].body.contains(PARK_ID));
+
+    let out = r.resume(&d).await;
+    let [Outcome::Dispatched { job, .. }] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert_ne!(job, &first);
+    r.started(job).await;
+    let st = state(s, job);
+    assert_eq!(
+        (&st["schema"], &st["role"]),
+        (&json!(4), &json!("integrator"))
+    );
+    let v = task(s, &t).await;
+    assert_eq!(v["task"]["lease_holder"], "alice/integrator");
+    assert_eq!(v["task"]["lease_session_id"], json!(job));
+    // The resumed job's tokens are its own: bound to it, of the role, and
+    // the worker was given the worker's and no other token.
+    let (sup, wt) = r.stored(job);
+    for (tok, side) in [(&sup, "supervisor"), (&wt, "worker")] {
+        let me = whoami(s, tok).await.unwrap();
+        assert_eq!(me["actor"]["job_id"], json!(job), "{me}");
+        assert_eq!(me["actor"]["job_side"], side);
+        assert_eq!(me["actor"]["role"], "integrator");
+    }
+    let seen = std::fs::read_to_string(job_dir(s, job).join("mcp-seen.json")).unwrap();
+    assert!(seen.contains(&wt));
+    for other in [&s.token, &sup, &r.role_token] {
+        assert!(!seen.contains(other.as_str()));
+    }
+    let by_job = r.tokens_by_job().await;
+    assert_eq!(
+        by_job,
+        BTreeMap::from([(first.clone(), 2), (job.clone(), 2)])
+    );
+
+    r.go(job);
+    let j = wait_done(&d, job, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_eq!(task(s, &t).await["task"]["state"], "review");
+    r.assert_revoked(job).await;
+    assert_eq!(r.job_tokens().await, (4, 0));
+    let a = attempts(s, &t).await;
+    assert_eq!(a.len(), 2);
+    assert!(a.iter().any(|a| a.job_id.as_deref() == Some(job.as_str())));
+    let h = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap();
+    assert_eq!(h[0].role.as_deref(), Some("integrator"));
+    assert!(r.resume(&d).await.is_empty());
+    wait_supervisor_exit(s, job, 30).await;
+}
+
+/// AB-2258: a parked role job whose role has no token where the resume pass
+/// runs is refused and reported (one note on the task, the pass's exit
+/// status), with nothing claimed, minted or started, and no run with no role
+/// in its place. No try is counted, so the same pass on a client with the
+/// token dispatches it, with the role.
+#[tokio::test]
+async fn a_resume_whose_role_has_no_token_is_refused_and_starts_no_worker() {
+    use autobahn_client::experiment::{Outcome, exit_status};
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    let first = r.park(&d, &t).await;
+    let claims = |v: &Value| {
+        v["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "task_claimed")
+            .count()
+    };
+    let claimed = claims(&task(s, &t).await);
+
+    let mut b = r.d(r.parks_once());
+    b.extra_env.clear();
+    let without = b.build(s);
+    for _ in 0..autobahn_client::experiment::MAX_TRIES + 1 {
+        let out = r.resume(&without).await;
+        assert!(
+            matches!(out.as_slice(), [Outcome::RoleRefused { role, why, .. }]
+                if role == "integrator" && why.contains("INTEGRATOR_TOKEN is not set")),
+            "{out:?}"
+        );
+        assert_eq!(exit_status(&out), 1);
+    }
+    let v = task(s, &t).await;
+    assert_eq!(v["task"]["state"], "blocked", "{v}");
+    assert!(v["task"]["lease_holder"].is_null(), "{v}");
+    assert_eq!(claims(&v), claimed, "the task was claimed again");
+    let notes = r.notes(&t).await;
+    let refused: Vec<_> = notes
+        .iter()
+        .filter(|n| n.contains("had role integrator"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{notes:?}");
+    assert!(refused[0].contains("INTEGRATOR_TOKEN"), "{}", refused[0]);
+    let jobs: Vec<_> = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    assert_eq!(jobs, vec![first.clone()], "a job was made");
+    assert_eq!(r.job_tokens().await, (2, 0), "something was minted");
+    assert_eq!(attempts(s, &t).await.len(), 1);
+
+    let out = r.resume(&d).await;
+    let [Outcome::Dispatched { job, .. }] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    r.started(job).await;
+    assert_eq!(state(s, job)["role"], "integrator");
+    r.go(job);
+    let j = wait_done(&d, job, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    r.assert_revoked(job).await;
+    wait_supervisor_exit(s, job, 30).await;
+}

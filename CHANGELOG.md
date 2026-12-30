@@ -28,6 +28,29 @@ package when that version is new.
   shut while the newest dispatched job's attempt is not yet uploaded,
   except for a job its holder released without a handoff, which never
   ran.
+- A parked role job is resumed with its role (AB-2258). The experiment
+  resume pass (`[resume.projects]`) dispatched a task that a job with a
+  factory role had parked again with no role, so the second run used the
+  worker's own token. The server now stores the role of the job that wrote
+  each handoff (`list_handoffs` returns `role`; migration 0034 adds a
+  nullable column, with no backfill), and the pass dispatches the task with
+  that role and its own job tokens. When the role cannot be used there (no
+  `[roles.<role>]` or `token_env`, the variable unset, or the
+  `[resume.projects]` worker not meeting the role's requirements), the task
+  is not dispatched at all: it gets one progress note per parked handoff,
+  the log a warning per pass, `autobahn-client resume` exits 1, and no try
+  is counted, so a client with the token dispatches it. A task parked by a
+  job with no role is resumed as before. A client from before this ignores
+  the role, so upgrade every client that resumes tasks before you deploy
+  roles. To go back, which drops the stored roles, stop the service, then run
+  on the database as root with sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE handoffs DROP COLUMN role;
+  DELETE FROM _sqlx_migrations WHERE version = 34;
+  COMMIT;
+  ```
 - The web inbox's "Unstructured" owner-question section is gone, and an
   owner's own to-do is a question the owner ticks off (AB-3986).
   `ask_owner` takes `kind`: `decision` (the default; everything as before)
