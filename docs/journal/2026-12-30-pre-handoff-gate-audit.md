@@ -103,7 +103,8 @@ the outcome and the decisions. No code changed.
   a branch that already has the entry. The waiver is read only when the whole
   branch lacks the change, so these lines do nothing. A sentence in the lead
   skills could stop the lead's part, and one in AGENTS.md the workers'.
-  Neither has been filed.
+  Filed as AB-4737, which adds the sentence to AGENTS.md; no lead skill
+  speaks of waiver lines, so none was changed.
 
 ## Verification
 
