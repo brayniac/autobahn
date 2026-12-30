@@ -7,6 +7,9 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: with web sign-in configured, an issuer spelled
+  `HTTPS://` no longer skips the check that the provider's token endpoint
+  and JWKS are https; the scheme is compared parsed (AB-4136).
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,
