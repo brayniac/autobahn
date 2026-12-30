@@ -96,7 +96,8 @@ the outcome and the decisions. No code changed.
 ## Left to do
 
 - The narrow count has about 21% power at 102 attempts after; it would reach
-  80% at about 1,100 to 1,200. It matters only if the narrow question is asked again.
+  80% at about 1,100 to 1,200. It matters only if the narrow question is
+  asked again.
 - Of the 95 waiver lines, 64 are unnecessary, 40 by the lead and 24 by
   workers. Most come from adding a waiver to a review-fix or merge commit on
   a branch that already has the entry. The waiver is read only when the whole
