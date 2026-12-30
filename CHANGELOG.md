@@ -7,6 +7,22 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: task reads carry a derived SDLC stage (AB-4044;
+  `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
+  return `stage` (one of inbox, backlog, research, ready, development,
+  measuring, review, merge, needs-you, blocked, done, canceled — the
+  `blocked` stage is narrower than the `blocked` state: a parked
+  experiment is `measuring`, a task waiting for a person is `needs-you`)
+  and `needs_owner` (an open owner question, or an open task labelled
+  `needs-owner`); `get_task` and a full `search_tasks` also return
+  `stage_detail`, one line on what the task is doing or waiting on,
+  which is presentation, not contract. The fields are derived at read
+  time from existing data (`crates/autobahn-server/src/service/stage.rs`)
+  and never stored; no behaviour reads them, no tool takes them, and
+  other reads omit them. The merge stage ("accepted, unmerged") stays
+  shut while the newest dispatched job's attempt is not yet uploaded,
+  except for a job its holder released without a handoff, which never
+  ran.
 - The web inbox's "Unstructured" owner-question section is gone, and an
   owner's own to-do is a question the owner ticks off (AB-3986).
   `ask_owner` takes `kind`: `decision` (the default; everything as before)
@@ -25,10 +41,12 @@ package when that version is new.
   `anchor`, `reference`, `project`, `title`, `action`, `context_html`,
   `options`, `recommendation`, `allow_other`, `asked_by`, `asked`,
   `asked_age`, `client_applied`), and `needs_conversion`, the count of
-  open labelled tasks with no open question. The overview badge counts open questions per kind ("1
-  owner decision, 1 owner action" under "Needs you", whatever state the
-  task is in) and labelled tasks without one as the lead's ("1 to convert"
-  under "With lead"), matching the inbox instead of the bare label.
+  open labelled tasks with no open question. The overview badge counts
+  open questions per kind ("1 owner decision, 1 owner action" under
+  "Needs you", whatever state the task is in) and labelled tasks without one as the lead's ("1 to convert"
+  under "With lead"), matching the inbox instead of the bare label. The
+  derived `stage` agrees: the label with no open question sets
+  `needs_owner` and leaves the task in its own stage, not in `needs-you`.
   autobahn-client asks the owner's step on its credentials task as an
   action (`applied_by: "client"`, explicit done/wont options so an older
   server without `kind` files a decision with the same answers), applies
@@ -165,6 +183,18 @@ package when that version is new.
   is now a summary with attempted, judged and failed counts (on failure
   the error follows it), so the next incident is diagnosable from the
   daily log's tail.
+- Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
+  audit in `docs/web-ui-audit.md`, taken against the committed
+  `seed_ui_fixture` example). The task page shows every time, History
+  included, as a relative age ("3 d ago", "in 20 min") in a `<time>`
+  element carrying the RFC 3339 instant; a lease past its expiry reads
+  "expired 3 h ago"; attempt durations are humanized ("32 min", not
+  "1920s"). The overview's Backlog, Ready, In progress, Review and Blocked
+  counts link to the board filtered to that state (`?state=`); a zero
+  stays text, and so do Proposed and Research flags, because the board's
+  `?proposed=true` lists both kinds together. The overview's heatmap and
+  cost method paragraphs collapse into a closed "How these numbers are
+  counted" details element.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
@@ -220,6 +250,11 @@ package when that version is new.
   creation, updates, renames and training changes) no longer show on the
   activity page or in an unscoped `catch_up`. Its old key and refs still
   resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-server: `GET /api/activity` with no project named, over every
+  project or over a customer, leaves out the events that stay on a
+  merged-away project's `<KEY>_MERGED` row, as `catch_up` does (AB-3919).
+  Events with no project still appear, and naming the `_MERGED` key still
+  returns its events.
 - autobahn-client: automatic lead launches route across several configured
   subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
   pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
@@ -429,6 +464,15 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
+- autobahn-client: a `dispatch(task, group, workers)` interrupted after
+  the server added the slots, by a kill or a failed `fetch` before the next
+  slot was dispatched, no longer adds the slots a second time when it is
+  repeated (AB-4059). The group file keeps the call's request id
+  (`pending_add`) until the slot's dispatch has an outcome, and the error
+  says to repeat the dispatch with the same arguments.
+  A call that reuses a pending request warns that it added no new slots
+  if the request had added them, and a refusal for a group with no slot to
+  dispatch says the request is cleared, so the next identical call adds.
 
 ## 0.1.36 - 2026-12-28
 

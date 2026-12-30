@@ -56,6 +56,12 @@ label contract explicit in the lead skills.
   an open action waits on the owner), and labelled tasks with no open
   question as "to convert" under "With lead". Before, a bare label read
   "1 owner decision" while the inbox had nothing to read.
+- The derived stage (AB-4044, merged into this branch) follows the same
+  rule: row 7 of the table in `docs/pipeline.md` no longer reads the
+  label, so a labelled task with no open question keeps its own stage and
+  only `needs_owner` is set (`derive` in
+  `crates/autobahn-server/src/service/stage.rs`; test
+  `a_needs_owner_label_without_a_question_keeps_the_stage`).
 - autobahn-client's credentials task
   (`crates/autobahn-client/src/leads/mod.rs`, `credentials_preflight`)
   now carries an action asked with `applied_by: "client"` and explicit

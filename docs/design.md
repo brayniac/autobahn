@@ -255,9 +255,9 @@ Hiding the row hides its own events. The merge moved the source's tasks,
 docs, workstreams, lead usage and most events to NEW, but the events about
 the row itself (`project_created`, `project_updated`, `project_renamed`,
 `project_merged` and `training_changed` recorded against it) stay on it, and
-no longer show on the activity page or in an unscoped `catch_up`. NEW's own
-`project_merged` event records the merge. `catch_up` naming `OLD_MERGED`
-still returns them.
+no longer show on the activity page, in an unscoped `catch_up` or in
+`GET /api/activity` with no project named. NEW's own `project_merged` event
+records the merge. Both reads still return them when given `OLD_MERGED`.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
@@ -13968,10 +13968,15 @@ design text below:
   the repository still brings them back.
 - `dispatch(task, group, workers, replaces?)` (AB-538) calls
   `add_group_jobs` with a `request` id kept in the group file's
-  `pending_add` until the server answers, then dispatches the group's lowest
-  planned slot, which is not necessarily the new one. `replaces` needs
-  exactly one worker. A repeat after a call with no response must carry the
-  same arguments.
+  `pending_add`, then dispatches the group's lowest planned slot, which is
+  not necessarily the new one. `replaces` needs exactly one worker. A repeat
+  after a call with no response must carry the same arguments.
+  `pending_add` is cleared when the server refuses the add, or once the
+  slot's dispatch has an outcome (AB-4059): its job started or failed to
+  start, or the group is not open, has no planned slot or has a slot
+  running here. A kill or an error before that, such as a failed `fetch`,
+  keeps it, so a repeat with the same arguments gets the slots already
+  added from the server and adds none; the error says so.
 - Dispatch's start-timeout cancel writes `cancel.start-timeout` in the job's
   control directory; `cancel_job` writes `cancel`.
 - `sibling_refs` is null when the job left no trajectory file, as for a
@@ -14636,13 +14641,19 @@ nothing, so a removed group file is never recreated. The group lock is
 never held while taking the task lock or while waiting on the server.
 
 For `add_group_jobs`, the client writes a new `request` id with the call's
-arguments into the group file before the call, reuses it when a retried
-`dispatch(task, group, workers)` has equal arguments, and removes it when
-a response arrives. A later deliberate call with the same arguments
-therefore gets a new id and adds slots. A `dispatch(task, group, workers)`
-whose arguments differ from a pending `request` is refused, naming the
-pending request and its arguments, because that request may have added
-slots on the server; the lead repeats the pending call first.
+arguments into the group file before the call, and reuses it when a retried
+`dispatch(task, group, workers)` has equal arguments. It removes it when
+the server refuses the call, and otherwise only once the next slot's
+dispatch has an outcome (AB-4059; see the `dispatch(task, group, workers,
+replaces?)` note). The client cannot tell a repeat from a deliberate call
+with the same arguments: a call that reuses a pending id says in its
+warnings that it added no new slots if the request had added them, and an
+error for a group with no slot to dispatch says the request is cleared, so
+the next call with the same arguments gets a new id and adds slots. A
+`dispatch(task, group, workers)` whose arguments differ from a pending
+`request` is refused, naming the pending request and its arguments,
+because that request may have added slots on the server; the lead repeats
+the pending call first.
 
 The pass records every error its dispatch returns in the group file, with
 the job id when there is one, and `job_status` on the group shows the

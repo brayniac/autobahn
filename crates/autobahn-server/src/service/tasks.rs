@@ -492,7 +492,8 @@ impl Service {
     }
 
     pub async fn get_task(&self, actor: &Actor, reference: &str) -> Result<TaskDetail> {
-        let task = self.resolve_task(actor, reference).await?;
+        let mut task = self.resolve_task(actor, reference).await?;
+        self.fill_stages(std::slice::from_mut(&mut task)).await?;
         let history = self.task_history(&task.id).await?;
         let latest_handoff = self.latest_handoff(&task.id).await?;
         let group = self.task_group(&task.id).await?;
@@ -1622,7 +1623,9 @@ impl Service {
              WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
         )
         .push_bind(f.page_size());
-        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+        let mut tasks: Vec<Task> = qb.build_query_as().fetch_all(&self.pool).await?;
+        self.fill_stages(&mut tasks).await?;
+        Ok(tasks)
     }
 
     /// One page of at most `f.limit` matching tasks, and the cursor for the
@@ -1668,6 +1671,7 @@ impl Service {
         } else {
             String::new()
         };
+        self.fill_stages(&mut tasks).await?;
         Ok((tasks, next))
     }
 

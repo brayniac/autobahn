@@ -15,6 +15,13 @@
   // The periods the page offers; the server clamps any ?days= to 1..=365.
   const OFFERED_DAYS = [7, 30, 90, 365];
 
+  // A count links to the filtered board that lists exactly what it counts
+  // (layout rule L4, docs/web-ui-redesign.md). Proposed and Research flags
+  // stay text: the board's ?proposed=true lists both kinds together, so
+  // neither count is what it shows (W2 merges them into one linked count).
+  const stateHref = (key: string, state: string) =>
+    `${projectHref(key)}?state=${state}`;
+
   // Current snapshot rendered on the page: follows the initial prop and
   // updates in place on each successful poll of `/overview.json`.
   let current = $derived(data);
@@ -179,11 +186,33 @@
                   {r.badge.label}
                 </span>
               </td>
-              <td class="n">{r.backlog}</td>
-              <td class="n">{r.ready}</td>
-              <td class="n">{r.in_progress}</td>
-              <td class="n">{r.review}</td>
-              <td class="n">{r.blocked}</td>
+              <td class="n">
+                {#if r.backlog > 0}<a href={stateHref(r.key, "backlog")}>
+                    {r.backlog}
+                  </a>{:else}{r.backlog}{/if}
+              </td>
+              <td class="n">
+                {#if r.ready > 0}<a href={stateHref(r.key, "ready")}>
+                    {r.ready}
+                  </a>{:else}{r.ready}{/if}
+              </td>
+              <td class="n">
+                {#if r.in_progress > 0}<a
+                    href={stateHref(r.key, "in_progress")}
+                  >
+                    {r.in_progress}
+                  </a>{:else}{r.in_progress}{/if}
+              </td>
+              <td class="n">
+                {#if r.review > 0}<a href={stateHref(r.key, "review")}>
+                    {r.review}
+                  </a>{:else}{r.review}{/if}
+              </td>
+              <td class="n">
+                {#if r.blocked > 0}<a href={stateHref(r.key, "blocked")}>
+                    {r.blocked}
+                  </a>{:else}{r.blocked}{/if}
+              </td>
               <td class="n">{r.proposed}</td>
               <td class="n">{r.research_flags}</td>
               <td class="n">{r.attention}</td>
@@ -266,17 +295,22 @@
   <section>
     <h2>Activity, completions and spend</h2>
     <Heatmap data={current.heatmaps} />
-    <p class="muted">
-      Each square is one UTC day over the last 365 days. Activity: events
-      recorded about the project, its tasks or its docs. Completed: events that
-      moved a task to done (complete_task, release_task or update_task). Spend:
-      attempts, reviews and lead windows on the day they were recorded (a lead
-      window on the day of its last message).
-    </p>
-    <p class="muted">
-      Across every project listed above. {current.heatmaps.note}
-    </p>
-    <p class="muted">{current.heatmaps.not_covered}</p>
+    <!-- Method prose stays off the page until asked for (layout rule L3,
+         docs/web-ui-redesign.md). -->
+    <details class="method">
+      <summary>How these numbers are counted</summary>
+      <p class="muted">
+        Each square is one UTC day over the last 365 days. Activity: events
+        recorded about the project, its tasks or its docs. Completed: events
+        that moved a task to done (complete_task, release_task or update_task).
+        Spend: attempts, reviews and lead windows on the day they were recorded
+        (a lead window on the day of its last message).
+      </p>
+      <p class="muted">
+        Across every project listed above. {current.heatmaps.note}
+      </p>
+      <p class="muted">{current.heatmaps.not_covered}</p>
+    </details>
   </section>
 
   <p class="muted">

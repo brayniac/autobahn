@@ -467,8 +467,8 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 /// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
 /// of rows reads the same whatever the count.
 ///
-/// The overview is the only caller; another page that shows a relative time
-/// should call this rather than repeat the thresholds.
+/// Every page that shows a relative time calls this, directly or through
+/// [`stamp`], rather than repeat the thresholds.
 pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
     // A negative age — a clock that jumped backwards — reads as "just now"
     // through the first branch below.
@@ -485,6 +485,91 @@ pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
         (age / MONTH_MS, "mo")
     };
     format!("{span} {unit} ago")
+}
+
+/// A moment rendered per the layout language's rule L5
+/// (docs/web-ui-redesign.md): the relative age as the visible text, the
+/// RFC 3339 instant as the `title` attribute.
+struct Stamp {
+    age: String,
+    at: String,
+}
+
+fn stamp(now: i64, ms: i64) -> Stamp {
+    Stamp {
+        age: rel_age(now, ms),
+        at: ts::fmt(ms),
+    }
+}
+
+/// A [`Stamp`] from the RFC 3339 string some wire types carry (attempts,
+/// handoffs, reviews). A string that does not parse renders as itself, so a
+/// bad row stays readable instead of failing the page.
+fn stamp_rfc(now: i64, at: &str) -> Stamp {
+    match chrono::DateTime::parse_from_rfc3339(at) {
+        Ok(t) => stamp(now, t.timestamp_millis()),
+        Err(_) => Stamp {
+            age: at.to_string(),
+            at: at.to_string(),
+        },
+    }
+}
+
+/// A [`Stamp`] for a moment that may be ahead of now (a lease expiry):
+/// "in 20 min" / "in 2 h", wording as `lease_view`'s `expires_in`; a past
+/// moment reads as [`rel_age`], so the caller says "expired" for it (see
+/// [`LeaseExpiry`]).
+fn stamp_until(now: i64, ms: i64) -> Stamp {
+    let left = ms - now;
+    let age = if left <= 0 {
+        rel_age(now, ms)
+    } else if left < MINUTE_MS {
+        "in under a minute".into()
+    } else if left < HOUR_MS {
+        format!("in {} min", left / MINUTE_MS)
+    } else if left < 48 * HOUR_MS {
+        format!("in {} h", left / HOUR_MS)
+    } else {
+        format!("in {} d", left / DAY_MS)
+    };
+    Stamp {
+        age,
+        at: ts::fmt(ms),
+    }
+}
+
+/// When a lease ends, for the task page: `past` once the expiry has gone by
+/// and the sweeper has not yet ended the lease, so the page reads "expired
+/// 3 h ago" and not "expires 3 h ago".
+struct LeaseExpiry {
+    past: bool,
+    stamp: Stamp,
+}
+
+fn lease_expiry(now: i64, ms: i64) -> LeaseExpiry {
+    LeaseExpiry {
+        past: ms <= now,
+        stamp: stamp_until(now, ms),
+    }
+}
+
+/// One row of the task page's History: the event with its time as a
+/// [`Stamp`].
+struct HistoryView {
+    at: Stamp,
+    event: EventView,
+}
+
+/// A duration as people read one: "45 s", "32 min", "2 h 05 min".
+fn fmt_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{} h {:02} min", s / 3600, (s % 3600) / 60)
+    }
 }
 
 /// The task label the lead puts on a task whose question only the owner can
@@ -1682,7 +1767,7 @@ async fn inbox_json(
 
 struct HandoffView {
     author: String,
-    created_at: String,
+    created: Stamp,
     agent: Option<String>,
     code: Option<String>,
     body_html: String,
@@ -1691,13 +1776,13 @@ struct HandoffView {
 struct ReviewView {
     reviewer: String,
     verdict: &'static str,
-    created_at: String,
+    created: Stamp,
     findings: Vec<String>,
 }
 
 struct AttemptView {
     id: String,
-    created_at: String,
+    created: Stamp,
     worker: String,
     agent: String,
     outcome: &'static str,
@@ -1709,11 +1794,11 @@ struct AttemptView {
     spend: Option<(i64, String)>,
 }
 
-impl From<Attempt> for AttemptView {
-    fn from(a: Attempt) -> Self {
+impl AttemptView {
+    fn new(a: Attempt, now: i64) -> Self {
         AttemptView {
+            created: stamp_rfc(now, &a.created_at),
             id: a.id,
-            created_at: a.created_at,
             worker: a.worker.unwrap_or_else(|| "-".into()),
             agent: match a.agent.model {
                 Some(m) => format!("{} ({m})", a.agent.agent),
@@ -1721,7 +1806,7 @@ impl From<Attempt> for AttemptView {
             },
             outcome: a.outcome.as_str(),
             error: a.error,
-            duration: a.duration_ms.map(|ms| format!("{}s", ms / 1000)),
+            duration: a.duration_ms.map(fmt_duration),
             spend: None,
             reviews: a
                 .reviews
@@ -1729,7 +1814,7 @@ impl From<Attempt> for AttemptView {
                 .map(|r| ReviewView {
                     reviewer: r.reviewer,
                     verdict: r.verdict.as_str(),
-                    created_at: r.created_at,
+                    created: stamp_rfc(now, &r.created_at),
                     findings: r.findings,
                 })
                 .collect(),
@@ -1762,7 +1847,7 @@ struct SelectionView {
     tiers: Vec<TierView>,
     reason: String,
     selected_by: String,
-    created_at: String,
+    created: Stamp,
 }
 
 struct GroupView {
@@ -1776,7 +1861,11 @@ struct GroupView {
 }
 
 impl GroupView {
-    fn new(d: crate::model::GroupDetail, models: &HashMap<String, Option<String>>) -> Self {
+    fn new(
+        d: crate::model::GroupDetail,
+        models: &HashMap<String, Option<String>>,
+        now: i64,
+    ) -> Self {
         let g = d.group;
         let label = |id: &str| {
             let worker = d
@@ -1823,7 +1912,7 @@ impl GroupView {
                 .collect(),
             reason: s.reason.clone(),
             selected_by: s.selected_by.clone(),
-            created_at: s.created_at.clone(),
+            created: stamp_rfc(now, &s.created_at),
         });
         GroupView {
             id: g.id,
@@ -1847,12 +1936,12 @@ struct TaskPage {
     /// a workstream.
     ws: Option<app::WsTag>,
     held_creator: bool,
-    created: String,
-    updated: String,
-    lease_expires: Option<String>,
+    created: Stamp,
+    updated: Stamp,
+    lease_expires: Option<LeaseExpiry>,
     body_html: String,
     acceptance_html: String,
-    history: Vec<EventView>,
+    history: Vec<HistoryView>,
     questions: Vec<QuestionView>,
     handoffs: Vec<HandoffView>,
     attempts: Vec<AttemptView>,
@@ -1868,7 +1957,7 @@ struct QuestionView {
     anchor: String,
     state: String,
     asked_by: String,
-    asked: String,
+    asked: Stamp,
     question_html: String,
     context_html: Option<String>,
     /// (id, label, recommended, chosen) per option.
@@ -1876,20 +1965,20 @@ struct QuestionView {
     /// "other" when the owner answered with a note only.
     other: bool,
     answer_note: Option<String>,
-    /// "by alice, 2026-12-26 10:00".
-    answered: Option<String>,
-    applied: Option<String>,
+    /// Who answered, and when.
+    answered: Option<(String, Stamp)>,
+    applied: Option<Stamp>,
     applied_note: Option<String>,
-    withdrawn: Option<String>,
+    withdrawn: Option<(String, Stamp)>,
     withdrawn_note: Option<String>,
 }
 
-impl From<crate::service::questions::OwnerQuestion> for QuestionView {
-    fn from(q: crate::service::questions::OwnerQuestion) -> Self {
+impl QuestionView {
+    fn new(q: crate::service::questions::OwnerQuestion, now: i64) -> Self {
         let answer = q.answer.as_deref();
         QuestionView {
             anchor: q.id.replace('#', "-"),
-            asked: ts::fmt(q.created_at),
+            asked: stamp(now, q.created_at),
             question_html: markdown::render(&q.question),
             context_html: q.context.as_deref().map(markdown::render),
             options: q
@@ -1906,18 +1995,16 @@ impl From<crate::service::questions::OwnerQuestion> for QuestionView {
                 .collect(),
             other: answer == Some(crate::service::questions::OTHER_ANSWER),
             answered: q.answered_at.map(|at| {
-                format!(
-                    "by {}, {}",
-                    q.answered_by.as_deref().unwrap_or("?"),
-                    ts::fmt(at)
+                (
+                    q.answered_by.as_deref().unwrap_or("?").to_string(),
+                    stamp(now, at),
                 )
             }),
-            applied: q.applied_at.map(ts::fmt),
+            applied: q.applied_at.map(|at| stamp(now, at)),
             withdrawn: q.withdrawn_at.map(|at| {
-                format!(
-                    "by {}, {}",
-                    q.withdrawn_by.as_deref().unwrap_or("?"),
-                    ts::fmt(at)
+                (
+                    q.withdrawn_by.as_deref().unwrap_or("?").to_string(),
+                    stamp(now, at),
                 )
             }),
             id: q.id,
@@ -1994,13 +2081,14 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
             })
         }
     };
+    let now = svc.clock().now();
     let handoffs = svc
         .list_handoffs(&v, &t.reference, 50)
         .await?
         .into_iter()
         .map(|h| HandoffView {
             author: h.author,
-            created_at: h.created_at,
+            created: stamp_rfc(now, &h.created_at),
             agent: h.agent.map(|a| match a.model {
                 Some(m) => format!("{} ({m})", a.agent),
                 None => a.agent,
@@ -2021,13 +2109,17 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
                 .iter()
                 .map(|a| (a.id.clone(), a.agent.model.clone()))
                 .collect();
-            Some(GroupView::new(svc.get_group(&v, &g.id).await?, &models))
+            Some(GroupView::new(
+                svc.get_group(&v, &g.id).await?,
+                &models,
+                now,
+            ))
         }
     };
     let attempts = all_attempts
         .into_iter()
         .map(|a| {
-            let mut view = AttemptView::from(a);
+            let mut view = AttemptView::new(a, now);
             view.spend = usage
                 .attempts
                 .iter()
@@ -2058,13 +2150,24 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
         title: format!("{} · {}", t.reference, t.title),
         ws,
         held_creator: held.contains(&t.created_by),
-        created: ts::fmt(t.created_at),
-        updated: ts::fmt(t.updated_at),
-        lease_expires: t.lease_expires_at.map(ts::fmt),
+        created: stamp(now, t.created_at),
+        updated: stamp(now, t.updated_at),
+        lease_expires: t.lease_expires_at.map(|at| lease_expiry(now, at)),
         body_html: markdown::render(&t.body),
         acceptance_html: markdown::render(&t.acceptance),
-        history: detail.history.into_iter().map(Into::into).collect(),
-        questions: detail.questions.into_iter().map(Into::into).collect(),
+        history: detail
+            .history
+            .into_iter()
+            .map(|e| HistoryView {
+                at: stamp(now, e.at),
+                event: e.into(),
+            })
+            .collect(),
+        questions: detail
+            .questions
+            .into_iter()
+            .map(|q| QuestionView::new(q, now))
+            .collect(),
         handoffs,
         attempts,
         usage_rows: vec![
@@ -2322,6 +2425,96 @@ mod rel_age_tests {
         // A clock that jumped backwards reads as "just now", not as a
         // negative age.
         assert_eq!(rel_age(NOW - HOUR, NOW), "just now");
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::{fmt_duration, lease_expiry, stamp_rfc, stamp_until};
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    /// 2023-11-14T22:13:20Z.
+    const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn stamp_until_reads_ahead_and_falls_back_to_the_age() {
+        let cases: [(i64, &str); 11] = [
+            (-3 * HOUR, "3 h ago"),
+            (-MINUTE, "1 min ago"),
+            (0, "just now"),
+            (1, "in under a minute"),
+            (MINUTE - 1, "in under a minute"),
+            (MINUTE, "in 1 min"),
+            (HOUR - 1, "in 59 min"),
+            (HOUR, "in 1 h"),
+            (48 * HOUR - 1, "in 47 h"),
+            (48 * HOUR, "in 2 d"),
+            (10 * DAY + HOUR, "in 10 d"),
+        ];
+        for (offset, want) in cases {
+            let s = stamp_until(NOW, NOW + offset);
+            assert_eq!(s.age, want, "offset {offset} ms");
+            assert_eq!(
+                s.at,
+                crate::model::ts::fmt(NOW + offset),
+                "offset {offset} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lease_past_its_expiry_is_past() {
+        let cases: [(i64, bool); 4] = [(-HOUR, true), (0, true), (1, false), (HOUR, false)];
+        for (offset, past) in cases {
+            assert_eq!(
+                lease_expiry(NOW, NOW + offset).past,
+                past,
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_rfc_parses_or_keeps_the_text() {
+        let cases: [(&str, &str, &str); 4] = [
+            ("2023-11-14T21:13:20Z", "1 h ago", "2023-11-14T21:13:20Z"),
+            // An offset is read as the instant it names.
+            (
+                "2023-11-14T23:13:20+02:00",
+                "1 h ago",
+                "2023-11-14T21:13:20Z",
+            ),
+            ("2023-11-11T22:13:20Z", "3 d ago", "2023-11-11T22:13:20Z"),
+            ("not a time", "not a time", "not a time"),
+        ];
+        for (input, age, at) in cases {
+            let s = stamp_rfc(NOW, input);
+            assert_eq!(
+                (s.age.as_str(), s.at.as_str()),
+                (age, at),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fmt_duration_humanizes() {
+        let cases: [(u64, &str); 9] = [
+            (0, "0 s"),
+            (999, "0 s"),
+            (45_000, "45 s"),
+            (59_999, "59 s"),
+            (60_000, "1 min"),
+            (1_920_000, "32 min"),
+            (3_599_999, "59 min"),
+            (3_600_000, "1 h 00 min"),
+            (7_500_000, "2 h 05 min"),
+        ];
+        for (ms, want) in cases {
+            assert_eq!(fmt_duration(ms), want, "{ms} ms");
+        }
     }
 }
 
