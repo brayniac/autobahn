@@ -107,7 +107,13 @@ and `expired_reasons_alone_leave_the_last_launch_of_the_day_to_new_demand`
 `reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listing`
 (`tests.rs`). The tests that asserted a filtered reason never relaunches
 now assert it does not inside the window and does after it
-(`held_then_relaunched`). The full crate run is in the handoff.
+(`held_then_relaunched`). `cargo test --locked -p autobahn-client` on a
+machine at load average 325 to 400: lib 636 passed; `tests/leads.rs` and
+`tests/notices.rs` passed; wall-clock tests in `tests/dispatch.rs` and
+`tests/supervisor.rs` failed, and which ones failed changed between runs (2,
+then 1 of 190 in dispatch; 3 of 301 in supervisor), none of them in code
+this change touches. Not compared with main on a quiet machine.
+`.autobahn/pre-handoff` clean.
 
 ## Left to do
 
