@@ -120,7 +120,8 @@ package when that version is new.
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
   instead of `~/.claude.json`, so the lead started without the `autobahn`
   MCP servers, could not claim its lease and died at the 3-minute timeout,
-  three in a row stopping the project. The launch now removes the variable
+  three in a row stopping the project (a stopped project needs
+  `autobahn-client leads reset`). The launch now removes the variable
   (also from the leads' tmux server's environment), and the preflight,
   the usage reading and the owner texts treat that profile as the default
   login. The preflight also checks, by name only, that the lead's login
@@ -129,6 +130,12 @@ package when that version is new.
   skipped by the routing (the `lead-tools` notice and `leads check` name
   the file and what is missing), and with none left nothing launches. A
   second profile needs a login, both servers and the plugin set up in it.
+- autobahn-client: the `lead-tools` check now ignores read errors when the
+  required MCP servers or plugin are found in another file, skips `null`
+  entries under `projects`, checks a git worktree's main checkout and
+  ancestor `.mcp.json` files, respects `disabledMcpServers` and repo
+  `enabledPlugins: false`, and refreshes the `lead-tools` notice even
+  while a lead is running or there is no demand (AB-4148).
 - autobahn-server: with web sign-in configured, an issuer spelled
   `HTTPS://` no longer skips the check that the provider's token endpoint
   and JWKS are https; the scheme is compared parsed (AB-4136).
