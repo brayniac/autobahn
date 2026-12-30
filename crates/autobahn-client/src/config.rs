@@ -1514,7 +1514,12 @@ impl WorkerConfig {
     /// `token`, `set_env` and `set_env_from_file`, which may hold
     /// credentials. The destructuring names every field with no `..`, so a
     /// field added to `WorkerConfig` fails to compile here until someone
-    /// decides whether a sandboxed worker may read it (AB-2384).
+    /// decides whether a sandboxed worker may read it (AB-2384). Dispatch
+    /// writes the view as TOML, which leaves out the `skip_serializing`
+    /// fields as well (`subscription`, `api_credit`, `idle_timeout_minutes`,
+    /// `result_grace_seconds`, `gateway`, `needs_lease`,
+    /// `autobahn_mcp_servers`); no tool a worker's client serves reads them
+    /// (AB-4316).
     pub fn worker_view(&self) -> WorkerConfig {
         let WorkerConfig {
             agent,
@@ -3342,5 +3347,169 @@ mod tests {
         let c: Config = toml::from_str("[memory]\n").unwrap();
         assert!(!c.memory.enabled);
         assert!(toml::from_str::<Config>("[memory]\nunknown = 1\n").is_err());
+    }
+
+    /// The keys no other test read through the parser (AB-4316; the audit
+    /// is `docs/journal/2026-12-30-config-loader-audit.md`). Each is set in
+    /// text that goes through `Config::parse`, and read back through the
+    /// accessor or check that dispatch uses.
+    #[test]
+    fn config_keys_without_another_loader_test_reach_their_readers() {
+        let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
+        const API: &str = "[workers.api]\nagent = \"claude-code\"\nbilling = \"api\"\n\
+                           headless = true\ncommand = [\"claude\"]\n";
+        // allow_api_billing: off refuses an API worker, on lets it through.
+        let e = format!("{:#}", parse(API).unwrap().check_dispatch("api").unwrap_err());
+        assert!(e.contains("allow_api_billing = true"), "{e}");
+        let on = parse(&format!("allow_api_billing = true\n{API}")).unwrap();
+        on.check_dispatch("api").unwrap();
+        let off = parse(&format!("allow_api_billing = false\n{API}")).unwrap();
+        assert!(off.check_dispatch("api").is_err());
+
+        // [leads] credentials_warn_hours.
+        let c = parse("[leads]\ncredentials_warn_hours = 12\n").unwrap();
+        assert_eq!(c.leads.credentials_warn(), Duration::from_secs(12 * 3600));
+
+        // [isolation] deny_read is every isolated job's deny list.
+        let c = parse("[isolation]\nenabled = true\ndeny_read = [\"/secret\"]\n").unwrap();
+        let job = c.isolation.for_job("w", "claude", "AB").unwrap().unwrap();
+        assert_eq!(job.deny, [PathBuf::from("/secret")]);
+
+        // [gateway] lease_wait_s and lease_ttl_s (parsed, no effect yet).
+        let c = parse("[gateway]\nlease_wait_s = 7\nlease_ttl_s = 9\n").unwrap();
+        assert_eq!(c.gateway.lease_wait(), Duration::from_secs(7));
+        assert_eq!(c.gateway.lease_ttl(), Duration::from_secs(9));
+
+        // api_credit workspace_id is a filter that satisfies admin_key_env.
+        let credit = "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\n\
+                      reserve_usd = 0\nadmin_key_env = \"K\"\n";
+        assert!(parse(credit).is_err());
+        let c = parse(&format!("{credit}workspace_id = \"wrkspc_1\"\n")).unwrap();
+        let got = c.subscriptions["a"].api_credit.as_ref().unwrap();
+        assert_eq!(got.workspace_id.as_deref(), Some("wrkspc_1"));
+        assert!(!got.allow_over_credit);
+        // allow_over_credit, the override dispatch reads from the credit.
+        let c = parse(&format!(
+            "{credit}workspace_id = \"w\"\nallow_over_credit = true\n"
+        ))
+        .unwrap();
+        assert!(c.subscriptions["a"].api_credit.as_ref().unwrap().allow_over_credit);
+
+        // [maintain] interval_minutes.
+        let c = parse("[maintain]\ninterval_minutes = 7\n").unwrap();
+        assert_eq!(c.maintain.interval(), Duration::from_secs(7 * 60));
+
+        // model_name and attribution make the commit trailer.
+        let w = "[workers.w]\nagent = \"pi\"\nbilling = \"local\"\nheadless = true\n\
+                 command = [\"pi\"]\nmodel = \"m\"\n";
+        let c = parse(&format!("{w}model_name = \"Name 1\"\n")).unwrap();
+        assert_eq!(
+            c.workers["w"].attribution_line().as_deref(),
+            Some("Co-Authored-By: Name 1 <noreply@localhost>")
+        );
+        let c = parse(&format!("{w}attribution = \"Assisted-by: {{model}}\"\n")).unwrap();
+        assert_eq!(
+            c.workers["w"].attribution_line().as_deref(),
+            Some("Assisted-by: m")
+        );
+        let c = parse(&format!("{w}attribution = \"\"\n")).unwrap();
+        assert_eq!(c.workers["w"].attribution_line(), None);
+        c.check_dispatch("w").unwrap();
+
+        // [push] and [gc] build_dirs, which dispatch copies into spec.json.
+        let c = parse(
+            "[push]\nurls = [\"u\"]\nssh_commands = [\"s\"]\nreceive_packs = [\"r\"]\n\
+             [gc]\nbuild_dirs = [\"out\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.push.urls, ["u"]);
+        assert_eq!(c.push.ssh_commands, ["s"]);
+        assert_eq!(c.push.receive_packs, ["r"]);
+        assert_eq!(c.gc.build_dirs(), ["out"]);
+        let c = parse("[gc]\nbuild_dirs = []\n").unwrap();
+        assert!(c.gc.build_dirs().is_empty());
+    }
+
+    /// The file a sandboxed worker's client reads, written as dispatch
+    /// writes it and read back through the parser (AB-4316). `toml` drops
+    /// the `skip_serializing` fields, which `worker_view` itself keeps; no
+    /// tool a worker's client serves reads them. What `list_workers` shows
+    /// (agent, model, billing, notes, and whether the worker is
+    /// dispatchable and why not) must come out the same.
+    #[test]
+    fn config_worker_view_file_reads_back_what_list_workers_shows() {
+        let cfg: Config = toml::from_str(
+            r#"
+            allow_api_billing = false
+            dispatch_policy = "p"
+            [subscriptions.s]
+            automatic_share = 1
+            [workers.pi]
+            agent = "pi"
+            model = "m"
+            billing = "subscription"
+            subscription = "s"
+            headless = true
+            command = ["pi", "{prompt}"]
+            max_minutes = 30
+            idle_timeout_minutes = 5
+            result_grace_seconds = 7
+            max_jobs = 2
+            gateway = true
+            needs_lease = true
+            notes = "n"
+            model_name = "Name"
+            attribution = "Assisted-by: {model}"
+            autobahn_mcp_servers = ["x"]
+            [workers.api]
+            agent = "claude-code"
+            billing = "api"
+            headless = true
+            command = ["claude"]
+            [workers.inter]
+            agent = "claude-code"
+            billing = "subscription"
+            command = ["claude"]
+            [workers.stream]
+            agent = "claude-code"
+            billing = "subscription"
+            headless = true
+            command = ["claude"]
+            trajectory_stdout = true
+            "#,
+        )
+        .unwrap();
+        let text = toml::to_string(&cfg.worker_view("http://dispatched")).unwrap();
+        let back = Config::parse(Path::new("worker-client.toml"), &text).unwrap();
+        assert_eq!(back.server.as_deref(), Some("http://dispatched"));
+        assert_eq!(back.dispatch_policy, cfg.dispatch_policy);
+        assert_eq!(back.allow_api_billing, cfg.allow_api_billing);
+        assert_eq!(
+            back.workers.keys().collect::<Vec<_>>(),
+            cfg.workers.keys().collect::<Vec<_>>()
+        );
+        for (name, w) in &cfg.workers {
+            let b = &back.workers[name];
+            assert_eq!(
+                (&b.agent, &b.model, b.billing, &b.notes),
+                (&w.agent, &w.model, w.billing, &w.notes),
+                "{name}"
+            );
+            let why = |c: &Config| c.check_dispatch(name).err().map(|e| format!("{e:#}"));
+            assert_eq!(why(&back), why(&cfg), "{name}");
+        }
+        // Read back too, though list_workers does not show them.
+        let (w, b) = (&cfg.workers["pi"], &back.workers["pi"]);
+        assert_eq!(b.max_duration(), w.max_duration());
+        assert_eq!(b.max_jobs, w.max_jobs);
+        assert_eq!(b.attribution_line(), w.attribution_line());
+        // Dropped from the file (each is `skip_serializing`). If one of
+        // them comes to matter in a worker's client, this fails first.
+        assert_eq!(b.subscription, None);
+        assert_eq!(b.idle_timeout_minutes, None);
+        assert_eq!(b.result_grace_seconds, None);
+        assert!(!b.gateway && !b.needs_lease);
+        assert_eq!(b.autobahn_mcp_servers, None);
+        assert!(back.subscriptions.is_empty());
     }
 }

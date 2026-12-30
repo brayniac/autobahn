@@ -9072,3 +9072,103 @@ async fn a_failed_job_over_a_broken_lease_returns_a_review_task_to_review() {
     assert!(t.assignee.is_some(), "{t:?}");
     assert_eq!(t.lease_holder, None);
 }
+
+/// AB-4316: the client.toml keys the supervisor acts on reach the job's
+/// spec.json from text read by `Config::load`. The other tests here build
+/// the `Config` and `WorkerConfig` structs, which skips the parser; the
+/// paper the audit follows (arXiv 2610.02001, Section 4) found a section
+/// dropped that way. `[host]` is left out: its memory keys start a systemd
+/// scope (`tests/interrupt.rs` reads one through the binary).
+#[tokio::test]
+async fn client_toml_keys_the_supervisor_reads_reach_spec_json() {
+    let s = setup().await;
+    let slow = script(&s, "slow-config.sh", "exec sleep 30");
+    let token_file = s.tmp.path().join("gateway-token");
+    std::fs::write(&token_file, "gw-token\n").unwrap();
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+autobahn_mcp_servers = ["top"]
+
+[workers.pi-local]
+agent = "pi"
+model = "qwen3-coder"
+billing = "local"
+headless = true
+command = ["sh", {slow:?}, "{{prompt}}"]
+token_env = "WORKER_TOKEN"
+max_minutes = 3
+idle_timeout_minutes = 2
+result_grace_seconds = 9
+trajectory_format = "claude-stream-json"
+gateway = true
+autobahn_mcp_servers = ["own"]
+
+[gateway]
+url = "http://127.0.0.1:9"
+token_file = {token_file:?}
+
+[gc]
+build_dirs = ["out"]
+
+[push]
+urls = ["https://push.test/r.git"]
+ssh_commands = ["ssh -o X=1"]
+receive_packs = ["git-receive-pack"]
+
+[sweep]
+keep = ["keep-ab4316"]
+engines = ["engine-ab4316"]
+
+[leads]
+tmux = "/opt/tmux-ab4316"
+"#,
+            slow = slow.display().to_string(),
+            token_file = token_file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let d = dispatcher_cfg(&s, cfg, opts(None));
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let spec: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            s.tmp
+                .path()
+                .join("state/supervisors")
+                .join(&job.id)
+                .join("spec.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    d.cancel(&job.id).await.unwrap();
+    assert_eq!(spec["timeout_ms"], 3 * 60_000, "{spec}");
+    assert_eq!(spec["idle_timeout_ms"], 2 * 60_000, "{spec}");
+    assert_eq!(spec["result_grace_ms"], 9_000, "{spec}");
+    assert_eq!(spec["autobahn_mcp_servers"], serde_json::json!(["own"]));
+    assert_eq!(spec["gateway"]["url"], "http://127.0.0.1:9", "{spec}");
+    assert_eq!(
+        spec["gateway"]["token_file"],
+        token_file.display().to_string()
+    );
+    assert_eq!(spec["build_dirs"], serde_json::json!(["out"]));
+    assert_eq!(
+        spec["push"],
+        serde_json::json!({
+            "urls": ["https://push.test/r.git"],
+            "ssh_commands": ["ssh -o X=1"],
+            "receive_packs": ["git-receive-pack"],
+        })
+    );
+    assert_eq!(
+        spec["sweep"],
+        serde_json::json!({"keep": ["keep-ab4316"], "engines": ["engine-ab4316"]})
+    );
+    assert_eq!(spec["leads_tmux"], "/opt/tmux-ab4316", "{spec}");
+    let w = &spec["worker_config"];
+    assert_eq!(w["trajectory_format"], "claude-stream-json", "{spec}");
+    assert_eq!(w["timeout_minutes"], 3, "{spec}");
+}

@@ -92,15 +92,22 @@ fn calls() -> Vec<(&'static str, Value)> {
         ("pickup", json!({"task": "WEB-1"})),
         ("checkpoint", json!({"task": "WEB-1", "body": "## Goal\nx"})),
         ("dispatch", json!({"task": "WEB-1", "worker": "w"})),
+        ("complete", json!({"task": "WEB-1", "summary": "s"})),
+        ("cancel_job", json!({"job": "job-2"})),
         ("list_workers", json!({})),
         ("job_status", json!({})),
     ]
 }
 
+/// The tools docs/design.md says a worker's client refuses; review_attempt
+/// and select_attempt have tests of their own below. complete and
+/// cancel_job were added for AB-4316, which checks that a switch turns off
+/// all it is documented to.
 #[test]
 fn a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch() {
     let r = run(Some("job-1"), &calls());
-    for (i, tool) in ["pickup", "checkpoint", "dispatch"].iter().enumerate() {
+    let refused = ["pickup", "checkpoint", "dispatch", "complete", "cancel_job"];
+    for (i, tool) in refused.iter().enumerate() {
         let t = text(&r[i]);
         assert_eq!(r[i]["isError"], true, "{tool}: {t}");
         assert!(
@@ -109,7 +116,7 @@ fn a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch() {
         );
     }
     // Read-only tools that need no project or server still work.
-    for i in [3, 4] {
+    for i in [5, 6] {
         assert_ne!(r[i]["isError"], true, "{}", text(&r[i]));
     }
 }

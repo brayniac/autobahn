@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: tests only (AB-4316). An audit of every client.toml key,
+  switch and environment variable against a test that reaches it through
+  the parser (`docs/journal/2026-12-30-config-loader-audit.md`) found 14
+  keys that no test parsed, and two copies of the config made after the
+  parse with no test from client.toml text: the sandboxed worker's copy and
+  the job's spec.json. Tests now cover each. No setting is dropped. The
+  worker's copy leaves out the `skip_serializing` worker fields
+  (`subscription`, `api_credit`, `idle_timeout_minutes`,
+  `result_grace_seconds`, `gateway`, `needs_lease`, `autobahn_mcp_servers`),
+  which nothing in a worker's client reads; the doc comment now says so.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
