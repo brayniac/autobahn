@@ -160,6 +160,27 @@ fn notices_dir(state_dir: &Path) -> PathBuf {
     state::root(state_dir).join("notices")
 }
 
+/// The per-project notices about a project's next launch, which only the
+/// launch pass of a round sets and clears.
+const LAUNCH_NOTICES: [&str; 5] = ["unsandboxed", "lead-tools", "lead-route", "preflight", "launch"];
+
+/// Clear the launch notices of every project that is not in `enabled`
+/// (removed from the config, `enabled = false`, or `[leads]` off): no
+/// launch pass evaluates it again, so its notice would otherwise stay for
+/// good (AB-3983). A project's other notices are left: `keeps-dying` holds
+/// until the owner answers or runs `leads reset`, and the credentials
+/// notices are about a login, not a project.
+fn clear_unlisted_launch_notices(state_dir: &Path, enabled: &[(String, &LeadProject)], now: i64) {
+    for n in read_notices(state_dir) {
+        if !n.project.is_empty()
+            && LAUNCH_NOTICES.contains(&n.kind.as_str())
+            && !enabled.iter().any(|(k, _)| *k == n.project)
+        {
+            set_notice(state_dir, &n.project, &n.kind, None, now);
+        }
+    }
+}
+
 /// The current lead notices.
 pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
     let Ok(rd) = std::fs::read_dir(notices_dir(state_dir)) else {
@@ -875,6 +896,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // Demand: each enabled project, and each project with a session on
         // record (to classify its end), listed or not.
         let enabled = leads.enabled_projects();
+        clear_unlisted_launch_notices(&self.state_dir, &enabled, now);
         let mut want: Vec<(String, DemandAsk)> = enabled
             .iter()
             .filter(|(k, _)| self.pd(k).disabled().is_none())
