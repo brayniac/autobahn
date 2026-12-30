@@ -531,9 +531,9 @@ pub struct LeadProject {
     /// from before it was added; a server from before it ignores it.
     #[serde(default)]
     pub ready_aged: bool,
-    /// The age for `ready_aged`, from the task's last update. Default 45;
-    /// 1 to 43200, else the file is refused. Read only with
-    /// `ready_aged = true`.
+    /// The age for `ready_aged`, from the later of the task's last update
+    /// and its newest attempt group's end. Default 45; 1 to 43200, else the
+    /// file is refused. Read only with `ready_aged = true`.
     pub ready_aged_minutes: Option<u32>,
     /// The oldest reason must be this old before a launch. Default 10.
     pub start_after_minutes: Option<u64>,
