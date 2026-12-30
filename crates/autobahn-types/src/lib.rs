@@ -144,6 +144,11 @@ pub struct Handoff {
     /// handoff is never the task's current handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The factory role of the job that wrote it: its actor's role, for a
+    /// handoff written with a job token. None for any other handoff, and from
+    /// a server before AB-2258.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// RFC 3339.
     pub created_at: String,
 }

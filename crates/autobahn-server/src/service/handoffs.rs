@@ -13,7 +13,7 @@ use crate::service::projects::normalize_repo;
 use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
 
 const HANDOFF_SELECT: &str = "SELECT h.id, p.key || '-' || t.number AS task, an.display AS author, \
-    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.group_id, h.created_at \
+    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.group_id, h.role, h.created_at \
     FROM handoffs h JOIN tasks t ON t.id = h.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = h.actor_id WHERE 1=1";
 
@@ -31,6 +31,7 @@ struct HandoffRow {
     session_id: Option<String>,
     machine: Option<String>,
     group_id: Option<String>,
+    role: Option<String>,
     created_at: i64,
 }
 
@@ -58,6 +59,7 @@ impl From<HandoffRow> for Handoff {
             code,
             agent,
             group: r.group_id,
+            role: r.role,
             created_at: ts::fmt(r.created_at),
         }
     }
@@ -173,7 +175,8 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 
 /// Insert a validated handoff for `task` and record a `handoff_written`
 /// event. The caller checks the lease and owns the transaction. A handoff
-/// written with a job token is stored with the job's id as its session id.
+/// written with a job token is stored with the job's id as its session id,
+/// and with the job's role (the actor's) as its `role`.
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
 /// the task's attempt groups: the job is `agent.session_id`, or, when that
@@ -199,7 +202,8 @@ pub(crate) async fn insert_handoff(
     let now = svc.clock.now();
     sqlx::query(
         "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
-         session_id, machine, created_at, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         session_id, machine, created_at, group_id, role) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&task.id)
@@ -214,6 +218,13 @@ pub(crate) async fn insert_handoff(
     .bind(agent.and_then(|a| a.machine.as_deref()))
     .bind(now)
     .bind(&group)
+    .bind(
+        actor
+            .job
+            .as_ref()
+            .and(actor.role)
+            .map(|r| r.as_str()),
+    )
     .execute(&mut *conn)
     .await?;
     // A group handoff is never a task's current handoff; only non-group

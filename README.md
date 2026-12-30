@@ -911,8 +911,9 @@ A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Set
 `systemslab_url` in the project's table, pass `--systemslab-url`, or set
 `SYSTEMSLAB_URL` in the unit (`Environment=` for systemd,
 `EnvironmentVariables` in the launchd plist); without it every state is unreadable. A run exits 1 when any
-experiment's state could not be read, a dispatch failed, or a task's
-handoffs or note could not be read or written; after 3 consecutive
+experiment's state could not be read, a dispatch failed, a task parked by a
+job with a role was refused because that role cannot be used here, or a
+task's handoffs or note could not be read or written; after 3 consecutive
 unreadable runs on one parked handoff the task gets a progress note. To
 stop a parked task from resuming, remove its `experiment` label or record a
 handoff with no park lines.
