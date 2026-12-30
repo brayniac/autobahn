@@ -109,7 +109,18 @@ Checked by mutation, one at a time: removing the "running here" clear in
 removing the "no planned slot" clear fails
 `a_repeat_with_no_planned_slot_clears_the_request`; pushing the reuse
 warning on every add fails `slots_are_added_to_an_open_group`.
-MUTATIONS2
+The second round's mutations, each run on its own: `reuse_warning` always
+taking the "had added" branch fails
+`a_reused_request_the_server_never_saw_adds_its_slots`; `takes_more`
+ignoring the selection fails
+`a_repeat_on_a_selected_group_promises_no_more_slots`; `takes_more` taking
+an abandoning group as open fails
+`a_repeat_on_an_abandoning_group_promises_no_more_slots`; `takes_more`
+taking an open group as closed fails
+`a_repeat_with_no_planned_slot_clears_the_request`. The three mutations of
+the first round were run again and still fail their tests. With no
+mutation, `cargo test --locked -p autobahn-client --test supervisor groups::`
+passes 55 tests.
 
 ## Decisions
 
