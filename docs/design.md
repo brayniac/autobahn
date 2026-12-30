@@ -9319,13 +9319,19 @@ lead, so launches a lead about once per window (an hour plus the session
 and two passes after each end); a launch for such expired reasons alone is
 not made when it would take the day's last launch under
 `max_sessions_per_day` (a cap of 1 keeps no reserve), so an owner's answer
-later that day still launches one. With the defaults that is 5 launches a
-day for the waiting task and the sixth for new demand. When the server
-reports demand but every reason is held back, the round logs one line about
-it per 60 passes (about hourly), with the time the suppression expires
-("suppressed, expires at T"), so the wait is visible in the journal; a
-launch whose reasons include expired ones says so in its own line. No
-launch without a successful `lead_demand`.
+later that day usually still launches one. With the defaults that is 5
+launches a day for the waiting task and the sixth for new demand. It is
+not a guarantee: after a lead that died every reason is fresh, so the
+retry may take the last launch for the same task, and so may any other
+fresh reason that comes first. With a cap of 2 one expired-reason launch
+holds the rest until midnight UTC. When the server reports demand but
+every reason is held back, the round logs one line about it per 60 passes
+(about hourly), with the time the suppression expires ("suppressed,
+expires at T"), so the wait is visible in the journal; the reserve's wait
+is logged the same way, and `leads` names it in the project's row until
+midnight UTC or the next other verdict; a launch whose reasons include
+expired ones says so in its own line. No launch without a successful
+`lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9454,7 +9460,8 @@ when the doc was found by `list_docs` and written later
 (`min_gap_minutes` counts from the session's last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for `ready_dispatch`, which it compares with the end: the doc's own
-listing does not launch the next lead. Died: the client
+listing launches no lead until `stale_demand_minutes` after that end
+(AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's

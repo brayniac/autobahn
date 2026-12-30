@@ -922,6 +922,11 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
     let mut starts = vec![];
     let answer_at = day + 20 * 60 * MIN;
     let mut answered = false;
+    let reserve_line = "demand, no launch: max_sessions_per_day less one reached: the last \
+                        launch of the day is kept for new demand";
+    let reserve_row = "the day's last launch is kept for new demand until";
+    let mut reserve_said = vec![];
+    let mut reserve_rows = vec![];
     while w.clock.now() < day + state::DAY_MS - MIN {
         w.clock.advance(MIN);
         if !answered && w.clock.now() >= answer_at {
@@ -935,8 +940,21 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
             });
         }
         let n = w.mux.launches().len();
-        lp.round(&c).await;
+        let did = lp.round(&c).await;
+        let said = did.iter().any(|l| l.contains(reserve_line));
+        if said {
+            reserve_said.push(w.clock.now());
+        }
+        let row = super::cli::list(&c, w.tmp.path(), w.clock.now());
+        if row.contains(reserve_row) {
+            reserve_rows.push(w.clock.now());
+        }
         if w.mux.launches().len() > n {
+            // The launch line says the listing's suppression expired, and
+            // for the answer's launch that a newer reason stands beside it.
+            let l = did.iter().find(|l| l.contains("launched session")).unwrap();
+            assert!(l.contains("presumed to have handled expired at"), "{l}");
+            assert_eq!(l.contains(", beside newer ones"), answered, "{l}");
             starts.push(w.clock.now());
             w.lead_claims("AB");
             w.clock.advance(20 * MIN);
@@ -969,6 +987,25 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
     // the debounce.
     assert!(starts[5] >= answer_at && starts[5] <= answer_at + 2 * MIN);
     assert_eq!(w.pd("AB").launches().today(starts[5]), 6);
+    // The reserve binds from the sixth listing pass past the window to the
+    // answer, about 13 hours, and is said on its first pass and then once
+    // in FILTERED_DEMAND_LOG_EVERY, not on each (AB-4263).
+    let first = reserve_rows[0];
+    let passes = reserve_rows.len() as u32;
+    assert!(
+        first > ends[5] + 60 * MIN && first < answer_at,
+        "{}",
+        hm(first)
+    );
+    assert!(passes > 10 * FILTERED_DEMAND_LOG_EVERY, "{passes}");
+    assert_eq!(reserve_said[0], first);
+    assert_eq!(
+        reserve_said.len() as u32,
+        passes.div_ceil(FILTERED_DEMAND_LOG_EVERY)
+    );
+    // `leads` says so in the project's row, until the answer's launch.
+    assert!(reserve_rows.iter().all(|t| *t < starts[5]));
+    assert_eq!(*reserve_rows.last().unwrap(), starts[5] - MIN);
 }
 
 /// AB-4263: the suppression's log line names its expiry; the launch at
@@ -1029,6 +1066,48 @@ async fn the_suppression_line_names_its_expiry_and_the_launch_says_it_expired() 
     assert!(l.contains(&want), "{want}\n{l}");
 }
 
+/// AB-4263: the loop reads `[leads] stale_demand_minutes`: with 15, a
+/// reason held back after a clean end launches a lead 15 minutes after it,
+/// not 60.
+#[tokio::test]
+async fn the_loop_expires_the_suppression_after_the_configured_window() {
+    let w = World::new();
+    let mut lp = w.lp();
+    // A short min_gap_minutes, so that the window is the bound.
+    let c = cfg(&format!(
+        "{}min_gap_minutes = 5\n",
+        AB.replace(
+            "enabled = true\n",
+            "enabled = true\nstale_demand_minutes = 15\n"
+        )
+    ));
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    let end = w.pd("AB").last_end().unwrap().at_ms;
+    let want = format!(
+        "suppressed, expires at {}",
+        crate::leads::rfc3339(end + 15 * MIN)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{want}\n{did:?}");
+    let n = w.mux.launches().len();
+    while w.mux.launches().len() == n && w.clock.now() < end + 63 * MIN {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert!(w.mux.launches().len() > n, "no launch past the window");
+    let after = (w.clock.now() - end) / MIN;
+    assert!(
+        (15..=17).contains(&after),
+        "launched {after} minutes after the end"
+    );
+}
+
 /// AB-4263: the keeps-dying notice leaves the listing of `leads` once the
 /// gate no longer binds: after `leads reset`, and while a session of the
 /// project's own runs.
@@ -1064,6 +1143,8 @@ async fn reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listi
         "AB",
     ]);
     super::cli::run(a).unwrap();
+    // The reset itself removes it, before any listing could.
+    assert!(read_notices(sd).is_empty());
     assert!(!super::cli::list(&c, sd, w.clock.now()).contains(notice));
     assert!(read_notices(sd).is_empty());
     // A reset that cleared only the death count (an older client's) too.

@@ -501,11 +501,14 @@ package when that version is new.
   its release) suppressed every later launch until someone touched a task.
   A task that waits all day, listed again by each lead, now launches a lead
   about once per window; a launch for such reasons alone does not take the
-  day's last launch under `max_sessions_per_day`, which is kept for new
-  demand. The suppression's log line names when it expires, and a launch
-  at expiry says so. `leads` and `notices` no longer show the "died 3
-  times in a row" notice after `leads reset` or while the project's own
-  session runs.
+  day's last launch under `max_sessions_per_day` (unless the cap is 1),
+  which is kept for new demand, and `leads` says so in the project's row.
+  That last launch can still go to a retry after a lead that died, or to
+  other new demand that comes first. The suppression's log line names when
+  it expires, and a launch at expiry says so. `leads` and `notices` no
+  longer show the "died 3 times in a row" notice after `leads reset` or
+  while the project's own session runs. A client.toml with
+  `stale_demand_minutes` is refused by older clients.
 - autobahn-client: a `dispatch(task, group, workers)` interrupted after
   the server added the slots, by a kill or a failed `fetch` before the next
   slot was dispatched, no longer adds the slots a second time when it is

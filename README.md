@@ -987,10 +987,13 @@ dying" whether to reset or disable.
 
 After a clean suspend, demand that lead was launched for, and the tasks
 its own handoff lists, launch no new lead for `stale_demand_minutes`
-(60); a reason still there after that launches one, so a task that waits
-all day starts a lead about once an hour, at most one launch fewer than
-`max_sessions_per_day` a day, keeping the last for new demand such as
-your answer.
+(60); a reason still there after that launches one. So a task that waits
+all day starts a lead about an hour after each one ends. Such launches
+leave the day's last one under `max_sessions_per_day` for new demand,
+such as your answer, unless the cap is 1; `leads` says so in the
+project's row while that holds. A lead that dies, or other new demand,
+can still take that last launch first. A client.toml with
+`stale_demand_minutes` is refused by older clients.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any

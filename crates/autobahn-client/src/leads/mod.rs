@@ -784,6 +784,9 @@ pub struct Loop<S, M, C> {
     /// Consecutive passes per project on which the server reported demand
     /// but every reason was filtered (AB-3981), for the periodic log line.
     filtered: HashMap<String, u32>,
+    /// Consecutive passes per project held back by the day's reserve
+    /// (AB-4263), for the same periodic log line.
+    reserved: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
     tmux_ok: Option<bool>,
@@ -851,6 +854,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             timing,
             debounce: HashMap::new(),
             filtered: HashMap::new(),
+            reserved: HashMap::new(),
             screens: HashMap::new(),
             registered: None,
             tmux_ok: None,
@@ -1226,7 +1230,31 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
+            // The reserve is said on its first pass and then about once an
+            // hour, as the filtered line is (AB-4263): it can bind from the
+            // morning to midnight.
+            if let Verdict::Reserved(why) = &v {
+                let c = self.reserved.entry(k.clone()).or_insert(0);
+                if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
+                    did.push(format!("{k}: demand, no launch: {why}"));
+                }
+                *c = c.saturating_add(1);
+                if pd.reserve(now).is_none() {
+                    let until = (now.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+                    let r = state::Reserve {
+                        since_ms: now,
+                        until_ms: until,
+                    };
+                    if let Err(e) = pd.set_reserve(Some(&r)) {
+                        tracing::warn!("leads {k}: recording the reserve: {e:#}");
+                    }
+                }
+            } else {
+                self.reserved.remove(k);
+                let _ = pd.set_reserve(None);
+            }
             match v {
+                Verdict::Reserved(_) => {}
                 Verdict::Launch => {
                     if self
                         .launch(

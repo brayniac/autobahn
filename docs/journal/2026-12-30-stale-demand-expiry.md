@@ -69,8 +69,26 @@ after lead for a reason a lead deferred on purpose.
   day, which is the failure AB-3981 recorded (an answer waiting 9 hours).
   With it, the answer at 20:00 launched the sixth at once (the expired
   listing beside it is already past `start_after_minutes` and the
-  debounce). So a waiting task costs at most `max_sessions_per_day` less
-  one (5) launches a day.
+  debounce). So, while every lead ends clean and nothing else takes it, a
+  waiting task costs at most `max_sessions_per_day` less one (5) launches
+  a day and an answer gets the sixth; see Known costs for when it does
+  not.
+- **The reserve's wait is logged as the filtered line is**: on its first
+  pass and then once in `FILTERED_DEMAND_LOG_EVERY` (60) passes, as
+  `Verdict::Reserved` (`decide.rs`), pushed to the round's lines in
+  `leads/mod.rs`. Logged on each pass it was 1,013 equal lines at `info`
+  in the simulated day, from 07:07 to midnight (T2 review of 65efa93),
+  the repetition AB-3981 ruled out. The loop also writes
+  `leads/<KEY>/reserve` (`state::Reserve`, until the next UTC midnight,
+  removed at any other verdict), and `leads` names it in the project's
+  row while no session runs.
+- **After a lead that did not end clean, every reason is fresh**, and may
+  take the day's last launch: a dead lead did not handle its demand, so a
+  retry is right. Unchanged from AB-3981.
+- **`scaled` saturates** (`decide.rs`): someone who wants "never expire"
+  sets a huge `stale_demand_minutes`, and the unchecked multiplication
+  wrapped to a window that had already ended, expiring every reason at
+  once. The window's end (`expires_ms`) is a saturating addition too.
 - **The keeps-dying notice is hidden, not removed, while a session runs.**
   Removing it would lose it if that session dies with the count still at
   3 and the question still open, since the question is asked only once.
@@ -94,8 +112,25 @@ after lead for a reason a lead deferred on purpose.
   window and the reserve bound it.
 - With `max_sessions_per_day = 1` an expired reason may take the only
   launch, and a later answer waits for the next day.
+- With `max_sessions_per_day = 2` one launch for expired reasons makes the
+  reserve bind, and expired reasons launch nothing more until midnight
+  UTC.
+- **A lead that dies can spend the reserve.** After an unclean end every
+  reason is fresh, so the retry launches for the same waiting task. In
+  the T2 review's simulation the fifth lead exited 1 and the sixth launch
+  went at 06:37 for that task; an answer later that day waited for the
+  next UTC day.
+- **Other fresh demand that comes first takes the reserve**, by design:
+  the reserve is for new demand of any kind, not for answers alone.
+- **An attended lead's end does not move the window.** The loop records
+  `last_end` only for the sessions it launched, so a hand-run lead that
+  handles or defers a reason leaves the window where the last automatic
+  lead put it.
 
 ## Verification
+
+Second round, after the T2 review of 65efa93: see the end of this
+section.
 
 `cargo test --locked -p autobahn-client --lib leads::`: 146 passed, among
 them

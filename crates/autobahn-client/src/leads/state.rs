@@ -10,7 +10,9 @@
 //! - `last_end`: when the last session ended and whether it was clean;
 //! - `question`: the owner question the client asked after 3 deaths;
 //! - `disabled`: the owner answered "disable" (removed by `leads reset`);
-//! - `stop`: `leads stop` asked for a wind-down.
+//! - `stop`: `leads stop` asked for a wind-down;
+//! - `reserve`: the loop keeps the day's last launch for new demand
+//!   (AB-4263), for `leads` to show.
 //!
 //! Only the debounce counter is kept in memory.
 
@@ -123,6 +125,15 @@ pub struct Ended {
     /// What systemd logged of an OOM kill in the session's unit (AB-3891).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oom: Option<super::tmux::Oom>,
+}
+
+/// The loop's last word that the day's last launch is kept for new demand
+/// (AB-4263): written when that holds a launch back, removed at the next
+/// other verdict, and stale past `until_ms`, the UTC midnight it ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reserve {
+    pub since_ms: i64,
+    pub until_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +255,13 @@ impl ProjectDir {
     }
     pub fn set_last_end(&self, e: &LastEnd) -> Result<()> {
         write(&self.path("last_end"), e)
+    }
+    /// The reserve record, if it still binds at `now_ms`.
+    pub fn reserve(&self, now_ms: i64) -> Option<Reserve> {
+        read::<Reserve>(&self.path("reserve")).filter(|r| now_ms < r.until_ms)
+    }
+    pub fn set_reserve(&self, r: Option<&Reserve>) -> Result<()> {
+        write_or_remove(&self.path("reserve"), r)
     }
     pub fn asked(&self) -> Option<Asked> {
         read(&self.path("question"))

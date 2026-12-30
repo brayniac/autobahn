@@ -264,6 +264,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                 rfc3339(e.at_ms)
             );
         }
+        // The day's reserve (AB-4263), while it binds and no session runs.
+        if pd.current().is_none()
+            && let Some(r) = pd.reserve(now_ms)
+        {
+            let _ = writeln!(
+                s,
+                "  the day's last launch is kept for new demand until {}: every reason is one \
+                 whose suppression expired (since {})",
+                rfc3339(r.until_ms),
+                rfc3339(r.since_ms)
+            );
+        }
         if let Some(why) = pd.disabled() {
             let _ = writeln!(s, "  disabled: {}", why.trim());
         }

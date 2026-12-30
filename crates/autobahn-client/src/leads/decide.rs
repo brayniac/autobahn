@@ -24,9 +24,12 @@ pub fn backoff(count: u32) -> Duration {
 }
 
 /// `d`, counted in whole minutes of `minute_ms` milliseconds each (60,000
-/// outside tests).
+/// outside tests). Saturates: a huge `stale_demand_minutes`, set to mean
+/// "never expire", must not wrap to a window in the past (AB-4263).
 pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
-    (d.as_secs() / 60) as i64 * minute_ms
+    i64::try_from(d.as_secs() / 60)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(minute_ms)
 }
 
 /// The server's demand reasons as the filter sorts them after the last
@@ -167,6 +170,10 @@ pub struct Input<'a> {
 pub enum Verdict {
     Launch,
     Wait(String),
+    /// The day's last launch is kept for new demand, and every reason is
+    /// one whose suppression expired (AB-4263). Apart from `Wait`, so the
+    /// loop logs it as seldom as the filtered line and `leads` shows it.
+    Reserved(String),
 }
 
 pub fn decide(i: &Input) -> Verdict {
@@ -255,7 +262,7 @@ pub fn decide(i: &Input) -> Verdict {
     // by each lead would otherwise spend the cap, and an owner's answer
     // later that day would wait for the next. A cap of 1 keeps no reserve.
     if sorted.fresh.is_empty() && cap > 1 && i.launches.today(i.now_ms) >= cap - 1 {
-        return wait(format!(
+        return Verdict::Reserved(format!(
             "max_sessions_per_day less one reached: the last launch of the day is kept for \
              new demand, and every reason is one whose suppression expired at {}",
             super::rfc3339(sorted.expires_ms.unwrap_or(i.now_ms))
@@ -360,7 +367,9 @@ mod tests {
         }
         fn waits(&self, what: &str) {
             match self.run() {
-                Verdict::Wait(w) => assert!(w.contains(what), "{w} lacks {what}"),
+                Verdict::Wait(w) | Verdict::Reserved(w) => {
+                    assert!(w.contains(what), "{w} lacks {what}")
+                }
                 Verdict::Launch => panic!("launched; expected a wait for {what}"),
             }
         }
@@ -510,6 +519,37 @@ mod tests {
         assert_eq!(cfg.stale_demand(), Duration::from_secs(900));
     }
 
+    /// AB-4263: a huge `stale_demand_minutes`, meant as "never expire",
+    /// saturates instead of wrapping to a window that has already ended.
+    #[test]
+    fn a_huge_stale_demand_window_never_expires() {
+        assert_eq!(scaled(Duration::MAX, MIN), i64::MAX);
+        assert_eq!(
+            scaled(Duration::from_secs(u64::MAX), 1),
+            (u64::MAX / 60) as i64
+        );
+        assert_eq!(scaled(Duration::from_secs(3600), MIN), HOUR);
+        let cfg: crate::config::LeadsConfig =
+            toml::from_str(&format!("stale_demand_minutes = {}", u64::MAX)).unwrap();
+        let mut c = Case::new();
+        c.stale = cfg.stale_demand();
+        c.last_end = Some(LastEnd {
+            at_ms: NOW - 30 * MIN,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(NOW - 70 * MIN),
+        });
+        c.demand = demand(&[NOW - 80 * MIN]);
+        for at in [NOW, NOW + 365 * 24 * HOUR] {
+            c.now = at;
+            let s = sort_reasons(&c.demand, c.last_end.as_ref(), at, scaled(c.stale, MIN));
+            assert_eq!((s.held.len(), s.expired.len()), (1, 0), "at {at}");
+            assert_eq!(s.expires_ms, Some(i64::MAX));
+            c.waits("no demand");
+        }
+    }
+
     /// AB-4263: expired reasons alone do not take the day's last launch;
     /// a fresh reason does.
     #[test]
@@ -528,6 +568,7 @@ mod tests {
         }
         assert_eq!(c.run(), Verdict::Launch, "4 of 6");
         c.launches.push(NOW - 99 * MIN);
+        assert!(matches!(c.run(), Verdict::Reserved(_)));
         c.waits("the last launch of the day is kept for new demand");
         // A reason newer than the session's launch takes it.
         c.demand = demand(&[NOW - 80 * MIN, NOW - 65 * MIN]);
