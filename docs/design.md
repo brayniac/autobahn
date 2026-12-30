@@ -11060,23 +11060,25 @@ limited to the job (AB-2258). The rule:
   job's directory after `job_dir_retention_days` (14 by default), which an
   experiment can outlast. Reopen if the server stops recording handoffs per
   job.
-- Only the latest handoff counts. When a trusted actor records a later one
-  that repeats the park lines (a lead that claims the parked task and
-  releases it to `blocked` again), that handoff has no role, and the task is
-  dispatched with none. A lead's own `dispatch` of a parked task also has
-  only the role it names. A worker can do neither. Both are left to AB-4670.
+- Only the latest handoff counts. When an actor that may claim tasks records
+  a later one without a job token and repeats the park lines (a lead, or a
+  worker running with no role under its own token, that claims the parked
+  task and releases it to `blocked` again), that handoff has no role, and the
+  task is dispatched with none. A lead's own `dispatch` of a parked task also
+  has only the role it names. A role job's worker can do neither: the server
+  refuses its job token `claim_task`, `release_task` and `write_handoff`, and
+  its client refuses `dispatch`. Both are left to AB-4670.
 - When that role cannot be used where the pass runs, the task is refused:
   the role has no `[roles.<role>]` table or `token_env`, the variable is not
   set, or the `[resume.projects]` worker does not meet the role's
   requirements (the checks of "How the worker gets its token", made before
   anything is minted). It is never dispatched with no role in place of its
   own. The pass reports it with one progress note on the task per parked
-  handoff (per state directory, as its other notes), a warning in the
-  client's log each pass, and exit status 1 from `autobahn-client resume`.
-  No try is counted
-  and nothing is claimed, minted or started, so another client, the service,
-  or this one once the token is set, dispatches it with the role on its next
-  pass; the lead may also dispatch it with the role.
+  handoff (per state directory, as its other notes), a warning in the client's
+  log each pass, and exit status 1 from `autobahn-client resume`. No try is
+  counted and nothing is claimed, minted or started, so another client, the
+  service, or this one once the token is set, dispatches it with the role on
+  its next pass; the lead may also dispatch it with the role.
 - A refusal the pre-check does not see (a mint the server refuses, a
   `whoami` role other than the dispatched one) is a failed dispatch, counted
   against `MAX_TRIES` as before.

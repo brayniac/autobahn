@@ -51,10 +51,11 @@ job".
   0034. No role job has run outside tests: this change comes first, and
   stage 1's deploy waits until the owner says so (answer to `AB-2258#q1`,
   2026-12-30).
-- Only the latest handoff counts, so a trusted actor's later handoff that
-  repeats the park lines resumes the task with no role, and a lead's own
-  `dispatch` has only the role it names. A worker can do neither. Found by
-  the review of PR #333 and left to AB-4670.
+- Only the latest handoff counts, so a later handoff that repeats the park
+  lines, written without a job token by any actor that may claim the task,
+  resumes it with no role, and a lead's own `dispatch` has only the role it
+  names. A role job's worker can do neither. Found by the review of PR #333
+  and left to AB-4670.
 
 ## Ruled out
 
