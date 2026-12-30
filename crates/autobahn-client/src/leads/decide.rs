@@ -96,6 +96,9 @@ pub struct Input<'a> {
     pub refusal: Option<&'a str>,
     /// The automatic-work budget's word that the share is spent (AB-2514).
     pub over_budget: Option<&'a str>,
+    /// The host gate's word that the host is at its memory floor or its
+    /// agent cap (AB-4231). The round retries, as it does over budget.
+    pub host_gate: Option<&'a str>,
     /// What the launch preflight found missing (AB-3647).
     pub preflight: Option<&'a str>,
 }
@@ -136,6 +139,9 @@ pub fn decide(i: &Input) -> Verdict {
     }
     if let Some(b) = i.over_budget {
         return wait(format!("no budget for automatic work: {b}"));
+    }
+    if let Some(g) = i.host_gate {
+        return wait(format!("the host gate holds the launch: {g}"));
     }
     if i.has_session {
         return wait("a tmux session for it exists".into());
@@ -231,6 +237,7 @@ mod tests {
         disabled: Option<String>,
         refusal: Option<String>,
         over_budget: Option<String>,
+        host_gate: Option<String>,
         preflight: Option<String>,
         now: i64,
     }
@@ -249,6 +256,7 @@ mod tests {
                 disabled: None,
                 refusal: None,
                 over_budget: None,
+                host_gate: None,
                 preflight: None,
                 now: NOW,
             }
@@ -269,6 +277,7 @@ mod tests {
                 disabled: self.disabled.as_deref(),
                 refusal: self.refusal.as_deref(),
                 over_budget: self.over_budget.as_deref(),
+                host_gate: self.host_gate.as_deref(),
                 preflight: self.preflight.as_deref(),
             })
         }
@@ -437,6 +446,20 @@ mod tests {
         c.over_budget = Some("the automatic share (50%) is spent".into());
         c.waits("no budget for automatic work");
         c.over_budget = None;
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    /// AB-4231: the host gate defers a launch as the budget does; the
+    /// round retries.
+    #[test]
+    fn the_host_gate_defers_a_launch() {
+        let mut c = Case::new();
+        c.host_gate =
+            Some("min_available_mib: 4096 MiB available, under the floor of 8192 MiB".into());
+        c.waits("the host gate holds the launch: min_available_mib: 4096 MiB");
+        c.host_gate = Some("max_agent_jobs: 12 agent session(s) and job(s) running".into());
+        c.waits("max_agent_jobs");
+        c.host_gate = None;
         assert_eq!(c.run(), Verdict::Launch);
     }
 
