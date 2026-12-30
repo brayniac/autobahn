@@ -64,6 +64,26 @@ pub const MAX_WINDOWS_PER_CALL: usize = 732;
 /// the server's 30-minute lease: a lead whose turn waits for a background
 /// agent makes no call itself (AB-4294).
 pub const LEAD_USAGE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How long the background recorder goes on renewing the lead lease of a
+/// session with no new message: until neither its transcript nor any of
+/// its subagents' has changed for this long. A lead waiting on a working
+/// reviewer keeps its lease, as the reviewer writes its own transcript; a
+/// terminal left open, or a lead that hangs, loses it within this and the
+/// lease's 30 minutes, so other leads of the project can claim it
+/// (AB-4294).
+pub const LEAD_QUIET_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Whether a recording with no new message renews the lead lease.
+#[derive(Debug, Clone, Copy)]
+enum Renew {
+    /// Never: the session is not the one in use.
+    No,
+    /// Always: a call made by the lead.
+    Yes,
+    /// The background recorder: only when a transcript of the session has
+    /// changed within the given time.
+    IfChangedWithin(Duration),
+}
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LeadUsageResult {
@@ -109,9 +129,11 @@ pub struct LeadUsageResult {
     pub default_session: Option<DefaultSessionUsage>,
     /// Whether this call renewed a lead lease the session holds in the
     /// project. The session's own recording renews it, with or without new
-    /// messages. False when the session holds none there: it expired, was
-    /// released or was forced over by another session, and a lead that
-    /// sees false has lost its lease.
+    /// messages. False when the session holds none there: it never claimed
+    /// one (as at lead-resume's first call, before `claim_lead`), or its
+    /// lease expired, was released or was forced over by another session.
+    /// A lead that sees false after its claim has lost its lease. Also
+    /// false for a background recording held back by [`LEAD_QUIET_LIMIT`].
     pub lease_renewed: bool,
     /// What was recorded, in a sentence. With no new message it says so and
     /// names the latest message's time. For a call without a session id it
@@ -249,29 +271,57 @@ impl LeadCadence {
 /// The background recorder of `session`: every `interval`, record it for
 /// the project its timer of `generation` records for, until that timer is
 /// stopped ([`LeadCadence::project`] returns None). Each recording renews
-/// the session's lead lease, also when it has no new message, and the
-/// server refuses that renewal once the lease was released, expired or
+/// the session's lead lease, also when it has no new message as long as
+/// one of its transcripts changed within `quiet` ([`LEAD_QUIET_LIMIT`]).
+/// The server refuses a renewal once the lease was released, expired or
 /// taken over by another session, so this never revives a lease. The
 /// task runs in the client process and ends with it, so with the session
 /// that started it. `client` is read at each tick, as client.toml's server
-/// can change; `report` gets each recording's project and result.
+/// can change; `report` gets each recording's project and result, and a
+/// failed one does not end the loop.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_on_cadence(
     cadence: &LeadCadence,
     session: &str,
     generation: u64,
     interval: Duration,
+    quiet: Duration,
     profile: &Path,
     client: impl Fn() -> std::sync::Arc<Client>,
     mut report: impl FnMut(&str, Result<LeadUsageResult>),
 ) {
+    let pi = PiSessions::from_env();
     loop {
         tokio::time::sleep(interval).await;
         let Some(project) = cadence.project(session, generation) else {
             return;
         };
-        let r = client().record_lead_usage(profile, &project, session).await;
+        let r = client()
+            .record_one(
+                profile,
+                &project,
+                session,
+                pi.as_ref(),
+                Renew::IfChangedWithin(quiet),
+            )
+            .await
+            .map(|r| r.1);
         report(&project, r);
     }
+}
+
+/// Whether the latest change to any of `paths` is within `within` of now.
+/// A file whose time cannot be read, or that is in the future, counts as
+/// changed now.
+fn changed_within(paths: &[PathBuf], within: Duration) -> bool {
+    let now = std::time::SystemTime::now();
+    paths.iter().any(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map_or(true, |t| {
+                now.duration_since(t).map_or(true, |d| d <= within)
+            })
+    })
 }
 
 /// A session id: 1-64 of `[A-Za-z0-9_-]`, so it cannot leave the directory
@@ -899,7 +949,7 @@ impl Client {
         pi: Option<&PiSessions>,
     ) -> Result<LeadUsageResult> {
         Ok(self
-            .record_one(profile, project, session_id, pi, true)
+            .record_one(profile, project, session_id, pi, Renew::Yes)
             .await?
             .1)
     }
@@ -943,7 +993,7 @@ impl Client {
     ) -> Result<LeadUsageResult> {
         let Some(tid) = tool_use_id else {
             let mut r = self
-                .record_one(profile, project, default, pi, true)
+                .record_one(profile, project, default, pi, Renew::Yes)
                 .await?
                 .1;
             if r.windows.is_empty() {
@@ -963,13 +1013,13 @@ impl Client {
             [(id, p)] if id != default => (id.clone(), p.clone()),
             [_] => {
                 return Ok(self
-                    .record_one(profile, project, default, pi, true)
+                    .record_one(profile, project, default, pi, Renew::Yes)
                     .await?
                     .1);
             }
             others => {
                 let mut r = self
-                    .record_one(profile, project, default, pi, true)
+                    .record_one(profile, project, default, pi, Renew::Yes)
                     .await?
                     .1;
                 r.note.push_str(&if others.is_empty() {
@@ -989,7 +1039,10 @@ impl Client {
                 return Ok(r);
             }
         };
-        let before = match self.record_one(profile, project, default, pi, false).await {
+        let before = match self
+            .record_one(profile, project, default, pi, Renew::No)
+            .await
+        {
             Ok((_, r)) => DefaultSessionUsage {
                 session_id: default.to_string(),
                 recorded: r.recorded,
@@ -1005,7 +1058,10 @@ impl Client {
                 error: Some(format!("{e:#}")),
             },
         };
-        let mut r = self.record_one(profile, project, &id, pi, true).await?.1;
+        let mut r = self
+            .record_one(profile, project, &id, pi, Renew::Yes)
+            .await?
+            .1;
         let tail = match &before.error {
             Some(e) => format!("its own messages could not be recorded ({e})"),
             None if before.more => format!(
@@ -1029,7 +1085,7 @@ impl Client {
         Ok(r)
     }
 
-    /// Record `session_id`'s own transcript and its subagents'. With
+    /// Record `session_id`'s own transcript and its subagents'. Per
     /// `renew`, a session with no new message is still sent, with no
     /// window, so the server renews its lead lease; a call that switches
     /// away from the default records the default without it, as that
@@ -1040,16 +1096,33 @@ impl Client {
         project: &str,
         session_id: &str,
         pi: Option<&PiSessions>,
-        renew: bool,
+        renew: Renew,
     ) -> Result<(PathBuf, LeadUsageResult)> {
         let (path, is_pi) = find_session_transcript_any(profile, session_id, pi)?;
+        let bound = match renew {
+            Renew::IfChangedWithin(d) => Some(d),
+            _ => None,
+        };
+        let p = path.clone();
+        let (agents, renew) = tokio::task::spawn_blocking(move || {
+            let agents = subagent_transcripts(&p)?;
+            let renew = match renew {
+                Renew::No => false,
+                Renew::Yes => true,
+                Renew::IfChangedWithin(d) => {
+                    let mut all: Vec<PathBuf> = agents.iter().map(|a| a.1.clone()).collect();
+                    all.push(p);
+                    changed_within(&all, d)
+                }
+            };
+            anyhow::Ok((agents, renew))
+        })
+        .await??;
         let main = self
             .record_stream(&path, project, session_id, None, is_pi, renew)
             .await?;
         let mut subagents = Vec::new();
         let mut subagent_errors = Vec::new();
-        let p = path.clone();
-        let agents = tokio::task::spawn_blocking(move || subagent_transcripts(&p)).await??;
         for (agent, apath) in agents {
             // Subagent transcripts are Claude Code's layout: pi writes
             // none, and `subagent_transcripts` finds none under a pi
@@ -1071,6 +1144,14 @@ impl Client {
             }
         }
         let transcript = path.display().to_string();
+        let mut note = note(main.recorded, main.skipped, main.more, main.last);
+        if let Some(d) = bound.filter(|_| !renew && main.windows.is_empty()) {
+            note.push_str(&format!(
+                "; no transcript of the session changed in the last {} minutes, so its lead \
+                 lease was not renewed",
+                d.as_secs() / 60
+            ));
+        }
         Ok((
             path,
             LeadUsageResult {
@@ -1080,7 +1161,7 @@ impl Client {
                 switched_from: None,
                 default_session: None,
                 since: main.since,
-                note: note(main.recorded, main.skipped, main.more, main.last),
+                note,
                 windows: main.windows,
                 recorded: main.recorded,
                 skipped: main.skipped,
@@ -1165,11 +1246,10 @@ impl Client {
             };
             let mut args = serde_json::to_value(&usage)?;
             args["project"] = json!(project);
-            // With no window the server stores nothing and leaves the mark
-            // as it was; it still renews the session's lead lease.
+            // With no window the server stores nothing and returns the
+            // mark as it was; it still renews the session's lead lease.
             let r: RecordedLeadUsage = self.tracker.call("record_lead_usage", args).await?;
-            let mark = if windows.is_empty() { since } else { r.mark };
-            (r.recorded, r.skipped, mark, r.lease_renewed)
+            (r.recorded, r.skipped, r.mark, r.lease_renewed)
         };
         Ok(Recorded {
             since,

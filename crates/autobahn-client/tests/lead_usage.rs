@@ -1382,14 +1382,16 @@ async fn lease_world() -> (
 /// renewed the lease.
 type Tick = (usize, bool);
 
-/// Start the background recorder of `lead-1` on a short interval; each
-/// recording is sent on the returned channel.
+type Ticks = tokio::sync::mpsc::UnboundedReceiver<Result<Tick, String>>;
+
+/// Start the background recorder of `lead-1` on a short interval, with the
+/// real quiet bound; each recording is sent on the returned channel.
 fn start_recorder(
     client: &std::sync::Arc<Client>,
     profile: &std::path::Path,
 ) -> (
     std::sync::Arc<autobahn_client::lead_usage::LeadCadence>,
-    tokio::sync::mpsc::UnboundedReceiver<Tick>,
+    Ticks,
     tokio::task::JoinHandle<()>,
 ) {
     let cadence = std::sync::Arc::new(autobahn_client::lead_usage::LeadCadence::default());
@@ -1402,11 +1404,14 @@ fn start_recorder(
             "lead-1",
             generation,
             std::time::Duration::from_millis(20),
+            autobahn_client::lead_usage::LEAD_QUIET_LIMIT,
             &profile,
             || client.clone(),
             |_, r| {
-                let r = r.unwrap();
-                let _ = tx.send((r.windows.len(), r.lease_renewed));
+                let _ = tx.send(
+                    r.map(|r| (r.windows.len(), r.lease_renewed))
+                        .map_err(|e| format!("{e:#}")),
+                );
             },
         )
         .await
@@ -1414,11 +1419,36 @@ fn start_recorder(
     (cadence, rx, task)
 }
 
-async fn next_tick(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Tick>) -> Tick {
+async fn next_result(rx: &mut Ticks) -> Result<Tick, String> {
     tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
         .await
         .expect("the recorder records within 10 s")
         .unwrap()
+}
+
+async fn next_tick(rx: &mut Ticks) -> Tick {
+    next_result(rx).await.unwrap()
+}
+
+async fn within_10s(f: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), f)
+        .await
+        .expect("within 10 s")
+}
+
+/// Set the modification time of `path` to `ago` before now.
+fn touch(path: &std::path::Path, ago: std::time::Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// Past the quiet bound, by a minute.
+fn past_quiet() -> std::time::Duration {
+    autobahn_client::lead_usage::LEAD_QUIET_LIMIT + std::time::Duration::from_secs(60)
 }
 
 async fn lease(svc: &Service, alice: &autobahn_server::model::Actor) -> Option<(String, i64)> {
@@ -1539,4 +1569,106 @@ async fn the_recorder_renews_nothing_after_a_take_over_or_a_release() {
         assert_eq!(next_tick(&mut rx).await, (0, false));
     }
     assert_eq!(lease(&svc, &alice).await, None);
+}
+
+/// A lead waiting on a reviewer writes nothing to its own transcript, but
+/// the reviewer writes to its own. That keeps the lease renewed past the
+/// quiet bound (AB-4294).
+#[tokio::test]
+async fn a_changing_subagent_transcript_keeps_the_lease_past_the_quiet_bound() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let dir = profile.join("projects/-Users-x-repo");
+    touch(&dir.join("lead-1.jsonl"), past_quiet());
+    let sub = dir.join("lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("agent-r1.jsonl"), "").unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &profile);
+    // Two and a half hours, ten minutes at a time.
+    for _ in 0..15 {
+        clock.advance(10 * MINUTE);
+        touch(&sub.join("agent-r1.jsonl"), std::time::Duration::ZERO);
+        let want = clock.now() + 30 * MINUTE;
+        loop {
+            assert_eq!(next_tick(&mut rx).await, (0, true));
+            if lease(&svc, &alice).await == Some(("lead-1".into(), want)) {
+                break;
+            }
+        }
+    }
+    assert_eq!(clock.now(), LEASE_T0 + 150 * MINUTE);
+}
+
+/// A session none of whose transcripts changed within the quiet bound, a
+/// terminal left open, is not renewed, and its lease expires; a change
+/// starts the renewals again, and the loop does not end in between.
+#[tokio::test]
+async fn a_session_quiet_past_the_bound_is_not_renewed_until_it_changes() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    touch(&path, past_quiet());
+    let (_cadence, mut rx, _task) = start_recorder(&client, &profile);
+    clock.advance(10 * MINUTE);
+    for _ in 0..3 {
+        assert_eq!(next_tick(&mut rx).await, (0, false));
+    }
+    let held = Some(("lead-1".to_string(), LEASE_T0 + 30 * MINUTE));
+    assert_eq!(lease(&svc, &alice).await, held);
+
+    touch(&path, std::time::Duration::ZERO);
+    within_10s(async { while next_tick(&mut rx).await != (0, true) {} }).await;
+    assert_eq!(
+        lease(&svc, &alice).await,
+        Some(("lead-1".to_string(), LEASE_T0 + 40 * MINUTE))
+    );
+
+    touch(&path, past_quiet());
+    within_10s(async { while next_tick(&mut rx).await != (0, false) {} }).await;
+    clock.advance(31 * MINUTE);
+    for _ in 0..3 {
+        assert_eq!(next_tick(&mut rx).await, (0, false));
+    }
+    assert_eq!(lease(&svc, &alice).await, None, "the lease expired");
+}
+
+/// A call that switches from the default session to the one holding it
+/// (after `/clear`) records the default without renewing its lease: that
+/// session is no longer in use.
+#[tokio::test]
+async fn a_switching_call_does_not_renew_the_default_sessions_lease() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-2.jsonl"),
+        tool_use("toolu_A", "2026-12-10T02:00:00Z", 2),
+    )
+    .unwrap();
+    clock.advance(10 * MINUTE);
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_A"))
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert!(!r.lease_renewed, "lead-2 holds no lease");
+    assert_eq!(
+        lease(&svc, &alice).await,
+        Some(("lead-1".to_string(), LEASE_T0 + 30 * MINUTE))
+    );
+}
+
+/// A recording that fails does not end the background recorder: the next
+/// one renews the lease.
+#[tokio::test]
+async fn a_failed_recording_does_not_end_the_recorder() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    let moved = profile.join("lead-1.jsonl.away");
+    std::fs::rename(&path, &moved).unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &profile);
+    assert!(next_result(&mut rx).await.is_err(), "no transcript");
+    std::fs::rename(&moved, &path).unwrap();
+    clock.advance(10 * MINUTE);
+    let want = Some(("lead-1".to_string(), LEASE_T0 + 40 * MINUTE));
+    within_10s(async {
+        while next_result(&mut rx).await != Ok((0, true)) || lease(&svc, &alice).await != want {}
+    })
+    .await;
 }
