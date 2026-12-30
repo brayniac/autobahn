@@ -6558,27 +6558,11 @@ async fn finishing_args(
             Ok(repo) => shared_state::common_dir(&repo).await.ok(),
             Err(_) => None,
         };
-        let dirs = crate::git::job_tree_git_dir(
+        let note = crate::git::remove_leftover_index_lock(
             sup.worktree(),
             common.as_deref(),
             sup.profile().is_some(),
         );
-        let note = match dirs {
-            Ok(dirs) => {
-                let p = dirs.git_dir.join("index.lock");
-                // Not followed: a symlink named `index.lock` is removed
-                // itself, and holds a commit off as a file does.
-                match std::fs::symlink_metadata(&p) {
-                    Ok(m) if !m.is_dir() => std::fs::remove_file(&p)
-                        .ok()
-                        .map(|_| format!("recovery removed a leftover {}", p.display())),
-                    _ => None,
-                }
-            }
-            Err(e) => Some(format!(
-                "recovery did not look for a leftover index.lock: {e:#}"
-            )),
-        };
         if let Some(n) = note {
             let _ = sup.save(|s| s.job.warnings.push(n));
         }

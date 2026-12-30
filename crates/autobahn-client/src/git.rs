@@ -1651,6 +1651,34 @@ pub fn job_tree_git_dir(
     })
 }
 
+/// Remove the `index.lock` a dead git process left in the job tree at
+/// `worktree`'s git directory, found and checked by [`job_tree_git_dir`]
+/// (`common_dir` and `own_clone` as there) rather than asked of git in the
+/// tree, whose `.git` the worker could have pointed at another repository
+/// (AB-2546). The lock is not followed: a symlink named `index.lock` is
+/// removed itself, and holds a commit off as a file does. Returns the
+/// job's warning: what was removed, or why nothing was looked for.
+pub fn remove_leftover_index_lock(
+    worktree: &Path,
+    common_dir: Option<&Path>,
+    own_clone: bool,
+) -> Option<String> {
+    match job_tree_git_dir(worktree, common_dir, own_clone) {
+        Ok(dirs) => {
+            let p = dirs.git_dir.join("index.lock");
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if !m.is_dir() => std::fs::remove_file(&p)
+                    .ok()
+                    .map(|_| format!("recovery removed a leftover {}", p.display())),
+                _ => None,
+            }
+        }
+        Err(e) => Some(format!(
+            "recovery did not look for a leftover index.lock: {e:#}"
+        )),
+    }
+}
+
 /// Detach the HEAD of the job tree at `worktree` at `tip`, without touching
 /// its files, if it is on `branch`. Its directories are checked first
 /// ([`job_tree_git_dir`]; an own clone only for a job with a `sandbox`), git
@@ -1988,5 +2016,78 @@ mod tests {
             .unwrap();
         assert_eq!(std::path::Path::new(&gd), dirs.git_dir);
         assert_eq!(repo.branch().await.unwrap(), "task/a");
+    }
+
+    /// git in a job tree fetches no missing object from a promisor remote
+    /// the tree's config names, whose upload-pack program the worker can
+    /// choose (`GIT_NO_LAZY_FETCH`, AB-2546). Plain git there starts it.
+    #[tokio::test]
+    async fn job_tree_git_starts_no_promisor_upload_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, _wt, decoy, _common) = layout(d.path());
+        let mark = d.path().join("upload-pack-ran");
+        let prog = d.path().join("upload-pack.sh");
+        std::fs::write(
+            &prog,
+            format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A missing object, and a promisor remote to fetch it from.
+        let missing = "1".repeat(40);
+        for (k, v) in [
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", prog.to_str().unwrap()),
+        ] {
+            sh_git(&decoy, &["config", k, v]);
+        }
+        let repo = super::Repo::open_job_tree(&decoy).await.unwrap();
+        assert!(repo.git(&["rev-list", "--count", &missing]).await.is_err());
+        assert!(!mark.exists(), "job-tree git started the upload-pack");
+        let _ = std::process::Command::new("git")
+            .args(["rev-list", "--count", &missing])
+            .current_dir(&decoy)
+            .output()
+            .unwrap();
+        assert!(mark.exists(), "plain git did not start the upload-pack");
+    }
+
+    /// S9's leftover lock (AB-2546): an own clone's is removed for a job
+    /// with a sandbox and left, with a warning, for one without; a linked
+    /// worktree's registered one is removed; a lock in a decoy that a
+    /// rewritten tree reaches is left.
+    #[test]
+    fn a_leftover_index_lock_is_removed_only_in_the_checked_git_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, decoy, common) = layout(d.path());
+        let lock = decoy.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let w = super::remove_leftover_index_lock(&decoy, None, false).unwrap();
+        assert!(w.contains("did not look"), "{w}");
+        assert!(lock.exists());
+        let w = super::remove_leftover_index_lock(&decoy, None, true).unwrap();
+        assert!(w.contains("removed a leftover"), "{w}");
+        assert!(!lock.exists());
+        let gd = super::job_tree_git_dir(&wt, Some(&common), false)
+            .unwrap()
+            .git_dir;
+        std::fs::write(gd.join("index.lock"), "").unwrap();
+        let w = super::remove_leftover_index_lock(&wt, Some(&common), false).unwrap();
+        assert!(w.contains("removed a leftover"), "{w}");
+        assert!(!gd.join("index.lock").exists());
+        assert_eq!(
+            super::remove_leftover_index_lock(&wt, Some(&common), false),
+            None
+        );
+        for kind in REWRITES {
+            std::fs::write(&lock, "").unwrap();
+            let undo = rewrite(kind, &wt, &decoy);
+            let w = super::remove_leftover_index_lock(&wt, Some(&common), false);
+            undo();
+            assert!(lock.exists(), "{kind}: {w:?}");
+            assert!(w.unwrap().contains("did not look"), "{kind}");
+        }
     }
 }
