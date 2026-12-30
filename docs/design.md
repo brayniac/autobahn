@@ -2530,6 +2530,10 @@ again every 50 ms for up to 1 s (`RESUME_LOCK_WAIT`), since a child forked
 while the pass's earlier steps held the lock keeps a copy until its exec
 (AB-3651). A job that is not done is skipped at once: its owner revokes.
 
+The experiment resume pass dispatches a task parked by a role job with the
+handoff's `role`, and refuses it rather than dispatching it with no role when
+the role cannot be used ("Resuming a parked role job", AB-2258).
+
 ## Intake gate
 
 Agents the owner did not start (a paper finder, the maintainer's triage
@@ -10893,6 +10897,44 @@ role; its rows get the role that write-time derivation gives. A dispatch
 with no role uses the worker's own token, as today, and its rows are derived
 the same way. A trusted actor with no role (the owner's) may name a role, as
 a `lead` actor does.
+
+#### Resuming a parked role job
+
+A job dispatched with a role can park its task on SystemsLab experiments.
+When they finish, the client's resume pass (`[resume.projects]`,
+`crates/autobahn-client/src/experiment.rs`) dispatches the task again. Until
+AB-2258 it did so with no role, so the second run used the worker's own
+token, which is not limited to the job. The rule:
+
+- The resumed job has the role of the job that wrote the parked handoff,
+  with job tokens minted for it, as any dispatch with that role.
+- The role comes from the server. A handoff written with a job token stores
+  the token's role (`handoffs.role`, migration 0033), and `list_handoffs`
+  returns it as `role`; any other handoff has none. It is stored when the
+  handoff is written rather than read from the actor at resume time, because
+  `actor-role` may have changed the actor's role since. The job's own
+  `state.json` was the alternative and is ruled out: `autobahn-client gc`
+  removes an uploaded job's directory after a day by default, which an
+  experiment can outlast, and the pass may run on another machine than the
+  job. Reopen if the server stops recording handoffs per job.
+- When that role cannot be used where the pass runs, the task is refused:
+  the role has no `[roles.<role>]` table or `token_env`, the variable is not
+  set, or the `[resume.projects]` worker does not meet the role's
+  requirements (the checks of "How the worker gets its token", made before
+  anything is minted). It is never dispatched with no role in place of its
+  own. The pass reports it as it reports its other refusals: one progress
+  note on the task per parked handoff, a warning in the client's log each
+  pass, and exit status 1 from `autobahn-client resume`. No try is counted
+  and nothing is claimed, minted or started, so another client, the service,
+  or this one once the token is set, dispatches it with the role on its next
+  pass; the lead may also dispatch it with the role.
+- A refusal the pre-check does not see (a mint the server refuses, a
+  `whoami` role other than the dispatched one) is a failed dispatch, counted
+  against `MAX_TRIES` as before.
+- A task parked by a job with no role is dispatched with no role, as before.
+- A server before migration 0033 returns no `role`, and the pass reads that
+  as no role. No such server has run role jobs outside tests: stage 1's
+  deploy waits for this change (owner, 2026-12-30, `AB-2258#q1`).
 
 #### Permission profiles
 

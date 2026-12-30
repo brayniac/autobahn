@@ -7,6 +7,29 @@ package when that version is new.
 
 ## Unreleased
 
+- A parked role job is resumed with its role (AB-2258). The experiment
+  resume pass (`[resume.projects]`) dispatched a task that a job with a
+  factory role had parked again with no role, so the second run used the
+  worker's own token. The server now stores the role of the job that wrote
+  each handoff (`list_handoffs` returns `role`; migration 0033 adds a
+  nullable column, with no backfill), and the pass dispatches the task with
+  that role and its own job tokens. When the role cannot be used there (no
+  `[roles.<role>]` or `token_env`, the variable unset, or the
+  `[resume.projects]` worker not meeting the role's requirements), the task
+  is not dispatched at all: it gets one progress note per parked handoff,
+  the log a warning per pass, `autobahn-client resume` exits 1, and no try
+  is counted, so a client with the token dispatches it. A task parked by a
+  job with no role is resumed as before. To go back, stop the service, then
+  run on the database as root with sqlite3 and install the previous
+  version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE handoffs DROP COLUMN role;
+  DELETE FROM _sqlx_migrations WHERE version = 33;
+  COMMIT;
+  ```
+
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,

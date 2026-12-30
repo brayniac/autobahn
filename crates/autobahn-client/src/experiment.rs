@@ -29,7 +29,13 @@
 //!    on finished experiments) is not dispatched: it gets one progress note
 //!    for the lead.
 //! 5. Otherwise it is dispatched, at most [`MAX_TRIES`] times per parked
-//!    handoff; after that it gets one progress note and is left blocked.
+//!    handoff; after that it gets one progress note and is left blocked. A
+//!    task parked by a job with a factory role (the handoff's `role`) is
+//!    dispatched with that role, never without it. If this client cannot
+//!    dispatch the role ([`Backend::role_refusal`]), the task is
+//!    [`Outcome::RoleRefused`]: no try is counted, nothing is claimed or
+//!    started, and it gets one progress note per parked handoff
+//!    (docs/design.md, "Resuming a parked role job").
 //!
 //! A note is recorded as sent only after `log_progress` succeeds, so a
 //! failed note is sent again on the next pass. A failure on one task
@@ -235,6 +241,9 @@ pub struct Parked {
     /// The parked handoff's id.
     pub handoff: String,
     pub experiments: Vec<String>,
+    /// The factory role of the job that wrote the parked handoff; the task
+    /// is dispatched again with it. None: a job with no role.
+    pub role: Option<String>,
 }
 
 /// [`resume`]'s calls to the server and the dispatcher. A trait so its
@@ -246,14 +255,20 @@ pub trait Backend {
     /// whose handoffs could not be read. An error for the whole listing is
     /// the `Err`.
     async fn parked(&self, project: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)>;
-    /// Dispatch the task; returns the job id.
-    async fn dispatch(&self, task: &str) -> Result<String>;
+    /// Dispatch the task, with `role` when it has one; returns the job id.
+    async fn dispatch(&self, task: &str, role: Option<&str>) -> Result<String>;
     /// Add a progress note to the task.
     async fn note(&self, task: &str, note: &str) -> Result<()>;
     /// Why this caller may not dispatch the pass's worker, if it may not:
     /// an unattended lead's client and a worker off its subscription
     /// (AB-3126).
     fn out_of_scope(&self) -> Option<String> {
+        None
+    }
+    /// Why this caller cannot dispatch the pass's worker with `role`, if it
+    /// cannot: the role's token is not set here, or the worker does not meet
+    /// the role's requirements.
+    fn role_refusal(&self, _role: &str) -> Option<String> {
         None
     }
 }
@@ -302,6 +317,15 @@ pub enum Outcome {
         task: String,
         why: String,
     },
+    /// The task was parked by a job with `role`, and this caller cannot
+    /// dispatch the worker with it ([`Backend::role_refusal`]). Not
+    /// dispatched, with no role or any other; no try counted; one note per
+    /// parked handoff; `resume` exits 1.
+    RoleRefused {
+        task: String,
+        role: String,
+        why: String,
+    },
 }
 
 /// What [`resume`] keeps between runs, per task, in
@@ -321,7 +345,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub tries: BTreeMap<String, u32>,
     /// Notes the lead has been sent: a parked handoff id (stale or given
-    /// up), or `unreadable:<handoff id>`.
+    /// up), `unreadable:<handoff id>`, or `role:<handoff id>`.
     #[serde(default)]
     pub noted: BTreeSet<String>,
     /// Consecutive passes whose experiment states could not be read, per
@@ -496,10 +520,46 @@ pub async fn resume<B: Backend>(
             out.push(Outcome::OutOfScope { task: p.task, why });
             continue;
         }
+        // Also before a try is counted: another client, or this one once
+        // its environment has the role's token, may dispatch it.
+        if let Some(role) = &p.role
+            && let Some(why) = backend.role_refusal(role)
+        {
+            let key = format!("role:{}", p.handoff);
+            if !tr.noted.contains(&key) {
+                let note = format!(
+                    "resume: every parked experiment finished, but the job that parked the task \
+                     had role {role}, and this client cannot dispatch it with that role: {why}. \
+                     Not dispatched; a parked role job is never resumed without its role. Set \
+                     the role's token where the resume pass runs, or dispatch the task with \
+                     role {role} yourself."
+                );
+                if let Err(e) = backend.note(&p.task, &note).await {
+                    out.push(Outcome::Error {
+                        task: p.task,
+                        error: format!("adding a note: {e:#}"),
+                    });
+                    continue;
+                }
+                record
+                    .tasks
+                    .entry(p.task.clone())
+                    .or_default()
+                    .noted
+                    .insert(key);
+                write_record(&dir, &record)?;
+            }
+            out.push(Outcome::RoleRefused {
+                task: p.task,
+                role: role.clone(),
+                why,
+            });
+            continue;
+        }
         // Counted before dispatching, so a run that stops here still counts.
         tr.tries.insert(p.handoff.clone(), tries + 1);
         write_record(&dir, &record)?;
-        match backend.dispatch(&p.task).await {
+        match backend.dispatch(&p.task, p.role.as_deref()).await {
             Ok(job) => {
                 let tr = record.tasks.entry(p.task.clone()).or_default();
                 tr.resumed.extend(p.experiments.iter().cloned());
@@ -569,12 +629,13 @@ impl Backend for Live {
                 task: task.to_string(),
                 handoff: latest["id"].as_str().unwrap_or("").to_string(),
                 experiments,
+                role: latest["role"].as_str().map(str::to_string),
             });
         }
         Ok((out, errors))
     }
 
-    async fn dispatch(&self, task: &str) -> Result<String> {
+    async fn dispatch(&self, task: &str, role: Option<&str>) -> Result<String> {
         let job = self
             .dispatcher
             .dispatch_opts(
@@ -584,6 +645,7 @@ impl Backend for Live {
                 crate::dispatch::JobOptions {
                     require_env: true,
                     no_session: true,
+                    role: role.map(str::to_string),
                     ..Default::default()
                 },
             )
@@ -604,6 +666,10 @@ impl Backend for Live {
 
     fn out_of_scope(&self) -> Option<String> {
         self.dispatcher.scope_refusal(&self.worker)
+    }
+
+    fn role_refusal(&self, role: &str) -> Option<String> {
+        self.dispatcher.role_refusal(&self.worker, role)
     }
 }
 
@@ -741,16 +807,23 @@ pub fn describe(project: &str, o: &Outcome) -> String {
         Outcome::OutOfScope { task, why } => {
             format!("resume {p}: {task}: left for another client: {why}")
         }
+        Outcome::RoleRefused { task, role, why } => {
+            format!("resume {p}: {task}: not dispatched with role {role}: {why}")
+        }
     }
 }
 
 /// `resume`'s exit status for a pass's outcomes: 1 when any task could not
-/// be dispatched, had an unreadable experiment state, or failed, else 0.
+/// be dispatched (also with its role), had an unreadable experiment state,
+/// or failed, else 0.
 pub fn exit_status(outcomes: &[Outcome]) -> i32 {
     let bad = outcomes.iter().any(|o| {
         matches!(
             o,
-            Outcome::NotDispatched { .. } | Outcome::Unreadable { .. } | Outcome::Error { .. }
+            Outcome::NotDispatched { .. }
+                | Outcome::RoleRefused { .. }
+                | Outcome::Unreadable { .. }
+                | Outcome::Error { .. }
         )
     });
     i32::from(bad)
@@ -1009,15 +1082,19 @@ mod tests {
         fail: bool,
         fail_notes: std::sync::atomic::AtomicBool,
         dispatched: std::sync::Mutex<Vec<String>>,
+        /// The role of each dispatch, in order.
+        roles: std::sync::Mutex<Vec<Option<String>>>,
         notes: std::sync::Mutex<Vec<String>>,
         out_of_scope: std::sync::Mutex<Option<String>>,
+        role_refusal: std::sync::Mutex<Option<String>>,
     }
     impl Backend for FakeBackend {
         async fn parked(&self, _: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)> {
             Ok((self.parked.clone(), self.list_errors.clone()))
         }
-        async fn dispatch(&self, task: &str) -> Result<String> {
+        async fn dispatch(&self, task: &str, role: Option<&str>) -> Result<String> {
             self.dispatched.lock().unwrap().push(task.into());
+            self.roles.lock().unwrap().push(role.map(str::to_string));
             if self.fail {
                 bail!("no slot");
             }
@@ -1033,6 +1110,9 @@ mod tests {
         fn out_of_scope(&self) -> Option<String> {
             self.out_of_scope.lock().unwrap().clone()
         }
+        fn role_refusal(&self, _: &str) -> Option<String> {
+            self.role_refusal.lock().unwrap().clone()
+        }
     }
 
     fn parked(handoff: &str, ids: &[&str]) -> Parked {
@@ -1040,6 +1120,7 @@ mod tests {
             task: "AB-1".into(),
             handoff: handoff.into(),
             experiments: ids.iter().map(|s| s.to_string()).collect(),
+            role: None,
         }
     }
 
@@ -1234,6 +1315,60 @@ mod tests {
         *b.out_of_scope.lock().unwrap() = None;
         let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
         assert!(matches!(&out[..], [Outcome::Dispatched { .. }]), "{out:?}");
+    }
+
+    /// A task parked by a role job is dispatched with its role. While the
+    /// role cannot be dispatched here, the task is refused with no dispatch
+    /// and no try counted, and gets one note per parked handoff; once it can
+    /// be, it is dispatched with the role.
+    #[tokio::test]
+    async fn a_parked_role_job_is_resumed_with_its_role_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FakeBackend {
+            parked: vec![Parked {
+                role: Some("experimenter".into()),
+                ..parked("h1", &[A])
+            }],
+            role_refusal: Some("EXPERIMENTER_TOKEN is not set".to_string()).into(),
+            ..Default::default()
+        };
+        let l = lab(&[(A, "success")]);
+        for _ in 0..MAX_TRIES + 1 {
+            let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+            assert!(
+                matches!(&out[..], [Outcome::RoleRefused { role, why, .. }]
+                    if role == "experimenter" && why.contains("EXPERIMENTER_TOKEN")),
+                "{out:?}"
+            );
+            assert_eq!(exit_status(&out), 1);
+        }
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        assert_eq!(b.notes.lock().unwrap().len(), 1);
+        *b.role_refusal.lock().unwrap() = None;
+        let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+        assert!(matches!(&out[..], [Outcome::Dispatched { .. }]), "{out:?}");
+        assert_eq!(
+            *b.roles.lock().unwrap(),
+            vec![Some("experimenter".to_string())]
+        );
+    }
+
+    /// A task parked by a job with no role is dispatched with none, and the
+    /// role check is not asked.
+    #[tokio::test]
+    async fn a_parked_job_with_no_role_is_resumed_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FakeBackend {
+            parked: vec![parked("h1", &[A])],
+            role_refusal: Some("not asked".to_string()).into(),
+            ..Default::default()
+        };
+        let out = resume(&lab(&[(A, "success")]), &b, dir.path(), "AB")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&out[..], [Outcome::Dispatched { .. }]), "{out:?}");
+        assert_eq!(*b.roles.lock().unwrap(), vec![None]);
     }
 
     /// A state that cannot be read (SystemsLab unreachable, an unknown or
