@@ -116,6 +116,18 @@ package when that version is new.
   is now a summary with attempted, judged and failed counts (on failure
   the error follows it), so the next incident is diagnosable from the
   daily log's tail.
+- Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
+  audit in `docs/web-ui-audit.md`, taken against the committed
+  `seed_ui_fixture` example). The task page shows every time, History
+  included, as a relative age ("3 d ago", "in 20 min") in a `<time>`
+  element carrying the RFC 3339 instant; a lease past its expiry reads
+  "expired 3 h ago"; attempt durations are humanized ("32 min", not
+  "1920s"). The overview's Backlog, Ready, In progress, Review and Blocked
+  counts link to the board filtered to that state (`?state=`); a zero
+  stays text, and so do Proposed and Research flags, because the board's
+  `?proposed=true` lists both kinds together. The overview's heatmap and
+  cost method paragraphs collapse into a closed "How these numbers are
+  counted" details element.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
