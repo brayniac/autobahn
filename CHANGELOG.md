@@ -7,15 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: a dispatch refused because no remote of the checkout
-  fetches from the repository of the task's latest handoff names the
-  handoff (id, author, time), its repository and the project's, and says
-  how to fix it: dispatch from a checkout of that repository, or record a
-  corrected handoff (`claim_task`, `write_handoff` with the right
-  `code.repo` and no `code.branch`, `release_task`) (AB-188). A handoff
-  whose repository is none of the project's (`repo` or `repos`, compared
-  after `normalize_url`) still dispatches when a remote fetches from it,
-  with a warning in the job's `warnings`; attempt groups get the same.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -129,6 +120,18 @@ package when that version is new.
   skipped by the routing (the `lead-tools` notice and `leads check` name
   the file and what is missing), and with none left nothing launches. A
   second profile needs a login, both servers and the plugin set up in it.
+- autobahn-server: with web sign-in configured, an issuer spelled
+  `HTTPS://` no longer skips the check that the provider's token endpoint
+  and JWKS are https; the scheme is compared parsed (AB-4136).
+- autobahn-client: a dispatch refused because no remote of the checkout
+  fetches from the repository of the task's latest handoff names the
+  handoff (id, author, time), its repository and the project's, and says
+  how to fix it: dispatch from a checkout of that repository, or record a
+  corrected handoff (`claim_task`, `write_handoff` with the right
+  `code.repo` and no `code.branch`, `release_task`) (AB-188). A handoff
+  whose repository is none of the project's (`repo` or `repos`, compared
+  after `normalize_url`) still dispatches when a remote fetches from it,
+  with a warning in the job's `warnings`; attempt groups get the same.
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`

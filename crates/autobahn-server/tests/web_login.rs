@@ -507,6 +507,25 @@ async fn logout_ends_the_session() {
 }
 
 #[tokio::test]
+async fn with_secure_cookies_only_the_prefixed_cookie_counts() {
+    // The world's config leaves `cookie_secure` on, its default.
+    let w = world(false).await;
+    let session = w.session("owner@example.test").await;
+    let get_me = |cookie: String| {
+        w.client
+            .get(format!("{}/api/me", w.base))
+            .header(header::COOKIE, cookie)
+            .send()
+    };
+    let r = get_me(format!("autobahn_session={session}")).await.unwrap();
+    assert_eq!(r.status(), 401, "the unprefixed cookie must not count");
+    let r = get_me(format!("__Host-autobahn_session={session}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
 async fn sessions_survive_a_restart_via_the_state_file() {
     let w = world(true).await;
     let session = w.session("owner@example.test").await;

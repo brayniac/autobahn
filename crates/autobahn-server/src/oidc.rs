@@ -380,7 +380,8 @@ impl Provider {
 }
 
 /// Refuses a discovery document that names another issuer, or, for an
-/// https issuer, a token endpoint or JWKS that is not https.
+/// issuer that is not http, a token endpoint or JWKS that is not https.
+/// Schemes are compared parsed, so `HTTPS://` counts as https.
 fn check_discovery(issuer: &str, d: &Discovery) -> Result<(), Error> {
     if d.issuer != issuer {
         return Err(Error::Provider(format!(
@@ -388,12 +389,12 @@ fn check_discovery(issuer: &str, d: &Discovery) -> Result<(), Error> {
             d.issuer, issuer
         )));
     }
-    if issuer.starts_with("https://") {
+    if scheme(issuer) != Some("http".into()) {
         for (key, url) in [
             ("token_endpoint", &d.token_endpoint),
             ("jwks_uri", &d.jwks_uri),
         ] {
-            if !url.starts_with("https://") {
+            if scheme(url) != Some("https".into()) {
                 return Err(Error::Provider(format!(
                     "discovery's {key} {url:?} is not https"
                 )));
@@ -401,6 +402,13 @@ fn check_discovery(issuer: &str, d: &Discovery) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `url`'s scheme as the URL parser reads it (lowercase), if it parses.
+fn scheme(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|u| u.scheme().to_string())
 }
 
 /// Reads `resp`'s body, refusing one over `MAX_BODY` bytes.
@@ -628,5 +636,30 @@ mod tests {
         // And the issuer must be the configured one.
         let d = discovery("http://127.0.0.1:8", "http://x/token", "http://x/jwks");
         assert!(check_discovery(i, &d).is_err());
+    }
+
+    #[test]
+    fn uppercase_https_issuer_needs_https_endpoints() {
+        // The config check parses the issuer, so this spelling passes it;
+        // a provider that names itself the same way must still use https.
+        let i = "HTTPS://idp.example.test";
+        let d = discovery(
+            i,
+            "http://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_err(), "http token_endpoint");
+        let d = discovery(
+            i,
+            "https://idp.example.test/token",
+            "http://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_err(), "http jwks_uri");
+        let d = discovery(
+            i,
+            "HTTPS://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_ok());
     }
 }
