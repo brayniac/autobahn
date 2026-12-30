@@ -69,8 +69,9 @@ Two failed again, both on wall-clock assertions in code this change does
 not touch: `gateway::a_failed_gateway_job_end_does_not_change_the_outcome`
 (`tests/supervisor/gateway.rs:253`, the job's duration against 15 s) and
 `exit_status_and_signals_pass_through` (`tests/sandbox_run.rs:579`, exit 143
-for 9: the SIGTERM came 500 ms after the spawn, before the shell's trap was
-set). Neither was run on main on this host.
+for 9; the test sends SIGTERM 500 ms after the spawn, and that it came
+before the shell's trap was set is an inference, not measured). Neither was
+run on main on this host.
 
 ## Decisions
 
