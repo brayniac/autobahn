@@ -150,6 +150,20 @@ then 1 of 190 in dispatch; 3 of 301 in supervisor), none of them in code
 this change touches. Not compared with main on a quiet machine.
 `.autobahn/pre-handoff` clean.
 
+Second round (8f5c321): `cargo test --locked -p autobahn-client --lib
+--test leads --test notices`: lib 637 passed and 1 failed,
+`a_launch_at_the_floor_holds_the_next_for_the_settle_time`, a wall-clock
+test (a 2.1 s sleep) that passed when run alone; leads 3 and notices 11
+passed. Each new or extended test fails when its part is undone, run as
+mutations of `leads::` (7 of 7 caught): the reserve line on every pass,
+the reserve never recorded for `leads`, ", beside newer ones" dropped
+and inverted (the day simulation); `leads reset` not removing the
+notice (the reset test, reading the notices before any listing); the loop
+ignoring `stale_demand_minutes`
+(`the_loop_expires_the_suppression_after_the_configured_window`, a
+15-minute window); `scaled` unchecked
+(`a_huge_stale_demand_window_never_expires`).
+
 ## Left to do
 
 - Nothing for this change. The reopen conditions above stand.
