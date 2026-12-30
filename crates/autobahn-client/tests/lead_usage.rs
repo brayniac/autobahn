@@ -1617,9 +1617,13 @@ async fn a_subagents_messages_keep_the_lease_past_the_quiet_bound() {
     std::fs::write(&agent, "").unwrap();
     let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
     // Two and a half hours, ten minutes at a time, with a reviewer message
-    // in each.
+    // every other step. A recording with the reviewer's new message sends
+    // its window, which renews the lease by itself; the steps between
+    // renew only by the reviewer's latest message, already recorded.
     for i in 0..15 {
-        append(&agent, &sub_msg(&format!("r{i}"), &stamp(clock.now()), 1));
+        if i % 2 == 0 {
+            append(&agent, &sub_msg(&format!("r{i}"), &stamp(clock.now()), 1));
+        }
         advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
     }
     assert_eq!(clock.now(), LEASE_T0 + 150 * MINUTE);

@@ -89,7 +89,7 @@ a manual clock that the recorder also reads:
 - `the_recorder_renews_a_quiet_sessions_lease_before_it_expires`: a session
   with no new message, the clock moved 10 minutes six times; the lease is
   renewed to each time plus 30 minutes and is held after an hour, and
-  nothing is stored. Fails with `(0, false)` without the empty call.
+  nothing is stored. Fails without the empty call.
 - `the_recorder_renews_nothing_after_a_take_over_or_a_release`: after
   another session forces the lease over, the recorder's calls say
   `lease_renewed: false` and the holder's expiry does not move; after a
@@ -97,9 +97,11 @@ a manual clock that the recorder also reads:
 - `the_recorder_runs_well_inside_the_lease`: twice the interval is under
   `LEAD_LEASE_MINUTES`.
 - `a_subagents_messages_keep_the_lease_past_the_quiet_bound`: the lead's
-  own message goes past the bound while a subagent writes a message each
-  step, for two and a half hours; renewed throughout. Fails with the
-  subagents' `last` left out.
+  own message goes past the bound while a subagent writes a message every
+  other 10-minute step, for two and a half hours; renewed throughout. A
+  subagent's new window renews the lease by itself, so the steps between
+  are the ones that need its latest message. Fails with the subagents'
+  `last` left out.
 - `a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message`:
   renewed until the latest message is exactly 2 hours old, not a minute
   later even with the transcript's mtime just refreshed, renewed again after
@@ -111,8 +113,7 @@ a manual clock that the recorder also reads:
 - `a_leads_own_call_renews_with_no_new_message`: with nothing new and a
   latest message 3 hours old, a call naming the session, a default call
   without a tool-use id and one whose call the session's transcript holds
-  each renew. Fails with the lead's calls set to `Renew::No` or to the
-  bound.
+  each renew. Fails with the lead's calls set to `Renew::No`.
 - `a_switching_call_does_not_renew_the_default_sessions_lease` and
   `a_failed_recording_does_not_end_the_recorder` cover the switch and the
   loop.
