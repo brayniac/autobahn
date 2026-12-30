@@ -165,3 +165,24 @@ cargo test --locked -p autobahn-server --test web_pipeline --test web --test sta
 bash scripts/ci-web.sh
 .autobahn/pre-handoff
 ```
+
+Mutations of the review of ef898eb, each run against
+`cargo test --locked -p autobahn-server --test web_pipeline` (one test
+fails for each):
+
+| Mutation | Failing test |
+|---|---|
+| (a) no `project != scope.key` filter on questions | `the_waiting_band_lists_only_this_projects_questions` |
+| (b) `done_since` returns 0 | `done_counts_the_tasks_done_in_the_period` |
+| (c) `done_since` ignores the period | `done_counts_the_tasks_done_in_the_period` |
+| (d) only the first 500-task page is read | `more_than_500_tasks_in_a_stage_are_all_counted` |
+| (e) a closed task with a question ignores `?ws=` | `the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone` |
+| (f) the newest question instead of the oldest | `the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone` |
+| (g) no sort | `a_stage_shows_twenty_rows_and_links_to_the_rest` |
+| (h) no note above 500 rows under `?stage=` | `more_than_500_tasks_in_a_stage_are_all_counted` |
+| (i) `needs_conversion` kept under `?stage=` | `the_waiting_band_lists_questions_and_needs_you_but_not_a_label_alone` |
+
+The strip, seen with `examples/seed_ui_fixture.rs` in headless Chromium:
+at 1280 and 1440 px all eight stages sit on one row, so Review and Merge
+are on the first screen under the Waiting band; at 500 px they stack two
+to a row, as the board's columns do.
