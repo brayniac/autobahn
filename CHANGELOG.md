@@ -28,6 +28,29 @@ package when that version is new.
   shut while the newest dispatched job's attempt is not yet uploaded,
   except for a job its holder released without a handoff, which never
   ran.
+- A parked role job is resumed with its role (AB-2258). The experiment
+  resume pass (`[resume.projects]`) dispatched a task that a job with a
+  factory role had parked again with no role, so the second run used the
+  worker's own token. The server now stores the role of the job that wrote
+  each handoff (`list_handoffs` returns `role`; migration 0034 adds a
+  nullable column, with no backfill), and the pass dispatches the task with
+  that role and its own job tokens. When the role cannot be used there (no
+  `[roles.<role>]` or `token_env`, the variable unset, or the
+  `[resume.projects]` worker not meeting the role's requirements), the task
+  is not dispatched at all: it gets one progress note per parked handoff,
+  the log a warning per pass, `autobahn-client resume` exits 1, and no try
+  is counted, so a client with the token dispatches it. A task parked by a
+  job with no role is resumed as before. A client from before this ignores
+  the role, so upgrade every client that resumes tasks before you deploy
+  roles. To go back, which drops the stored roles, stop the service, then run
+  on the database as root with sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE handoffs DROP COLUMN role;
+  DELETE FROM _sqlx_migrations WHERE version = 34;
+  COMMIT;
+  ```
 - The web inbox's "Unstructured" owner-question section is gone, and an
   owner's own to-do is a question the owner ticks off (AB-3986).
   `ask_owner` takes `kind`: `decision` (the default; everything as before)
@@ -235,6 +258,20 @@ package when that version is new.
   refusal left the genuine stop gone and the next attended pass retried
   instead of stopping. The repeat now clears the stop in `start_slot`,
   after its scope check, as `dispatch(task, group)` has since AB-3659.
+- autobahn-client: the messages of a repeated `dispatch(task, group,
+  workers)` say what happened (AB-4397). After an interrupted add, an
+  error for a group that is abandoning, abandoned or has a selection says
+  it takes no more slots, where it said another identical call adds new
+  ones; that call was refused. For another group, the error and the
+  warning of a call that reused a pending request say the next identical
+  call is a new add, which the server may refuse, where they said it adds
+  new slots; under a lease, with `replaces`, or for a finished group whose
+  task has another live group, it was refused. The warning
+  says whether the request's slots were added before the call began,
+  found by comparing them with the group's slots before the call. The
+  refusal of an add with other arguments no longer says the pending
+  request's next slot has no dispatch outcome, which a `dispatch(task,
+  group)` or the resume pass may have given it.
 - Ready work filed outside a lead session can wake a lead (AB-3694).
   `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
   `ready_aged` reason for each task that is ready, not proposed, held by no
@@ -527,7 +564,8 @@ package when that version is new.
   says to repeat the dispatch with the same arguments.
   A call that reuses a pending request warns that it added no new slots
   if the request had added them, and a refusal for a group with no slot to
-  dispatch says the request is cleared, so the next identical call adds.
+  dispatch says the request is cleared (AB-4397 corrects what both say of
+  the next identical call).
 - autobahn-server: a `ready_aged` lead-demand reason dates from the later
   of the task's update and the end of its newest attempt group (AB-4157).
   A group abandoned before any slot was claimed does not update the task,
