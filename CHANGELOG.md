@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
+  view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
+  4): a Waiting band ("Needs you" — tasks waiting for a person and every
+  task with an open owner question, closed ones too — then "Blocked")
+  above a strip of inbox, backlog, research, ready, development,
+  measuring, review and merge, each with 20 rows and a "+N more" link to
+  `?stage=`, and a count of tasks done in the period. A task with only
+  the `needs-owner` label is not listed, only counted as needing
+  conversion. The board is at `?view=board`; a URL with `?state=` or
+  `?proposed=` and no `?view=` still opens the board, so existing links
+  keep working. An unknown `?view=` or `?stage=` shows a note.
 - autobahn-server: task reads carry a derived SDLC stage (AB-4044;
   `docs/pipeline.md`). `get_task`, `search_tasks` and `project_brief`
   return `stage` (one of inbox, backlog, research, ready, development,

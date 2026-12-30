@@ -1,0 +1,128 @@
+---
+status: shipped
+opened: 2026-12-30
+updated: 2026-12-30
+task: AB-4045
+branch: task/ab-4045
+prs: []
+---
+# The project pipeline view on /p/{KEY}
+
+## Goal
+
+Task 3 of `docs/pipeline.md` section 9 (design AB-3996, journal
+`2026-12-29-task-stage-pipeline.md`; the derivation it reads is AB-4044,
+`2026-12-29-stage-derivation-read.md`): `/p/{KEY}` shows its open tasks by
+derived stage, in SDLC order, with the Waiting band above the strip, as the
+default view (the owner's answer AB-3996#q2, 2026-12-29). The board stays
+one click away. Built in the layout rules of `docs/web-ui-redesign.md`
+(L2, L4, L5).
+
+## Done
+
+- `crates/autobahn-server/src/web/mod.rs`: `?view=pipeline|board`
+  (`ProjectView`), `?stage=`, and `pipeline_section`, which reads every
+  open task of the project (or of the `?ws=` workstream) with
+  `search_tasks_page`, 500 a page, so the counts are not capped; adds the
+  closed tasks with an open owner question (from `open_questions`, the
+  inbox's query); and groups them into the strip (inbox, backlog,
+  research, ready, development, measuring, review, merge) and the Waiting
+  band ("Needs you", then "Blocked"). Each stage shows 20 rows
+  (`BOARD_CARDS`) by priority, then newest change, with "+N more" to
+  `?stage=`, which lists up to 500 (`BOARD_STATE_CARDS`) and says when it
+  stops there. `done` is a count of tasks done in the page's `?days=`
+  period by their last change (`Service::done_since`,
+  `crates/autobahn-server/src/service/tasks.rs`).
+- `crates/autobahn-server/src/web/app.rs`: `Pipeline`, `StageColumn`,
+  `StageRow`, `QuestionLink`, and `view`, `pipeline_href`, `board_href`,
+  `view_note` and `pipeline` on `ProjectData`; `web/src/lib/types/api.ts`
+  regenerated.
+- `web/src/pages/Project.svelte`: the view switch, the Waiting band (the
+  "Needs you" group in the needs-you badge colours, `web/src/app.css`),
+  the strip (the board's grid, one-line rows: ref, title, detail), the
+  done count as text; the board as before under `?view=board`. A board
+  card's workstream tag links to `?view=board&ws=` (`boardWsHref`,
+  `web/src/lib/data.ts`).
+- `crates/autobahn-server/src/service/stage.rs`: `question_detail`, the
+  needs-you detail of a question, shared with the band's rows for a
+  question on a task in another stage.
+- `docs/pipeline.md` section 4 corrected (what the band lists, the links
+  that open the board, the row and the done count) and the two leftovers
+  of the AB-4044 review (section 2 "Four refinements", section 3's broken
+  line).
+- Leftovers of the reviews of AB-4044 and AB-3986: the `needs_owner`
+  comments on `Task` (`model.rs`) and `TaskBrief` (`brief.rs`) say the task
+  is flagged for the owner; `examples/seed_ui_fixture.rs` no longer names
+  the unstructured list; `tests/stage.rs` gains
+  `a_state_change_by_update_task_ends_the_job_stretch`,
+  `an_edit_without_a_state_change_does_not_end_the_job_stretch` (the
+  `task_updated` arm of `newest_job_claims`) and
+  `a_needs_owner_label_on_an_accepted_task_keeps_merge`.
+- Tests: `crates/autobahn-server/tests/web_pipeline.rs` (router: the
+  default view, the board unchanged under `?view=board`, measuring with the
+  experiment id, merge with the branch, `?state=` and `?proposed=` opening
+  the board, unknown `?view=` and `?stage=`, caps and `?ws=`, the Waiting
+  band without a label-only task); `tests/web.rs`'s board tests read
+  `?view=board`; `web/test/project.test.ts` covers the strip, the band
+  and the switch.
+
+## Decisions (and why)
+
+- **The Waiting band lists open questions and `needs-you`, not
+  `needs_owner`.** `docs/pipeline.md` had it list every task with
+  `needs_owner`, which includes a task whose only signal is the
+  `needs-owner` label. By AB-3986 (PR #327) such a task is the lead's to
+  convert, so the band shows it only as the inbox's count ("needs
+  conversion", the same rule as `unconverted_owner_tasks`,
+  `service/questions.rs`), and the task stays on the strip in its own
+  stage. The document now says so.
+- **"Needs you" is one list, and `?stage=needs-you` lists the same.** It
+  holds the `needs-you` stage and every task with an open question in
+  another stage, closed ones included, so its count links to exactly what
+  it counts (rule L4). A row of another stage shows that stage as a tag
+  and the question's line as its detail, with a link to its inbox card.
+- **`?state=` or `?proposed=` without `?view=` opens the board.** The
+  overview (PR #323) links counts to `/p/{KEY}?state=...` and
+  `/p/{KEY}?proposed=true`, the inbox links research flags to
+  `?proposed=true`, and the board's own "+N more" links carry `state=`;
+  all keep working with no change at their source. The board's links
+  that would carry neither (its filter-clear links, period links, card
+  workstream tags) add `view=board`. An explicit `?view=` wins, and a
+  parameter the shown view does not read gets a note (rule L7).
+- **Only the shown view is read.** The pipeline view does not load the
+  board's columns, nor the board the pipeline, so neither page costs the
+  other's queries.
+- **Every open task is read for the counts.** Section 4 asks for counts
+  with no 500-row limit. The read pages through `search_tasks_page`, which
+  also fills the stages; it loads `body` and `acceptance`, which section 4
+  wanted left out. Reopen if the page is measurably slow on a large
+  project: a body-less select in the service is the fix.
+- **`?stage=done` and `?stage=canceled` get the unknown-stage note.** The
+  pipeline lists open tasks; `done` is a count with no list (L4), and
+  `canceled` is not shown, as the board treats `?state=done`.
+
+## Ruled out
+
+- **Listing every `needs_owner` task in the band**, as the document first
+  said: the label-only tasks are lead hygiene (AB-3986). Reopen if the
+  owner asks to see them.
+- **Making `?state=` filter the pipeline too** (by mapping states to
+  stages): stages and states are not one-to-one (`blocked` splits into
+  three stages), so a state filter on the pipeline would not list what the
+  overview's count counts. The board answers those links.
+
+## Left to do
+
+- The fleet-wide `/pipeline` page (task 4 of `docs/pipeline.md` section
+  9).
+- The redesign's W7 (`docs/web-ui-redesign.md` section 4.2 items 1-5)
+  reworks the board's filter row and the workstream legend's links around
+  this view.
+
+## How to verify
+
+```sh
+cargo test --locked -p autobahn-server --test web_pipeline --test web --test stage
+bash scripts/ci-web.sh
+.autobahn/pre-handoff
+```

@@ -1195,6 +1195,7 @@ async fn an_edit_without_a_state_change_does_not_end_the_job_stretch() {
         &t,
         TaskPatch {
             title: Some("rework, title edited again".into()),
+            force: true,
             ..Default::default()
         },
     )

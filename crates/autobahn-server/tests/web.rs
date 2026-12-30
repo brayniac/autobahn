@@ -366,8 +366,8 @@ async fn overview_lists_visible_projects_with_counts() {
 #[tokio::test]
 async fn project_page_shows_board_workstreams_activity_and_docs() {
     let w = world(&["SECRET"]).await;
-    let body = page(&w, "/p/WEB").await;
-    let data = page_data("/p/WEB", &body);
+    let body = page(&w, "/p/WEB?view=board").await;
+    let data = page_data("/p/WEB?view=board", &body);
     assert_eq!(data["key"], "WEB");
     assert_eq!(data["name"], "Website");
     assert_eq!(data["customer"], "acme");
@@ -1206,8 +1206,8 @@ async fn web_board_workstream_filter_under_a_merged_key_selects_the_moved_workst
         .await
         .unwrap();
 
-    let body = page(&w, "/p/GONE?ws=core").await;
-    let data = page_data("/p/GONE?ws=core", &body);
+    let body = page(&w, "/p/GONE?view=board&ws=core").await;
+    let data = page_data("/p/GONE?view=board&ws=core", &body);
     assert_eq!(data["ws_filter"], "Gone Core", "{data}");
     assert!(data["ws_note"].is_null(), "{data}");
     let columns = data["columns"].to_string();
@@ -2354,7 +2354,7 @@ async fn board_cards_show_a_workstream_label_and_unassigned_tasks_show_none() {
         )
         .await;
     }
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     // The label carries the workstream's name, its slug (the `?ws=` link)
     // and its palette index. The fixture's "login" is the project's first
     // workstream, so 0. The name reaches the JSON as text, not markup.
@@ -2388,7 +2388,7 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
         .await;
     }
     // The unfiltered board has no heading or note.
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     assert!(
         data["ws_filter"].is_null() && data["ws_note"].is_null(),
         "{data}"
@@ -2396,13 +2396,13 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
     assert!(board_has(&data, "ws-login-task") && board_has(&data, "ws-none-task"));
     // ?ws=<slug> shows only that workstream's tasks, with a heading that
     // names the workstream.
-    let data = project_data(&w, "/p/WEB?ws=login").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=login").await;
     assert!(board_has(&data, "ws-login-task"), "{data}");
     assert!(!board_has(&data, "ws-none-task"), "{data}");
     assert_eq!(data["ws_filter"], format!("Login {T_WORKSTREAM}"));
     assert!(data["ws_note"].is_null());
     // The slug is matched case-insensitively and trimmed.
-    let data = project_data(&w, "/p/WEB?ws=%20LOGIN%20").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=%20LOGIN%20").await;
     assert!(board_has(&data, "ws-login-task"), "{data}");
     // A workstream whose slug is "none" is an ordinary workstream: ?ws=none
     // filters to it, and ?ws=- is the no-workstream filter.
@@ -2431,26 +2431,26 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
         },
     )
     .await;
-    let data = project_data(&w, "/p/WEB?ws=none").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=none").await;
     assert!(board_has(&data, "ws-slug-none-task"), "{data}");
     assert!(!board_has(&data, "ws-none-task"), "{data}");
     assert!(!board_has(&data, "ws-login-task"), "{data}");
     assert_eq!(data["ws_filter"], "NoneWs");
     // ?ws=- shows only the tasks with no workstream.
-    let data = project_data(&w, "/p/WEB?ws=-").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=-").await;
     assert!(!board_has(&data, "ws-slug-none-task"), "{data}");
     assert!(board_has(&data, "ws-none-task"), "{data}");
     assert!(!board_has(&data, "ws-login-task"), "{data}");
     assert_eq!(data["ws_filter"], "(none)");
     assert!(data["ws_note"].is_null());
     // An unknown slug is a 200 with an empty board and a note, not an error.
-    let data = project_data(&w, "/p/WEB?ws=nope").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=nope").await;
     assert_eq!(data["ws_note"], "no workstream \"nope\" in this project");
     assert_eq!(data["ws_filter"], "nope");
     assert!(cards(&data).is_empty(), "{data}");
     assert_eq!(column_count(&data, "Backlog"), 0);
     // The legend and the other sections do not depend on ?ws=.
-    let all = project_data(&w, "/p/WEB").await;
+    let all = project_data(&w, "/p/WEB?view=board").await;
     for k in ["workstreams", "docs", "events", "key", "name"] {
         assert_eq!(data[k], all[k], "{k}");
     }
@@ -2490,7 +2490,7 @@ async fn the_workstream_legend_lists_each_workstream_with_counts() {
         )
         .await;
     }
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     // Each workstream's legend row has its palette index, goal and counts.
     // Colours go by creation order: "login" (fixture) is 0, "billing" 1,
     // although "billing" sorts first by name.
@@ -2543,7 +2543,7 @@ async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
             .await
             .unwrap();
     }
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     for i in 0..11 {
         let slug = format!("w{:02}", 20 - i);
         let want = (i + 1) % 10;
@@ -2602,7 +2602,7 @@ fn column_titles(data: &serde_json::Value) -> Vec<&str> {
 #[tokio::test]
 async fn a_board_column_shows_twenty_cards_and_links_to_the_rest() {
     let w = world(&["SECRET"]).await;
-    let before = project_data(&w, "/p/WEB").await;
+    let before = project_data(&w, "/p/WEB?view=board").await;
     let ready = column_count(&before, "Ready") as usize;
     let backlog = column_count(&before, "Backlog") as usize;
     bulk_tasks(&w, 25 - ready, "bulk-ready", TaskState::Ready, None).await;
@@ -2611,7 +2611,7 @@ async fn a_board_column_shows_twenty_cards_and_links_to_the_rest() {
     // backlog in.
     bulk_tasks(&w, 100, "bulk-blocked", TaskState::Blocked, None).await;
 
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     assert_eq!(column_count(&data, "Ready"), 25, "{data}");
     assert_eq!(card_count(&data, "Ready"), 20, "{data}");
     assert_eq!(
@@ -2628,7 +2628,7 @@ async fn a_board_column_shows_twenty_cards_and_links_to_the_rest() {
     assert_eq!(card_count(&data, "Ready"), 25, "{data}");
     assert!(column(&data, "Ready")["more"].is_null(), "{data}");
     assert_eq!(data["state_filter"], "Ready");
-    assert_eq!(data["state_clear_href"], "/p/WEB");
+    assert_eq!(data["state_clear_href"], "/p/WEB?view=board");
     assert!(data["state_note"].is_null(), "{data}");
     assert_eq!(
         data["period_links"][0]["href"], "/p/WEB?state=ready&days=7",
@@ -2654,7 +2654,7 @@ async fn a_board_column_puts_higher_priority_cards_first() {
         },
     )
     .await;
-    let data = project_data(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB?view=board").await;
     assert_eq!(
         column(&data, "Ready")["cards"][0]["title"],
         "urgent",
@@ -2669,7 +2669,7 @@ async fn a_state_board_combines_with_a_workstream_filter() {
     bulk_tasks(&w, 1, "login-backlog", TaskState::Backlog, Some("login")).await;
     bulk_tasks(&w, 4, "other-ready", TaskState::Ready, None).await;
 
-    let data = project_data(&w, "/p/WEB?ws=login").await;
+    let data = project_data(&w, "/p/WEB?view=board&ws=login").await;
     // The counts are the workstream's, not the project's or the cards'.
     assert_eq!(column_count(&data, "Ready"), 22, "{data}");
     assert_eq!(card_count(&data, "Ready"), 20, "{data}");
@@ -2684,7 +2684,7 @@ async fn a_state_board_combines_with_a_workstream_filter() {
     assert_eq!(card_count(&data, "Ready"), 22, "{data}");
     assert!(!board_has(&data, "other-ready-0"), "{data}");
     assert_eq!(data["ws_clear_href"], "/p/WEB?state=ready");
-    assert_eq!(data["state_clear_href"], "/p/WEB?ws=login");
+    assert_eq!(data["state_clear_href"], "/p/WEB?view=board&ws=login");
     assert_eq!(
         data["period_links"][0]["href"], "/p/WEB?ws=login&state=ready&days=7",
         "{data}"

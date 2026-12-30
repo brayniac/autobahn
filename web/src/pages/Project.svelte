@@ -128,9 +128,9 @@
                       {#if t.stage !== c.stage}
                         <span class="tag stage">{t.stage}</span>
                       {/if}
-                      <a class="ref" href={taskHref(t.reference)}
-                        >{t.reference}</a
-                      >
+                      <a class="ref" href={taskHref(t.reference)}>
+                        {t.reference}
+                      </a>
                       {t.title}
                       {#if t.detail !== ""}
                         <span class="muted">· {t.detail}</span>
@@ -164,9 +164,9 @@
               <ul class="stage-rows">
                 {#each c.rows as t (t.reference)}
                   <li>
-                    <a class="ref" href={taskHref(t.reference)}
-                      >{t.reference}</a
-                    >
+                    <a class="ref" href={taskHref(t.reference)}>
+                      {t.reference}
+                    </a>
                     {t.title}
                     {#if t.detail !== ""}
                       <div class="muted">{t.detail}</div>
