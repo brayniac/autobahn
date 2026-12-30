@@ -9955,9 +9955,9 @@ API's "credit balance is too low" error (a stream-json `result` with
 failed with it, makes the credit exhausted until the cycle ends; text the
 job only read or quoted never counts, nor does the worker's error text
 added to the job's `error` ("The worker's error text"). Those records
-live in a per-credit ledger in the state directory (`credit/<hex
-name>.json`: job id, end time, cost and the error flag, one entry per job,
-kept two cycles),
+live in a per-credit ledger in the state directory
+(`credit/<hex name>.json`: job id, end time, cost and the error flag, one
+entry per job, kept two cycles),
 written when the job's supervisor ends and by gc before it removes
 anything of a job, so they outlive gc's removal of the job directory; a
 ledger that cannot be read refuses the dispatch. The request follows no
