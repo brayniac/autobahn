@@ -3567,7 +3567,7 @@ fn with_stream_error(
     exit_code: Option<i32>,
     error: Option<String>,
 ) -> Option<String> {
-    let Some(e) = error else { return None };
+    let e = error?;
     if *end != End::Failed
         || exit_code.is_none()
         || sup.fallback_kind() != dispatch::FallbackKind::Standard
