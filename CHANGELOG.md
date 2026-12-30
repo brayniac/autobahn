@@ -7,15 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: no git command outside a sandbox follows a job tree's
-  `.git` to another repository (AB-2546). S9 recovery finds the git
-  directory from the files and removes a leftover `index.lock` there with
-  no git. Branch cleanup checks the directory and runs its `update-ref`
-  under the job's sandbox. `complete` reads a job worktree's status and
-  detached HEAD only when its `.git` is the one the shared repository
-  registered for it. A worker that rewrote `.git` to name another
-  repository could make recovery remove that repository's `index.lock`, or
-  make branch cleanup detach its HEAD. Now the tree is kept with a warning.
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -115,6 +106,15 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
+- autobahn-client: no git command outside a sandbox follows a job tree's
+  `.git` to another repository (AB-2546). S9 recovery finds the git
+  directory from the files and removes a leftover `index.lock` there with
+  no git. Branch cleanup checks the directory and runs its `update-ref`
+  under the job's sandbox. `complete` reads a job worktree's status and
+  detached HEAD only when its `.git` is the one the shared repository
+  registered for it. A worker that rewrote `.git` to name another
+  repository could make recovery remove that repository's `index.lock`, or
+  make branch cleanup detach its HEAD. Now the tree is kept with a warning.
 - autobahn-client: the API-credit guard counts an ended API-billed job of
   a credit-backed worker whose spec names no credit (dispatched before the
   worker got `api_credit`) against the credit that backs the worker now,
