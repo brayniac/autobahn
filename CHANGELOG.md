@@ -155,6 +155,12 @@ package when that version is new.
 - autobahn-server: with web sign-in configured, an issuer spelled
   `HTTPS://` no longer skips the check that the provider's token endpoint
   and JWKS are https; the scheme is compared parsed (AB-4136).
+- autobahn-server: web sign-in refuses a discovery document whose
+  `authorization_endpoint` is not https, as it already did for the token
+  endpoint and JWKS. For a loopback http issuer, each of the three endpoints
+  must now be https or http on a loopback host; before, none was checked, so
+  the client secret could be sent in clear to an http token endpoint on
+  another host (AB-4566).
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
