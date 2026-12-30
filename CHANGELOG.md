@@ -139,6 +139,18 @@ package when that version is new.
   is now a summary with attempted, judged and failed counts (on failure
   the error follows it), so the next incident is diagnosable from the
   daily log's tail.
+- Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
+  audit in `docs/web-ui-audit.md`, taken against the committed
+  `seed_ui_fixture` example). The task page shows every time, History
+  included, as a relative age ("3 d ago", "in 20 min") in a `<time>`
+  element carrying the RFC 3339 instant; a lease past its expiry reads
+  "expired 3 h ago"; attempt durations are humanized ("32 min", not
+  "1920s"). The overview's Backlog, Ready, In progress, Review and Blocked
+  counts link to the board filtered to that state (`?state=`); a zero
+  stays text, and so do Proposed and Research flags, because the board's
+  `?proposed=true` lists both kinds together. The overview's heatmap and
+  cost method paragraphs collapse into a closed "How these numbers are
+  counted" details element.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
@@ -194,6 +206,11 @@ package when that version is new.
   creation, updates, renames and training changes) no longer show on the
   activity page or in an unscoped `catch_up`. Its old key and refs still
   resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-server: `GET /api/activity` with no project named, over every
+  project or over a customer, leaves out the events that stay on a
+  merged-away project's `<KEY>_MERGED` row, as `catch_up` does (AB-3919).
+  Events with no project still appear, and naming the `_MERGED` key still
+  returns its events.
 - autobahn-client: automatic lead launches route across several configured
   subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
   pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
@@ -403,6 +420,15 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
+- autobahn-client: a `dispatch(task, group, workers)` interrupted after
+  the server added the slots, by a kill or a failed `fetch` before the next
+  slot was dispatched, no longer adds the slots a second time when it is
+  repeated (AB-4059). The group file keeps the call's request id
+  (`pending_add`) until the slot's dispatch has an outcome, and the error
+  says to repeat the dispatch with the same arguments.
+  A call that reuses a pending request warns that it added no new slots
+  if the request had added them, and a refusal for a group with no slot to
+  dispatch says the request is cleared, so the next identical call adds.
 
 ## 0.1.36 - 2026-12-28
 
