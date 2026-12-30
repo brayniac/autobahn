@@ -128,10 +128,13 @@ package when that version is new.
   handoff (id, author, time), its repository and the project's, and says
   how to fix it: dispatch from a checkout of that repository, or record a
   corrected handoff (`claim_task`, `write_handoff` with the right
-  `code.repo` and no `code.branch`, `release_task`) (AB-188). A handoff
-  whose repository is none of the project's (`repo` or `repos`, compared
-  after `normalize_url`) still dispatches when a remote fetches from it,
-  with a warning in the job's `warnings`; attempt groups get the same.
+  `code.repo`, no `code.branch` and the old body copied over,
+  `release_task`) (AB-188). A handoff whose repository is none of the
+  project's (`repo` or `repos`, compared after normalizing) still
+  dispatches when a remote fetches from it, with a warning in the job's
+  `warnings` whose fix starts with `cancel_job` for the job. Attempt groups
+  get the same refusal and a warning whose fix starts with abandoning the
+  group; a failed project lookup no longer stops a group job from starting.
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`

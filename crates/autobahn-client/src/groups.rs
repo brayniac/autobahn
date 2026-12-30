@@ -876,6 +876,15 @@ impl Dispatcher {
                 crate::shared_state::MAX_JOB_BRANCH_LEN
             );
         }
+        if let Some(f) = &chosen.foreign {
+            // The group holds the task's slot while it is open, so the
+            // correction comes after it is abandoned (AB-188).
+            warnings.push(format!(
+                "{f}. If the handoff names the wrong repository, abandon the group with \
+                 cancel_job {id}, then {}, and make a new group",
+                crate::dispatch::handoff_fix(&task)
+            ));
+        }
         let file = GroupFile {
             id: id.clone(),
             server: server.clone(),

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, GatewayConfig, PushConfig, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, Job, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{ActorSettings, NewTask, Service};
@@ -1865,11 +1865,13 @@ async fn repo_url_differing_from_the_handoffs_repository_is_refused() {
 }
 
 /// Record a handoff on WEB-1 whose code names `repo` at `commit`, with no
-/// branch: the claim, write_handoff and release_task that AB-188's error
-/// names as the way to correct a handoff. Returns the handoff's id.
+/// branch and the latest handoff's body copied over: the steps AB-188's
+/// messages name to correct a handoff (`claim_task`, `write_handoff`,
+/// `release_task` with no state). Returns the handoff's id.
 async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
-    s.svc
-        .claim_task(&s.admin, "WEB-1", None, None)
+    let (_, latest) = s
+        .svc
+        .claim_task_with_handoff(&s.admin, "WEB-1", None, None)
         .await
         .unwrap();
     let h = s
@@ -1878,7 +1880,7 @@ async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
             &s.admin,
             "WEB-1",
             &autobahn_types::NewHandoff {
-                body: "## Goal\nx\n".into(),
+                body: latest.map_or("## Goal\nx\n".into(), |h| h.body),
                 code: Some(autobahn_types::CodeRef {
                     repo: repo.to_string(),
                     branch: None,
@@ -1894,6 +1896,42 @@ async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
         .await
         .unwrap();
     h.id
+}
+
+/// A message of AB-188 reads as one text: no run of blanks where a line of
+/// the literal was joined, and each phrase that crosses a join is whole.
+fn assert_reads_whole(msg: &str, phrases: &[&str]) {
+    assert!(!msg.contains("  "), "a run of blanks in {msg}");
+    for p in phrases {
+        assert!(msg.contains(p), "{p:?} not in {msg}");
+    }
+}
+
+/// The phrases of `handoff_fix` that cross a join of its literal.
+const FIX_PHRASES: &[&str] = &[
+    "record a corrected one: claim_task WEB-1, then write_handoff with code.repo set to \
+     the URL of the task's repository, code.commit to a commit pushed there, no code.branch, \
+     and the latest handoff's body copied over (the new handoff replaces it in the next \
+     worker's prompt), then release_task, which with no state puts the task in ready, also \
+     from review or blocked",
+];
+
+/// The task's next dispatch starts from the corrected handoff: from `head`,
+/// pushing `task/web-1` to the project's repository, with no warning about
+/// another repository.
+async fn assert_dispatches_from_corrected(s: &Setup, d: &Arc<Dispatcher>, head: &str) {
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, head);
+    assert!(
+        !job.warnings
+            .iter()
+            .any(|w| w.contains("not the task's project's")),
+        "{:?}",
+        job.warnings
+    );
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
 }
 
 /// A task whose latest handoff names a repository the checkout has no remote
@@ -1923,12 +1961,18 @@ async fn a_handoff_from_a_repository_with_no_remote_here_is_refused_naming_it() 
         other_url,
         s.remote.to_str().unwrap(),
         "repo_path",
-        "write_handoff",
-        "no code.branch",
-        "release_task",
     ] {
         assert!(msg.contains(want), "{want:?} not in {msg}");
     }
+    let mut phrases = vec![
+        "dispatch starts from the handoff's commit and pushes only to its repository. If the \
+         work is in",
+        "dispatch with repo_path set to a checkout of it. If the handoff names the wrong \
+         repository, record a corrected one",
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(&msg, &phrases);
     assert!(!marker.exists(), "the worker ran");
     assert_eq!(git(&other, &["branch", "--list"]), "");
     assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
@@ -1938,16 +1982,38 @@ async fn a_handoff_from_a_repository_with_no_remote_here_is_refused_naming_it() 
 
     // The correction the error names.
     record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+    assert_dispatches_from_corrected(&s, &d, &head).await;
+}
+
+/// The warning on a job that follows a handoff from another repository,
+/// with the fix that applies while the job holds the task.
+fn foreign_warning<'a>(job: &'a Job, handoff: &str, other: &str, project: &Path) -> &'a String {
+    let warned = |w: &&String| {
+        w.contains(handoff) && w.contains(other) && w.contains(project.to_str().unwrap())
+    };
+    let found: Vec<&String> = job.warnings.iter().filter(warned).collect();
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    let w = found[0];
+    let stop = format!(
+        "dispatch starts from the handoff's commit and pushes to {other}. If the handoff \
+         names the wrong repository, stop this job with cancel_job {} (or wait until it \
+         ends), then record a corrected one",
+        job.id
+    );
+    let mut phrases = vec![
+        stop.as_str(),
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(w, &phrases);
+    w
 }
 
 /// A handoff whose repository is not the project's, with a remote for it in
 /// the checkout, is followed, and the job record carries a warning naming
-/// both repositories; a handoff naming the project's repository in another
-/// form (`file://`) gets none (AB-188).
+/// both repositories. The steps it names work once the job has ended, after
+/// the job's own handoff named the other repository again. A handoff naming
+/// the project's repository in another form (`file://`) gets none (AB-188).
 #[tokio::test]
 async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
     let s = setup().await;
@@ -1965,10 +2031,21 @@ async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_ne!(git(&other, &["branch", "--list", "task/web-1"]), "");
     let job = d.job(&job.id).await.unwrap();
-    let warned = |w: &String| {
-        w.contains(&handoff) && w.contains(other_url) && w.contains(s.remote.to_str().unwrap())
-    };
-    assert!(job.warnings.iter().any(warned), "{:?}", job.warnings);
+    foreign_warning(&job, &handoff, other_url, &s.remote);
+
+    // The job ended in review with a handoff of its own on the other
+    // repository; the steps correct it, and its body is carried over.
+    let ended = job.handoff.clone().expect("the job's handoff");
+    assert_eq!(ended.code.as_ref().unwrap().repo, other_url);
+    let fixed = record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    let latest = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    assert_eq!(latest[0].id, fixed);
+    assert_eq!(latest[0].body, ended.body);
+    assert_eq!(
+        s.svc.get_task(&s.admin, "WEB-1").await.unwrap().task.state,
+        "ready"
+    );
+    assert_dispatches_from_corrected(&s, &d, &head).await;
 
     let same = format!("file://{}", s.remote.display());
     let handoff = record_handoff(&s, &same, &head).await;
@@ -1981,6 +2058,39 @@ async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
         "{:?}",
         job.warnings
     );
+}
+
+/// While the job that follows a handoff from another repository runs, it
+/// holds the task, so the correction is refused; the warning's lead-in,
+/// `cancel_job` with the job's id, frees it, and the steps then correct
+/// the handoff (AB-188).
+#[tokio::test]
+async fn a_warned_job_is_stopped_before_the_handoff_is_corrected() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    git(&s.repo, &["remote", "add", "other", other_url]);
+    git(&s.repo, &["push", "--quiet", "other", "main"]);
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    foreign_warning(&job, &handoff, other_url, &s.remote);
+    assert!(
+        s.svc
+            .claim_task(&s.admin, "WEB-1", None, None)
+            .await
+            .is_err(),
+        "the running job's lease did not refuse the claim"
+    );
+    d.cancel(&job.id).await.unwrap();
+    record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_dispatches_from_corrected(&s, &d, &head).await;
 }
 
 /// A `no_push` job (a maintainer sweep's triage) is not anchored to the

@@ -2641,3 +2641,213 @@ async fn the_pass_starts_the_next_slot_over_a_failed_slots_dead_lease() {
         vec![slot("ended", 0), slot("ended", 0)]
     );
 }
+
+/// A bare repository at `<tmp>/<name>` holding the checkout's `main`.
+fn other_repo(s: &Setup, name: &str) -> String {
+    let dir = s.tmp.path().join(name);
+    git(
+        s.tmp.path(),
+        &["init", "--quiet", "--bare", dir.to_str().unwrap()],
+    );
+    git(
+        &s.repo,
+        &["push", "--quiet", dir.to_str().unwrap(), "HEAD:main"],
+    );
+    dir.display().to_string()
+}
+
+/// Record a handoff on WEB-1 naming `repo` at `commit` with no branch, the
+/// latest handoff's body copied over: the steps of AB-188's messages, made
+/// by the lead. Returns the handoff's id.
+async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
+    let lead = other_tracker(s);
+    let claimed: Value = lead
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let body = claimed["latest_handoff"]["body"]
+        .as_str()
+        .unwrap_or("## Goal\nx\n")
+        .to_string();
+    let h: Value = lead
+        .call(
+            "write_handoff",
+            json!({ "task": "WEB-1", "body": body,
+                "code": { "repo": repo, "commit": commit } }),
+        )
+        .await
+        .unwrap();
+    let _: Value = lead
+        .call("release_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    h["id"]
+        .as_str()
+        .or(h["handoff"]["id"].as_str())
+        .unwrap_or_else(|| panic!("no handoff id in {h}"))
+        .to_string()
+}
+
+async fn set_project_repo(s: &Setup, url: &str) {
+    s.svc
+        .update_project(&s.admin, "WEB", None, None, None, Some(url), None, None)
+        .await
+        .unwrap();
+}
+
+/// The group's warnings among `warnings`: those naming a repository that is
+/// none of the project's.
+fn foreign(warnings: &[String]) -> Vec<&String> {
+    warnings
+        .iter()
+        .filter(|w| w.contains("not the task's project's"))
+        .collect()
+}
+
+/// The phrases of the fix that cross a join of its literal; no message has
+/// a run of blanks.
+fn assert_reads_whole(msg: &str, phrases: &[&str]) {
+    assert!(!msg.contains("  "), "a run of blanks in {msg}");
+    let fix = "record a corrected one: claim_task WEB-1, then write_handoff with code.repo set \
+               to the URL of the task's repository, code.commit to a commit pushed there, no \
+               code.branch, and the latest handoff's body copied over (the new handoff \
+               replaces it in the next worker's prompt), then release_task, which with no state \
+               puts the task in ready, also from review or blocked";
+    for p in phrases.iter().chain([&fix]) {
+        assert!(msg.contains(p), "{p:?} not in {msg}");
+    }
+}
+
+/// A group whose repository comes from a handoff the checkout has no remote
+/// for is refused with the full error and leaves nothing. With a remote for
+/// it, the group is made: its creation's result carries the warning, each
+/// job's record carries the per-job one exactly once, the claim the fix
+/// starts with is refused while the group is open, between its jobs, and
+/// once the group is abandoned with cancel_job the steps correct the handoff and a new group
+/// starts from it, with no warning (AB-188).
+#[tokio::test]
+async fn a_group_from_a_handoff_of_another_repository() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = other_repo(&s, "other.git");
+    let handoff = record_handoff(&s, &other, &head).await;
+    let a = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, a.clone())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [handoff.as_str(), other.as_str(), project.as_str()] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_reads_whole(
+        &msg,
+        &[
+            "dispatch with repo_path set to a checkout of it. If the handoff names the wrong \
+             repository, record a corrected one",
+            "also from review or blocked, and dispatch again",
+        ],
+    );
+    assert_eq!(group_files(&s), Vec::<String>::new());
+    assert_eq!(local_job_count(&s), 0);
+
+    git(&s.repo, &["remote", "add", "other", &other]);
+    let v = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, a.clone())
+        .await
+        .unwrap();
+    assert_eq!(v.base.repo, other);
+    let made = foreign(&v.warnings);
+    assert_eq!(made.len(), 1, "{:?}", v.warnings);
+    assert!(made[0].contains(&handoff) && made[0].contains(&project));
+    assert_reads_whole(
+        made[0],
+        &[&format!(
+            "dispatch starts from the handoff's commit and pushes to {other}. If the handoff \
+             names the wrong repository, abandon the group with cancel_job {}, then record a \
+             corrected one",
+            v.group
+        )],
+    );
+    let first = v.jobs[0].id.clone();
+    wait_done(&d, &first, 60).await;
+    // Between its jobs the group is open, and the fix's claim is refused.
+    let claim: Result<Value, _> = lead.call("claim_task", json!({ "task": "WEB-1" })).await;
+    assert!(claim.is_err(), "{claim:?}");
+    let (_, second) = dispatched(pass(&d, &s).await);
+    wait_done(&d, &second, 60).await;
+    for id in [&first, &second] {
+        let j = d.job(id).await.unwrap();
+        let w = foreign(&j.warnings);
+        assert_eq!(w.len(), 1, "job {id}: {:?}", j.warnings);
+        assert!(w[0].contains(&other) && w[0].contains(&project), "{}", w[0]);
+        assert_reads_whole(
+            w[0],
+            &[&format!(
+                "group {} pushes to {other}, the repository chosen when it was made, from the \
+                 task's handoff {handoff}, which is not the task's project's ({project}). If \
+                 that is wrong, abandon the group with cancel_job {}; if the task's latest \
+                 handoff names the wrong repository, record a corrected one",
+                v.group, v.group
+            )],
+        );
+        assert!(w[0].ends_with("; then make a new group"), "{}", w[0]);
+    }
+
+    // Abandoned with cancel_job, the steps correct the handoff.
+    d.cancel_group(&lead, &v.group).await.unwrap();
+    assert_eq!(group(&s, &v.group).await["state"], "abandoned");
+    record_handoff(&s, &project, &head).await;
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.base.repo, project);
+    assert_eq!(v.base.commit, head);
+    assert_eq!(foreign(&v.warnings), Vec::<&String>::new());
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(foreign(&j.warnings), Vec::<&String>::new());
+}
+
+/// A group job looks up the project's repositories only for the warning, so
+/// a failed lookup leaves the check out with a note and the job starts; a
+/// group made with `repo_url` makes no lookup (AB-188).
+#[tokio::test]
+async fn a_failed_project_lookup_does_not_strand_a_group_job() {
+    let s = setup().await;
+    let mut d = two(quick(&s));
+    d.dhooks.project_lookup_fails = true;
+    let d = d.build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let a = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.jobs.len(), 1, "{v:?}");
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    let note = format!(
+        "could not look up the repositories of project WEB (list_projects failed (test \
+         hook)), so whether group {} pushes to one of them was not checked",
+        v.group
+    );
+    assert!(j.warnings.contains(&note), "{:?}", j.warnings);
+    d.cancel_group(&lead, &v.group).await.unwrap();
+
+    let v = start(&d, &s).await;
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert!(
+        !j.warnings.iter().any(|w| w.contains("could not look up")),
+        "{:?}",
+        j.warnings
+    );
+}

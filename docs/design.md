@@ -3462,16 +3462,30 @@ so the remote is chosen by URL where dispatch has one (AB-192):
   time), its repository and the project's, and the two fixes: if the work is
   in that repository, dispatch with `repo_path` set to a checkout of it; if
   the handoff is wrong, `claim_task`, then `write_handoff` with the right
-  `code.repo`, a commit pushed there and no `code.branch`, then
-  `release_task`, and dispatch again. When a remote does fetch from the
-  handoff's repository but it is none of the project's (its `repo`, or a
-  GitHub repository in its `repos`, after `normalize_url`, so an HTTPS and
-  an SSH URL of one repository match), the job starts and its `warnings`
-  name the handoff and both repositories. A project with no repository gives
-  no warning, nor does a dispatch with `repo_url`, which names the
-  repository itself. An attempt group gets the same refusal and warning when
-  it is made, and each of its jobs gets the warning again when the group's
-  repository came from a handoff and is none of the project's.
+  `code.repo`, a commit pushed there, no `code.branch` and the latest
+  handoff's body copied over (the new handoff replaces it in the next
+  worker's prompt), then `release_task`, which with no `state` puts the task
+  in `ready`, also from `review` or `blocked`, and dispatch again. When a
+  remote does fetch from the handoff's repository but it is none of the
+  project's (its `repo`, or a repository in its `repos`, compared after
+  `normalize_project_repo`, so an HTTPS and an SSH URL of one repository
+  match), the job starts and its `warnings` name the handoff and both
+  repositories. The job holds the task's lease, so the warning's fix starts
+  with stopping it (`cancel_job` with the job's id) or waiting until it
+  ends; the handoff the job writes then names the wrong repository again,
+  and the same steps correct it. A project with no repository gives no
+  warning, nor does a dispatch with `repo_url`, which names the repository
+  itself, nor a `no_push` job, which pushes nothing. An attempt group gets
+  the same refusal and warning when it is made; its fix starts with
+  abandoning the group (`cancel_job` with the group's id), because the
+  claim is refused while the group is open, also between its jobs, and ends
+  with making a new group. Each job of a group made without `repo_url`
+  gets a warning when the group's repository is none of the project's,
+  whether it came from the task's handoff or the project's `repo` has
+  changed since the group was made. A group job looks up the project's
+  repositories only for this warning: when the lookup fails, the job starts
+  and its `warnings` say the check was left out, and a group made with
+  `repo_url` makes no lookup.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
