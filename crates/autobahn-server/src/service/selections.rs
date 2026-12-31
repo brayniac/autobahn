@@ -11,7 +11,7 @@ use super::groups::{
     GroupRow, earlier_selectable_group, fetch_group, group_row, live_group, newer_group,
     next_step_after_newer_group, visible_group,
 };
-use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
+use super::handoffs::{Body, MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -532,7 +532,10 @@ impl Service {
                     }),
                 };
                 // No session id and no job, so it is not a group handoff.
-                let h = insert_handoff(self, &mut tx, actor, &task, &handoff, None).await?;
+                // The body is composed from another handoff, whose lines
+                // may be a worker's, so it never drops a role.
+                let h = insert_handoff(self, &mut tx, actor, &task, &handoff, None, Body::Server)
+                    .await?;
                 Some(h.id)
             }
             None => None,

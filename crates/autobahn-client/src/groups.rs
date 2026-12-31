@@ -696,6 +696,9 @@ impl Dispatcher {
         if let Some((id, phase)) = self.unfinished_on_resolved_task(&task, lead).await.first() {
             bail!("{task} already has a job on this machine (job {id}, phase {phase})");
         }
+        // A group runs with no role, so a task a role job parked is refused
+        // here, before the group is made, as its slots would be (AB-4670).
+        crate::dispatch::refuse_without_parked_role(lead, &task, &task_json).await?;
         // 2. The repository, the base, the handoff and the prompt.
         let repo = Repo::open(repo_dir).await?;
         let project = match &args.repo_url {

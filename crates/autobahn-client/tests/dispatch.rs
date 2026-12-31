@@ -1974,8 +1974,9 @@ const FIX_PHRASES: &[&str] = &[
     "record a corrected one: claim_task WEB-1, then write_handoff with code.repo set to \
      the URL of the task's repository, code.commit to a commit pushed there, no code.branch, \
      and the latest handoff's body copied over (the new handoff replaces it in the next \
-     worker's prompt), then release_task, which with no state puts the task in ready, also \
-     from review or blocked",
+     worker's prompt; leave out a line `autobahn-role: none` that you do not mean, as it \
+     lets the factory role of a task parked by a role job go), then release_task, which \
+     with no state puts the task in ready, also from review or blocked",
 ];
 
 /// The task's next dispatch starts from the corrected handoff: from `head`,
