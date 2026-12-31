@@ -512,9 +512,10 @@ pub struct LeadsConfig {
     pub credentials_warn_hours: Option<u64>,
     /// How long after a clean end a demand reason that session is presumed
     /// to have handled still holds a launch back (AB-4263): a reason older
-    /// than the session's launch, or a `ready_dispatch` older than its end.
-    /// Past it the reason launches a lead again. Default 60. Clients from
-    /// before AB-4263 refuse a client.toml with it.
+    /// than the session's launch, or a `ready_dispatch` older than its end
+    /// for a task a demand reason named at that launch (AB-4867). Past it
+    /// the reason launches a lead again. Default 60. Clients from before
+    /// AB-4263 refuse a client.toml with it.
     pub stale_demand_minutes: Option<u64>,
     /// Per project key, matched without regard to case. A project not listed
     /// is never led automatically by this client.
