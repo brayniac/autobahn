@@ -918,8 +918,8 @@ mod tests {
             })
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        // 47 recorded kinds and the fallback.
-        assert_eq!(cases.len(), 48);
+        // 51 recorded kinds and the fallback.
+        assert_eq!(cases.len(), 52);
     }
 
     /// A selection of none does not read as a selection.
