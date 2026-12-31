@@ -166,6 +166,12 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a lead session's exit status is kept when the service
+  stops while it reads the journal for an OOM kill; before, a lead that
+  handed off and then failed could be recorded as ended clean. When
+  `systemd-run` gives no answer or fails without a message, the lead's pane
+  says so, and the log line for a lead outside its own scope also covers
+  leads started by an older client (AB-4114).
 - autobahn-client: a worker that fails on its own, by exiting with a
   failing status or by being stopped after a failing result, and whose
   last Claude Code result event in its stream (`trajectory_stdout`)
