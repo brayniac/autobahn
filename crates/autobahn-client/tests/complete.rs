@@ -470,7 +470,11 @@ async fn a_submodule_naming_another_repository_keeps_its_index() {
     );
     let (decoy, index) = decoy_repo(&s);
     let head = git(&decoy, &["rev-parse", "HEAD"]);
+    // The submodule's work tree is `sub`: a `d.txt` there with the decoy's
+    // contents and a newer mtime is what a status would refresh into the
+    // decoy's index.
     std::fs::create_dir(wt.join("sub")).unwrap();
+    std::fs::write(wt.join("sub/d.txt"), "d\n").unwrap();
     std::fs::write(
         wt.join("sub/.git"),
         format!("gitdir: {}\n", decoy.join(".git").display()),

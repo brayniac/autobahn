@@ -857,14 +857,19 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
 /// the local check, which reads remote-tracking refs and does not fetch.
 /// `refs_deleted` is for an attempt group's job, whose end-of-job cleanup
 /// deletes the pushed branch's remote-tracking ref: the local check then
-/// reports its commits as unpushed, and only the remote is asked.
+/// reports its commits as unpushed, and only the remote is asked. The same
+/// holds for a job whose spec has a sandbox: its clone's remote-tracking
+/// refs are not moved by a push made from the supervisor's own repository
+/// ([`crate::push_repo`]), so its pushed commits look unpushed locally, and
+/// such a clone was kept for ever (AB-4850).
 pub async fn check_work(
     worktree: &Path,
     spec: Option<&jobfiles::Spec>,
     refs_deleted: bool,
 ) -> Work {
     let w = unpushed_work(worktree, spec).await;
-    let only_refs = refs_deleted && matches!(w, Work::Unpushed { uncommitted: 0, .. });
+    let refs_stale = refs_deleted || spec.is_some_and(|s| s.sandbox.is_some());
+    let only_refs = refs_stale && matches!(w, Work::Unpushed { uncommitted: 0, .. });
     if w != Work::None && !only_refs {
         return w;
     }
