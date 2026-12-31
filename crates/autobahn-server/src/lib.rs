@@ -3,6 +3,7 @@ pub mod brief;
 pub mod clock;
 pub mod dataset;
 pub mod error;
+pub mod event_summary;
 pub mod export;
 pub mod mcp;
 pub mod metrics;
