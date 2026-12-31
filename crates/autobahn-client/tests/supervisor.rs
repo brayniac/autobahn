@@ -2591,9 +2591,11 @@ async fn sigterm_commits_no_side_branch_in_a_clone_the_trees_git_names() {
     let j = wait_done(&d, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
     assert!(
-        j.warnings.iter().any(|w| w.contains("side branch push refused")
-            && w.contains("failed its check")
-            && w.contains("the worker's files are kept")),
+        j.warnings
+            .iter()
+            .any(|w| w.contains("side branch push refused")
+                && w.contains("failed its check")
+                && w.contains("the worker's files are kept")),
         "{:?}",
         j.warnings
     );

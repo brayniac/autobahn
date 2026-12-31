@@ -5941,7 +5941,14 @@ mod tests {
         std::fs::write(main.join("a.txt"), "a\n").unwrap();
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "base"]);
-        git(&["worktree", "add", "-q", "-b", "task/a", wt.to_str().unwrap()]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/a",
+            wt.to_str().unwrap(),
+        ]);
         let base = Repo::open(&wt).await.unwrap().head().await.unwrap();
         std::fs::create_dir_all(wt.join("deep/target-poll")).unwrap();
         std::fs::write(
@@ -5953,7 +5960,9 @@ mod tests {
         std::fs::write(wt.join("new.txt"), "NEW-CONTENT\n").unwrap();
         let hooks = t.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let d = worktree_diff(&wt, &main, &hooks, &base, None).await.unwrap();
+        let d = worktree_diff(&wt, &main, &hooks, &base, None)
+            .await
+            .unwrap();
         assert!(d.contains("new.txt") && d.contains("NEW-CONTENT"), "{d}");
         assert!(
             !d.contains("target-poll") && !d.contains("OBJ-CONTENT"),
@@ -5983,7 +5992,14 @@ mod tests {
         git_in(&main, &["commit", "-q", "-m", "base"]);
         git_in(
             &main,
-            &["worktree", "add", "-q", "-b", "task/a", wt.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/a",
+                wt.to_str().unwrap(),
+            ],
         );
         let git = |args: &[&str]| git_in(&wt, args);
         let base = Repo::open(&wt).await.unwrap().head().await.unwrap();
@@ -5997,7 +6013,9 @@ mod tests {
         assert!(seen.is_empty(), "{seen}");
         let hooks = t.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let d = worktree_diff(&wt, &main, &hooks, &base, None).await.unwrap();
+        let d = worktree_diff(&wt, &main, &hooks, &base, None)
+            .await
+            .unwrap();
         assert!(d.contains("WORKER-CHANGE"), "{d}");
     }
 
