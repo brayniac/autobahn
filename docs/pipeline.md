@@ -546,10 +546,10 @@ the owner deferred it (Q3, 2026-12-29).
    data of the task page `/t/{REF}` gains `stage_timeline`;
    `/p/{KEY}/usage.json` gains `by_stage` and `by_actor`; both are shown on
    their pages, the usage views on `/usage?project=KEY` (the project page's
-   usage section is one line linking there since AB-4426). Needs tasks 1 and 2. Acceptance: the replay test of section 5;
-   both usage views equal the sum of all usage rows on a fixture with a failed
-   attempt, a windowed review, a review without usage and an unattributed lead
-   window.
+   usage section is one line linking there since AB-4426). Needs tasks 1
+   and 2. Acceptance: the replay test of section 5; both usage views equal
+   the sum of all usage rows on a fixture with a failed attempt, a windowed
+   review, a review without usage and an unattributed lead window.
 
 ## 10. The owner's answers
 

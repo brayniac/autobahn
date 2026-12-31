@@ -1417,8 +1417,8 @@ mod tests {
     use crate::service::accounting::{SpendKind, UsageTotals};
     use crate::service::scorecard::{KindSource, Scorecard, ScorecardRow};
     use crate::web::usage::{
-        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow, UsageData,
-        UsageLine,
+        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow,
+        UsageData, UsageLine,
     };
     use ts_rs::TS;
 
