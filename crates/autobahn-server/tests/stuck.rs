@@ -1,22 +1,27 @@
 //! The stuck-state scan (AB-4879): each detector sees the stuck shape it is
-//! built for and stays quiet on the healthy shape next to it; findings clear
-//! when the shape goes; a silenced detector is honored; every filing records
-//! an event naming its detector, and none is written to a held task.
+//! built for and stays quiet on the healthy shapes next to it; findings
+//! clear when the shape goes and stay open while a detector may not file;
+//! a silenced detector is honored; every filing records an event naming its
+//! detector, none on a task; a finding is pushed once.
 
 use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
 use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, ClaimCheck, CodeRef, NewAttempt, NewHandoff, NewReview,
-    TaskState, Verdict,
+    Role, TaskState, Verdict,
 };
-use autobahn_server::service::clients::NewClientRegistration;
+use autobahn_server::service::clients::{LeadSettingsUpdate, NewClientRegistration};
+use autobahn_server::service::lead_demand::LeadDemandQuery;
 use autobahn_server::service::leads::NewLeadClaim;
 use autobahn_server::service::stuck::{StuckConfig, StuckFinding, format_report};
-use autobahn_server::service::{ActorSettings, DocScope, NewGroup, NewTask, Service, TaskPatch};
+use autobahn_server::service::{
+    ActorSettings, DocScope, GroupClaim, NewGroup, NewTask, Service, TaskPatch,
+};
 
 /// 2026-12-25T00:00:00Z.
 const T0: i64 = 1_798_156_800_000;
 const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
 const BASE: &str = "93d4dfc0123456789abcdef0123456789abcdef0";
 const REPO: &str = "https://example.com/acme/web.git";
 
@@ -30,7 +35,16 @@ struct World {
     cfg: StuckConfig,
 }
 
+/// A world whose first scan has run (with nothing to find), so later
+/// filings push.
 async fn world() -> World {
+    let w = cold_world().await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    w
+}
+
+/// A world no scan has run in.
+async fn cold_world() -> World {
     let clock = Clock::manual(T0);
     let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
         .await
@@ -86,13 +100,18 @@ async fn client_alive(w: &World) {
 }
 
 async fn task(w: &World, title: &str) -> String {
+    task_with(w, title, TaskState::Ready, vec![]).await
+}
+
+async fn task_with(w: &World, title: &str, state: TaskState, labels: Vec<String>) -> String {
     w.svc
         .create_task(
             &w.alice,
             NewTask {
                 project: "WEB".into(),
                 title: title.into(),
-                state: Some(TaskState::Ready),
+                state: Some(state),
+                labels,
                 ..Default::default()
             },
         )
@@ -102,9 +121,13 @@ async fn task(w: &World, title: &str) -> String {
 }
 
 async fn set_state(w: &World, r: &str, state: TaskState) {
+    set_state_as(w, &w.alice, r, state).await;
+}
+
+async fn set_state_as(w: &World, actor: &Actor, r: &str, state: TaskState) {
     w.svc
         .update_task(
-            &w.alice,
+            actor,
             r,
             TaskPatch {
                 state: Some(state),
@@ -112,6 +135,13 @@ async fn set_state(w: &World, r: &str, state: TaskState) {
                 ..Default::default()
             },
         )
+        .await
+        .unwrap();
+}
+
+async fn sql(w: &World, q: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(q.to_string()))
+        .execute(w.svc.pool())
         .await
         .unwrap();
 }
@@ -133,8 +163,9 @@ async fn open(w: &World, detector: &str) -> Vec<StuckFinding> {
         .collect()
 }
 
-/// The (kind, task id or none, data) of every stuck_* event, oldest first.
-async fn stuck_events(w: &World) -> Vec<(String, Option<String>, serde_json::Value)> {
+/// The (kind, data) of every stuck_* event, oldest first. None is on a
+/// task.
+async fn stuck_events(w: &World) -> Vec<(String, serde_json::Value)> {
     let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT kind, task_id, data FROM events WHERE kind LIKE 'stuck%' ORDER BY id",
     )
@@ -142,17 +173,52 @@ async fn stuck_events(w: &World) -> Vec<(String, Option<String>, serde_json::Val
     .await
     .unwrap();
     rows.into_iter()
-        .map(|(k, t, d)| (k, t, serde_json::from_str(&d).unwrap()))
+        .map(|(k, t, d)| {
+            assert_eq!(t, None, "{k} was written to a task");
+            (k, serde_json::from_str(&d).unwrap())
+        })
         .collect()
+}
+
+async fn found_events(w: &World) -> Vec<serde_json::Value> {
+    stuck_events(w)
+        .await
+        .into_iter()
+        .filter(|e| e.0 == "stuck_found")
+        .map(|e| e.1)
+        .collect()
+}
+
+async fn pushes(w: &World) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE kind = 'lead_alert'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap()
 }
 
 async fn task_id(w: &World, r: &str) -> String {
     let n: i64 = r.rsplit_once('-').unwrap().1.parse().unwrap();
-    sqlx::query_scalar("SELECT id FROM tasks WHERE number = ?")
-        .bind(n)
-        .fetch_one(w.svc.pool())
+    sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id \
+         WHERE p.key = ? AND t.number = ?",
+    )
+    .bind(r.rsplit_once('-').unwrap().0)
+    .bind(n)
+    .fetch_one(w.svc.pool())
+    .await
+    .unwrap()
+}
+
+/// WEB's lead demand has no reasons: a quiet ready_undemanded is quiet for
+/// its own check, not because other demand hides it.
+async fn assert_no_demand(w: &World) {
+    let d = w
+        .svc
+        .lead_demand(&w.alice, "WEB", &LeadDemandQuery::default())
         .await
-        .unwrap()
+        .unwrap();
+    assert!(d.reasons.is_empty(), "{:?}", d.reasons);
+    assert!(d.lead_lease.is_none());
 }
 
 fn agent(session: &str) -> AgentInfo {
@@ -207,6 +273,11 @@ async fn job_run(w: &World, t: &str, job: &str, to: TaskState) -> String {
         .await
         .unwrap();
     let a = w.svc.record_attempt(&w.pi, &attempt(t, job)).await.unwrap();
+    release(w, t, job, to).await;
+    a.id
+}
+
+async fn release(w: &World, t: &str, job: &str, to: TaskState) {
     w.svc
         .release_task(
             &w.pi,
@@ -222,7 +293,30 @@ async fn job_run(w: &World, t: &str, job: &str, to: TaskState) -> String {
         )
         .await
         .unwrap();
-    a.id
+}
+
+fn review() -> NewReview {
+    NewReview {
+        usage_window: None,
+        usage_omitted: None,
+        verdict: Verdict::Accept,
+        findings: vec![],
+        claims: vec![ClaimCheck {
+            claim: "work".into(),
+            supported: true,
+            evidence: None,
+        }],
+        corrected_handoff: None,
+        corrected_by: None,
+        agent: Some(AgentInfo {
+            agent: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        }),
+        prompt_template: None,
+        prompt_template_version: None,
+        usage: None,
+    }
 }
 
 async fn claim_lead(w: &World) {
@@ -240,14 +334,40 @@ async fn claim_lead(w: &World) {
         .unwrap();
 }
 
+/// Let the lead's lease lapse and sweep it: the lead's end is 30 minutes
+/// after its claim.
+async fn lead_lapses(w: &World) {
+    w.clock.advance(31 * MIN);
+    w.svc.sweep_expired_lead_leases().await.unwrap();
+}
+
+async fn leads_enabled(w: &World, on: bool) {
+    w.svc
+        .update_project(
+            &w.alice,
+            "WEB",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&LeadSettingsUpdate {
+                enabled: Some(on),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+}
+
 // ---- demand_unserved ------------------------------------------------------
 
 #[tokio::test]
-async fn demand_unserved_files_demand_no_lead_has_acted_on_for_an_hour() {
+async fn demand_unserved_files_demand_no_lead_has_acted_on_for_two_hours() {
     let w = world().await;
     let t = task(&w, "to review").await;
     set_state(&w, &t, TaskState::Review).await;
-    w.clock.advance(59 * MIN);
+    w.clock.advance(119 * MIN);
     client_alive(&w).await;
     assert!(scan(&w, "demand_unserved").await.is_empty());
     w.clock.advance(MIN);
@@ -255,29 +375,34 @@ async fn demand_unserved_files_demand_no_lead_has_acted_on_for_an_hour() {
     let f = scan(&w, "demand_unserved").await;
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].since, T0);
+    assert!(!f[0].quiet);
     assert!(f[0].text.contains(&format!("review {t}")), "{}", f[0].text);
     // A second scan keeps the one finding and files nothing new.
     w.clock.advance(MIN);
     client_alive(&w).await;
-    assert_eq!(scan(&w, "demand_unserved").await[0].id, f[0].id);
-    let ev = stuck_events(&w).await;
+    let again = scan(&w, "demand_unserved").await;
+    assert_eq!(again[0].id, f[0].id);
+    assert!(again[0].seen_at > f[0].seen_at);
+    let ev = found_events(&w).await;
     assert_eq!(ev.len(), 1, "{ev:?}");
-    assert_eq!(ev[0].0, "stuck_found");
-    assert_eq!(ev[0].2["detector"], "demand_unserved");
-    assert_eq!(ev[0].2["action"], "filed");
-    // One notification for the project.
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE kind = 'lead_alert'")
-        .fetch_one(w.svc.pool())
-        .await
-        .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(ev[0]["action"], "filed");
+    assert_eq!(ev[0]["findings"][0]["detector"], "demand_unserved");
+    assert_eq!(ev[0]["findings"][0]["subject"], "WEB");
+    // One push for the project, linking to the activity page.
+    assert_eq!(pushes(&w).await, 1);
+    let n = w.svc.notifications(10).await.unwrap();
+    assert_eq!(n[0].payload.url, "/activity");
+
+    // No capable client alive: kept open, not cleared.
+    w.clock.advance(10 * MIN);
+    assert_eq!(scan(&w, "demand_unserved").await[0].id, f[0].id);
 
     // The review done: the shape is gone and the finding clears.
     set_state(&w, &t, TaskState::Done).await;
     assert!(scan(&w, "demand_unserved").await.is_empty());
     let ev = stuck_events(&w).await;
     assert_eq!(ev.last().unwrap().0, "stuck_cleared");
-    assert_eq!(ev.last().unwrap().2["reason"], "resolved");
+    assert_eq!(ev.last().unwrap().1["findings"][0]["reason"], "resolved");
     let r = w.svc.stuck_report(&w.alice, None, true).await.unwrap();
     assert_eq!(r.cleared.len(), 1);
     assert_eq!(r.cleared[0].cleared_reason.as_deref(), Some("resolved"));
@@ -289,21 +414,47 @@ async fn demand_unserved_is_quiet_while_a_lead_runs_or_no_client_is_alive() {
     let t = task(&w, "to review").await;
     set_state(&w, &t, TaskState::Review).await;
     // No capable client alive: the no-lead alert files that, not the scan.
-    w.clock.advance(2 * 60 * MIN);
+    w.clock.advance(3 * HOUR);
     assert!(scan(&w, "demand_unserved").await.is_empty());
     // A lead holds the lease.
     client_alive(&w).await;
     claim_lead(&w).await;
     assert!(scan(&w, "demand_unserved").await.is_empty());
-    // The lead's lease lapses: an hour from its end, not from the reason.
-    w.clock.advance(30 * MIN);
-    w.svc.sweep_expired_lead_leases().await.unwrap();
-    w.clock.advance(59 * MIN);
+    // The lead's lease lapses: two hours from its end, not from the reason.
+    lead_lapses(&w).await;
+    w.clock.advance(118 * MIN);
     client_alive(&w).await;
     assert!(scan(&w, "demand_unserved").await.is_empty());
-    w.clock.advance(60 * MIN);
+    w.clock.advance(MIN);
     client_alive(&w).await;
     assert_eq!(scan(&w, "demand_unserved").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lead_detector_does_not_run_with_leads_off() {
+    let w = world().await;
+    let t = task(&w, "to review").await;
+    set_state(&w, &t, TaskState::Review).await;
+    task(&w, "ready").await;
+    leads_enabled(&w, false).await;
+    w.clock.advance(7 * HOUR);
+    client_alive(&w).await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert!(open(&w, "demand_unserved").await.is_empty());
+    assert!(open(&w, "ready_undemanded").await.is_empty());
+    // Back on: both file. Off again: both clear as lead_disabled.
+    leads_enabled(&w, true).await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert_eq!(open(&w, "demand_unserved").await.len(), 1);
+    leads_enabled(&w, false).await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    let r = w.svc.stuck_report(&w.alice, None, true).await.unwrap();
+    assert!(r.open.is_empty(), "{:?}", r.open);
+    assert!(
+        r.cleared
+            .iter()
+            .all(|f| f.cleared_reason.as_deref() == Some("lead_disabled"))
+    );
 }
 
 // ---- ready_undemanded -----------------------------------------------------
@@ -315,14 +466,15 @@ async fn ready_undemanded_files_ready_work_no_demand_reports() {
     w.clock.advance(359 * MIN);
     assert!(scan(&w, "ready_undemanded").await.is_empty());
     w.clock.advance(MIN);
+    assert_no_demand(&w).await;
     let f = scan(&w, "ready_undemanded").await;
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].task.as_deref(), Some(t.as_str()));
     assert_eq!(f[0].since, T0);
-    // The event is on the task: no one holds it.
-    let ev = stuck_events(&w).await;
-    assert_eq!(ev[0].1.as_deref(), Some(task_id(&w, &t).await.as_str()));
-    assert_eq!(ev[0].2["detector"], "ready_undemanded");
+    assert!(!f[0].text.contains("ready_aged"), "{}", f[0].text);
+    let ev = found_events(&w).await;
+    assert_eq!(ev[0]["findings"][0]["detector"], "ready_undemanded");
+    assert_eq!(ev[0]["findings"][0]["subject"], t.as_str());
 
     // Moving it to backlog resolves it.
     set_state(&w, &t, TaskState::Backlog).await;
@@ -330,10 +482,51 @@ async fn ready_undemanded_files_ready_work_no_demand_reports() {
 }
 
 #[tokio::test]
-async fn ready_undemanded_is_quiet_with_demand_a_lead_or_leads_off() {
+async fn ready_undemanded_two_lead_cycles_push_once() {
+    let w = world().await;
+    for n in 0..10 {
+        task(&w, &format!("old {n}")).await;
+    }
+    w.clock.advance(7 * HOUR);
+    assert_eq!(scan(&w, "ready_undemanded").await.len(), 10);
+    assert_eq!(pushes(&w).await, 1);
+    let ids: Vec<String> = open(&w, "ready_undemanded")
+        .await
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    for _ in 0..2 {
+        // A lead runs: the findings stay open, nothing new is filed.
+        client_alive(&w).await;
+        claim_lead(&w).await;
+        let during: Vec<String> = scan(&w, "ready_undemanded")
+            .await
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(during, ids);
+        // It ends leaving them as they were.
+        lead_lapses(&w).await;
+        let after: Vec<String> = scan(&w, "ready_undemanded")
+            .await
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(after, ids);
+    }
+    assert_eq!(pushes(&w).await, 1);
+    let ev = stuck_events(&w).await;
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0].1["count"], 10);
+}
+
+#[tokio::test]
+async fn ready_undemanded_is_not_filed_while_other_demand_or_a_lead_runs() {
     let w = world().await;
     let t = task(&w, "named").await;
-    // Named in Next dispatches: demand reports it.
+    let other = task(&w, "other").await;
+    // Named in Next dispatches: demand reports it, so no ready_undemanded
+    // is filed, for it or for the other task.
     w.svc
         .write_doc(
             &w.lead,
@@ -349,33 +542,81 @@ async fn ready_undemanded_is_quiet_with_demand_a_lead_or_leads_off() {
         )
         .await
         .unwrap();
-    w.clock.advance(7 * 60 * MIN);
-    assert!(scan(&w, "ready_undemanded").await.is_empty());
-    // A task under a live lease is not ready work waiting.
-    let other = task(&w, "other").await;
-    w.clock.advance(7 * 60 * MIN);
+    w.clock.advance(7 * HOUR);
+    assert!(scan(&w, "ready_undemanded").await.is_empty(), "{other}");
+    // The named task goes to backlog: no demand, but a lead holds the
+    // lease, so still nothing is filed.
+    set_state(&w, &t, TaskState::Backlog).await;
     client_alive(&w).await;
     claim_lead(&w).await;
-    assert!(scan(&w, "ready_undemanded").await.is_empty(), "{other}");
-    // Leads off for the project: no lead detector runs there.
+    assert!(scan(&w, "ready_undemanded").await.is_empty());
+    // The lead ends: the other task is filed.
+    lead_lapses(&w).await;
+    let f = scan(&w, "ready_undemanded").await;
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].task.as_deref(), Some(other.as_str()));
+}
+
+#[tokio::test]
+async fn ready_undemanded_leaves_out_what_is_not_waiting_ready_work() {
+    let w = world().await;
+    let proposed = task(&w, "proposed").await;
+    sql(
+        &w,
+        &format!(
+            "UPDATE tasks SET proposed = 1 WHERE id = '{}'",
+            task_id(&w, &proposed).await
+        ),
+    )
+    .await;
+    let held = task(&w, "held").await;
+    sql(
+        &w,
+        &format!(
+            "UPDATE tasks SET lease_actor_id = '{}', lease_expires_at = {} WHERE id = '{}'",
+            w.pi.id,
+            T0 + 100 * HOUR,
+            task_id(&w, &held).await
+        ),
+    )
+    .await;
+    task_with(
+        &w,
+        "owner's",
+        TaskState::Ready,
+        vec!["needs-owner".into()],
+    )
+    .await;
+    task_with(&w, "backlog", TaskState::Backlog, vec![]).await;
+    let grouped = task(&w, "grouped").await;
+    create_group(&w, &grouped, "g19a2b3c4-100-9-0a1b2c3d", 1).await;
+    // A group that ended recently dates the task from its end.
+    let regrouped = task(&w, "regrouped").await;
+    create_group(&w, &regrouped, "g19a2b3c4-100-8-0a1b2c3d", 1).await;
+    w.clock.advance(5 * HOUR);
     w.svc
-        .update_project(
-            &w.alice,
-            "WEB",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
-                enabled: Some(false),
-                ..Default::default()
-            }),
-        )
+        .abandon_group(&w.lead, "g19a2b3c4-100-8-0a1b2c3d", "redo")
         .await
         .unwrap();
-    w.clock.advance(31 * MIN);
-    assert!(scan(&w, "ready_undemanded").await.is_empty());
+    sql(
+        &w,
+        &format!(
+            "UPDATE tasks SET updated_at = {T0} WHERE id = '{}'",
+            task_id(&w, &regrouped).await
+        ),
+    )
+    .await;
+    w.clock.advance(2 * HOUR);
+    assert_no_demand(&w).await;
+    assert!(
+        scan(&w, "ready_undemanded").await.is_empty(),
+        "{:?}",
+        open(&w, "ready_undemanded").await
+    );
+    w.clock.advance(4 * HOUR);
+    let f = scan(&w, "ready_undemanded").await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0].task.as_deref(), Some(regrouped.as_str()));
 }
 
 // ---- attempt_untouched ----------------------------------------------------
@@ -385,77 +626,169 @@ async fn attempt_untouched_files_a_finished_job_nobody_reviewed() {
     let w = world().await;
     let t = task(&w, "worked").await;
     job_run(&w, &t, "job-1", TaskState::Review).await;
-    w.clock.advance(179 * MIN);
+    w.clock.advance(719 * MIN);
     assert!(scan(&w, "attempt_untouched").await.is_empty());
     w.clock.advance(MIN);
     let f = scan(&w, "attempt_untouched").await;
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].task.as_deref(), Some(t.as_str()));
 
-    // A new job claims the task: the finding clears, and the clearing event
-    // is not written to the held task.
+    // A new job claims the task: the finding clears, with no event on the
+    // held task (stuck_events checks).
     w.svc
         .claim_task(&w.pi, &t, None, Some(&agent("job-2")))
         .await
         .unwrap();
     assert!(scan(&w, "attempt_untouched").await.is_empty());
     let ev = stuck_events(&w).await;
-    let cleared: Vec<_> = ev
-        .iter()
-        .filter(|e| e.0 == "stuck_cleared" && e.2["detector"] == "attempt_untouched")
-        .collect();
+    let cleared: Vec<_> = ev.iter().filter(|e| e.0 == "stuck_cleared").collect();
     assert_eq!(cleared.len(), 1, "{ev:?}");
-    assert_eq!(cleared[0].1, None);
+    assert_eq!(cleared[0].1["findings"][0]["detector"], "attempt_untouched");
+}
+
+#[tokio::test]
+async fn attempt_untouched_waits_for_the_lead_and_counts_from_its_end() {
+    let w = world().await;
+    let t = task(&w, "worked").await;
+    job_run(&w, &t, "job-1", TaskState::Review).await;
+    w.clock.advance(11 * HOUR);
+    client_alive(&w).await;
+    claim_lead(&w).await;
+    // Past the threshold, but the lead holds the lease: not filed.
+    for m in [25, 25, 11] {
+        w.clock.advance(m * MIN);
+        w.svc
+            .renew_lead(&w.lead, "WEB", None, "s1")
+            .await
+            .unwrap();
+    }
+    client_alive(&w).await;
+    assert!(scan(&w, "attempt_untouched").await.is_empty());
+    // The lead ends: counted from its end, 12 hours on.
+    lead_lapses(&w).await;
+    assert!(scan(&w, "attempt_untouched").await.is_empty());
+    w.clock.advance(11 * HOUR);
+    assert!(scan(&w, "attempt_untouched").await.is_empty());
+    w.clock.advance(HOUR);
+    let f = scan(&w, "attempt_untouched").await;
+    assert_eq!(f.len(), 1);
+    // The next lead: the open finding stays, and is not filed again.
+    client_alive(&w).await;
+    claim_lead(&w).await;
+    assert_eq!(scan(&w, "attempt_untouched").await[0].id, f[0].id);
+    assert_eq!(found_events(&w).await.len(), 1);
 }
 
 #[tokio::test]
 async fn attempt_untouched_is_quiet_once_reviewed_or_touched() {
     let w = world().await;
-    let reviewed = task(&w, "reviewed").await;
-    let a = job_run(&w, &reviewed, "job-1", TaskState::Review).await;
-    w.svc
-        .review_attempt(
-            &w.lead,
-            &reviewed,
-            &a,
-            &NewReview {
-                usage_window: None,
-                usage_omitted: None,
-                verdict: Verdict::Accept,
-                findings: vec![],
-                claims: vec![ClaimCheck {
-                    claim: "work".into(),
-                    supported: true,
-                    evidence: None,
-                }],
-                corrected_handoff: None,
-                corrected_by: None,
-                agent: Some(AgentInfo {
-                    agent: "claude-code".into(),
-                    model: Some("claude-opus-5-5".into()),
-                    ..Default::default()
-                }),
-                prompt_template: None,
-                prompt_template_version: None,
-                usage: None,
-            },
-        )
-        .await
-        .unwrap();
     // Sent back by the lead without a review: another actor touched it.
     let touched = task(&w, "touched").await;
     job_run(&w, &touched, "job-2", TaskState::Review).await;
     set_state(&w, &touched, TaskState::Ready).await;
-    // Blocked on purpose.
+    // Sent back by a lead that shares the job's token, after the release.
+    let shared = task(&w, "shared").await;
+    job_run(&w, &shared, "job-4", TaskState::Review).await;
+    set_state_as(&w, &w.pi, &shared, TaskState::Ready).await;
+    // Blocked on purpose; canceled.
     let blocked = task(&w, "blocked").await;
     job_run(&w, &blocked, "job-3", TaskState::Blocked).await;
-    w.clock.advance(10 * 60 * MIN);
+    let canceled = task(&w, "canceled").await;
+    job_run(&w, &canceled, "job-5", TaskState::Canceled).await;
+    // Completed by the job itself.
+    let done = task(&w, "done").await;
+    w.svc
+        .claim_task(&w.pi, &done, None, Some(&agent("job-6")))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&done, "job-6"))
+        .await
+        .unwrap();
+    w.svc
+        .complete_task(&w.pi, &done, "done", None, Some(&agent("job-6")))
+        .await
+        .unwrap();
+    // Reviewed, with no other event (the review row alone).
+    let reviewed = task(&w, "reviewed").await;
+    let a = job_run(&w, &reviewed, "job-7", TaskState::Review).await;
+    sql(
+        &w,
+        &format!(
+            "INSERT INTO reviews (id, attempt_id, actor_id, verdict, findings, claims, \
+             created_at) VALUES ('r1', '{a}', '{}', 'accept', '[]', '[]', {T0})",
+            w.lead.id
+        ),
+    )
+    .await;
+    w.clock.advance(13 * HOUR);
+    let f = scan(&w, "attempt_untouched").await;
+    assert!(f.is_empty(), "{f:?}");
+}
+
+#[tokio::test]
+async fn attempt_untouched_reads_the_newest_attempt_and_ignores_the_sweep() {
+    let w = world().await;
+    // The first attempt reviewed, the newest not.
+    let t = task(&w, "twice").await;
+    let a = job_run(&w, &t, "job-1", TaskState::Review).await;
+    w.svc
+        .review_attempt(&w.lead, &t, &a, &review())
+        .await
+        .unwrap();
+    w.clock.advance(MIN);
+    job_run(&w, &t, "job-2", TaskState::Review).await;
+    // A job whose lease ran out after its attempt: the sweep's event (no
+    // actor) is not a touch, nor are the job's own events before it.
+    let lapsed = task(&w, "lapsed").await;
+    w.svc
+        .claim_task(&w.pi, &lapsed, None, Some(&agent("job-3")))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&lapsed, "job-3"))
+        .await
+        .unwrap();
+    w.svc.log_progress(&w.pi, &lapsed, "wrapping up").await.unwrap();
+    w.clock.advance(31 * MIN);
+    w.svc.sweep_expired_leases().await.unwrap();
+    w.clock.advance(12 * HOUR);
+    let f = scan(&w, "attempt_untouched").await;
+    let tasks: Vec<_> = f.iter().filter_map(|f| f.task.clone()).collect();
+    assert_eq!(tasks, [t.clone(), lapsed.clone()], "{f:?}");
+}
+
+#[tokio::test]
+async fn attempt_untouched_is_quiet_while_its_group_runs() {
+    let w = world().await;
+    let t = task(&w, "grouped").await;
+    let g = "g19a2b3c4-100-3-0a1b2c3d";
+    create_group(&w, &t, g, 2).await;
+    w.svc
+        .claim_task_in(
+            &w.pi,
+            &t,
+            None,
+            Some(&agent("19a2b3c4-100-3-0a1b2c3d")),
+            Some(&GroupClaim {
+                group: g.into(),
+                slot: 0,
+            }),
+        )
+        .await
+        .unwrap();
+    let mut a = attempt(&t, "19a2b3c4-100-3-0a1b2c3d");
+    a.job_id = Some("19a2b3c4-100-3-0a1b2c3d".into());
+    w.svc.record_attempt(&w.pi, &a).await.unwrap();
+    release(&w, &t, "19a2b3c4-100-3-0a1b2c3d", TaskState::Ready).await;
+    w.clock.advance(13 * HOUR);
     assert!(scan(&w, "attempt_untouched").await.is_empty());
+    assert_eq!(open(&w, "group_idle").await.len(), 1);
 }
 
 // ---- group_idle -----------------------------------------------------------
 
-async fn create_group(w: &World, t: &str, g: &str) {
+async fn create_group(w: &World, t: &str, g: &str, slots: usize) {
     w.svc
         .create_group(
             &w.lead,
@@ -467,7 +800,7 @@ async fn create_group(w: &World, t: &str, g: &str) {
                 handoff_id: None,
                 prompt_sha256: "a".repeat(64),
                 task_text_sha256: "b".repeat(64),
-                workers: vec!["pi".into()],
+                workers: vec!["pi".into(); slots],
             },
         )
         .await
@@ -478,58 +811,271 @@ async fn create_group(w: &World, t: &str, g: &str) {
 async fn group_idle_files_an_open_group_with_no_job_and_no_activity() {
     let w = world().await;
     let t = task(&w, "grouped").await;
-    create_group(&w, &t, "g19a2b3c4-100-1-0a1b2c3d").await;
+    create_group(&w, &t, "g19a2b3c4-100-1-0a1b2c3d", 1).await;
     w.clock.advance(29 * MIN);
     assert!(scan(&w, "group_idle").await.is_empty());
     w.clock.advance(MIN);
     let f = scan(&w, "group_idle").await;
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0].group.as_deref(), Some("g19a2b3c4-100-1-0a1b2c3d"));
-    // The scan's own event on the task does not count as activity.
     w.clock.advance(MIN);
     assert_eq!(scan(&w, "group_idle").await.len(), 1);
+    // Abandoning, with no slot claimed, is still idle; finished is not.
+    sql(
+        &w,
+        "UPDATE attempt_groups SET state = 'abandoning' WHERE id = 'g19a2b3c4-100-1-0a1b2c3d'",
+    )
+    .await;
+    assert_eq!(scan(&w, "group_idle").await.len(), 1);
+    sql(
+        &w,
+        "UPDATE attempt_groups SET state = 'finished' WHERE id = 'g19a2b3c4-100-1-0a1b2c3d'",
+    )
+    .await;
+    assert!(scan(&w, "group_idle").await.is_empty());
 }
 
 #[tokio::test]
-async fn group_idle_is_quiet_while_a_slot_runs() {
+async fn group_idle_is_quiet_while_a_slot_is_claimed() {
     let w = world().await;
     let t = task(&w, "grouped").await;
     let g = "g19a2b3c4-100-2-0a1b2c3d";
-    create_group(&w, &t, g).await;
+    create_group(&w, &t, g, 1).await;
     w.svc
         .claim_task_in(
             &w.pi,
             &t,
             None,
             Some(&agent("19a2b3c4-100-2-0a1b2c3d")),
-            Some(&autobahn_server::service::GroupClaim {
+            Some(&GroupClaim {
                 group: g.into(),
                 slot: 0,
             }),
         )
         .await
         .unwrap();
-    w.clock.advance(20 * MIN);
-    w.svc.log_progress(&w.pi, &t, "working").await.unwrap();
-    w.clock.advance(20 * MIN);
+    // The task's lease has lapsed unswept, so the task is unheld; the slot
+    // is still claimed.
+    w.clock.advance(40 * MIN);
     assert!(scan(&w, "group_idle").await.is_empty());
 }
 
-// ---- silencing, the report, visibility ------------------------------------
+#[tokio::test]
+async fn group_idle_is_quiet_while_its_task_is_held_or_moving() {
+    let w = world().await;
+    // Held outside the group.
+    let held = task(&w, "held").await;
+    create_group(&w, &held, "g19a2b3c4-100-4-0a1b2c3d", 1).await;
+    sql(
+        &w,
+        &format!(
+            "UPDATE tasks SET lease_actor_id = '{}', lease_expires_at = {} WHERE id = '{}'",
+            w.pi.id,
+            T0 + 100 * HOUR,
+            task_id(&w, &held).await
+        ),
+    )
+    .await;
+    // An event on the task, 20 minutes in.
+    let moving = task(&w, "moving").await;
+    create_group(&w, &moving, "g19a2b3c4-100-5-0a1b2c3d", 1).await;
+    // A slot claimed 20 minutes in, ended since without an event.
+    let slot = task(&w, "slot").await;
+    create_group(&w, &slot, "g19a2b3c4-100-6-0a1b2c3d", 1).await;
+    w.clock.advance(20 * MIN);
+    w.svc
+        .update_task(
+            &w.alice,
+            &moving,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sql(
+        &w,
+        &format!(
+            "UPDATE group_jobs SET claimed_at = {} WHERE group_id = 'g19a2b3c4-100-6-0a1b2c3d'",
+            T0 + 20 * MIN
+        ),
+    )
+    .await;
+    w.clock.advance(20 * MIN);
+    assert!(scan(&w, "group_idle").await.is_empty());
+    w.clock.advance(10 * MIN);
+    let f = scan(&w, "group_idle").await;
+    let groups: Vec<_> = f.iter().filter_map(|f| f.group.clone()).collect();
+    assert_eq!(
+        groups,
+        ["g19a2b3c4-100-5-0a1b2c3d", "g19a2b3c4-100-6-0a1b2c3d"]
+    );
+}
+
+// ---- pushes, failures, silencing, the report ------------------------------
+
+#[tokio::test]
+async fn the_first_scan_files_quietly_in_one_event() {
+    let w = cold_world().await;
+    for n in 0..30 {
+        task(&w, &format!("old {n}")).await;
+    }
+    w.clock.advance(7 * HOUR);
+    let f = scan(&w, "ready_undemanded").await;
+    assert_eq!(f.len(), 30);
+    assert!(f.iter().all(|f| f.quiet));
+    assert_eq!(pushes(&w).await, 0);
+    let ev = found_events(&w).await;
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0]["count"], 30);
+    assert!(
+        ev[0]["text"].as_str().unwrap().ends_with("and 20 more"),
+        "{}",
+        ev[0]["text"]
+    );
+    // The project brief's recent events are not all the scan's.
+    let brief = w.svc.project_brief(&w.alice, "WEB").await.unwrap();
+    let stuck = brief
+        .recent_events
+        .iter()
+        .filter(|e| e.kind.starts_with("stuck"))
+        .count();
+    assert_eq!(stuck, 1);
+    assert!(format_report(&w.svc.stuck_report_admin(None, false).await.unwrap())
+        .contains("not pushed"));
+    // A later finding is pushed.
+    let t = task(&w, "new").await;
+    w.clock.advance(7 * HOUR);
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert_eq!(pushes(&w).await, 1);
+    let n = w.svc.notifications(10).await.unwrap();
+    assert!(n[0].payload.alert.as_deref().unwrap().contains(&t), "{n:?}");
+}
+
+#[tokio::test]
+async fn the_same_shape_seen_again_is_not_pushed_again() {
+    let w = world().await;
+    task(&w, "parked").await;
+    w.clock.advance(7 * HOUR);
+    assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
+    assert_eq!(pushes(&w).await, 1);
+    // Silenced and lifted: cleared, then filed again with the same since.
+    w.svc
+        .stuck_silence(&w.alice, "WEB", "ready_undemanded", true, Some("a while"))
+        .await
+        .unwrap();
+    w.svc
+        .stuck_silence(&w.alice, "WEB", "ready_undemanded", false, None)
+        .await
+        .unwrap();
+    let f = scan(&w, "ready_undemanded").await;
+    assert_eq!(f.len(), 1);
+    assert!(f[0].quiet);
+    assert_eq!(pushes(&w).await, 1);
+}
+
+#[tokio::test]
+async fn a_failing_project_is_counted_and_the_scan_goes_on() {
+    let w = world().await;
+    // OPS is scanned first; its filing fails.
+    w.svc
+        .create_task(
+            &w.bob,
+            NewTask {
+                project: "OPS".into(),
+                title: "ops ready".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    task(&w, "web ready").await;
+    let ops: String = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'OPS'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    sql(
+        &w,
+        &format!(
+            "CREATE TRIGGER boom BEFORE INSERT ON stuck_findings \
+             WHEN NEW.project_id = '{ops}' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        ),
+    )
+    .await;
+    w.clock.advance(7 * HOUR);
+    let s = w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert_eq!((s.projects, s.failed, s.raised), (2, 1, 1));
+    assert_eq!(open(&w, "ready_undemanded").await.len(), 1);
+    let r = w.svc.stuck_report_admin(None, false).await.unwrap();
+    assert_eq!(r.last_scan.as_ref().unwrap().failed, Some(1));
+    assert!(format_report(&r).contains("1 project(s) failed"));
+}
+
+#[tokio::test]
+async fn a_lost_push_is_sent_by_the_next_scan() {
+    let w = world().await;
+    task(&w, "ready").await;
+    sql(
+        &w,
+        "CREATE TRIGGER nopush BEFORE INSERT ON notifications \
+         BEGIN SELECT RAISE(ABORT, 'down'); END",
+    )
+    .await;
+    w.clock.advance(7 * HOUR);
+    assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
+    assert_eq!(pushes(&w).await, 0);
+    sql(&w, "DROP TRIGGER nopush").await;
+    w.clock.advance(5 * MIN);
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert_eq!(pushes(&w).await, 1);
+    w.clock.advance(5 * MIN);
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert_eq!(pushes(&w).await, 1);
+}
+
+#[tokio::test]
+async fn a_merged_project_s_finding_is_not_pushed_again() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "APP", "App", "", None)
+        .await
+        .unwrap();
+    task(&w, "moves").await;
+    w.clock.advance(7 * HOUR);
+    assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
+    assert_eq!(pushes(&w).await, 1);
+    w.svc
+        .merge_project("WEB", "APP", &Default::default())
+        .await
+        .unwrap();
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    let r = w.svc.stuck_report(&w.alice, Some("APP"), false).await.unwrap();
+    assert_eq!(r.open.len(), 1, "{r:?}");
+    assert!(r.open[0].quiet);
+    assert_eq!(pushes(&w).await, 1);
+}
 
 #[tokio::test]
 async fn a_silenced_detector_is_honored_per_project() {
     let w = world().await;
     let t = task(&w, "parked").await;
-    w.clock.advance(7 * 60 * MIN);
+    w.clock.advance(7 * HOUR);
     assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
-    // Silencing needs a reason, and clears the open finding at once.
-    assert!(matches!(
-        w.svc
-            .stuck_silence(&w.alice, "WEB", "ready_undemanded", true, None)
-            .await,
-        Err(Error::Invalid(_))
-    ));
+    // Silencing needs a reason with no control characters, and clears the
+    // open finding at once.
+    for bad in [None, Some(""), Some("ok\nWEB group_idle since forged")] {
+        assert!(
+            matches!(
+                w.svc
+                    .stuck_silence(&w.alice, "WEB", "ready_undemanded", true, bad)
+                    .await,
+                Err(Error::Invalid(_))
+            ),
+            "{bad:?}"
+        );
+    }
     assert!(matches!(
         w.svc
             .stuck_silence(&w.alice, "WEB", "nope", true, Some("x"))
@@ -545,7 +1091,7 @@ async fn a_silenced_detector_is_honored_per_project() {
     assert_eq!(s[0].reason, "parked");
     assert!(open(&w, "ready_undemanded").await.is_empty());
     // Later scans file nothing for it.
-    w.clock.advance(60 * MIN);
+    w.clock.advance(HOUR);
     assert!(scan(&w, "ready_undemanded").await.is_empty());
     let cleared = w
         .svc
@@ -559,7 +1105,7 @@ async fn a_silenced_detector_is_honored_per_project() {
     assert_eq!(cleared.silenced.len(), 1);
     // Other detectors still run in WEB.
     job_run(&w, &t, "job-1", TaskState::Review).await;
-    w.clock.advance(3 * 60 * MIN);
+    w.clock.advance(12 * HOUR);
     assert_eq!(scan(&w, "attempt_untouched").await.len(), 1);
     // Lifting the silence brings it back.
     set_state(&w, &t, TaskState::Ready).await;
@@ -568,7 +1114,7 @@ async fn a_silenced_detector_is_honored_per_project() {
         .stuck_silence(&w.alice, "WEB", "ready_undemanded", false, None)
         .await
         .unwrap();
-    w.clock.advance(7 * 60 * MIN);
+    w.clock.advance(7 * HOUR);
     let f = scan(&w, "ready_undemanded").await;
     assert!(
         f.iter().any(|f| f.task.as_deref() == Some(other.as_str())),
@@ -580,7 +1126,7 @@ async fn a_silenced_detector_is_honored_per_project() {
 }
 
 #[tokio::test]
-async fn a_held_actor_cannot_silence() {
+async fn a_held_actor_or_a_job_worker_cannot_silence() {
     let w = world().await;
     let (held, _) = w
         .svc
@@ -602,27 +1148,58 @@ async fn a_held_actor_cannot_silence() {
             .await,
         Err(Error::Forbidden(_))
     ));
+    let (_, token) = w
+        .svc
+        .create_role_token("alice", Some("integrator"), "", Role::Integrator)
+        .await
+        .unwrap();
+    let integrator = w.svc.authenticate(&token).await.unwrap();
+    let t = task(&w, "job").await;
+    let tokens = w
+        .svc
+        .mint_job_token(&integrator, &t, "19a2b3c4-100-7-0a1b2c3d")
+        .await
+        .unwrap();
+    let worker = w
+        .svc
+        .authenticate(tokens.worker_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    match w
+        .svc
+        .stuck_silence(&worker, "WEB", "group_idle", true, Some("x"))
+        .await
+    {
+        Err(Error::Forbidden(m)) => assert!(m.contains("stuck_silence"), "{m}"),
+        other => panic!("expected forbidden, got {other:?}"),
+    }
 }
 
 #[tokio::test]
 async fn the_report_shows_the_last_scan_to_those_who_see_the_project() {
     let w = world().await;
-    let r = w.svc.stuck_report(&w.alice, None, false).await.unwrap();
+    let cold = cold_world().await;
+    let r = cold.svc.stuck_report(&cold.alice, None, false).await.unwrap();
     assert!(r.last_scan.is_none());
     assert!(format_report(&r).contains("no stuck scan has run"));
     task(&w, "ready").await;
-    w.clock.advance(7 * 60 * MIN);
+    w.clock.advance(7 * HOUR);
     let s = w.svc.stuck_scan(&w.cfg).await.unwrap();
-    assert_eq!((s.projects, s.raised, s.open), (2, 1, 1));
+    assert_eq!((s.projects, s.raised, s.open, s.failed), (2, 1, 1, 0));
     let r = w.svc.stuck_report(&w.alice, None, false).await.unwrap();
     let last = r.last_scan.as_ref().unwrap();
-    assert_eq!((last.projects, last.raised, last.open), (2, 1, 1));
+    // A member sees the open count over what it can see, and no counts over
+    // every project.
+    assert_eq!(last.open, 1);
+    assert_eq!((last.projects, last.raised, last.cleared), (None, None, None));
     assert_eq!(r.open.len(), 1);
     let text = format_report(&r);
     assert!(text.contains("WEB ready_undemanded"), "{text}");
-    // bob sees the scan but not WEB's findings, and cannot name WEB.
+    // bob sees the scan's times but nothing of WEB, and cannot name WEB.
     let r = w.svc.stuck_report(&w.bob, None, false).await.unwrap();
-    assert!(r.last_scan.is_some() && r.open.is_empty());
+    let last = r.last_scan.as_ref().unwrap();
+    assert_eq!((last.open, last.raised), (0, None));
+    assert!(r.open.is_empty());
     assert!(
         w.svc
             .stuck_report(&w.bob, Some("WEB"), false)
@@ -630,22 +1207,17 @@ async fn the_report_shows_the_last_scan_to_those_who_see_the_project() {
             .is_err()
     );
     // The admin report sees all.
-    assert_eq!(
-        w.svc
-            .stuck_report_admin(None, false)
-            .await
-            .unwrap()
-            .open
-            .len(),
-        1
-    );
+    let r = w.svc.stuck_report_admin(None, false).await.unwrap();
+    assert_eq!(r.open.len(), 1);
+    let last = r.last_scan.as_ref().unwrap();
+    assert_eq!((last.projects, last.raised), (Some(2), Some(1)));
 }
 
 #[tokio::test]
 async fn a_paused_project_has_its_findings_cleared() {
     let w = world().await;
     task(&w, "ready").await;
-    w.clock.advance(7 * 60 * MIN);
+    w.clock.advance(7 * HOUR);
     assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
     w.svc
         .update_project(
@@ -670,6 +1242,7 @@ async fn a_paused_project_has_its_findings_cleared() {
         r.cleared[0].cleared_reason.as_deref(),
         Some("project_inactive")
     );
+    assert_eq!(stuck_events(&w).await.last().unwrap().0, "stuck_cleared");
 }
 
 #[test]
@@ -677,6 +1250,8 @@ fn thresholds_come_from_config() {
     let c = StuckConfig::with_overrides(&["attempt_untouched=10".into()]).unwrap();
     assert_eq!(c.minutes("attempt_untouched"), 10);
     assert_eq!(c.minutes("group_idle"), 30);
+    assert_eq!(StuckConfig::default().minutes("demand_unserved"), 120);
+    assert_eq!(StuckConfig::default().minutes("attempt_untouched"), 720);
 }
 
 #[tokio::test]
@@ -751,7 +1326,8 @@ mod http {
         let r = call("stuck_findings", json!({ "project": "WEB" })).await;
         assert_ne!(r.is_error, Some(true), "{:?}", r.content);
         let v = r.structured_content.unwrap();
-        assert_eq!(v["last_scan"]["projects"], 1);
+        assert_eq!(v["last_scan"]["open"], 0);
+        assert_eq!(v["last_scan"]["projects"], Value::Null);
         assert_eq!(v["silenced"][0]["detector"], "group_idle");
 
         let resp = reqwest::Client::new()
