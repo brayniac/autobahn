@@ -1213,6 +1213,68 @@ async fn billing_keys_are_dropped_even_if_a_config_lists_them() {
     assert!(!we.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
 }
 
+/// AB-4316: the allowlist every worker's environment is cut down to
+/// (`BASE_ENV`), read from the environment the client was started with, as
+/// `main.rs` passes it. The names are written out here, not taken from
+/// `BASE_ENV`, so a name dropped from the list fails. A billing variable
+/// and an unlisted one stay out; a name in the worker's `env` comes in.
+#[tokio::test]
+async fn every_worker_gets_the_base_environment_and_nothing_else() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut w = worker(&good);
+    w.env = vec!["LISTED_VAR".into()];
+    let base = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ];
+    let mut env: Vec<(String, String)> = base
+        .iter()
+        .map(|k| (k.to_string(), format!("v-{k}")))
+        .collect();
+    for k in [
+        "LISTED_VAR",
+        "UNLISTED_VAR",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_BASE_URL",
+    ] {
+        env.push((k.into(), format!("v-{k}")));
+    }
+    let d = Dispatcher::with_options(
+        Config::default(),
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
+    let mut got: Vec<String> = d
+        .worker_env(&w)
+        .into_iter()
+        .map(|(k, v)| {
+            assert_eq!(v, format!("v-{k}"));
+            k
+        })
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = base.iter().map(|k| k.to_string()).collect();
+    want.push("LISTED_VAR".into());
+    want.sort();
+    assert_eq!(got, want);
+}
+
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
 /// test binary is a child subreaper (test-support/hygiene.rs), so a killed
 /// grandchild becomes this process's child and stays unreaped, and `kill -0`
@@ -8377,6 +8439,19 @@ fn linux_isolated(
     w: WorkerConfig,
     opts: Options,
 ) -> (Arc<Dispatcher>, tempfile::TempDir) {
+    linux_isolated_with(s, w, opts, Config::default(), &[])
+}
+
+/// [`linux_isolated`] with `cfg` as the starting config and `extra` in the
+/// client's environment, each replacing the test process's own value.
+#[cfg(target_os = "linux")]
+fn linux_isolated_with(
+    s: &Setup,
+    w: WorkerConfig,
+    opts: Options,
+    mut cfg: Config,
+    extra: &[(&str, String)],
+) -> (Arc<Dispatcher>, tempfile::TempDir) {
     let home = s.tmp.path().canonicalize().unwrap().join("home");
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(home.join(".ssh/id_canary"), "secret\n").unwrap();
@@ -8387,13 +8462,14 @@ fn linux_isolated(
         "[workers.x]\nagent = \"pi\"\ncommand = [\"x\"]\ntoken = \"dummy-secret\"\n",
     )
     .unwrap();
-    let mut cfg = Config::default();
     cfg.workers.insert("pi-local".into(), w);
     cfg.isolation.enabled = true;
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| !["HOME", "XDG_CONFIG_HOME", "AUTOBAHN_CONFIG"].contains(&k.as_str()))
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
         .collect();
     env.push(("HOME".into(), home.display().to_string()));
+    env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
     let state = tempfile::Builder::new()
         .prefix("ab")
@@ -8408,6 +8484,139 @@ fn linux_isolated(
         opts,
     );
     (d, state)
+}
+
+/// AB-4316: what the sandbox reads from the worker's environment
+/// (`sandbox::prepare_job`). `CARGO_HOME` names the cargo config copied
+/// into the job's own, `PI_CODING_AGENT_DIR` the pi models copied into the
+/// job's agent directory, `AUTOBAHN_GATEWAY_URL` (from `[gateway] url`) a
+/// TCP port the ruleset allows, and `CARGO_TARGET_DIR` (set by dispatch) a
+/// tree the worker may write. Each is set in the client's environment or
+/// config, not on the struct the sandbox reads.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_job_takes_what_its_sandbox_reads_from_the_environment() {
+    let s = setup().await;
+    if !linux_sandbox_usable() {
+        return;
+    }
+    let shared = s.tmp.path().join("shared");
+    let cargo = shared.join("cargo");
+    let pi = shared.join("pi-agent");
+    std::fs::create_dir_all(&cargo).unwrap();
+    std::fs::create_dir_all(&pi).unwrap();
+    std::fs::write(cargo.join("config.toml"), "# cargo-ab4316\n").unwrap();
+    std::fs::write(pi.join("models.json"), "{\"pi-ab4316\":1}\n").unwrap();
+    let token_file = s.tmp.path().join("gateway-token");
+    std::fs::write(&token_file, "gw-token\n").unwrap();
+    let probe = script(
+        &s,
+        "isolated-env.sh",
+        r#"{
+  cat "$CARGO_HOME/config.toml"
+  cat "$PI_CODING_AGENT_DIR/models.json"
+  case "$CARGO_HOME" in "$AUTOBAHN_JOB_DIR"/*) echo "cargo home in job dir" ;; esac
+  case "$PI_CODING_AGENT_DIR" in "$AUTOBAHN_JOB_DIR"/*) echo "pi dir in job dir" ;; esac
+  mkdir -p "$CARGO_TARGET_DIR" && ( : > "$CARGO_TARGET_DIR/built" ) 2>/dev/null && echo "target written"
+} > probe.txt
+git add probe.txt && git commit -q -m "probe"
+printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#,
+    );
+    let mut w = worker(&probe);
+    w.env = vec!["CARGO_HOME".into(), "PI_CODING_AGENT_DIR".into()];
+    w.gateway = true;
+    let cfg = Config {
+        gateway: GatewayConfig {
+            url: Some("http://127.0.0.1:47316".into()),
+            token_file: Some(token_file),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let extra = [
+        ("CARGO_HOME", cargo.display().to_string()),
+        ("PI_CODING_AGENT_DIR", pi.display().to_string()),
+    ];
+    let (d, state_dir) = linux_isolated_with(&s, w, opts(None), cfg, &extra);
+    let state = state_dir.path().to_path_buf();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let spec: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("supervisors").join(&job.id).join("spec.json")).unwrap(),
+    )
+    .unwrap();
+    let ports = &spec["sandbox"]["ruleset"]["tcp_ports"];
+    assert!(
+        ports
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_u64() == Some(47316)),
+        "{ports}"
+    );
+    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
+    assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
+    let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
+    for want in [
+        "# cargo-ab4316",
+        "{\"pi-ab4316\":1}",
+        "cargo home in job dir",
+        "pi dir in job dir",
+        "target written",
+    ] {
+        assert!(probe.contains(want), "{want:?} not in\n{probe}");
+    }
+}
+
+/// AB-4316: an isolated Claude Code worker. Without `CLAUDE_CODE_OAUTH_TOKEN`
+/// in its environment the dispatch is refused; with it, the profile named
+/// by `CLAUDE_CONFIG_DIR` in the client's environment is what the job's own
+/// config directory links to.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_claude_worker_needs_its_token_and_links_its_profile() {
+    let s = setup().await;
+    if !linux_sandbox_usable() {
+        return;
+    }
+    let profile = s.tmp.path().join("profile-ab4316");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("settings.json"), "{\"ab4316\":true}\n").unwrap();
+    let probe = script(
+        &s,
+        "isolated-claude.sh",
+        r#"{
+  cat "$CLAUDE_CONFIG_DIR/settings.json"
+  case "$CLAUDE_CONFIG_DIR" in "$AUTOBAHN_JOB_DIR"/*) echo "config dir in job dir" ;; esac
+} > probe.txt
+git add probe.txt && git commit -q -m "probe"
+printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#,
+    );
+    let mut w = worker(&probe);
+    w.agent = "claude-code".into();
+    w.billing = Billing::Subscription;
+    w.env = vec!["CLAUDE_CONFIG_DIR".into()];
+    let extra = [("CLAUDE_CONFIG_DIR", profile.display().to_string())];
+    let (d, _state) = linux_isolated_with(&s, w.clone(), opts(None), Config::default(), &extra);
+    let e = format!(
+        "{:#}",
+        d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err()
+    );
+    assert!(e.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{e}");
+    w.set_env
+        .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "dummy-oauth".into());
+    let (d, state_dir) = linux_isolated_with(&s, w, opts(None), Config::default(), &extra);
+    let state = state_dir.path().to_path_buf();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
+    assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
+    let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
+    for want in ["{\"ab4316\":true}", "config dir in job dir"] {
+        assert!(probe.contains(want), "{want:?} not in\n{probe}");
+    }
 }
 
 /// An isolated dispatch on Linux (AB-2518): the stub worker cannot read a
@@ -9615,11 +9824,18 @@ async fn client_toml_keys_the_supervisor_reads_reach_spec_json() {
         format!(
             r#"
 autobahn_mcp_servers = ["top"]
+allow_api_billing = true
+
+[subscriptions.anthropic.api_credit]
+grant_usd = 100
+cycle_day = 14
+reserve_usd = 0
 
 [workers.pi-local]
 agent = "pi"
 model = "qwen3-coder"
-billing = "local"
+billing = "api"
+api_credit = "anthropic"
 headless = true
 command = ["sh", {slow:?}, "{{prompt}}"]
 token_env = "WORKER_TOKEN"
@@ -9627,6 +9843,7 @@ max_minutes = 3
 idle_timeout_minutes = 2
 result_grace_seconds = 9
 trajectory_format = "claude-stream-json"
+trajectory_stdout = true
 gateway = true
 autobahn_mcp_servers = ["own"]
 
@@ -9655,7 +9872,7 @@ tmux = "/opt/tmux-ab4316"
     )
     .unwrap();
     let cfg = Config::load(&path).unwrap();
-    let d = dispatcher_cfg(&s, cfg, opts(None));
+    let d = dispatcher_cfg(&s, cfg, credit_opts());
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let spec: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
@@ -9673,6 +9890,7 @@ tmux = "/opt/tmux-ab4316"
     assert_eq!(spec["idle_timeout_ms"], 2 * 60_000, "{spec}");
     assert_eq!(spec["result_grace_ms"], 9_000, "{spec}");
     assert_eq!(spec["autobahn_mcp_servers"], serde_json::json!(["own"]));
+    assert_eq!(spec["api_credit"], "anthropic", "{spec}");
     assert_eq!(spec["gateway"]["url"], "http://127.0.0.1:9", "{spec}");
     assert_eq!(
         spec["gateway"]["token_file"],
@@ -9694,5 +9912,6 @@ tmux = "/opt/tmux-ab4316"
     assert_eq!(spec["leads_tmux"], "/opt/tmux-ab4316", "{spec}");
     let w = &spec["worker_config"];
     assert_eq!(w["trajectory_format"], "claude-stream-json", "{spec}");
+    assert_eq!(w["trajectory_stdout"], true, "{spec}");
     assert_eq!(w["timeout_minutes"], 3, "{spec}");
 }

@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-30
-updated: 2026-12-30
+updated: 2026-12-31
 task: AB-4316
 branch: task/ab-4316
 prs: []
@@ -28,7 +28,14 @@ method to autobahn-client:
 
 This applies a method. It did not start from a known bug. The refuting
 result would be that every surface already had a loader-level test. That is
-not the outcome: 15 keys and two copy paths had none (below).
+not the outcome: 23 keys, two copy paths, the 12 `BASE_ENV` names other
+than `PATH` and `HOME`, and 11 other environment variables had none
+(below). Five of those variables still have none ("Left to do").
+
+"Tested" here means that a test fails when the loader drops the key: it
+sets the key in text to a value other than the default and asserts on that
+value or its effect. A test that parses the key and asserts nothing about
+it, or asserts only the default, does not count.
 
 ## Outcome
 
@@ -40,8 +47,8 @@ not the outcome: 15 keys and two copy paths had none (below).
 - Two places copy the config after the parse, and those are where an A1 can
   happen here:
   1. The sandboxed worker's client reads a copy of client.toml
-     (`Config::worker_view`, written as TOML at `dispatch.rs:1789`). `toml`
-     leaves out each `skip_serializing` field of `WorkerConfig`
+     (`Config::worker_view`, written as TOML by `Dispatcher::dispatch_job`).
+     `toml` leaves out each `skip_serializing` field of `WorkerConfig`
      (`subscription`, `api_credit`, `idle_timeout_minutes`,
      `result_grace_seconds`, `gateway`, `needs_lease`,
      `autobahn_mcp_servers`). The doc comment said "every field but
@@ -50,16 +57,17 @@ not the outcome: 15 keys and two copy paths had none (below).
      the views with `serde_json::to_value`, which skips the same fields, so
      it could not see the loss. Nothing a worker's client does reads those
      fields: it serves `list_workers` (agent, model, billing, notes and
-     `WorkerConfig::check`, which reads none of them; `dispatch.rs:952`),
-     `job_status`, `wait_job` and `extend_job` (job files, not the config),
-     and `review_tier` (`[review]`, left out by design). So the drop
-     changes no behaviour today. The new test
+     `WorkerConfig::check`, which reads none of them;
+     `Dispatcher::current_workers`), `job_status`, `wait_job` and
+     `extend_job` (job files, not the config), and `review_tier`
+     (`[review]`, left out by design). So the drop changes no behaviour
+     today. The new test
      `config_worker_view_file_reads_back_what_list_workers_shows` writes
      the file as dispatch does, reads it back with `Config::parse`, checks
      that `list_workers` shows the same thing, and pins the dropped fields.
      The doc comment of `WorkerConfig::worker_view` now names them.
-  2. The supervisor reads `spec.json` (`jobfiles::Spec`), which dispatch
-     builds from the config (`dispatch.rs:1815-1863`). The skipped worker
+  2. The supervisor reads `spec.json` (`jobfiles::Spec`), which
+     `Dispatcher::dispatch_job` builds from the config. The skipped worker
      fields reach the supervisor as their own spec fields
      (`idle_timeout_ms`, `result_grace_ms`, `gateway`,
      `autobahn_mcp_servers`, `api_credit`). Every test in
@@ -69,42 +77,57 @@ not the outcome: 15 keys and two copy paths had none (below).
      had no test. The new test
      `client_toml_keys_the_supervisor_reads_reach_spec_json` writes
      client.toml, loads it with `Config::load`, dispatches, and checks each
-     key in spec.json.
-- Keys with no test that parsed them, before this change: `allow_api_billing`,
-  `[leads] credentials_warn_hours`, `[isolation] deny_read`, `[gateway]
-  lease_wait_s` and `lease_ttl_s`, `[subscriptions.*.api_credit]
-  workspace_id` and `allow_over_credit` (default only), `[push] urls`,
-  `ssh_commands` and `receive_packs`, `[gc] build_dirs`, `[maintain]
-  interval_minutes`, and the worker keys `max_jobs`, `model_name` and
-  `attribution`. Each is now parsed by `Config::parse` and read back through
-  the accessor or check dispatch uses
-  (`config_keys_without_another_loader_test_reach_their_readers`, and
-  `max_jobs` in the worker-view test).
+     key it sets in spec.json, `api_credit` and `trajectory_stdout`
+     included.
+- Keys no test reached through the loader, before this change (23):
+  `allow_api_billing`, `[leads] credentials_warn_hours`,
+  `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes` and
+  `idle_minutes` (only the defaults were asserted), `[isolation]
+  deny_read`, `[gateway] lease_wait_s` and `lease_ttl_s`,
+  `[subscriptions.*.api_credit] workspace_id`, `allow_over_credit`,
+  `poll_minutes` and `stale_minutes` (the tests used the default values),
+  `[push] urls`, `ssh_commands` and `receive_packs`, `[gc] build_dirs`,
+  `[maintain] interval_minutes` and `worker`, and the worker keys
+  `token`, `max_jobs`, `model_name`, `attribution` and
+  `set_env_from_file` (parsed, never asserted). Each now has a test (the
+  "Keys" table).
 - `needs_lease`, `lease_wait_s` and `lease_ttl_s` are read by nothing outside
   `config.rs`. That is as documented: "parsed and have no effect yet"
-  (`README.md:340`, `config.rs:1460`). They are inert, not dropped.
-- Switches: none turns off less than it says it does. One switch had a path
-  with no test: `[memory] enabled = false` in an attempt group.
-  `groups.rs:761` reads the switch itself, apart from `dispatch.rs:1376`, and
-  only `pickup` and single dispatch had an "off" test. The new test
-  `memory_off_in_client_toml_makes_an_attempt_group_fetch_nothing` covers
-  it. Of the seven tools `docs/design.md` (section on the worker's client)
-  says `AUTOBAHN_WORKER` refuses, `complete` and `cancel_job` had no test
-  through the binary. They are added to
-  `a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch`.
-- Environment variables: all are read through clap `env`, `std::env::var*`,
-  or the environment the client captures at start (`main.rs:181`, passed to
-  `Dispatcher` as `parent_env`). Not reached by any test: `GIT_SSH_COMMAND`
-  and `GIT_SSH` (`git.rs:219`, `git.rs:246`), `AUTOBAHN_AGENT` and
-  `AUTOBAHN_MACHINE` (clap `env` on `main.rs`; tests pass the flags), and
-  `CLAUDE_CODE_OAUTH_TOKEN` in `LeadEnv::from_process` (tests build
-  `LeadEnv`). No test was added for these; see "Left to do".
+  (`README.md`, the `[gateway]` section; the doc comment of
+  `WorkerConfig::needs_lease`). They are inert, not dropped.
+- Switches: none turns off less than it says it does. Two had a path with
+  no test. `[memory] enabled = false` in an attempt group:
+  `Dispatcher::dispatch_group` reads the switch itself, apart from
+  `Dispatcher::dispatch_job`, and only `pickup` and single dispatch had an
+  "off" test. New:
+  `memory_off_in_client_toml_makes_an_attempt_group_fetch_nothing`.
+  `AUTOBAHN_WORKER`: of the eight tools `docs/design.md` ("Headless-worker
+  guard") says it refuses, `complete`, `cancel_job` and `record_lead_usage`
+  had no test through the binary (`record_lead_usage` had a unit test).
+  They are added to `a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch`.
+- Environment variables: the earlier list missed the names held in lists
+  (`dispatch::BASE_ENV`, `service::CAPTURED_ENV`, `config::BILLING_ENV_VARS`)
+  and the names read through helpers (`env_get` in `sandbox.rs`,
+  `Dispatcher::env_var`, the `get` closures in `LeadEnv::from_process` and
+  `PiSessions::from_env_with`) or in shell text the client writes. The
+  method below now finds them. New tests:
+  `every_worker_gets_the_base_environment_and_nothing_else` (the 14
+  `BASE_ENV` names, written out),
+  `install_captures_every_listed_variable_from_its_environment` (the
+  `CAPTURED_ENV` names, `SYSTEMSLAB_URL` among them), and, on Linux,
+  `an_isolated_job_takes_what_its_sandbox_reads_from_the_environment`
+  (`CARGO_HOME`, `PI_CODING_AGENT_DIR`, `AUTOBAHN_GATEWAY_URL`,
+  `CARGO_TARGET_DIR`) and
+  `an_isolated_claude_worker_needs_its_token_and_links_its_profile`
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`). Still with no test:
+  `GIT_SSH_COMMAND` and `GIT_SSH`, `AUTOBAHN_AGENT`, `AUTOBAHN_MACHINE`'s
+  clap read, and `CLAUDE_CODE_OAUTH_TOKEN` in `LeadEnv::from_process`; see
+  "Left to do".
 
 ## Method (to repeat it)
 
 1. Keys. Every `pub` field of every `pub struct` in `config.rs`, made into a
-   list `Struct.field` (131 lines; `JobIsolation` is not deserialized and is
-   skipped):
+   list `Struct.field` (`JobIsolation` is not deserialized and is skipped):
 
    ```sh
    awk '/^pub struct [A-Za-z]+ \{/{s=$3; next} s && /^\}/{s=""} s && /^    pub [a-z_0-9]+:/{f=$2; sub(":","",f); print s"."f}' crates/autobahn-client/src/config.rs > /tmp/keys.txt
@@ -123,8 +146,8 @@ not the outcome: 15 keys and two copy paths had none (below).
    `tests/**`). It prints each key with the tests where it is assigned in
    TOML text (`key =`, `\nkey =`, or a `[table.key]` header) and the
    enclosing function. Run it as
-   `python3 -I scan.py crates/autobahn-client /tmp/keys.txt`. The run behind
-   this entry was on 83191f7, before the tests below were added.
+   `python3 -I scan.py crates/autobahn-client /tmp/keys.txt`. The first run
+   was on 83191f7, before the tests below were added.
 
    ```python
    import re, sys, pathlib
@@ -156,12 +179,13 @@ not the outcome: 15 keys and two copy paths had none (below).
 
    A field name shared by several structs (`enabled`, `workers`, `projects`,
    `repo`, `command`, `burn_window_hours`, `interval_minutes`, `worker`)
-   matches in every one of them. Those, and every key with fewer than three
-   hits, were checked by hand: is the text under the right table, and does
-   the test assert on the value or its effect? That check moved
-   `allow_over_credit`, `max_jobs` and `[maintain] interval_minutes` to the
-   gap list. Their hits were struct assignments, a doc comment, or
-   `[resume] interval_minutes`.
+   matches in every one of them. Every hit was then read by hand: is the
+   text under the right table, is the value other than the default, and
+   does the test assert on the value or its effect? A hit that fails one of
+   these does not count. That check moved `allow_over_credit`, `max_jobs`,
+   `[maintain] interval_minutes` and `worker`, `poll_minutes`,
+   `stale_minutes`, `token`, `set_env_from_file`, `max_sessions_per_day`,
+   `suspend_grace_minutes` and `idle_minutes` to the gap list.
 3. Copy paths. Every place the config is written out or copied after the
    parse:
 
@@ -170,24 +194,85 @@ not the outcome: 15 keys and two copy paths had none (below).
    ```
 
    Also every `skip_serializing` field of `WorkerConfig`, matched to the
-   `Spec` field that carries it (`jobfiles.rs:513`).
-4. Environment variables:
+   `Spec` field that carries it (`jobfiles::Spec`).
+4. Environment variables. A name is read in one of six ways, and this
+   script finds each in the non-test code of `src` (comment lines are
+   blanked, and a `const X: &str = "NAME"` is resolved to its name):
+   `std::env::var`, `var_os` (`std`); clap's `env = "..."` (`clap`); a
+   helper that looks the name up in a captured environment, `env_get`,
+   `env_var`, or a `get`/`set` closure (`helper`); a comparison `k == ...`
+   (`compare`); a `&[&str]` list of names (`list`); and `$NAME` in shell
+   text the client writes (`shell`), or `{X_ENV}=` read from another
+   process's `/proc/<pid>/environ` (`format`). Run it as
+   `python3 -I envscan.py crates/autobahn-client`. On this branch it prints
+   60 names.
 
-   ```sh
-   grep -rn 'env::var\(_os\)\?(\|var_os(\|env::vars' crates/autobahn-client/src
-   grep -rn 'env = "' crates/autobahn-client/src
-   grep -rhn 'const [A-Z_]*ENV[A-Z_]*: &str = "[A-Z_]*"' crates/autobahn-client/src
-   grep -rn 'k == "\|k == [A-Z_]*ENV\|\.find(|(k, _)|' crates/autobahn-client/src
+   ```python
+   import re, sys, pathlib
+   root = pathlib.Path(sys.argv[1])
+   consts, srcs = {}, {}
+   for p in sorted((root/'src').rglob('*.rs')):
+       if p.name == 'tests.rs':
+           continue
+       t = p.read_text()
+       i = t.find('#[cfg(test)]')
+       srcs[str(p.relative_to(root))] = t[:i] if i >= 0 else t
+   for t in srcs.values():
+       for m in re.finditer(r'const ([A-Z_]+): &str = "([A-Z][A-Z0-9_]+)"', t):
+           consts[m.group(1)] = m.group(2)
+   NAME = r'"([A-Z][A-Z0-9_]+)"|([A-Z][A-Z_]*ENV)\b'
+   kinds = [
+       ('std', r'(?:env::var(?:_os)?|var_os)\(\s*(?:crate::[a-z_:]+::|autobahn_client::[a-z_:]+::)?(?:' + NAME + ')'),
+       ('clap', r'env = (?:' + NAME + ')'),
+       ('helper', r'(?:env_get\([^,]+,|env_var\(|get\(|set\()\s*(?:crate::[a-z_:]+::)?(?:' + NAME + ')'),
+       ('compare', r'k == (?:' + NAME + ')'),
+       ('list', r'&\[&str\] = &\[([^\]]*)\]'),
+       ('shell', r'\$\{?([A-Z][A-Z0-9_]+)'),
+       ('format', r'\{([A-Z_]*ENV)\}='),
+   ]
+   seen = {}
+   for f, t in srcs.items():
+       code = "\n".join("" if l.lstrip().startswith("//") else l for l in t.split("\n"))
+       for kind, pat in kinds:
+           for m in re.finditer(pat, code):
+               line = code[:m.start()].count("\n") + 1
+               if kind == 'list':
+                   names = re.findall(r'"([A-Z][A-Z0-9_]+)"', m.group(1))
+               else:
+                   names = [g for g in m.groups() if g]
+               for n in names:
+                   n = consts.get(n, n)
+                   seen.setdefault(n, []).append(f"{kind} {f}:{line}")
+   for n in sorted(seen):
+       print(n, "; ".join(sorted(set(seen[n]))[:4]))
    ```
 
-   For each name, a test reaches it if it starts the binary with `.env(...)`,
-   passes the name in the environment a `Dispatcher` is built with (the
-   path `main.rs` uses), or sets it with `set_var` before the reading code
-   runs.
+   As a cross-check for a seventh way the script does not know, list every
+   upper-case string literal with an underscore in the same code and read
+   each one the script did not print (130 on this branch; most are
+   Landlock right names, git file names such as `MERGE_HEAD`, or names the
+   client sets for a child):
+
+   ```sh
+   grep -rhoE '"[A-Z][A-Z0-9]*_[A-Z0-9_]*"' crates/autobahn-client/src | sort -u
+   ```
+
+   Names that client.toml supplies (a worker's `token_env` and `env`, a
+   role's `token_env`, `admin_key_env`, `profile_env`) are read through the
+   config, so they are listed by key, not by name. For each name, a test
+   reaches it if it starts the binary with `.env(...)`, passes the name in
+   the environment a `Dispatcher` is built with (the path `main.rs` uses),
+   or sets it with `set_var` before the reading code runs, and asserts on
+   the effect of the value.
 5. Switches: every `bool` key and every value documented as "0 (or `""`, or
    `[]`) turns it off". Search the non-test code for each read site, compare
    it with what `README.md` and `docs/design.md` say the switch turns off,
    and look for a test of the off side.
+6. Each test added or cited anew was checked by a mutation: the key's
+   value was reset to its default at deserialization (a temporary
+   `#[serde(default, deserialize_with = ...)]` that ignores the value), or
+   the name removed from its list, and the test was run to see it fail.
+   The handoff of the branch lists the runs.
 
 The scope is autobahn-client. The server's settings (for example the
 project's `lead.enabled`, enforced in three places per `docs/design.md`,
@@ -198,44 +283,50 @@ project's `lead.enabled`, enforced in three places per `docs/design.md`,
 "parse" is a unit test that deserializes TOML text into `Config` or into
 the sub-table's struct (`toml::from_str`, or `Config::parse` when the test
 also needs its checks). "file" is a test that writes client.toml and has the
-binary or `Config::load` read it. "new" is a test added in this change. A
-sub-table parse is enough: the parent only nests it with `#[serde(default)]`.
+binary or `Config::load` read it. "new" is a test added in this change; "the
+unit test" is
+`config::tests::config_keys_without_another_loader_test_reach_their_readers`
+and "the spec test" is
+`tests/dispatch.rs::client_toml_keys_the_supervisor_reads_reach_spec_json`.
+A sub-table parse is enough: the parent only nests it with
+`#[serde(default)]`.
 
 | Key | Test through the loader before this change | Added |
 | --- | --- | --- |
 | `server` | parse: `config::tests::parses_example`; file: `tests/sandbox/linux.rs::a_workers_client_starts_when_client_toml_is_denied`, `mcp::tests::the_tools_use_the_current_server` | |
-| `allow_api_billing` | none (struct: `tests/dispatch.rs:460`) | new: `config_keys_without_another_loader_test_reach_their_readers` |
-| `dispatch_policy` | parse: `config::tests::dispatch_policy_parses_and_is_optional` | |
-| `autobahn_mcp_servers` (top and worker) | parse: `config::tests::autobahn_mcp_servers_per_worker_top_level_and_default` | new: spec test (worker's list reaches spec.json) |
+| `allow_api_billing` | none (struct: `tests/dispatch.rs::api_worker_gets_its_key_when_allowed`) | new: the unit test |
+| `dispatch_policy` | parse: `config::tests::dispatch_policy_parses_and_is_optional`; file: `tests/worker_guard.rs::initialize_instructions_send_a_non_worker_to_list_workers` | |
+| `autobahn_mcp_servers` (top and worker) | parse: `config::tests::autobahn_mcp_servers_per_worker_top_level_and_default` | new: the spec test (worker's list) |
 | `[roles.*] token_env`, `extra_mcp_servers` | parse: `roles::tests` helper `t`; file: `tests/service_install.rs::install_writes_every_roles_token` (`token_env`) | |
 | `[gc] worktree_retention_days`, `job_dir_retention_days` | file: `tests/supervisor.rs::gc_dry_run_changes_nothing_and_lists_what_gc_removes` | |
 | `[gc] uploaded_retention_days` | file: `tests/supervisor.rs::gc_dry_run_lists_uploaded_job_dirs_with_their_size` | |
-| `[gc] build_dirs` | none (spec set directly: `tests/supervisor.rs:5701`) | new: unit test and spec test |
-| `[maintain] worker` | parse: `maintain::tests::maintain_refuses_an_unrestricted_worker_before_sweeping` | |
-| `[maintain] interval_minutes` | none | new: unit test |
+| `[gc] build_dirs` | none (spec set directly in `tests/supervisor.rs`) | new: the unit test and the spec test |
+| `[maintain] worker` | none (`maintain::tests::maintain_refuses_an_unrestricted_worker_before_sweeping` passes with it dropped: the default worker is refused too) | new: the unit test |
+| `[maintain] interval_minutes` | none | new: the unit test |
 | `[resume] interval_minutes` | parse: `config::tests::resume_takes_its_worker_per_project`; file: `tests/supervisor.rs::service_once_leaves_resume_off_when_its_interval_is_0` | |
 | `[resume.projects.*] worker`, `repo`, `systemslab_url` | parse: `config::tests::resume_takes_its_worker_per_project` | |
 | `[resume.projects.*] systemslab` | file: `tests/supervisor.rs` helper `resume_config` | |
-| `[gateway] url`, `token_file` | parse: `config::tests::parses_gateway` | new: spec test |
-| `[gateway] lease_wait_s`, `lease_ttl_s` | none (default only, `parses_gateway`); inert by design | new: unit test |
-| `[push] urls`, `ssh_commands`, `receive_packs` | none (struct: `tests/dispatch.rs::dispatcher_push`) | new: unit test and spec test |
-| `[sweep] keep`, `engines` | parse: `config::tests::parses_sweep` | new: spec test |
+| `[gateway] url`, `token_file` | parse: `config::tests::parses_gateway` | new: the spec test |
+| `[gateway] lease_wait_s`, `lease_ttl_s` | none (default only, `parses_gateway`); inert by design | new: the unit test |
+| `[push] urls`, `ssh_commands`, `receive_packs` | none (struct: `tests/dispatch.rs` helper `dispatcher_push`) | new: the unit test and the spec test |
+| `[sweep] keep`, `engines` | parse: `config::tests::parses_sweep` | new: the spec test |
 | `[review] tiers`, `t1_model` | parse: `config::tests::review_tiers_are_off_by_default` | |
-| `[memory] enabled` | parse: `config::tests::memory_delivery_is_off_by_default`; file: `tests/memory_cli.rs::memory_cli_binary_token_handling_and_end_to_end` | new: group test reads it from text |
+| `[memory] enabled` | parse: `config::tests::memory_delivery_is_off_by_default` (sets `enabled = true`) | |
 | `[memory] human_token_cmd` | file: `tests/memory_cli.rs::memory_cli_binary_token_handling_and_end_to_end` | |
 | `[isolation] enabled`, `[isolation.workers.*]`, `[isolation.projects.*]` (`enabled`, `read`, `ports`) | parse: `config::tests::isolation_for_job` | |
 | `[isolation] tcp_ports` | parse: `config::tests::isolation_tcp_ports_parse_and_default_to_http_and_https` | |
-| `[isolation] deny_read` | none | new: unit test |
-| `[leads] enabled`, `projects` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`; file: `leads::tests` test ending "[leads] turned off winds every lead down" (`src/leads/tests.rs:2815`) | |
+| `[isolation] deny_read` | none | new: the unit test |
+| `[leads] enabled`, `projects` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`; file: `leads::tests` test ending "[leads] turned off winds every lead down" | |
 | `[leads] max_concurrent` | parse: `leads::tests::max_concurrent_counts_every_project`, `a_lowered_max_concurrent_winds_the_newest_down` | |
-| `[leads] tmux` | parse: `leads::tests::leads_check_prints_the_route` | new: spec test (`leads_tmux`) |
+| `[leads] tmux` | parse: `leads::tests::leads_check_prints_the_route` | new: the spec test (`leads_tmux`) |
 | `[leads] labels` | parse: `leads::registry::tests::tags_name_headless_workers_isolation_and_labels` | |
 | `[leads] allow_unsandboxed_workers` | parse: `leads::registry::tests::unsandboxed_workers_refuse_leads_unless_allowed`, `leads::tests::unsandboxed_workers_refuse_launches_unless_opted_in` | |
 | `[leads] subscription`, `subscriptions` | parse: `config::tests::lead_subscriptions_route_by_profile_and_are_checked` | |
-| `[leads] credentials_warn_hours` | none (struct: `src/leads/tests.rs:3628`) | new: unit test |
+| `[leads] credentials_warn_hours` | none (struct: `leads::tests`) | new: the unit test |
 | `[leads] stale_demand_minutes` | parse: `leads::decide::tests::a_huge_stale_demand_window_never_expires`, `leads::tests::the_loop_expires_the_suppression_after_the_configured_window` | |
-| `[leads.projects.*] repo`, `command`, `enabled`, `start_after_minutes`, `min_gap_minutes`, `max_sessions_per_day`, `suspend_grace_minutes`, `idle_minutes` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`; file: `tests/leads.rs::a_default_profile_lead_has_no_claude_config_dir_in_a_real_tmux` (`start_after_minutes`, `min_gap_minutes`) | |
-| `[leads.projects.*] research_inbox`, `ready_aged`, `ready_aged_minutes` | parse: `leads::tests::demand_asks_carry_each_projects_opt_ins`; `config::tests::ready_aged_minutes_out_of_range_is_refused_on_load` | |
+| `[leads.projects.*] repo`, `enabled`, `research_inbox`, `ready_aged`, `ready_aged_minutes` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`, `leads::tests::demand_asks_carry_each_projects_opt_ins`, `config::tests::ready_aged_minutes_out_of_range_is_refused_on_load` | |
+| `[leads.projects.*] command`, `start_after_minutes`, `min_gap_minutes` | file: `tests/leads.rs` (each lead test writes them, with 0 for the two timings); parse: `leads::tests` (`min_gap_minutes = 5`, `command`) | the parse test now asserts each, off its default |
+| `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes`, `idle_minutes` | none (the parse test set them and asserted only the defaults of another project) | new: the parse test asserts each |
 | `[host] min_available_mib`, `max_agent_jobs` | parse: `config::tests::host_values_that_cannot_gate_are_refused`, `host::tests::the_gate_names_the_limit_it_holds_on` | |
 | `[host] admission_settle_secs` | parse: `host::tests::an_admission_holds_the_floor_for_the_settle_time` | |
 | `[host] lead_memory_high_mib`, `lead_memory_max_mib` | parse: `leads::tests::the_host_floor_defers_a_launch_until_memory_frees` | |
@@ -247,81 +338,118 @@ sub-table parse is enough: the parent only nests it with `#[serde(default)]`.
 | `[subscriptions.*] usage_url` | parse: `budget::tests::the_budget_reads_usage_with_the_keychains_token` | |
 | `[subscriptions.*.api_credit] grant_usd`, `cycle_day`, `reserve_usd` | parse: `config::tests::api_credit_tables_parse_and_are_checked`; `credit::tests` helper `credit` | |
 | `[subscriptions.*.api_credit] admin_key_env`, `api_key_id`, `cost_url` | parse: `credit::tests::the_spend_is_read_with_the_admin_key_and_the_filter` | |
-| `[subscriptions.*.api_credit] burn_window_hours`, `poll_minutes`, `stale_minutes` | parse: `credit::tests::readings_are_cached_for_poll_minutes`, `a_failed_read_fails_closed_after_the_stale_bound`, the `burn_window_hours = 0` case in `credit::tests` | |
-| `[subscriptions.*.api_credit] workspace_id` | none | new: unit test (parse and check; the query parameter at `credit.rs:352` is still untested) |
-| `[subscriptions.*.api_credit] allow_over_credit` | none (default only; struct: `tests/dispatch.rs:8663`) | new: unit test |
+| `[subscriptions.*.api_credit] burn_window_hours` | parse: the `burn_window_hours = 0` case in `credit::tests` | |
+| `[subscriptions.*.api_credit] poll_minutes`, `stale_minutes` | none (`credit::tests::readings_are_cached_for_poll_minutes` and `a_failed_read_fails_closed_after_the_stale_bound` set the defaults, 30 and 120) | new: the unit test (7 and 11) |
+| `[subscriptions.*.api_credit] workspace_id` | none | new: the unit test (parse and check; the query parameter in `CreditBudget::fetch` is still untested) |
+| `[subscriptions.*.api_credit] allow_over_credit` | none (default only; struct: `tests/dispatch.rs` helper `credit_cfg`) | new: the unit test |
 | worker `agent`, `model`, `billing`, `headless`, `command`, `token_env` | parse: `config::tests::parses_example` | |
 | worker `subscription` | parse: `config::tests::subscriptions_resolve_and_bad_references_are_refused` | |
-| worker `api_credit` | parse: `config::tests::api_credit_tables_parse_and_are_checked` | |
-| worker `token` | file: `tests/dispatch.rs:7298` (worker's own client) | |
+| worker `api_credit` | parse: `config::tests::api_credit_tables_parse_and_are_checked` | new: the spec test |
+| worker `token` | none (the isolated tests write it to a scratch client.toml the worker must not read; `worker_view_names_the_dispatched_server_and_drops_secrets` passes with it dropped) | new: the unit test (`resolve_token`) |
 | worker `env` | file: `tests/require_env.rs` helper `write_config` | |
-| worker `set_env`, `set_env_from_file` | file: `config::tests::set_env_needs_a_private_file_and_is_not_serialized` | |
-| worker `max_minutes`, `idle_timeout_minutes` | parse: `config::tests::max_minutes_takes_the_old_name_and_writes_it` | new: spec test |
-| worker `result_grace_seconds` | parse: `config::tests::result_grace_defaults_clamps_and_applies_to_claude_stream_json_only` | new: spec test |
-| worker `max_jobs` | none (struct: `tests/supervisor.rs:2614`) | new: worker-view test |
-| worker `gateway`, `needs_lease` | parse: `config::tests::parses_gateway` | new: spec test (`gateway`) |
-| worker `notes` | file: `tests/worker_guard.rs::without_the_variable_select_attempt_is_not_refused` | |
-| worker `trajectory_format`, `trajectory_stdout` | parse: `config::tests::antigravity_stream_requires_trajectory_stdout`; file: `tests/require_env.rs` | |
-| worker `model_name`, `attribution` | none (struct: `tests/dispatch.rs::with_attribution`, `config.rs:2694`) | new: unit test |
+| worker `set_env` | file: `config::tests::set_env_needs_a_private_file_and_is_not_serialized` (the mode check) | the same test now reads the value back with `fixed_env` |
+| worker `set_env_from_file` | none (parsed in the same test, never asserted) | new: the same test reads the file's value with `fixed_env` |
+| worker `max_minutes`, `idle_timeout_minutes` | parse: `config::tests::max_minutes_takes_the_old_name_and_writes_it` | new: the spec test |
+| worker `result_grace_seconds` | parse: `config::tests::result_grace_defaults_clamps_and_applies_to_claude_stream_json_only` | new: the spec test |
+| worker `max_jobs` | none (struct: `tests/supervisor.rs`) | new: the worker-view test asserts `Some(2)` |
+| worker `gateway`, `needs_lease` | parse: `config::tests::parses_gateway` | new: the spec test (`gateway`) |
+| worker `notes` | file: `tests/worker_guard.rs::initialize_instructions_send_a_non_worker_to_list_workers` | |
+| worker `trajectory_format`, `trajectory_stdout` | parse: `config::tests::antigravity_stream_requires_trajectory_stdout`; file: `tests/require_env.rs` | new: the spec test |
+| worker `model_name`, `attribution` | none (struct: `tests/dispatch.rs` helper `with_attribution`) | new: the unit test |
 
 Project opt-in outside client.toml: `.autobahn/review-tiers.toml`
-(`review_tier.rs:40`). Its rules are parsed from text in
+(`review_tier::load`). Its rules are parsed from text in
 `review_tier::tests`.
 
 ## Environment variables
 
-Test-only hooks are left out: `AUTOBAHN_TEST_*`,
-`AUTOBAHN_SANDBOX_RUN_MUTANT` and `SWEEP_TEST_ORPHAN_KIND`. Each is read only
-under `cfg!(debug_assertions)` or inside a test. So are names dispatch sets
-for the worker and never reads (`AUTOBAHN_SANDBOX`, `AUTOBAHN_TASK`,
-`CARGO_TARGET_DIR`).
+Left out, each with its reason:
+
+- Test-only hooks: `AUTOBAHN_TEST_*`, `AUTOBAHN_SANDBOX_RUN_MUTANT` and
+  `SWEEP_TEST_ORPHAN_KIND`. Each is read only under `cfg!(debug_assertions)`
+  or inside a test.
+- Names the client sets for a child and never reads itself:
+  `AUTOBAHN_SANDBOX`, `AUTOBAHN_TASK`, `AUTOBAHN_JOB_DIR`,
+  `AUTOBAHN_HANDOFF_PATH` and `AUTOBAHN_GATEWAY_TOKEN` (for a worker;
+  `assemble_worker_env`), `AUTOBAHN_LEAD_SESSION` and `AUTOBAHN_LEAD_CLIENT`
+  (for a lead; `leads/mod.rs`), and the sandbox's `CLOUDSDK_CONFIG`,
+  `AWS_CONFIG_FILE`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `SCCACHE_*` and
+  `CLAUDE_CODE_TMPDIR` (`sandbox::prepare_job`). The worker's own client
+  reads `AUTOBAHN_STATE_DIR` and `AUTOBAHN_WORKER` from that set; they are
+  in the table.
+- Read by shell text the client writes, not by the client:
+  `AUTOBAHN_ATTRIBUTION_HOOK` (a re-entry guard inside the commit-msg hook,
+  `shared_state::write_attribution_hook`), `DBUS_SESSION_BUS_ADDRESS` and
+  `XDG_RUNTIME_DIR` (how long the lead wrapper waits for its systemd scope,
+  `leads::tmux::WRAPPER`; the tmux tests remove both to get the no-systemd
+  path), `PPID`.
+- Named in a text for an agent, not read: `PI_SESSION_ID` (the
+  `record_lead_usage` description).
+- Logging only: `RUST_LOG`, read by `tracing_subscriber::EnvFilter` in
+  `main.rs`, `supervisor.rs` and `service.rs`. It changes what is logged,
+  not what is done.
+- `CARGO_PKG_VERSION`: compile time (`env!`).
 
 | Variable | Read at | Test through the real environment |
 | --- | --- | --- |
-| `AUTOBAHN_URL` | clap `env` (`main.rs:49` and each subcommand) | `tests/journal_sync.rs` |
-| `AUTOBAHN_TOKEN` | clap `env` | `tests/memory_cli.rs`, `tests/service_install.rs` |
+| `AUTOBAHN_URL` | clap `env` (`main.rs` and each subcommand) | `tests/journal_sync.rs::the_command_lists_changes_with_dry_run_and_sends_nothing` |
+| `AUTOBAHN_TOKEN` | clap `env` | `tests/journal_sync.rs::the_command_lists_changes_with_dry_run_and_sends_nothing` |
 | `AUTOBAHN_STATE_DIR` | clap `env` | `tests/service_install.rs`, `tests/sandbox/linux.rs` |
-| `AUTOBAHN_AGENT`, `AUTOBAHN_MACHINE` | clap `env` (`main.rs:45`, `main.rs:65`) | none (tests pass `--agent`/`--machine`, `tests/handoff.rs:737`) |
-| `AUTOBAHN_SESSION` | clap `env` (`notices.rs:71`) | `tests/notices.rs` |
-| `AUTOBAHN_CONFIG` | `Config::default_path` (`config.rs:1610`) | `tests/leads.rs`, `tests/memory_cli.rs` |
-| `XDG_CONFIG_HOME`, `HOME` | `Config::default_path`, `memory_cli.rs:165` | `tests/memory_cli.rs` |
-| `AUTOBAHN_WORKER` | `main.rs:142`, `notices.rs:747`, `service.rs:428`, `gc.rs:1810` | `tests/worker_guard.rs` (and `complete`, `cancel_job` now) |
-| `AUTOBAHN_LEAD_UNATTENDED`, `AUTOBAHN_LEAD_SUBSCRIPTION` | `dispatch/scope.rs:51` (captured environment) | `tests/dispatch.rs` (`dispatcher_env`), `tests/supervisor/groups.rs` |
-| `AUTOBAHN_SUPERVISOR` | `supervisor.rs:44`, `procs.rs:1369` | `tests/supervisor.rs` |
-| `CLAUDE_CONFIG_DIR` | `budget.rs:442`, `notices.rs:760`, `mcp.rs:862`, `leads/preflight.rs:129` | `tests/lead_usage.rs`, `tests/leads.rs`, `tests/notices.rs` |
-| `CLAUDE_CODE_OAUTH_TOKEN` | `leads/preflight.rs:133` | none (tests build `LeadEnv`) |
-| `CLAUDE_CODE_SESSION_ID`, `PI_CODING_AGENT` | `mcp.rs:779` | `tests/lead_usage.rs` |
-| `CLAUDE_CODE_MESSAGING_SOCKET` | `notices.rs:793` | `tests/notices.rs` |
-| `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | `lead_usage.rs:274` | `tests/lead_usage.rs` (`PI_CODING_AGENT_SESSION_DIR`); `PI_CODING_AGENT_DIR` through `from_env_with` in unit tests only |
-| `GIT_SSH_COMMAND`, `GIT_SSH` | `git.rs:219`, `git.rs:246` | none (`core.sshCommand` is tested, `tests/push_transport.rs`) |
+| `AUTOBAHN_AGENT` | clap `env` (`main.rs`) | none (tests pass `--agent`) |
+| `AUTOBAHN_MACHINE` | clap `env` (`main.rs`, `service.rs`); `CAPTURED_ENV` | captured: new `install_captures_every_listed_variable_from_its_environment`; the clap read: none (tests pass `--machine`) |
+| `AUTOBAHN_SESSION` | clap `env` (`notices.rs`) | `tests/notices.rs` |
+| `AUTOBAHN_CONFIG` | `Config::default_path`; `CAPTURED_ENV` | `tests/service_install.rs::print_writes_nothing_and_redacts_secrets` (the worker's `token_env` and `env` come from the file it names) |
+| `XDG_CONFIG_HOME`, `HOME` | `Config::default_path`, `memory_cli::default_human_token_path` | `tests/memory_cli.rs` |
+| `AUTOBAHN_WORKER` | `main.rs` (`serve`), `notices.rs`, `service::run_main`, `gc.rs`, `Mcp::refuse_in_worker` | `tests/worker_guard.rs` (and `complete`, `cancel_job`, `record_lead_usage` now) |
+| `AUTOBAHN_LEAD_UNATTENDED`, `AUTOBAHN_LEAD_SUBSCRIPTION` | `dispatch::scope::check` (captured environment) | `tests/dispatch.rs` (`dispatcher_env`), `tests/supervisor/groups.rs` |
+| `AUTOBAHN_SUPERVISOR` | `procs::kill_owner_group` (`/proc/<pid>/environ`) | `tests/supervisor.rs` |
+| `CLAUDE_CONFIG_DIR` | `Budget::fetch`, `notices.rs`, `Mcp::record_lead_usage_with`, `LeadEnv::from_process`, `Dispatcher::profile` | `tests/lead_usage.rs`, `tests/leads.rs`, `tests/notices.rs` |
+| `CLAUDE_CONFIG_DIR` (the worker's) | `sandbox::prepare_job`: the profile the job's config directory links to | new: `an_isolated_claude_worker_needs_its_token_and_links_its_profile` |
+| `CLAUDE_CODE_OAUTH_TOKEN` (the worker's) | `sandbox::prepare_job` refuses a Claude Code worker without it; `Dispatcher::dispatch_job` finds its file in `set_env_from_file` | new: the same test (the refusal); the token file: `tests/supervisor/roles.rs` |
+| `CLAUDE_CODE_OAUTH_TOKEN` (the lead's) | `LeadEnv::from_process` | none: `tests/leads.rs` runs `from_process` through the `service` binary but never sets the variable |
+| `CLAUDE_CODE_SESSION_ID`, `PI_CODING_AGENT` | `Mcp::record_lead_usage` | `tests/lead_usage.rs` |
+| `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET` | `Dispatcher::dispatcher_id` (the job's dispatcher) | `tests/supervisor.rs` |
+| `CLAUDE_CODE_MESSAGING_SOCKET` | `notices.rs` | `tests/notices.rs` |
+| `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | `PiSessions::from_env_with` | `tests/lead_usage.rs` (`PI_CODING_AGENT_SESSION_DIR`); `PI_CODING_AGENT_DIR` through `from_env_with` in unit tests only |
+| `PI_CODING_AGENT_DIR` (the worker's) | `sandbox::prepare_job`: the models copied into the job | new: `an_isolated_job_takes_what_its_sandbox_reads_from_the_environment` |
+| `CARGO_HOME` (the worker's) | `sandbox::prepare_job`: the cargo config copied into the job | new: the same test |
+| `AUTOBAHN_GATEWAY_URL` (set by dispatch from `[gateway] url`) | `sandbox::prepare_job`: a port the sandbox allows | new: the same test (the port in spec.json's ruleset) |
+| `CARGO_TARGET_DIR` (set by dispatch, or the worker's `env`) | `sandbox::prepare_job`: a tree the worker may write | new: the same test; the value: `tests/supervisor.rs` (the worker's `env` passes the client's) |
+| `GIT_SSH_COMMAND`, `GIT_SSH` | `Repo::open_checked_job_tree`, `Repo::open_with`, `Repo::open_bare` | none (`core.sshCommand` is tested, `tests/push_transport.rs`) |
+| `BASE_ENV`: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | `Dispatcher::worker_env`: the only names every worker gets; `service install` captures them | new: `every_worker_gets_the_base_environment_and_nothing_else`, `install_captures_every_listed_variable_from_its_environment` |
+| `SYSTEMSLAB_URL` | read by no client code; the SystemsLab CLI that experiment resume starts inherits it; `CAPTURED_ENV` | new: `install_captures_every_listed_variable_from_its_environment` |
+| billing variables (`BILLING_ENV_VARS` and `is_billing_var`) | dropped by `Dispatcher::worker_env` and `GitCmd::without_billing_env`; refused in a worker's `env` by `WorkerConfig::check` | `tests/dispatch.rs::worker_runs_and_hands_off_for_review` (`ANTHROPIC_API_KEY` from the client's environment does not reach the worker), `billing_keys_are_dropped_even_if_a_config_lists_them` |
 | a worker's `token_env` name | `WorkerConfig::resolve_token` (captured environment) | `tests/dispatch.rs` (`WORKER_TOKEN`) |
-| a role's `token_env` name | `roles.rs:250` | `tests/supervisor/roles.rs` |
+| a role's `token_env` name | `roles.rs` | `tests/supervisor/roles.rs` |
 | a worker's `env` names | `Dispatcher::worker_env` | `tests/require_env.rs` |
-| the `admin_key_env` name | `credit.rs:335` | `credit::tests::the_spend_is_read_with_the_admin_key_and_the_filter` (`set_var`) |
-| `PATH` | `service.rs:255` (service install) | `tests/service_install.rs` |
+| the `admin_key_env` name | `CreditBudget::fetch` | `credit::tests::the_spend_is_read_with_the_admin_key_and_the_filter` (`set_var`) |
+| `PATH` (the client's) | `service::own_path` (service install) | `tests/service_install.rs` |
 
 ## Switches
 
 | Switch | Read sites outside tests | Off turns off all it says? |
 | --- | --- | --- |
-| `allow_api_billing` | `WorkerConfig::check` only, through `Config::check_dispatch` (dispatch, `groups.rs`, `experiment.rs`, `require_env`), `list_workers` (`dispatch.rs:958`) and `leads/registry.rs:60` | yes |
-| worker `headless` | `WorkerConfig::check` (`config.rs:2131`); `leads/cli.rs:470` lists | yes |
-| `[leads] enabled` | `LeadsConfig::enabled_projects`, `leads/mod.rs:931,1021,1860,2671` | yes; off winds leads down, tested from a file (`src/leads/tests.rs:2815`) |
-| `[leads.projects.*] enabled` | `LeadProject::enabled` through `enabled_projects`, `leads/mod.rs:1862`, `leads/cli.rs:187` | yes |
-| `allow_unsandboxed_workers` | `leads/registry.rs:86,94,219,223`, `leads/cli.rs:646` | yes |
-| `research_inbox`, `ready_aged` | `leads/mod.rs:868-869` into the demand ask | yes |
-| `[isolation] enabled` and per-worker/project `enabled` | one function, `IsolationConfig::for_job`, read at `dispatch.rs:1739` and `leads/registry.rs:77,110` | yes |
-| `[review] tiers` | `review_tier.rs:751,760` | yes |
-| `[memory] enabled` | `dispatch.rs:1376` (with the `JobOptions` override), `groups.rs:761`, `mcp.rs:797` into `lib.rs:862` | yes; the group path had no "off" test (new) |
-| `allow_over_credit` | `dispatch.rs:1290-1325`; group slots, resume and maintain go through `dispatch_opts` | yes |
-| worker `gateway` | `dispatch.rs:1347`, `groups.rs:960` | yes |
+| `allow_api_billing` | `WorkerConfig::check` only, through `Config::check_dispatch` (dispatch, `groups.rs`, `experiment.rs`, `require_env`), `Dispatcher::current_workers` and `leads/registry.rs` | yes |
+| worker `headless` | `WorkerConfig::check`; `leads/cli.rs` lists | yes |
+| worker `trajectory_stdout` | `Supervisor::stdout_file` (stdout to `trajectory/stdout.jsonl`, else `worker.log`), gc rule 7 (`gc.rs`), the handoff fallback in `dispatch.rs` | yes; on from text reaches spec.json (the spec test); off is what most supervisor tests run |
+| `[leads] enabled` | `LeadsConfig::enabled_projects`, `leads/mod.rs` | yes; off winds leads down, tested from a file (`leads::tests`) |
+| `[leads.projects.*] enabled` | `LeadProject::enabled` through `enabled_projects`, `leads/mod.rs`, `leads/cli.rs` | yes |
+| `allow_unsandboxed_workers` | `leads/registry.rs`, `leads/cli.rs` | yes |
+| `research_inbox`, `ready_aged` | `leads/mod.rs`, into the demand ask | yes |
+| `[isolation] enabled` and per-worker/project `enabled` | one function, `IsolationConfig::for_job`, read by `Dispatcher::dispatch_job` and `leads/registry.rs` | yes |
+| `[review] tiers` | `review_tier.rs` | yes |
+| `[memory] enabled` | `Dispatcher::dispatch_job` (with the `JobOptions` override), `Dispatcher::dispatch_group`, `Mcp::pickup` into `Client::pickup` | yes; the group path had no "off" test (new) |
+| `allow_over_credit` | `Dispatcher::dispatch_job`; group slots, resume and maintain go through `dispatch_opts` | yes |
+| worker `gateway` | `Dispatcher::dispatch_job`, `Dispatcher::check_group_worker` | yes |
 | `needs_lease`, `lease_wait_s`, `lease_ttl_s` | none | inert, as documented |
-| `AUTOBAHN_WORKER` | `mcp.rs:377` refuses the seven tools `docs/design.md` names, plus `record_lead_usage`; `main.rs:235` starts no recovery, upload or sweep | yes; `complete` and `cancel_job` now tested |
-| `[resume] interval_minutes = 0` | `ResumeConfig::interval` | yes, `service_once_leaves_resume_off_when_its_interval_is_0` |
+| `AUTOBAHN_WORKER` | `Mcp::refuse_in_worker` refuses the eight tools `docs/design.md` names; `serve` in `main.rs` starts no recovery, upload or sweep | yes; `complete`, `cancel_job` and `record_lead_usage` now tested through the binary |
+| `[resume] interval_minutes = 0` | `ResumeConfig::interval`, read by `experiment::resume_configured_every` for both experiment resume and the next slot of every attempt group (`groups::resume_and_log`, in the same branch), by `Dispatcher::needs_lead` (the group's note says no client starts the slot), and by `service.rs` | yes. Experiment resume off: `service_once_leaves_resume_off_when_its_interval_is_0`. Group slots off: no test asserts it; `tests/supervisor/groups.rs::a_lost_add_group_jobs_is_repeated_with_the_same_arguments` relies on it |
+| `[host] admission_settle_secs = 0` | `host::Gate` (no settle wait) | yes, `host::tests::an_admission_holds_the_floor_for_the_settle_time` (its `= 0` case) |
+| `[sweep] keep = []` | `SweepConfig` into spec.json; the sweep keeps nothing by name | yes, `config::tests::parses_sweep` (`keep = []`) |
 | `idle_timeout_minutes = 0`, `result_grace_seconds = 0` | `WorkerConfig::idle_timeout`, `result_grace`, into spec.json | yes (accessor tests) |
-| `burn_window_hours = 0` | `budget.rs`, `credit.rs:256` | yes, `budget::tests::burn_window_hours_zero_disables_the_burn_window` |
-| `attribution = ""` | `WorkerConfig::attribution_line` | yes (new unit test) |
-| `[gc] build_dirs = []` | `GcConfig::build_dirs` into spec.json | yes (new unit test) |
+| `burn_window_hours = 0` | `budget.rs`, `credit.rs` | yes, `budget::tests::burn_window_hours_zero_disables_the_burn_window` |
+| `attribution = ""` | `WorkerConfig::attribution_line` | yes (the unit test) |
+| `[gc] build_dirs = []` | `GcConfig::build_dirs` into spec.json | yes (the unit test) |
 
 ## Decisions
 
@@ -336,6 +464,10 @@ for the worker and never reads (`AUTOBAHN_SANDBOX`, `AUTOBAHN_TASK`,
 - The spec test cancels the job once spec.json is read. It checks what
   dispatch wrote, not what the supervisor then does: each spec field's
   effect has its own test with the spec set directly.
+- The `BASE_ENV` and `CAPTURED_ENV` tests write the names out rather than
+  iterate the constant, so a name dropped from the list fails them.
+- File and line references are replaced by function names, which outlive
+  edits.
 
 ## Ruled out
 
@@ -348,17 +480,20 @@ for the worker and never reads (`AUTOBAHN_SANDBOX`, `AUTOBAHN_TASK`,
 
 ## Left to do
 
-- `GIT_SSH_COMMAND` and `GIT_SSH` (`git.rs:219,246`) decide whether git runs
-  with `BatchMode=yes`, and no test sets them. A test needs a child process
-  with the variable set and an ssh remote (a fake `ssh` on `PATH` would do).
+- `GIT_SSH_COMMAND` and `GIT_SSH` (`Repo::open_checked_job_tree`,
+  `Repo::open_with`, `Repo::open_bare`) decide whether git runs with
+  `BatchMode=yes`, and no test sets them. A test needs a child process with
+  the variable set and an ssh remote (a fake `ssh` on `PATH` would do).
 - `AUTOBAHN_AGENT` and `AUTOBAHN_MACHINE` are read only through clap's `env`
-  attribute; no test sets them. `CLAUDE_CODE_OAUTH_TOKEN` is read in
-  `LeadEnv::from_process`, which no test calls.
-- The `workspace_ids[]` query parameter (`credit.rs:352`) has no test; the
-  key is now parsed, but the request it shapes is not checked.
+  attribute; no test sets them for that read. `CLAUDE_CODE_OAUTH_TOKEN` is
+  read in `LeadEnv::from_process`, and no test sets it.
+- The `workspace_ids[]` query parameter (`CreditBudget::fetch`) has no
+  test; the key is now parsed, but the request it shapes is not checked.
+- `[resume] interval_minutes = 0` stopping an attempt group's next slot has
+  no test that asserts it.
 
 ## Verification
 
 See "How to verify" in the branch's handoff; the commands are
-`cargo test --locked -p autobahn-client config`, the three integration
-tests named above, and `.autobahn/pre-handoff`.
+`cargo test --locked -p autobahn-client config`, the integration tests
+named above, and `.autobahn/pre-handoff`.

@@ -2928,6 +2928,15 @@ mod tests {
         let web = l.project("web").unwrap();
         assert!(!web.enabled() && web.research_inbox);
         assert_eq!(web.ready_aged_threshold(), Some(90));
+        // Each key set away from its default (AB-4316), so a key the
+        // parser dropped fails here.
+        assert_eq!(web.repo, PathBuf::from("/src/web"));
+        assert_eq!(web.command, ["claude", "--model", "opus"]);
+        assert_eq!(web.start_after(), Duration::from_secs(60));
+        assert_eq!(web.min_gap(), Duration::from_secs(120));
+        assert_eq!(web.max_sessions_per_day(), 3);
+        assert_eq!(web.suspend_grace(), Duration::from_secs(240));
+        assert_eq!(web.idle(), Duration::from_secs(300));
         let on: Config =
             toml::from_str("[leads.projects.AB]\nrepo = \"/x\"\nready_aged = true\n").unwrap();
         assert_eq!(
@@ -3144,9 +3153,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("client.toml");
         let w = "[workers.w]\nagent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n";
-        for (extra, private) in [
-            ("[workers.w.set_env]\nA = \"v\"\n", true),
-            ("[workers.w.set_env_from_file]\nA = \"/f\"\n", false),
+        let value = dir.path().join("value");
+        std::fs::write(&value, "from-file\n").unwrap();
+        let from_file = format!(
+            "[workers.w.set_env_from_file]\nA = {:?}\n",
+            value.display().to_string()
+        );
+        for (extra, private, want) in [
+            ("[workers.w.set_env]\nA = \"v\"\n", true, "v"),
+            (from_file.as_str(), false, "from-file"),
         ] {
             std::fs::write(&p, format!("{w}{extra}")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -3156,6 +3171,9 @@ mod tests {
             let c = Config::load(&p).unwrap();
             let json = serde_json::to_string(&c.workers["w"]).unwrap();
             assert!(!json.contains("set_env"), "{json}");
+            // What dispatch gives the worker (AB-4316): the value is read.
+            let got = c.workers["w"].fixed_env("w").unwrap();
+            assert_eq!(got, [("A".to_string(), want.to_string())], "{extra}");
         }
     }
 
@@ -3404,9 +3422,18 @@ mod tests {
                 .allow_over_credit
         );
 
-        // [maintain] interval_minutes.
-        let c = parse("[maintain]\ninterval_minutes = 7\n").unwrap();
+        // api_credit poll_minutes and stale_minutes, away from 30 and 120.
+        let c = parse(&format!(
+            "{credit}workspace_id = \"w\"\npoll_minutes = 7\nstale_minutes = 11\n"
+        ))
+        .unwrap();
+        let got = c.subscriptions["a"].api_credit.as_ref().unwrap();
+        assert_eq!((got.poll_minutes(), got.stale_minutes()), (7, 11));
+
+        // [maintain] interval_minutes and worker.
+        let c = parse("[maintain]\ninterval_minutes = 7\nworker = \"sweeper\"\n").unwrap();
         assert_eq!(c.maintain.interval(), Duration::from_secs(7 * 60));
+        assert_eq!(c.maintain.worker(), "sweeper");
 
         // model_name and attribution make the commit trailer.
         let w = "[workers.w]\nagent = \"pi\"\nbilling = \"local\"\nheadless = true\n\
@@ -3424,6 +3451,14 @@ mod tests {
         let c = parse(&format!("{w}attribution = \"\"\n")).unwrap();
         assert_eq!(c.workers["w"].attribution_line(), None);
         c.check_dispatch("w").unwrap();
+
+        // An inline worker token is the one the job gets. (`Config::parse`
+        // checks the file's mode when a token is inline, so `toml` here.)
+        let c: Config = toml::from_str(&format!("{w}token = \"inline-token\"\n")).unwrap();
+        assert_eq!(
+            c.workers["w"].resolve_token("w", &[]).unwrap(),
+            "inline-token"
+        );
 
         // [push] and [gc] build_dirs, which dispatch copies into spec.json.
         let c = parse(
@@ -3509,8 +3544,11 @@ mod tests {
         }
         // Read back too, though list_workers does not show them.
         let (w, b) = (&cfg.workers["pi"], &back.workers["pi"]);
+        // Absolute values, so a key dropped on both sides fails too.
+        assert_eq!(w.max_duration(), Duration::from_secs(30 * 60));
         assert_eq!(b.max_duration(), w.max_duration());
-        assert_eq!(b.max_jobs, w.max_jobs);
+        assert_eq!((w.max_jobs, b.max_jobs), (Some(2), Some(2)));
+        assert_eq!(w.attribution_line().as_deref(), Some("Assisted-by: Name"));
         assert_eq!(b.attribution_line(), w.attribution_line());
         // Dropped from the file (each is `skip_serializing`). If one of
         // them comes to matter in a worker's client, this fails first.
