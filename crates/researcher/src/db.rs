@@ -248,8 +248,11 @@ CREATE TABLE oai_sets (
 /// reading the answers back (post.rs).
 ///
 /// `posted` has one row per (paper, profile) pair posted as a task. `kind`
-/// is `flag` (a posted flag) or `sample` (a recall sample, not posted
-/// yet). `verdict` is the verdict the task's priority was set for: the
+/// is `flag` (a posted flag), `sample` (a recall sample, not posted yet) or
+/// `link:<profile>` (a flag whose task is `<profile>`'s row's task for the
+/// same paper in the same project; its own `task_ref` stays NULL, and its
+/// `verdict` is the pair's, written `weak` while a raise of the shared task
+/// for it is pending). `verdict` is the verdict the task's priority was set for: the
 /// verdict the task was created for (on recovery by search, `strong` if
 /// the found task's priority is 2 or lower, else `weak`), and `strong` once
 /// a weak flag that turned strong has had its raise done or found not
@@ -259,8 +262,8 @@ CREATE TABLE oai_sets (
 /// not change it. Rows written by 0.5.0 and earlier have the hash of the
 /// pair's latest judgement, by any model, at the digested verdict. The row
 /// is inserted with `task_ref` NULL before `create_task` and `task_ref` is
-/// filled in after it, so a NULL `task_ref` is a pair whose task may or
-/// may not exist.
+/// filled in after it, so a NULL `task_ref` on a `flag` row is a pair
+/// whose task may or may not exist.
 ///
 /// `feedback` has one row per answer: from a task (`task_ref` set, `source`
 /// the actor that accepted, declined, completed or canceled it, or `missing`

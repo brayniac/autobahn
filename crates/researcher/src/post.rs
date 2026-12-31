@@ -640,8 +640,9 @@ macro_rules! not_reported_before {
 /// The candidate query, run once per mapped profile with `?1` the model,
 /// `?2` the profile, `?3` its current prompt hash and `?4` `post_from`.
 /// It returns the pair's flags under that prompt that have no `posted` row
-/// and were not reported before `post_from` (to create), and those whose
-/// task was created weak, is not answered, and are now strong (to raise).
+/// and were not reported before `post_from` (to create or link), and those
+/// whose task was created weak, is not answered, and are now strong (to
+/// raise). A row of kind `link:<profile>` raises `<profile>`'s task (`h`).
 /// The filter is spelled `verdict IN ('strong', 'weak')` as in
 /// [`FLAGS_INDEX`], or SQLite does not use the partial index.
 pub const CANDIDATES: &str = concat!(
@@ -726,7 +727,8 @@ impl Candidate {
 
 /// What a run does with a candidate.
 enum Action {
-    /// No `posted` row: insert one and create the task.
+    /// No `posted` row: insert one and create the task, or link to another
+    /// profile's ([`create`]).
     Create,
     /// A row with a NULL `task_ref`: look for the task, else create it if
     /// the pair is a candidate.
@@ -924,7 +926,9 @@ fn other_models(
 /// a lost task can still be found in its project by its `research: ` title
 /// prefix and its arXiv link. A weak flag that turned strong under the
 /// current prompt gets its task raised from priority 3 to 2, unless an
-/// answer from the task is recorded ([`raise`]).
+/// answer from the task is recorded ([`raise`]). A pair whose paper another
+/// profile's task in the same project already stands for gets no task of
+/// its own: its row links to that task ([`create`]).
 ///
 /// A call that fails skips the pair, and so does a `posted` insert that
 /// fails: such a pair gets no task, because its row is what stops a second
@@ -2435,6 +2439,39 @@ mod tests {
             ],
         );
         assert_eq!(answer(&v).unwrap().unwrap().reason, None);
+    }
+
+    /// The note `match post` adds when a second profile links to a task is
+    /// the posting actor's, so it is not the reason of a lead's accept or
+    /// decline, even when it is the newest note before it.
+    #[test]
+    fn a_link_note_is_not_the_reason_of_an_answer() {
+        for (event, data, want) in [
+            ("task_accepted", accepted(), "relevant"),
+            ("task_updated", declined(), "not-relevant"),
+        ] {
+            let v = view(
+                "backlog",
+                false,
+                &[
+                    ("progress", "lead", note("Bears on paging.")),
+                    ("progress", "researcher", note(&link_note("gpukern"))),
+                    (event, "lead", data),
+                ],
+            );
+            let a = answer(&v).unwrap().unwrap();
+            assert_eq!(
+                (a.answer, a.reason.as_deref(), a.source.as_str()),
+                (want, Some("Bears on paging."), "lead")
+            );
+        }
+        // A task with only the note is still waiting.
+        let v = view(
+            "backlog",
+            false,
+            &[("progress", "researcher", note(&link_note("gpukern")))],
+        );
+        assert_eq!(answer(&v).unwrap(), None);
     }
 
     #[test]

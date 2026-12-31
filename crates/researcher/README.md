@@ -576,7 +576,8 @@ nothing failed. `match feedback` stops, and exits 1, once its writes have
 taken 10 minutes, retries and waits included.
 
 From the UTC date `[autobahn] post_from` on, `match post` creates one task
-for each (paper, profile) pair that has no task yet, whose profile has an
+(or links to one, below) for each (paper, profile) pair that has no task
+yet, whose profile has an
 `autobahn` key, whose paper is not deleted, and whose judgement by the
 model (`--model`, else `RESEARCHER_LLM_MODEL`, else `[judge] model`) under
 the profile's current prompt hash is `strong` or `weak`. A pair reported in
@@ -586,8 +587,8 @@ release that changes the hash, is not posted until the pair is judged under
 the current one, and then only if it is still a flag. A flag from another
 model is not posted; the summary line counts those pairs, and when some of
 them were judged in the last 24 hours the run logs a warning naming the
-models. `--dry-run` prints what a run would create, search for and raise,
-and makes no call to autobahn and no change to `posted`. Like every command
+models. `--dry-run` prints what a run would create, link, search for and
+raise, and makes no call to autobahn and no change to `posted`. Like every command
 that opens the database for writing, it creates the `judgements_flags`
 index if it is missing.
 
@@ -638,7 +639,7 @@ more after the last attempt, is created again. A pair whose call fails is
 tried again by a run 30 minutes or more after that attempt, not sooner, and
 the command exits 1. A pair whose `posted` row cannot be written sends
 nothing and leaves no row, so the next run takes it as a pair never
-attempted. A row with a NULL `task_ref` is searched for whatever
+attempted. A row of kind `flag` with a NULL `task_ref` is searched for whatever
 the pair's current verdict, and created again only if the pair is still a
 flag as above; otherwise the row is kept and searched for again 30 minutes
 later. A weak flag judged strong under the current prompt has its task
@@ -648,6 +649,30 @@ until 30 minutes after the task was created, found or last tried. A task
 autobahn reports `not found` in a project the actor can see is not raised and
 not tried again. An actor that autobahn holds gets its tasks created proposed, in backlog; their refs are
 recorded the same way.
+
+When two profiles post to one project and both flag a paper, the project
+gets one task. Before creating a pair's task, `match post` looks for
+another profile's `posted` row of kind `flag` for the paper with a task in
+the project: its ref's key is the project, or its profile posts to the
+project in the plan (so a renamed or merged key, whose refs come back
+under the new key, still matches). The oldest is taken. If there is none,
+another profile's row of the paper with a NULL `task_ref` in the project
+is searched for as above, and a task found is recorded for that pair
+first, so a lost `create_task` response or a run that stopped halfway
+does not give a second task. The task found gets a progress note naming
+the second profile, and the pair's row becomes kind `link:<profile>`, with
+no `task_ref`, its own verdict and prompt hash. If the pair's flag is
+strong, the task was created weak and has no answer recorded, the task is
+raised in the same run; a raise that fails is retried like any other. A
+declined, canceled or done task keeps the paper, and no task is created
+for the second profile. A task autobahn reports `not found` (on the note,
+or recorded as `missing` by `match feedback`) does not: the second
+profile's pair gets a task of its own, and a linked row whose task is
+later recorded `missing` is retried as a row with a NULL `task_ref`. The
+summary line counts the links. The answer is recorded once, for the pair
+whose row has the task; the linked pair has no `feedback` row, since the
+question named the first profile. Pairs posted twice before links were
+made keep both tasks.
 
 A pair is old when the judgement it was posted for is more than 7 days old,
 or is gone: for a row with a NULL `task_ref`, the pair's earliest judgement
@@ -1165,8 +1190,10 @@ researcher --instance /var/lib/researcher serve
 - A flag awaits a task when `match post` would create one for it (see
   Posting flags to autobahn): its profile has an `autobahn` key, it has no
   task yet, and no digest dated before `[autobahn] post_from` reported the
-  pair at its verdict or a stronger one. A `posted` row with no task ref
-  counts while its pair still meets these rules, however old it is. Once
+  pair at its verdict or a stronger one. A `posted` row of kind `flag`
+  with no task ref counts while its pair still meets these rules, however
+  old it is; a row linked to another profile's task (kind `link:<profile>`)
+  has no task ref of its own and does not. Once
   it is old (more than 7 days, see Posting flags to autobahn), the post
   timer, which runs with `--skip-old`, leaves it; a run without
   `--skip-old`, such as the daily run, still retries it. Before

@@ -29,10 +29,14 @@ package when that version is new.
   unchanged. A repeated `?project=` answers 400. The task page's usage
   section links the project's spend to `/usage?project=KEY` alone.
 - researcher: when two profiles post to one autobahn project and both flag a
-  paper, `match post` creates one task. The second profile's `posted` row is
-  kind `link:<profile>` with no `task_ref`; a stronger verdict raises the
-  existing task, and the run's summary counts `linked` pairs (AB-5484). Pairs
-  already posted twice are unchanged.
+  paper, `match post` creates one task, also when the first profile's
+  `create_task` response was lost or its run stopped halfway. The second
+  profile's `posted` row is kind `link:<profile>` with no `task_ref`
+  (`posted.link`), the task gets a progress note naming the second profile,
+  and a stronger verdict raises it. A task autobahn reports gone does not
+  hold the paper. The summary counts `linked` pairs and `--dry-run` counts
+  `link` apart from `create` (AB-5484). Pairs already posted twice are
+  unchanged.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
