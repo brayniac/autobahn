@@ -4449,7 +4449,8 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
 /// `None` for a job that has not ended or whose spec names no credit.
 /// The cost is what its agent reported in the trajectory. The credit error
 /// is the agent's own terminal error in the trajectory
-/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job,
+/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job
+/// without the worker's text added to it (`State::worker_error_text`),
 /// never a line the job only read or quoted.
 pub(crate) fn credit_entry_of(
     id: &str,
@@ -4458,6 +4459,16 @@ pub(crate) fn credit_entry_of(
 ) -> Option<(String, crate::credit::LedgerEntry)> {
     let name = spec.api_credit.clone()?;
     Some((name, job_entry(id, st, spec)?))
+}
+
+/// Job error `error` without the worker's text `added` that the supervisor
+/// appended to it as `": <text>"` (`State::worker_error_text`), so that
+/// text from the worker decides nothing.
+fn own_error(error: &str, added: Option<&str>) -> String {
+    match added {
+        Some(t) => error.replacen(&format!(": {t}"), "", 1),
+        None => error.to_string(),
+    }
 }
 
 /// The ledger entry of ended job `id`, read from its job directory whatever
@@ -4479,7 +4490,8 @@ fn job_entry(
             .job
             .error
             .as_deref()
-            .is_some_and(crate::credit::says_too_low);
+            .map(|e| own_error(e, st.worker_error_text.as_deref()))
+            .is_some_and(|e| crate::credit::says_too_low(&e));
     feed_trajectory_files(&dir, None, &mut |l| {
         too_low |= crate::credit::is_terminal_too_low(l)
     });
@@ -5006,6 +5018,79 @@ fn file_tail(p: &Path) -> String {
 /// `STREAM_RESULT_TAIL_BYTES` are read. Claude Code writes its result line
 /// last; if more than that follows it, it is not found and this returns None.
 fn stream_result(p: &Path) -> Option<String> {
+    let v = last_stream_result(p)?;
+    Some(match v["result"].as_str() {
+        Some(r) => r.to_string(),
+        None => format!(
+            "Claude Code ended with {}",
+            v["subtype"].as_str().unwrap_or("no subtype")
+        ),
+    })
+}
+
+/// Longest worker error text added to a job's error by [`stream_error`].
+const STREAM_ERROR_CHARS: usize = 300;
+
+/// The error text of the last `{"type":"result"}` line in a Claude Code
+/// stream-json file, when that line reports an error (`is_error` true, or a
+/// `subtype` that starts with `error`): its `result` text, or else its
+/// `errors` strings joined with "; ". The text is the worker's data, so it
+/// is made one line: each run of whitespace or control characters becomes
+/// one space, and it is cut to [`STREAM_ERROR_CHARS`] characters with "…"
+/// when longer. None when there is no such line or its text is empty.
+pub(crate) fn stream_error(p: &Path) -> Option<String> {
+    let v = last_stream_result(p)?;
+    let is_error = v["is_error"].as_bool() == Some(true)
+        || v["subtype"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("error"));
+    if !is_error {
+        return None;
+    }
+    let raw = match v["result"].as_str().filter(|r| !r.trim().is_empty()) {
+        Some(r) => r.to_string(),
+        None => v["errors"]
+            .as_array()?
+            .iter()
+            .filter_map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
+    let line = one_line(&raw);
+    if line.is_empty() {
+        return None;
+    }
+    let mut chars = line.chars();
+    let cut: String = chars.by_ref().take(STREAM_ERROR_CHARS).collect();
+    Some(if chars.next().is_some() {
+        format!("{}…", cut.trim_end())
+    } else {
+        cut
+    })
+}
+
+/// `s` as one line: each run of whitespace or control characters is one
+/// space, with none at either end.
+fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut gap = false;
+    for c in s.chars() {
+        if c.is_whitespace() || c.is_control() {
+            gap = true;
+        } else {
+            if gap && !out.is_empty() {
+                out.push(' ');
+            }
+            gap = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The last `{"type":"result"}` line in a Claude Code stream-json file,
+/// read from its last `STREAM_RESULT_TAIL_BYTES`.
+fn last_stream_result(p: &Path) -> Option<serde_json::Value> {
     // One byte more than the bound: when the file is longer than the bound,
     // the extra first byte says whether the read starts at a line start.
     let mut b = tail_regular(p, STREAM_RESULT_TAIL_BYTES + 1)?;
@@ -5020,16 +5105,9 @@ fn stream_result(p: &Path) -> Option<String> {
     if skip_first {
         lines.next();
     }
-    let v = lines.rev().find_map(|l| {
+    lines.rev().find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         (v["type"] == "result").then_some(v)
-    })?;
-    Some(match v["result"].as_str() {
-        Some(r) => r.to_string(),
-        None => format!(
-            "Claude Code ended with {}",
-            v["subtype"].as_str().unwrap_or("no subtype")
-        ),
     })
 }
 
@@ -6655,6 +6733,37 @@ mod tests {
         let f = dir.path().join("stdout.jsonl");
         std::fs::write(&f, b"{\"type\":\"assistant\",\"text\":\"x\"}\n").unwrap();
         assert_eq!(stream_result(&f), None);
+    }
+
+    #[test]
+    fn a_stream_error_is_one_cut_line_of_an_error_result_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("stdout.jsonl");
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let write = |v: serde_json::Value| std::fs::write(&f, line(v)).unwrap();
+        write(serde_json::json!({"type": "result", "is_error": false, "result": "ok"}));
+        assert_eq!(stream_error(&f), None);
+        write(serde_json::json!({"type": "result", "is_error": true, "result": " \n "}));
+        assert_eq!(stream_error(&f), None);
+        write(serde_json::json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "errors": ["first\tone", "second\r\n"],
+        }));
+        assert_eq!(stream_error(&f).as_deref(), Some("first one; second"));
+        let long = "é".repeat(STREAM_ERROR_CHARS + 10);
+        write(serde_json::json!({"type": "result", "is_error": true, "result": long}));
+        let got = stream_error(&f).unwrap();
+        assert_eq!(got.chars().count(), STREAM_ERROR_CHARS + 1);
+        assert!(got.ends_with('…'), "{got}");
+        // Only the last result line counts.
+        std::fs::write(
+            &f,
+            line(serde_json::json!({"type": "result", "is_error": true, "result": "old"}))
+                + &line(serde_json::json!({"type": "result", "result": "new"})),
+        )
+        .unwrap();
+        assert_eq!(stream_error(&f), None);
     }
 
     #[test]
