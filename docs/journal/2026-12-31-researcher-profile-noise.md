@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-31
 updated: 2026-12-31
 task: AB-5353
@@ -9,8 +9,12 @@ prs: []
 
 # Researcher profile noise and cross-profile duplicates
 
-Outcome open: the live profiles are not in git and were not reachable from the
-worker's sandbox, so the edits below are drafted, not applied or checked.
+Shipped for the `researcher` profile: a stricter text, not the draft below, was
+committed on 2026-12-31 (2fef907 in the private profiles repository), and the
+service is to pull it before the daily run of 2027-01-01. On pairs already
+answered it flags 77 of 181 not-relevant papers (138 before) and 85 of 125
+relevant ones (121 before). The `autobahn` profile is unchanged. The duplicates
+are AB-5395.
 
 ## Problem
 
@@ -23,7 +27,70 @@ leaks (DAO governance, medical billing, clinical events, patent drafting,
 Pali translation). Both profiles post to `AB`, giving 56 exact duplicate
 pairs (task text; counts not in the tree).
 
-## Draft: `researcher.toml`
+## What was applied
+
+The live profiles are in git, in a private repository the worker could not
+reach. The lead compared the drafts with them: the draft `criteria` would have
+replaced a longer text and dropped existing rules (recall estimated from
+sampled labels, judges of generated answers as weak, `none` for serving and
+retrieval papers), so its points were added to the existing text instead. Two
+versions were measured before a choice:
+
+- mild: the draft's topics as one more `exclude` entry, and added criteria. A
+  single-domain study still counts when it names a way to measure or correct a
+  judge's errors that works in another domain.
+- strict: the same without that exception, and a rule ahead of the strong and
+  weak lists: a paper that judges, grades or annotates the material of one
+  subject domain, and tests its method only there, is `none`, even when it
+  reports calibration, label sampling or rubric effects. Screening papers for
+  a review is not covered by the rule.
+
+`researcher profile check` passed on both (criteria of 517 and 521 words, the
+limit is 600).
+
+Measured with the service's own judge model on a scratch database, on 306 of
+the pairs of this profile that leads had answered: all 125 relevant ones and
+181 of the 1,832 not-relevant ones (175 drawn at random, and the 6 of the
+task's 7 sample misses that the draw had left out):
+
+| | Before | Mild | Strict |
+| --- | --- | --- | --- |
+| Not relevant, flagged (of 181) | 138 | 118 | 77 |
+| Not relevant, flagged strong | 20 | 6 | 5 |
+| Relevant, flagged (of 125) | 121 | 104 | 85 |
+| Relevant, lost and not flagged by `autobahn` either | - | 3 | 15 |
+| The 7 sample misses now `none` | - | 1 | 7 |
+
+The 5 sample hits stay flagged in both. The owner chose strict
+(`AB-5353#q2`).
+
+The labels, the verdicts and the profile texts are not in this tree, so these
+figures cannot be reproduced from it; `AB-5353#q2` has the main ones.
+
+Limits: the texts were adjusted on these same pairs, so expect somewhat less on
+new papers. The pairs also hold a larger share of relevant papers than the
+daily flags do (125 of the profile's 1,957 answered flags were relevant by
+2026-12-31, about 1 in 16), so most daily flags may still be not relevant. A
+second run of the unchanged text moved 23 of the 181 not-relevant pairs and 1
+of the 125 relevant ones between flagged and `none`.
+
+The `autobahn` draft was measured on 140 of its answered pairs (70 relevant and
+70 not, drawn at random): not relevant flagged 58 before and 54 after, of 70. A
+second run of the unchanged text moved 6 of these 70, so it shows no effect
+beyond noise. Each edited profile makes the service judge about 22,000 papers
+again, those since 2026-12-02; that was accepted for `researcher` and not for
+this draft.
+
+Reopen:
+
+- the strict text, if the share of relevant papers among the profile's answered
+  flags does not rise above 1 in 16 after 2027-01-01, or if a lead finds a
+  relevant paper that the domain rule dropped and no other profile flags. The
+  mild text is the first alternative in the second case;
+- the `autobahn` line, when that profile is edited for another reason, since
+  the papers are then judged again anyway.
+
+## Draft: `researcher.toml` (not applied as written)
 
 Add to `exclude`:
 
@@ -54,7 +121,7 @@ execution traces, repo memory invalidation, code-review merge gates).
 """
 ```
 
-## Draft: `autobahn.toml`
+## Draft: `autobahn.toml` (not applied)
 
 Keep `criteria`. Add to `exclude`:
 
@@ -94,8 +161,4 @@ Cheaper stop-gap: map only one of the two profiles to `AB` in the post plan.
 
 ## Left to do
 
-- Apply the drafts to the live profiles, run `researcher profile check` on
-  each, and `match` / dry-run against AB-5204, 4929, 4969, 5003, 5127, 5137,
-  5248 (expect `none`) and AB-4896, 4912, 5153, 5186, 5230 (expect flagged).
-  Restart the timer only after that.
-- File the dedup follow-up task.
+- One task for a paper that two profiles flag: AB-5395.
