@@ -333,15 +333,22 @@ fn development_detail(s: &StageSignals, now: i64) -> String {
     String::new()
 }
 
+/// The line for an open owner question, as the `needs-you` detail says it:
+/// "question #qN open <age>: <its first 100 characters on one line>". The
+/// pipeline view uses it for a question on a task in another stage.
+pub(crate) fn question_detail(q: &QuestionSignal, now: i64) -> String {
+    format!(
+        "question #q{} open {}: {}",
+        q.number,
+        span(now - q.created_at),
+        one_line(&excerpt(&q.question, QUESTION_CHARS))
+    )
+}
+
 /// The detail of the `needs-you` stage (row 7).
 fn needs_you_detail(s: &StageSignals, now: i64) -> String {
     if let Some(q) = &s.question {
-        return format!(
-            "question #q{} open {}: {}",
-            q.number,
-            span(now - q.created_at),
-            one_line(&excerpt(&q.question, QUESTION_CHARS))
-        );
+        return question_detail(q, now);
     }
     format!("blocked on a person for {}", span(now - s.updated_at))
 }

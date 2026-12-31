@@ -3913,6 +3913,84 @@ ln -s "$AUTOBAHN_JOB_DIR/../secret.txt" "$AUTOBAHN_JOB_DIR/trajectory/stdout.jso
     assert!(!h.body.contains("secret outside the job"), "{}", h.body);
 }
 
+/// A worker that ends on a model limit and exits 1 has the limit's text
+/// from its final result event in the job error, made one line, and in the
+/// handoff's "did not finish cleanly" line (AB-4295).
+#[tokio::test]
+async fn a_failed_worker_error_has_its_result_error_text() {
+    let s = setup().await;
+    let body = r#"printf '{"type":"assistant"}\n{"type":"result","subtype":"success","is_error":true,"result":"You\047ve hit your limit\\n\\u001b[1m\\u00b7 resets 3pm"}\n'
+exit 1"#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("claude", w)]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    let want = "worker exited with exit status: 1: You've hit your limit [1m· resets 3pm";
+    assert_eq!(job.error.as_deref(), Some(want));
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    let first = h.body.lines().next().unwrap_or_default();
+    assert!(first.contains("did not finish cleanly"), "{}", h.body);
+    assert!(
+        first.contains("You've hit your limit [1m· resets 3pm"),
+        "{}",
+        h.body
+    );
+}
+
+/// A worker that exits 1 with no result event, or with a result event that
+/// is not an error, keeps the bare exit status as its error.
+#[tokio::test]
+async fn a_failed_worker_without_an_error_result_keeps_its_error() {
+    for body in [
+        r#"printf '{"type":"assistant"}\n'
+exit 1"#,
+        r#"printf '{"type":"result","subtype":"success","is_error":false,"result":"done"}\n'
+exit 1"#,
+    ] {
+        let s = setup().await;
+        let sj = script(&s, "sj.sh", body);
+        let mut w = worker(&sj);
+        w.trajectory_format = Some("claude-stream-json".into());
+        w.trajectory_stdout = true;
+        let d = dispatcher(&s, vec![("claude", w)]);
+        let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(
+            job.error.as_deref(),
+            Some("worker exited with exit status: 1"),
+            "{body}"
+        );
+    }
+}
+
+/// AB-4295: an Antigravity worker's free text is never passed on, so one
+/// that prints a Claude Code error result and exits 1 keeps the bare exit
+/// status as its error.
+#[tokio::test]
+async fn an_antigravity_worker_error_result_text_is_not_added() {
+    let s = setup().await;
+    let body = r#"printf '{"type":"result","subtype":"success","is_error":true,"result":"You hit your limit"}\n'
+exit 1"#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("agy", w)]);
+    let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(
+        job.error.as_deref(),
+        Some("worker exited with exit status: 1")
+    );
+}
+
 /// A worker that leaves a FIFO at the handoff path must not block the
 /// client in open(); the job finishes with the fallback handoff.
 #[test]
@@ -6428,6 +6506,64 @@ async fn a_result_event_with_is_error_ends_the_job_failed() {
     assert!(job.code.is_some(), "{job:?}");
 }
 
+/// AB-4295: a worker that prints a failing result with an error text, such
+/// as a reached model limit, and then lingers is stopped after its result,
+/// and its job error has that text after the event's subtype.
+#[tokio::test]
+async fn a_worker_stopped_after_its_error_result_has_its_text() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"You hit your limit · resets 3pm"}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(500);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("failed"), "{:?}", job.error);
+    assert!(job.stopped_after_result);
+    assert_eq!(
+        job.error.as_deref(),
+        Some(
+            "the worker's result event reported an error (success, is_error true): \
+             You hit your limit · resets 3pm"
+        )
+    );
+}
+
+/// AB-4295: a worker canceled after it printed an error result did not end
+/// on its own, so its error stays "canceled".
+#[tokio::test]
+async fn a_worker_canceled_after_its_error_result_keeps_its_error() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"You hit your limit"}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(20_000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let stdout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"))
+        .job_dir(&job.id)
+        .join("trajectory/stdout.jsonl");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&stdout)
+        .unwrap_or_default()
+        .contains("You hit your limit")
+    {
+        assert!(t0.elapsed() < Duration::from_secs(20), "no result line");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let job = d.cancel(&job.id).await.unwrap();
+    assert_eq!(job.error.as_deref(), Some("canceled"));
+}
+
 /// A worker past its result whose idle deadline comes first is stopped
 /// after its result, not idle-stopped: the job succeeds and is not
 /// `timed_out`.
@@ -8789,6 +8925,55 @@ echo 'Credit balance too low' >&2
     let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
     d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
+/// AB-4295: a failed job whose worker's error result only quotes the
+/// credit error, in its `errors` array or in the `result` of an error
+/// subtype whose `is_error` is not true, has that text in its job error but
+/// leaves the credit, both in the entry its supervisor writes to the ledger
+/// and when the guard reads the job from its directory.
+#[tokio::test]
+async fn a_failed_job_whose_error_text_quotes_the_credit_error_leaves_the_credit() {
+    let quote = "CHANGELOG.md:302: the credit balance is too low error";
+    for line in [
+        format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Error: Shell command failed: {quote}"]}}"#
+        ),
+        format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":false,"result":"Error: Shell command failed: {quote}"}}"#
+        ),
+    ] {
+        let s = setup().await;
+        let state = s.tmp.path().join("state");
+        let sh = script(
+            &s,
+            "quotes.sh",
+            &format!("printf '%s\\n' '{line}'\nexit 1\n"),
+        );
+        let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+        let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Failed, "{line}");
+        let error = job.error.clone().unwrap_or_default();
+        assert!(error.contains(quote), "{error}");
+        let t0 = std::time::Instant::now();
+        let entry = loop {
+            let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
+            if let Some(e) = ledger.into_iter().find(|e| e.job == job.id) {
+                break e;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "no ledger entry");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(!entry.too_low, "{line}");
+        let job2 = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+        assert_eq!(but_argv(&job2.warnings), Vec::<&String>::new());
+        d.wait(&job2.id, Duration::from_secs(30)).await.unwrap();
+        std::fs::remove_file(autobahn_client::credit::ledger_path(&state, "anthropic")).unwrap();
+        let job3 = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+        assert_eq!(but_argv(&job3.warnings), Vec::<&String>::new());
+        d.wait(&job3.id, Duration::from_secs(30)).await.unwrap();
+    }
 }
 
 /// AB-3041: a credit ledger that cannot be parsed refuses the dispatch: the

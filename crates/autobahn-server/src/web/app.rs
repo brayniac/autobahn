@@ -600,9 +600,11 @@ pub(super) struct OverviewRow {
     pub spend_with_cost: usize,
 }
 
-/// `/p/KEY`: one project's board, workstream legend, usage section, recent
-/// activity and docs. `?ws=` narrows the board only; the usage section covers
-/// the whole project.
+/// `/p/KEY`: one project's pipeline or board, workstream legend, usage
+/// section, recent activity and docs. `?view=` picks the pipeline (the
+/// default) or the board; `?state=` or `?proposed=` without `?view=` opens
+/// the board. `?ws=` narrows the pipeline and the board only; the usage
+/// section covers the whole project.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ProjectData {
@@ -614,10 +616,24 @@ pub(super) struct ProjectData {
     pub repo: Option<String>,
     /// The project has a summary, so the heading links to the about page.
     pub has_summary: bool,
+    /// `pipeline`, `board`, or an unknown `?view=` value as given (then
+    /// neither is shown, and `view_note` says so).
+    pub view: String,
+    /// The pipeline view, keeping a known `?ws=`.
+    pub pipeline_href: String,
+    /// The board, keeping a known `?ws=`.
+    pub board_href: String,
+    /// Set when `?view=` is unknown, or when the URL gives a parameter the
+    /// shown view does not read (`?state=` or `?proposed=` on the pipeline,
+    /// `?stage=` on the board).
+    pub view_note: Option<String>,
+    /// The pipeline section; `None` unless the pipeline is shown.
+    pub pipeline: Option<Pipeline>,
     /// The heading above the board when it is filtered: a workstream's name,
     /// "(none)" or an unknown slug. `None` when the board is unfiltered.
     pub ws_filter: Option<String>,
-    /// The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
+    /// The shown view without `?ws=`: the board keeps a known `?state=` and
+    /// `?proposed=`, the pipeline a known `?stage=`.
     pub ws_clear_href: String,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
@@ -638,14 +654,17 @@ pub(super) struct ProjectData {
     /// Set when `?proposed=` is not `true` or `false` (the board is empty),
     /// or the inbox has more tasks than the board lists.
     pub proposed_note: Option<String>,
+    /// The board's columns; empty unless the board is shown.
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
     /// The usage section's report over the whole project.
     pub usage: Report,
     pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep a known `?ws=`, `?state=` and
-    /// `?proposed=`.
+    /// The offered periods as links that keep the shown view and its known
+    /// filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
+    /// `?proposed=` on the board, with `view=board` when neither of the last
+    /// two is set.
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
@@ -659,6 +678,91 @@ pub(super) struct ProjectData {
     /// The clients that list the project in their lead projects, by
     /// display.
     pub clients: Vec<ClientRowView>,
+}
+
+/// The pipeline section of `/p/KEY` (docs/pipeline.md section 4): the
+/// Waiting band above the strip of stages in SDLC order.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct Pipeline {
+    /// The Waiting band: "Needs you" (tasks in `needs-you` and every task
+    /// with an open owner question, closed ones too, beside their own
+    /// stage), then "Blocked". Under `?stage=` only that stage's group, and
+    /// empty for a strip stage.
+    pub waiting: Vec<StageColumn>,
+    /// Open tasks labelled `needs-owner` with no open question, counted as
+    /// the inbox counts them ("needs conversion") and not listed: a lead
+    /// converts each into a question or removes the label. 0 under
+    /// `?stage=`.
+    pub needs_conversion: i64,
+    /// The strip: inbox, backlog, research, ready, development, measuring,
+    /// review, merge. Under `?stage=` only that stage, and empty for a
+    /// Waiting stage.
+    pub strip: Vec<StageColumn>,
+    /// Tasks done in the page's period (`?days=`, by their last change);
+    /// text, not a link: no list shows exactly them. `None` under
+    /// `?stage=`.
+    pub done: Option<i64>,
+    /// The period of `done`, in days.
+    pub done_days: i64,
+    /// The stage `?stage=` names, by title, or an unknown value as given.
+    /// `None` without `?stage=`.
+    pub stage_filter: Option<String>,
+    /// The pipeline without `?stage=`, keeping a known `?ws=`.
+    pub stage_clear_href: String,
+    /// Set when `?stage=` names no stage the pipeline lists (the section is
+    /// empty), or has more tasks than it lists.
+    pub stage_note: Option<String>,
+}
+
+/// One stage of the pipeline: a column of the strip or a group of the
+/// Waiting band.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct StageColumn {
+    /// The stage, as `stage` on a task read: `needs-you`, `merge`, ...
+    pub stage: &'static str,
+    pub title: &'static str,
+    /// Tasks in the stage (for "Needs you", with the open-question tasks of
+    /// other stages), which may exceed `rows.len()`.
+    pub count: i64,
+    /// `/p/KEY?stage=<stage>`, with `ws=` when the pipeline has one: the
+    /// list of exactly what `count` counts.
+    pub href: String,
+    pub rows: Vec<StageRow>,
+    /// The link to the tasks the stage leaves out. `None` when it shows them
+    /// all, and under `?stage=`.
+    pub more: Option<MoreLink>,
+}
+
+/// One task of a pipeline stage.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct StageRow {
+    pub reference: String,
+    pub title: String,
+    /// The task's own stage. In the "Needs you" group it may differ from
+    /// the group's (a question on a task under development, or on a closed
+    /// one).
+    pub stage: String,
+    /// `stage_detail`, or for a task listed for its open question in
+    /// another stage, the question ("question #q1 open 5 h: ...").
+    pub detail: String,
+    /// The open owner question the row is listed for, if any.
+    pub question: Option<QuestionLink>,
+    pub ws: Option<WsTag>,
+}
+
+/// An open owner question, linking to its card or to-do row on the inbox.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct QuestionLink {
+    /// "<task ref>#q<n>".
+    pub id: String,
+    /// `/inbox#<ref>-q<n>`.
+    pub href: String,
+    /// `decision` (a card to answer) or `action` (a to-do to tick off).
+    pub kind: String,
 }
 
 /// One column of the board.
@@ -1362,6 +1466,10 @@ mod tests {
             OverviewRow::decl(&cfg),
             PeriodLink::decl(&cfg),
             ProjectData::decl(&cfg),
+            Pipeline::decl(&cfg),
+            StageColumn::decl(&cfg),
+            StageRow::decl(&cfg),
+            QuestionLink::decl(&cfg),
             BoardColumn::decl(&cfg),
             MoreLink::decl(&cfg),
             WsTag::decl(&cfg),

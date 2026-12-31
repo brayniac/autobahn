@@ -1799,6 +1799,48 @@ impl Service {
         Ok(counts.into_iter().collect())
     }
 
+    /// Tasks of `project` in `done` whose last change is at or after `since`,
+    /// for the pipeline view's done count. `workstream` narrows it as in
+    /// [`Service::workstream_state_counts`]; `None` counts the whole project.
+    pub async fn done_since(
+        &self,
+        actor: &Actor,
+        project: &str,
+        workstream: Option<&str>,
+        since: i64,
+    ) -> Result<i64> {
+        let p = self.resolve_project(actor, project).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM tasks t \
+             LEFT JOIN workstreams w ON w.id = t.workstream_id \
+             WHERE t.state = 'done' AND t.project_id = ",
+        );
+        qb.push_bind(p.id.clone());
+        qb.push(" AND t.updated_at >= ").push_bind(since);
+        match workstream {
+            None => {}
+            Some("") => {
+                qb.push(" AND t.workstream_id IS NULL");
+            }
+            Some(ws) => {
+                let slug = normalize_slug(ws)?;
+                let mut conn = self.pool.acquire().await?;
+                let aliased =
+                    super::workstreams::workstream_alias(&mut conn, &p.id, project, &slug).await?;
+                drop(conn);
+                match aliased {
+                    Some(id) => {
+                        qb.push(" AND t.workstream_id = ").push_bind(id);
+                    }
+                    None => {
+                        qb.push(" AND w.slug = ").push_bind(slug);
+                    }
+                }
+            }
+        }
+        Ok(qb.build_query_scalar().fetch_one(&self.pool).await?)
+    }
+
     /// Resolve a batch of task references (`KEY-N`, including pre-rename and
     /// pre-merge aliases) to their canonical references, live workflow states,
     /// and derived triage status in at most 2 SQLite queries per chunk of
