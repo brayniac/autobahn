@@ -56,8 +56,8 @@
     </p>
     <p class="muted">
       * Where only some records have a recorded cost, the cost counts those
-      records alone, and its hover text gives records with a recorded cost /
-      all records.
+      records alone, and its hover text gives records with a recorded cost / all
+      records.
     </p>
     <p class="muted">
       Heatmaps: each square is one UTC day over the last 365 days. Activity:
@@ -131,7 +131,9 @@
             {#each data.projects as p (p.key)}
               <tr>
                 <td><a href={projectHref(p.key)}>{p.key}</a> {p.name}</td>
-                <td class="n" title={coverage(p.attempts)}>{cost(p.attempts)}</td>
+                <td class="n" title={coverage(p.attempts)}>
+                  {cost(p.attempts)}
+                </td>
                 <td class="n" title={coverage(p.reviews)}>{cost(p.reviews)}</td>
                 <td class="n" title={coverage(p.lead)}>{cost(p.lead)}</td>
                 <td class="n" title={coverage(p.lead_unattributed)}>

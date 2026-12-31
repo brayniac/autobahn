@@ -20,7 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
-use super::usage::{Heatmaps, Period, PeriodLink, UsageLine, safe_json};
+use super::usage::{Heatmaps, Period, UsageLine, safe_json};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -1411,8 +1411,8 @@ mod tests {
     use crate::service::accounting::{SpendKind, UsageTotals};
     use crate::service::scorecard::{KindSource, Scorecard, ScorecardRow};
     use crate::web::usage::{
-        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow, UsageData,
-        UsageLine,
+        DaySpend, HeatDay, Kinds, ModelRow, Period, PeriodLink, ProjectSpend, Report, Spend,
+        TaskRow, UsageData, UsageLine,
     };
     use ts_rs::TS;
 

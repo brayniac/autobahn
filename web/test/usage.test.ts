@@ -252,7 +252,9 @@ const FILTERED: UsageData = {
   ...DATA,
   project_filter: "WEB",
   project_clear_href: "/usage?days=3",
-  period_links: [{ days: 7, href: "/usage?project=WEB&days=7", current: false }],
+  period_links: [
+    { days: 7, href: "/usage?project=WEB&days=7", current: false },
+  ],
   json_href: "/usage.json?project=WEB&days=3",
 };
 
@@ -271,7 +273,8 @@ describe("Usage page layout", () => {
       "How these numbers are counted",
     );
     expect(method.previousElementSibling!.tagName).toBe("H1");
-    const all = container.textContent!;
+    const flat = (t: string | null) => t!.replace(/\s+/g, " ");
+    const all = flat(container.textContent);
     for (const text of [
       "Cost is notional.",
       "Not counted: nothing.",
@@ -284,7 +287,7 @@ describe("Usage page layout", () => {
     ]) {
       const n = all.split(text).length - 1;
       expect(n, text).toBe(1);
-      expect(method.textContent, text).toContain(text);
+      expect(flat(method.textContent), text).toContain(text);
     }
   });
 
