@@ -4296,6 +4296,87 @@ async fn no_login_with_the_lead_tools_launches_nothing_and_kills_nothing() {
     );
 }
 
+/// AB-5290: the lead-tools notice is refreshed while a lead runs, so the
+/// servers added to the login it named clear it in the next round, with
+/// the lead still running.
+#[tokio::test]
+async fn fixing_a_login_clears_the_lead_tools_notice_while_a_lead_runs() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    tools_at(
+        &a.join(".claude.json"),
+        &a.join("settings.json"),
+        &["autobahn"],
+    );
+    tools_in(&b);
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().is_some());
+    let has_notice = || {
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.project == "AB" && n.kind == "lead-tools")
+    };
+    assert!(has_notice());
+    tools_in(&a);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().is_some(), "the lead still runs");
+    assert_eq!(w.mux.launches().len(), 1);
+    assert!(!has_notice(), "{:?}", read_notices(w.tmp.path()));
+}
+
+/// AB-5290: a project the owner disabled launches nothing, so a login
+/// without the lead's tools gives it no lead-tools notice, and one left
+/// from before is cleared.
+#[tokio::test]
+async fn a_disabled_project_has_no_lead_tools_notice() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    for d in [&a, &b] {
+        tools_at(
+            &d.join(".claude.json"),
+            &d.join("settings.json"),
+            &["autobahn"],
+        );
+        login_in(d, T0 + 30 * DAY);
+    }
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let has_notice = || {
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.project == "AB" && n.kind == "lead-tools")
+    };
+    assert!(has_notice());
+    w.pd("AB").set_disabled(Some("owner")).unwrap();
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(!has_notice(), "{:?}", read_notices(w.tmp.path()));
+    assert!(w.mux.launches().is_empty());
+}
+
 /// AB-4113: the service's own login (no subscription) without the lead's
 /// tools fails the preflight: no launch, no death, and the notice names
 /// the file and the server.

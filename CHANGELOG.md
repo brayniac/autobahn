@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the leads' `lead tools` preflight reads the
+  `projects` entry Claude Code uses (AB-5290): for a linked git worktree
+  the main checkout's only, for a worktree of a bare repository the bare
+  directory's, for a subdirectory of a checkout the root's. The key's
+  `.claude/settings.local.json` is read after the repo's own. A server in
+  `deniedMcpServers`, or a `.mcp.json` server in `disabledMcpjsonServers`,
+  counts as off. A disabled or denied server and a plugin set to `false`
+  are reported as such, with the file and the project key, instead of as
+  missing. An unrelated project entry such as `"mcpServers": []` no longer
+  fails the global config, and a disabled project gets no `lead-tools`
+  notice.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
