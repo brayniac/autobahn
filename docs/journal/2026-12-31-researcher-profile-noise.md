@@ -48,8 +48,10 @@ versions were measured before a choice:
 `researcher profile check` passed on both (criteria of 517 and 521 words, the
 limit is 600).
 
-Measured with the service's own judge model on a scratch database, on the 306
-pairs of this profile that leads had answered:
+Measured with the service's own judge model on a scratch database, on 306 of
+the pairs of this profile that leads had answered: all 125 relevant ones and
+181 of the 1,832 not-relevant ones (175 drawn at random, and the 6 of the
+task's 7 sample misses that the draw had left out):
 
 | | Before | Mild | Strict |
 | --- | --- | --- | --- |
@@ -72,11 +74,12 @@ daily flags do (125 of the profile's 1,957 answered flags were relevant by
 second run of the unchanged text moved 23 of the 181 not-relevant pairs and 1
 of the 125 relevant ones between flagged and `none`.
 
-The `autobahn` draft was measured on its 140 answered pairs: not relevant
-flagged 58 before and 54 after, of 70. A second run of the unchanged text
-moved 6 of these 70, so it shows no effect beyond noise. Each edited profile
-makes the service judge about 22,000 papers again, those since 2026-12-02;
-that was accepted for `researcher` and not for this draft.
+The `autobahn` draft was measured on 140 of its answered pairs (70 relevant and
+70 not, drawn at random): not relevant flagged 58 before and 54 after, of 70. A
+second run of the unchanged text moved 6 of these 70, so it shows no effect
+beyond noise. Each edited profile makes the service judge about 22,000 papers
+again, those since 2026-12-02; that was accepted for `researcher` and not for
+this draft.
 
 Reopen:
 
