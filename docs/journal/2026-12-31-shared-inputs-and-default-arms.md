@@ -156,7 +156,8 @@ These are not silent, and are listed so the count above can be checked.
 
 ## How to verify
 
-Each row cites a file and line at the commit this entry lands in. Re-run
-the searches named at the top of section 2, and
+Each row cites a file and line at commit 54b162ae, the one audited; later
+changes move them. At that commit, re-run the searches named at the top of
+section 2, and
 `grep -rnE "NOT IN \('done', ?'canceled'\)|\"done\" \| \"canceled\"|TaskState::Done \| TaskState::Canceled" crates/*/src`
 (10 SQL and 16 Rust lines, tests left out).
