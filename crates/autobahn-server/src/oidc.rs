@@ -641,12 +641,13 @@ mod tests {
             "http://www.example/certs",
         );
         assert!(check_discovery(i, &d).is_err(), "http jwks_uri");
-        // An http issuer, as in the tests' fake provider, may use http.
+        // An http issuer, as in the tests' fake provider, may use http on a
+        // loopback host.
         let i = "http://127.0.0.1:9";
         let d = discovery(i, "http://127.0.0.1:9/token", "http://127.0.0.1:9/jwks");
         assert!(check_discovery(i, &d).is_ok());
         // And the issuer must be the configured one.
-        let d = discovery("http://127.0.0.1:8", "http://x/token", "http://x/jwks");
+        let d = discovery("http://127.0.0.1:8", "https://x/token", "https://x/jwks");
         assert!(check_discovery(i, &d).is_err());
     }
 
