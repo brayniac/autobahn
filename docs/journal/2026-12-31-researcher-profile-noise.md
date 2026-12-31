@@ -11,9 +11,10 @@ prs: []
 
 Shipped for the `researcher` profile: a stricter text, not the draft below, was
 committed on 2026-12-31 (2fef907 in the private profiles repository), and the
-service is to pull it before the daily run of 2027-01-01. On pairs already answered it flags 77
-of 181 not-relevant papers (138 before) and 85 of 125 relevant ones (121
-before). The `autobahn` profile is unchanged. The duplicates are AB-5395.
+service is to pull it before the daily run of 2027-01-01. On pairs already
+answered it flags 77 of 181 not-relevant papers (138 before) and 85 of 125
+relevant ones (121 before). The `autobahn` profile is unchanged. The duplicates
+are AB-5395.
 
 ## Problem
 
@@ -64,10 +65,12 @@ The 5 sample hits stay flagged in both. The owner chose strict
 The labels, the verdicts and the profile texts are not in this tree, so these
 figures cannot be reproduced from it; `AB-5353#q2` has the main ones.
 
-Limits: the texts were adjusted on these same pairs, so expect somewhat less
-on new papers. The pairs also hold a larger share of relevant papers than the
-daily flags do, so most daily flags may still be not relevant. A second run of the unchanged text moved 23 of the 181
-not-relevant pairs and 1 of the 125 relevant ones between flagged and `none`.
+Limits: the texts were adjusted on these same pairs, so expect somewhat less on
+new papers. The pairs also hold a larger share of relevant papers than the
+daily flags do (125 of the profile's 1,957 answered flags were relevant by
+2026-12-31, about 1 in 16), so most daily flags may still be not relevant. A
+second run of the unchanged text moved 23 of the 181 not-relevant pairs and 1
+of the 125 relevant ones between flagged and `none`.
 
 The `autobahn` draft was measured on its 140 answered pairs: not relevant
 flagged 58 before and 54 after, of 70. A second run of the unchanged text
@@ -77,10 +80,10 @@ that was accepted for `researcher` and not for this draft.
 
 Reopen:
 
-- the strict text, if the share of relevant papers among the profile's
-  answered flags does not rise after 2027-01-01, or if a lead finds a relevant
-  paper that the domain rule dropped and no other profile flags. The mild text
-  is the first alternative in the second case;
+- the strict text, if the share of relevant papers among the profile's answered
+  flags does not rise above 1 in 16 after 2027-01-01, or if a lead finds a
+  relevant paper that the domain rule dropped and no other profile flags. The
+  mild text is the first alternative in the second case;
 - the `autobahn` line, when that profile is edited for another reason, since
   the papers are then judged again anyway.
 
