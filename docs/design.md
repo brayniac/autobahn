@@ -3918,13 +3918,35 @@ so a worktree of the shared repository would let a worker change what
 Every git command the client runs in a job's worktree (the supervisor's
 commit, status and branch reads, the handoff-history check, the attempt
 diff, the side-branch push, `complete`, gc and the progress watcher) opens
-it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+it with `Repo::open_job_tree` or, after the check described below,
+`Repo::open_checked_job_tree`. Both set `-c core.fsmonitor=false`,
 `submodule.recurse=false`, `push.recurseSubmodules=no`,
 `fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
 the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
 billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
+
+S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
+check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
+worker can rewrite it to name another repository. The worktree path must
+not be a symlink. `.git` must be either a sandboxed job's own clone (a
+directory with no `commondir`, accepted only when the job's spec has a
+sandbox) or a linked worktree of the shared repository whose `gitdir:`
+line, read as git reads it, names a directory in `<common>/worktrees` that
+names it back.
+git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
+the checked directories (`Repo::open_checked_job_tree`), so it does not
+read `.git` or `core.worktree` again. S9 removes `index.lock` from the
+checked directory with no git. When the check refuses, that step is
+skipped: S9 leaves the lock, branch cleanup keeps the local branch and
+`complete` keeps the tree, each with a warning. The worker can write its
+own clone's config, so gc's git there runs under the job's sandbox. When
+the sandbox is not known or cannot start, gc runs no git there, keeps the
+tree and skips its build output (AB-2546). The other git commands in a job
+tree do not have the check yet (AB-4850). Every git command in a job tree runs
+with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
+asked for a missing object.
 
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
@@ -3988,9 +4010,9 @@ nanoseconds), a checked-out nested submodule, an untracked file git would
 ignore, a HEAD it cannot resolve, a reftable repository, an unborn HEAD with
 entries, and a `diff-index` that fails or runs past 60 s (a FIFO the worker
 left among the objects would block it; it is killed then). Such a submodule
-counts as one uncommitted change. A job directory with no spec gets the same
-check when its worktree is a sandboxed job's own clone; it needs no profile,
-because it starts no git in a submodule.
+counts as one uncommitted change. A job directory with no spec whose
+worktree is a sandboxed job's own clone gets no git at all: its work is
+unknown, so it is kept.
 
 A job with no sandbox gets neither the submodule setting nor the profile:
 its worker can already run any program, and gc and `complete` must see a
@@ -8253,9 +8275,10 @@ by S2.
   the error. Stage 1 pushed nothing here, so a SIGTERM followed by SIGKILL
   lost the work; it still never pushes to the task branch from `stopping`.
 - `finishing` with `finish_returned` false: remove a leftover `index.lock`
-  from the worktree's git directory (`git rev-parse --git-path index.lock`
-  in the worktree; the dead owner's group and the worker's group are dead,
-  so no git process holds it, and a commit with it present fails). If
+  from the worktree's git directory, found from the files and checked with
+  no git (`git::remove_leftover_index_lock`, see "Git outside the
+  sandbox"; the dead owner's group and the worker's group are dead, so no
+  git process holds it, and a commit with it present fails). If
   `finish_input.body` is not recorded (the supervisor died in step 1 or 2
   of "After the worker"), read the handoff file and record the body as step
   2 does. Run `finish` with that body, the push target, and `succeeded`

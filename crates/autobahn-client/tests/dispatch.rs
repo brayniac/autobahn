@@ -7736,8 +7736,8 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     let wt = state.join("jobs").join(&job.id).join("worktree");
     if wt.exists() {
         let _ = autobahn_client::gc::unpushed_work(&wt, None).await;
-        let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
-        let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
+        let _ = autobahn_client::gc::cargo_cache_dirs(&wt, None).await;
+        let _ = autobahn_client::gc::ignored_cache_dirs(&wt, None).await;
     }
     let marker = state.join("fsmonitor-ran");
     assert!(
@@ -7912,7 +7912,8 @@ fn sandboxed(s: &Setup, probe: &Path) -> Option<(Arc<Dispatcher>, tempfile::Temp
 
 /// gc counts a change inside a submodule of a sandboxed job's clone,
 /// without running git in the submodule: it compares the submodule's files
-/// with its index (AB-2362). Without the spec, the same check runs.
+/// with its index (AB-2362). Without the spec, no git runs in the clone,
+/// whose sandbox is then not known, and its work is unknown (AB-2546).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job() {
@@ -7946,7 +7947,10 @@ exit 3
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 0);
     std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
-    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    assert!(matches!(
+        unpushed_work(&wt, None).await,
+        autobahn_client::gc::Work::Unknown(_)
+    ));
     // Staged only: the index differs from the submodule's HEAD, its files
     // match the index.
     std::thread::sleep(Duration::from_millis(20));
@@ -7957,7 +7961,10 @@ exit 3
         &["update-index", "--refresh", "--force-write-index"],
     );
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
-    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    assert!(matches!(
+        unpushed_work(&wt, None).await,
+        autobahn_client::gc::Work::Unknown(_)
+    ));
 }
 
 /// The uncommitted changes `w` counts. Only those: on Linux these tests
@@ -8033,6 +8040,109 @@ exit 3
     assert!(left.is_empty(), "left running after gc: {left:?}");
     // `sub/f` was rewritten after its index entry: it may hold a change.
     assert_eq!(uncommitted(&work), 1, "{work:?}");
+}
+
+/// A sandboxed job's clone whose own config names a clean filter, and a
+/// file the filter applies to rewritten after the index was written, so
+/// `git status` there runs it (AB-2546). The filter appends to a marker
+/// outside the job directory, which the worker cannot write. gc's git and
+/// the job end's run under the job's sandbox, or not at all when its
+/// sandbox is not known, so the marker never appears.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox() {
+    let s = setup().await;
+    let mark = s.tmp.path().join("clone-filter-ran");
+    let body = format!(
+        r#"
+wt="$(pwd -P)"
+touch "{m}.worker" 2>/dev/null
+cat > "$wt/.git/filter.sh" <<EOS
+#!/bin/sh
+echo ran >> "{m}"
+cat
+EOS
+chmod +x "$wt/.git/filter.sh"
+printf '* filter=x\n' > .gitattributes
+echo a > f
+mkdir -p target && printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > target/CACHEDIR.TAG
+git add .gitattributes f
+git -c user.name=t -c user.email=t@example.com commit -q -m f
+git config filter.x.clean "$wt/.git/filter.sh" || true
+sleep 1
+echo a > f
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#,
+        m = mark.display()
+    );
+    let probe = script(&s, "clone-filter.sh", &body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let state = state.path();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert!(
+        !s.tmp.path().join("clone-filter-ran.worker").exists(),
+        "the worker could write the marker's directory"
+    );
+    assert!(!mark.exists(), "the job's end ran the clone's filter");
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    let sb = spec.sandbox.as_ref().unwrap();
+    // Rewritten after the index the finish commit wrote, so status runs the
+    // filter on it again.
+    let dirty = || {
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(wt.join("f"), "a\n").unwrap();
+    };
+    use autobahn_client::gc;
+    dirty();
+    let _ = gc::unpushed_work(&wt, Some(&spec)).await;
+    dirty();
+    let _ = gc::cargo_cache_dirs(&wt, Some(sb)).await;
+    let _ = gc::ignored_cache_dirs(&wt, Some(sb)).await;
+    let _ = gc::ignored_build_dirs(&wt, &["target".to_string()], Some(sb)).await;
+    assert!(!mark.exists(), "gc ran the clone's filter");
+    // With the sandbox not known, no git runs in the clone at all.
+    assert!(gc::cargo_cache_dirs(&wt, None).await.is_empty());
+    assert!(gc::ignored_cache_dirs(&wt, None).await.is_empty());
+    assert!(matches!(
+        gc::unpushed_work(&wt, None).await,
+        gc::Work::Unknown(_)
+    ));
+    // Nor with the sandbox's ruleset gone (Linux): the command fails.
+    let rs = sb.dir.join(autobahn_client::sandbox::RULESET_FILE);
+    if rs.exists() {
+        std::fs::remove_file(&rs).unwrap();
+        assert!(gc::cargo_cache_dirs(&wt, Some(sb)).await.is_empty());
+        assert!(matches!(
+            gc::unpushed_work(&wt, Some(&spec)).await,
+            gc::Work::Unknown(_)
+        ));
+    }
+    assert!(!mark.exists(), "gc ran the clone's filter");
+    // Where the worker could set the filter (Linux), plain `git status`
+    // outside the sandbox runs it: the setup reaches the marker.
+    let set = std::process::Command::new("git")
+        .args(["config", "--get", "filter.x.clean"])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    if set.status.success() {
+        dirty();
+        let _ = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert!(mark.exists(), "plain git status did not run the filter");
+    }
 }
 
 #[cfg(target_os = "macos")]

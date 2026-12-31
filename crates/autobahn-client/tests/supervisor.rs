@@ -2308,6 +2308,82 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
     );
 }
 
+/// S9 with a job tree the worker rewrote, by `rewrite` (a shell snippet run
+/// in the tree with `$decoy` and `$job` set), to reach a decoy repository
+/// outside the job (AB-2546): the dead owner's git left `index.lock` in the
+/// decoy, and recovery, which finds the git directory from the files and
+/// checks it, not by git in the tree, leaves it there and says why.
+async fn recovery_leaves_the_index_lock_a_rewritten_tree_reaches(rewrite: &str) {
+    let s = setup().await;
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "{QUICK}\ndecoy={d}\njob=\"$(cd .. && pwd -P)\"\ngit init --quiet \"$decoy\"\n{rewrite}\n",
+        d = decoy.display()
+    );
+    let mut b = D::new(worker(&script(&s, "redirect.sh", &body)));
+    b.hooks.exit_after = Some("in_finishing_git".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    let lock = decoy.join(".git/index.lock");
+    wait_file(&lock, 30).await;
+    d.job(&id).await.unwrap();
+    let j = wait_done(&d, &id, 60).await;
+    assert!(lock.exists(), "recovery removed {}: {j:?}", lock.display());
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("did not look for a leftover index.lock")),
+        "{:?}",
+        j.warnings
+    );
+}
+
+#[tokio::test]
+async fn recovery_removes_no_index_lock_a_redirected_git_file_names() {
+    recovery_leaves_the_index_lock_a_rewritten_tree_reaches(
+        "printf 'gitdir: %s/.git\\n' \"$decoy\" > .git",
+    )
+    .await;
+}
+
+/// `gitdir: <job>/l ` with a trailing space, where `l` links to the
+/// registered directory and `l ` to the decoy's.
+#[tokio::test]
+async fn recovery_removes_no_index_lock_through_a_gitdir_with_a_trailing_space() {
+    recovery_leaves_the_index_lock_a_rewritten_tree_reaches(
+        "reg=$(sed -n 's/^gitdir: //p' .git)\n\
+         ln -s \"$reg\" \"$job/l\"\n\
+         ln -s \"$decoy/.git\" \"$job/l \"\n\
+         printf 'gitdir: %s/l \\n' \"$job\" > .git",
+    )
+    .await;
+}
+
+/// A `gitdir:` line followed by a second line, which git reads as part of
+/// the path.
+#[tokio::test]
+async fn recovery_removes_no_index_lock_through_a_two_line_git_file() {
+    recovery_leaves_the_index_lock_a_rewritten_tree_reaches(
+        "reg=$(sed -n 's/^gitdir: //p' .git)\n\
+         ln -s \"$reg\" \"$job/l\"\n\
+         ln -s \"$decoy/.git\" \"$job/l\nx\"\n\
+         printf 'gitdir: %s/l\\nx\\n' \"$job\" > .git",
+    )
+    .await;
+}
+
+/// The worktree path itself replaced by a symlink to the decoy.
+#[tokio::test]
+async fn recovery_removes_no_index_lock_through_a_symlinked_worktree() {
+    recovery_leaves_the_index_lock_a_rewritten_tree_reaches(
+        "mv \"$job/worktree\" \"$job/moved\"\nln -s \"$decoy\" \"$job/worktree\"",
+    )
+    .await;
+}
+
 /// Row 20 and row 49: dying after `released`; recovery completes the
 /// upload and removes the pushed job's worktree.
 #[tokio::test]
