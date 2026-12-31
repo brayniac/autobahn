@@ -1424,10 +1424,11 @@ impl Roles {
         latest[0].id.clone()
     }
 
-    /// The job ids with a supervisor directory.
+    /// The job ids with a supervisor directory; none before the first job.
     fn jobs(&self) -> Vec<String> {
         std::fs::read_dir(self.s.tmp.path().join("state/supervisors"))
-            .unwrap()
+            .into_iter()
+            .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| !n.starts_with('.'))
@@ -1710,6 +1711,7 @@ async fn a_group_dispatch_of_a_role_parked_task_makes_no_group() {
         .unwrap();
     let args = GroupArgs {
         workers: vec!["pi-local".into()],
+        samples: Some(2),
         repo_url: Some(s.remote.display().to_string()),
         ..Default::default()
     };
