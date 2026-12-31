@@ -7,6 +7,11 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a dead or missing lead pane now saves `Ended` with
+  `oom: None` before awaiting the OOM journal read so a stop during that
+  wait keeps the exit status; the scope wrapper fills an empty timeout
+  reason, `fallback_line` covers leads started before AB-3891, and the
+  OOM scope test checks `memory.max` before allocating (AB-4114).
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body

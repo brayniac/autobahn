@@ -253,3 +253,25 @@ skip them.
 - The kernel can choose the lead CLI itself as the victim. Then the session
   still dies, now reported as "killed by the OOM killer". `OOMScoreAdjust`
   on the lead's scope could steer the victim to the build; not tried.
+
+## Follow-up (AB-4114)
+
+Review remarks from AB-3891 addressed on `task/ab-4114`:
+
+- **Save death before journal read:** `leads/mod.rs` now persists `Ended`
+  with `oom: None` for both `Pane::Missing` and `Pane::Dead` before
+  awaiting `self.oom`, then writes again if an OOM reason is found. Tested
+  in `a_dead_pane_is_saved_before_the_oom_journal_read_returns`.
+- **Empty `systemd-run` timeout reason:** `WRAPPER` in `leads/tmux.rs`
+  sets `why="systemd-run gave no answer within 10 s"` when `$why` is
+  empty.
+- **Fallback log line wording:** `fallback_line` now covers both a lead
+  started before this version and a `systemd-run` failure whose reason is
+  in the pane.
+- **Design doc:** `docs/design.md` now notes that the fallback line is
+  logged once per running service (not once per session) and that a lead
+  in tmux's own scope dying before its unit is first read gets no OOM
+  reason.
+- **Memory test guard:** `a_lead_scope_outlives_an_oom_kill_of_a_child`
+  checks that the scope's `memory.max` reads `209715200` before allocating
+  400 MB, skipping otherwise.

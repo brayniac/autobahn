@@ -1898,9 +1898,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     log: None,
                     prompt: false,
                     signal: None,
-                    oom: self.oom(key, &cur).await,
+                    oom: None,
                 });
                 let _ = pd.set_current(Some(&cur));
+                if let Some(oom) = self.oom(key, &cur).await {
+                    cur.ended.as_mut().unwrap().oom = Some(oom);
+                    let _ = pd.set_current(Some(&cur));
+                }
                 self.screens.remove(key);
                 self.finish(key, cur, demand, did).await;
                 return;
@@ -1908,6 +1912,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             Pane::Dead { status, signal } => {
                 let log = self.save_log(&pd, &cur, &name);
                 let _ = self.mux.kill(&name);
+                // Save the end before the journal read so a stop during the
+                // wait does not lose the exit status (AB-4114).
                 cur.ended = Some(Ended {
                     at_ms: now,
                     status,
@@ -1915,9 +1921,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     log,
                     prompt: false,
                     signal,
-                    oom: self.oom(key, &cur).await,
+                    oom: None,
                 });
                 let _ = pd.set_current(Some(&cur));
+                if let Some(oom) = self.oom(key, &cur).await {
+                    cur.ended.as_mut().unwrap().oom = Some(oom);
+                    let _ = pd.set_current(Some(&cur));
+                }
                 self.screens.remove(key);
                 self.finish(key, cur, demand, did).await;
                 return;

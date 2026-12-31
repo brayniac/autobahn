@@ -431,6 +431,7 @@ for x in --expand-environment=no --quiet; do
     exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue $m "$x" -- "$@"
   fi
 done
+[ -n "$why" ] || why="systemd-run gave no answer within 10 s"
 echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead: $why" >&2
 exec "$@"
 "#;
@@ -537,8 +538,8 @@ pub fn fallback_line(session: &str, unit: Option<&str>) -> String {
     };
     format!(
         "lead session {session} {place}, not in a scope of its own with OOMPolicy=continue \
-         (systemd-run could not start one from the tmux server's environment), so an OOM \
-         kill of any process in it may stop the whole session"
+         (started before this version, or systemd-run failed and the pane says why), so an \
+         OOM kill of any process in it may stop the whole session"
     )
 }
 
@@ -1014,7 +1015,10 @@ mod tests {
         // The hog runs only in the capped scope: this machine runs other
         // work and is short of memory.
         let hog = "grep -q autobahn-lead-TEST /proc/self/cgroup || { echo not in the capped \
-                   scope; exit 9; }; python3 -c \"open('/proc/self/oom_score_adj', 'w')\
+                   scope; exit 9; }; cg=$(sed -n 's/^0:://p' /proc/self/cgroup); \
+                   [ \"$(cat \"/sys/fs/cgroup${cg}/memory.max\" 2>/dev/null)\" = 209715200 ] || \
+                   { echo memory.max not 209715200; exit 10; }; \
+                   python3 -c \"open('/proc/self/oom_score_adj', 'w')\
                    .write('1000'); bytearray(400 * 1024 * 1024)\"; echo child $?; sleep 1; \
                    exit 7";
         let since = std::time::SystemTime::now()
@@ -1024,6 +1028,14 @@ mod tests {
         let unit = s.launch("oom", hog);
         let pane = s.wait_dead("oom");
         let screen = s.t.scrollback("oom").unwrap_or_default();
+        if pane
+            == (Pane::Dead {
+                status: Some(10),
+                signal: None,
+            })
+        {
+            return skip("scope memory.max is not 209715200");
+        }
         assert_eq!(
             pane,
             Pane::Dead {

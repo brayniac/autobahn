@@ -158,6 +158,8 @@ struct FakeMux {
     no_tmux: bool,
     /// Units whose journal records an OOM kill.
     oom: Mutex<Vec<(String, tmux::Oom)>>,
+    /// When true, `oom` never returns (AB-4114).
+    oom_hangs: Mutex<bool>,
     /// The units each journal read asked for.
     journal_reads: Mutex<Vec<Vec<String>>>,
     /// A state directory whose `locks/host.lock` each launch tries, and
@@ -237,13 +239,20 @@ impl Mux for &FakeMux {
         _since_ms: i64,
     ) -> impl std::future::Future<Output = Option<tmux::Oom>> + Send {
         self.journal_reads.lock().unwrap().push(units.to_vec());
-        let oom = self.oom.lock().unwrap();
-        let found = oom
-            .iter()
-            .filter(|(u, _)| units.contains(u))
-            .map(|(_, o)| *o)
-            .max_by_key(|o| matches!(o, tmux::Oom::Stopped));
-        std::future::ready(found)
+        let hangs = *self.oom_hangs.lock().unwrap();
+        let found = {
+            let oom = self.oom.lock().unwrap();
+            oom.iter()
+                .filter(|(u, _)| units.contains(u))
+                .map(|(_, o)| *o)
+                .max_by_key(|o| matches!(o, tmux::Oom::Stopped))
+        };
+        async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            found
+        }
     }
     fn screen(&self, session: &str) -> Result<String> {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
@@ -4288,4 +4297,28 @@ async fn without_host_a_round_clears_the_host_notices() {
     }
     assert!(!host_notice(&w));
     assert!(w.mux.exists("AB"));
+}
+
+/// Item 1 of AB-4114: when a pane is dead, `Ended` is saved with
+/// `oom: None` before awaiting the journal read, so a service stop during
+/// that wait does not lose the exit status.
+#[tokio::test]
+async fn a_dead_pane_is_saved_before_the_oom_journal_read_returns() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.exists("AB"));
+    w.mux.with("AB", |p| p.dead = Some(Some(1)));
+    *w.mux.oom_hangs.lock().unwrap() = true;
+    let res = tokio::time::timeout(std::time::Duration::from_millis(100), lp.round(&c)).await;
+    assert!(res.is_err(), "expected round to block in oom()");
+    let cur = ProjectDir::new(w.tmp.path(), "AB").current().unwrap();
+    let ended = cur.ended.expect("ended must be saved before oom() returns");
+    assert_eq!(ended.status, Some(1));
+    assert_eq!(ended.oom, None);
 }

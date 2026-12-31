@@ -9392,24 +9392,30 @@ its own scope, the client reads the pane pid's `/proc/<pid>/cgroup` once
 and records its unit as `current`'s `unit` (none when the pane shares the
 tmux server's cgroup). A pid that still shows the tmux server's command
 line (forked, not yet exec'd), the wrapper or `systemd-run` is still
-starting and is read again the next round. The first time a pane is seen
-settled in another unit, the round logs "lead session <uuid> runs in
-<unit>, not in a scope of its own with OOMPolicy=continue ...". On macOS
-the pane runs the bare command, nothing is read or logged, and no unit is
-recorded. `leads check` says what a launch does and whether `systemd-run`
-works from its own environment. The owner's systemd configuration and tmux
-server are not touched.
+starting and is read again the next round. The first time a running
+service sees a pane settled in another unit, the round logs "lead session
+<uuid> runs in <unit>, not in a scope of its own with OOMPolicy=continue
+(started before this version, or systemd-run failed and the pane says
+why), so an OOM kill of any process in it may stop the whole session"
+(once per running service, not once per session). On macOS the pane runs
+the bare command, nothing is read or logged, and no unit is recorded.
+`leads check` says what a launch does and whether `systemd-run` works from
+its own environment. The owner's systemd configuration and tmux server are
+not touched.
 
 A pane's end is read as its exit status and, apart, the signal that ended
 it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
 status alone (a pane ended by a signal has none), so a lead that suspended
 properly and was then killed ended clean. When a session ends, unless the
-client killed it, the client reads the journal (`journalctl --user
---since=<the session's start> -u <unit>`, at most 10 s, without blocking
-the service) of the session's own scope, whose name is always known, and
-of the unit last read for it if that is another. So a lead that dies
-before any round read its unit, after a slow launch or a client restart,
-is still found in its own scope's journal. The death's reason names an OOM
+client killed it, the client saves the end first with `oom: None` and then
+reads the journal (`journalctl --user --since=<the session's start> -u
+<unit>`, at most 10 s, without blocking the service) of the session's own
+scope, whose name is always known, and of the unit last read for it if
+that is another. So a stop during the journal read keeps the exit status,
+and a lead that dies in its own scope before any round read its unit is
+still found in its own scope's journal; a lead in tmux's own scope that
+dies before its unit is first read gets no OOM reason (only the journal
+says it). The death's reason names an OOM
 kill only where it ended the lead: "systemd stopped its scope after an OOM
 kill in it, signal 15" when the journal has "Failed with result
 'oom-kill'" (a scope with `stop`, such as tmux's), or "killed by the OOM
