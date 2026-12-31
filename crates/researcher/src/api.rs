@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::db::{Db, SCHEMA_VERSION};
 use crate::digest;
+use crate::fulltext::{self, FullText};
 use crate::papers::{
     self, MAX_API_PAGE_PAPERS, MAX_SEARCH, PAGE_PAPERS, PapersData, PapersOptions, PapersQuery,
 };
@@ -23,12 +24,11 @@ use crate::portal::{
     Portal, ProfileInfo, TaskFilter, UnknownProject, decode, parse_day, parse_exclude_projects,
     sqlite_error_code,
 };
-use crate::fulltext::{self, FullText};
 use crate::profile;
-use crate::search::{self, Hit, Matched, SearchQuery};
 use crate::runs::{
     self, DEFAULT_RECENT_LIMIT, MAX_RECENT_LIMIT, MirrorSummary, RunRow, RunSlot, RunsData,
 };
+use crate::search::{self, Hit, Matched, SearchQuery};
 
 /// Current JSON API version included on every `/api/v1/*` response.
 pub const API_VERSION: u32 = 1;
@@ -2326,6 +2326,19 @@ mod tests {
             classify("/api/v1/papers/cs.DC/0701001"),
             Some(ApiRoute::PaperDetail("cs.DC/0701001"))
         );
+        assert_eq!(
+            classify("/api/v1/papers/search"),
+            Some(ApiRoute::PaperSearch)
+        );
+        assert_eq!(
+            classify("/api/v1/papers/2612.00001/text"),
+            Some(ApiRoute::PaperText("2612.00001"))
+        );
+        assert_eq!(
+            classify("/api/v1/papers/cs/0701001/text"),
+            Some(ApiRoute::PaperText("cs/0701001"))
+        );
+        assert_eq!(classify("/api/v1/papers//text"), Some(ApiRoute::Unknown));
         assert_eq!(classify("/api/v1/runs"), Some(ApiRoute::Runs));
         assert_eq!(classify("/api/v1/digest"), Some(ApiRoute::Digest));
         assert_eq!(classify("/api/v1/feedback"), Some(ApiRoute::Feedback));

@@ -393,6 +393,22 @@ INSERT INTO papers_fts (papers_fts) VALUES ('rebuild');
 pub const FLAGS_INDEX: &str = "CREATE INDEX IF NOT EXISTS judgements_flags ON judgements \
      (model, profile, prompt, paper_id, verdict) WHERE verdict IN ('strong', 'weak')";
 
+/// Checkpoint the WAL and truncate it after the version 13 migration, whose
+/// one transaction writes the whole `papers_fts` index (hundreds of MB) to
+/// the WAL. Without this, the file keeps that size for as long as a
+/// connection stays open, and `serve` keeps one open. Waits up to the busy
+/// timeout for readers; a failure or a partial checkpoint is logged, not
+/// returned: the file is only larger than it need be.
+fn shrink_wal(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!("the WAL was not truncated after migrating: a reader held it"),
+        Err(e) => tracing::warn!("truncating the WAL after migrating: {e}"),
+    }
+}
+
 /// Create the `judgements_flags` index if the database lacks it and can be
 /// written. A failure is logged, not returned: the index only affects speed.
 fn create_flags_index(conn: &Connection) {
@@ -569,6 +585,9 @@ impl Db {
         }
         if migrating {
             conn.execute_batch("COMMIT")?;
+        }
+        if (3..=12).contains(&version) {
+            shrink_wal(&conn);
         }
         create_flags_index(&conn);
         Ok(Self { conn })
@@ -1725,13 +1744,23 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let now = Utc::now();
         db.upsert_record_rows(
-            &[record_row("2612.00001", "2026-12-01", "Paging", "Huge pages for databases.")],
+            &[record_row(
+                "2612.00001",
+                "2026-12-01",
+                "Paging",
+                "Huge pages for databases.",
+            )],
             now,
         )
         .unwrap();
         assert_eq!(fts_ids(&db.conn, "huge"), ["2612.00001"]);
         db.upsert_record_rows(
-            &[record_row("2612.00001", "2026-12-02", "Paging", "Transparent tiering.")],
+            &[record_row(
+                "2612.00001",
+                "2026-12-02",
+                "Paging",
+                "Transparent tiering.",
+            )],
             now,
         )
         .unwrap();
@@ -1739,7 +1768,12 @@ mod tests {
         assert_eq!(fts_ids(&db.conn, "tiering"), ["2612.00001"]);
         // The same text again: the trigger does not fire; still consistent.
         db.upsert_record_rows(
-            &[record_row("2612.00001", "2026-12-03", "Paging", "Transparent tiering.")],
+            &[record_row(
+                "2612.00001",
+                "2026-12-03",
+                "Paging",
+                "Transparent tiering.",
+            )],
             now,
         )
         .unwrap();

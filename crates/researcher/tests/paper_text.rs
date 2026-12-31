@@ -237,7 +237,12 @@ fn first_demand_mirrors_and_extracts_then_texts_serves() {
     assert_eq!(body["link"], "https://arxiv.org/abs/2612.00001");
     let pages = body["pages"].as_array().unwrap();
     assert_eq!(pages.len(), 2, "{body}");
-    assert!(body["extractor"].as_str().unwrap().starts_with("pdftotext version"));
+    assert!(
+        body["extractor"]
+            .as_str()
+            .unwrap()
+            .starts_with("pdftotext version")
+    );
     assert!(
         f.root
             .path()

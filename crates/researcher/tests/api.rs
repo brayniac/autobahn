@@ -510,7 +510,9 @@ fn health_reports_status_without_model_and_with_profiles_error() {
             "runs",
             "paper_detail",
             "digest",
-            "feedback"
+            "feedback",
+            "paper_search",
+            "paper_text"
         ])
     );
 

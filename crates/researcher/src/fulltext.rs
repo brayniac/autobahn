@@ -212,7 +212,11 @@ fn answer(db: &Db, text: Option<&FullText>, id: &str) -> Result<TextResponse, Re
         Some(false) => {}
     }
     let Some(cfg) = text else {
-        return Err(refuse(503, "no_mirror", "this serve has no full-text setup"));
+        return Err(refuse(
+            503,
+            "no_mirror",
+            "this serve has no full-text setup",
+        ));
     };
     let Some(root) = cfg.root.as_ref() else {
         return Err(refuse(
@@ -270,8 +274,13 @@ fn answer(db: &Db, text: Option<&FullText>, id: &str) -> Result<TextResponse, Re
     };
     let extractor = extract::extractor_version(&cfg.pdftotext)
         .map_err(|e| refuse(503, "no_extractor", format!("{e:#}")))?;
-    let outcome = extract::extract_one(&plan, &pdf.pdf_path)
-        .map_err(|e| refuse(503, "no_mirror", format!("extracting {}: {e:#}", pdf.pdf_path)))?;
+    let outcome = extract::extract_one(&plan, &pdf.pdf_path).map_err(|e| {
+        refuse(
+            503,
+            "no_mirror",
+            format!("extracting {}: {e:#}", pdf.pdf_path),
+        )
+    })?;
     extract::record_text(
         &wdb,
         id,
@@ -283,7 +292,9 @@ fn answer(db: &Db, text: Option<&FullText>, id: &str) -> Result<TextResponse, Re
     )
     .map_err(internal)?;
     match &outcome {
-        Outcome::Failed { error } => warn!(paper = id, error = %error, "on-demand extraction failed"),
+        Outcome::Failed { error } => {
+            warn!(paper = id, error = %error, "on-demand extraction failed")
+        }
         _ => info!(paper = id, path = %pdf.pdf_path, "extracted on demand"),
     }
     let t = stored(&wdb, id)
@@ -294,19 +305,19 @@ fn answer(db: &Db, text: Option<&FullText>, id: &str) -> Result<TextResponse, Re
 }
 
 /// Download the newest listed version of `id` and record it in `pdfs`.
-fn fetch(
-    cfg: &FullText,
-    db: &mut Db,
-    root: &std::path::Path,
-    id: &str,
-) -> Result<Stored, Refused> {
+fn fetch(cfg: &FullText, db: &mut Db, root: &std::path::Path, id: &str) -> Result<Stored, Refused> {
     let relist = |db: &mut Db| -> Result<(), Refused> {
         let Some(prefix) = mirror::paper_prefix(id) else {
-            return Err(refuse(404, "not_in_bucket", format!("no bucket folder for {id}")));
+            return Err(refuse(
+                404,
+                "not_in_bucket",
+                format!("no bucket folder for {id}"),
+            ));
         };
-        let objects = cfg.bucket.list(&prefix).map_err(|e| {
-            refuse(502, "bucket_error", format!("listing {prefix}: {e:#}"))
-        })?;
+        let objects = cfg
+            .bucket
+            .list(&prefix)
+            .map_err(|e| refuse(502, "bucket_error", format!("listing {prefix}: {e:#}")))?;
         mirror::store_listing(db, &prefix, &objects, Utc::now()).map_err(internal)?;
         Ok(())
     };

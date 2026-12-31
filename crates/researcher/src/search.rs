@@ -265,7 +265,10 @@ mod tests {
     fn queries_handle_fts5_syntax_and_punctuation() {
         assert_eq!(fts_queries("-"), None);
         assert_eq!(fts_queries("*** \"\" ()"), None);
-        assert_eq!(fts_queries("NEAR("), Some(("\"NEAR\"".into(), "\"NEAR\"".into())));
+        assert_eq!(
+            fts_queries("NEAR("),
+            Some(("\"NEAR\"".into(), "\"NEAR\"".into()))
+        );
         assert_eq!(
             fts_queries("\"deploy\"* - NEAR(a b)"),
             Some((
