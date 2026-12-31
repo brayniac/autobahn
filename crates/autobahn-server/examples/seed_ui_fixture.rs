@@ -310,8 +310,8 @@ async fn main() -> anyhow::Result<()> {
             format!(
                 "# Goal\n\nMeasure allocator {n}.\n\n## Done\n\n- launched the run\n\n\
                  ## Left to do\n\n- read the result\n\n\
-                 autobahn-park: systemslab exp-{:04}\n",
-                7000 + n
+                 autobahn-park: systemslab 7f2c{:04x}-0000-4000-8000-000000000000\n",
+                n
             )
         } else {
             "# Goal\n\nShip it.\n\n## Left to do\n\n- waiting\n".to_string()
@@ -512,8 +512,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    // A needs-owner task with the question in its body (the unstructured
-    // list, AB-3986 kills this path).
+    // A needs-owner task with the question in its body and no owner
+    // question: the inbox counts it as "needs conversion" (AB-3986) and the
+    // pipeline's Waiting band does not list it (AB-4045).
     svc.create_task(
         &dana,
         NewTask {

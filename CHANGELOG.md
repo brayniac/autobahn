@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
+  view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
+  4): a Waiting band ("Needs you" — tasks waiting for a person and every
+  task with an open owner question, closed ones too — then "Blocked")
+  above a strip of inbox, backlog, research, ready, development,
+  measuring, review and merge, each with 20 rows and a "+N more" link to
+  `?stage=`, and a count of tasks done in the period. A task with only
+  the `needs-owner` label is not listed, only counted as needing
+  conversion. The board is at `?view=board`; a URL with `?state=` or
+  `?proposed=` and no `?view=` still opens the board, so existing links
+  keep working. An unknown `?view=` or `?stage=` shows a note. The
+  workstream label on a task page and the workstream legend on the
+  pipeline now open the pipeline filtered to that workstream, not the
+  board; the legend under `?view=board` and the board's cards keep to the
+  board.
 - autobahn-client: a dispatch refused because no remote of the checkout
   fetches from the repository of the task's latest handoff names the
   handoff (id, author, time), its repository and the project's, and says

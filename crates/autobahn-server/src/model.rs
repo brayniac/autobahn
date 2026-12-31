@@ -350,9 +350,11 @@ pub struct Task {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_detail: Option<String>,
-    /// Whether the owner must act: an open owner question (ask_owner), or an
-    /// open task labelled needs-owner. Derived with `stage` and set on the
-    /// same reads; true on a task being worked on too, whatever its stage.
+    /// Whether the task is flagged for the owner: an open owner question
+    /// (ask_owner), or an open task labelled needs-owner (with no open
+    /// question, the label is the lead's to convert into one). Derived with
+    /// `stage` and set on the same reads; true on a task being worked on
+    /// too, whatever its stage.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_owner: Option<bool>,
