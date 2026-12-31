@@ -11231,11 +11231,12 @@ limited to the job (AB-2258). The rule:
   which is the thing to prevent, and the dispatching session may be a
   worker's. The lead dispatches with `role`, or drops the role as above. An
   `experiment` task whose 100 latest handoffs say neither is refused too;
-  any other task is dispatched. A group dispatch runs the check before
-  `create_group`, so a refused one leaves no open group. A role job's
-  worker cannot get around the
-  pass either way: the server refuses its job token `claim_task`,
-  `release_task` and `write_handoff`, and its client refuses `dispatch`.
+  any other task is dispatched. A new group dispatch runs the check before
+  `create_group`, so a refused one leaves no open group. A repeated call
+  and added slots get only the slot's own check, so the group stays open
+  until `cancel_job`. A role job's worker cannot get around the pass either
+  way: the server refuses its job token `claim_task`, `release_task` and
+  `write_handoff`, and its client refuses `dispatch`.
 - When that role cannot be used where the pass runs, the task is refused:
   the role has no `[roles.<role>]` table or `token_env`, the variable is not
   set, or the `[resume.projects]` worker does not meet the role's
