@@ -16707,6 +16707,7 @@ a copy of a live database rather than the live file.
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+| `stuck_findings`, `stuck_silence` | The server's stuck-state scan: the last scan, open findings and silenced detectors; silence a detector for a project. See `docs/stuck-scan.md`. |
 
 ### Result shapes
 

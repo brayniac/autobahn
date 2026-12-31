@@ -7,6 +7,34 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: a periodic stuck-state scan (AB-4879; `docs/stuck-scan.md`).
+  `serve` runs it every `--stuck-scan-minutes` (default 5; 0 turns it off)
+  over every active project, with four detectors that read tracker state
+  only: `demand_unserved` (lead demand needed, no lead lease, a capable
+  client alive, for 60 minutes), `ready_undemanded` (a ready, unheld task
+  for 6 hours in a lead-enabled project with no demand), `attempt_untouched`
+  (a task's newest attempt unreviewed for 3 hours and touched by no one
+  else since) and `group_idle` (an open attempt group with no job running
+  and no activity for 30 minutes). `--stuck-threshold DETECTOR=MINUTES`
+  overrides a threshold. A new finding records a `stuck_found` event naming
+  its detector and queues one `lead_alert` notification per project per
+  scan; it clears itself with `stuck_cleared` when the shape goes. The scan
+  changes no task, and writes no event to a task a lease holds. New MCP
+  tools `stuck_findings` (the last scan, open findings, silences) and
+  `stuck_silence` (silence one detector for a project, with a reason), the
+  route `GET /api/stuck`, and the command `autobahn-server stuck`.
+  Migration 0035 adds `stuck_findings`, `stuck_silences` and `stuck_scans`.
+  To roll it back without restoring a backup, stop the server and run:
+
+  ```sql
+  DROP TABLE stuck_scans;
+  DROP TABLE stuck_silences;
+  DROP INDEX stuck_findings_project;
+  DROP INDEX stuck_findings_open;
+  DROP TABLE stuck_findings;
+  DELETE FROM _sqlx_migrations WHERE version = 35;
+  ```
+
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
