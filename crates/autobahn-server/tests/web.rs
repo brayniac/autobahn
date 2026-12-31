@@ -3962,7 +3962,31 @@ async fn project_page_has_a_usage_line_over_the_whole_project() {
 #[tokio::test]
 async fn usage_page_narrows_to_one_project() {
     let w = usage_world().await;
+    // An OPS attempt, so an unfiltered scorecard differs from WEB's. OPS is
+    // bob's customer's project.
+    let (bob, _) = w
+        .svc
+        .create_token("bob", Some("ops-worker"), "")
+        .await
+        .unwrap();
+    let ops = w
+        .svc
+        .create_task(
+            &bob,
+            NewTask {
+                project: "OPS".into(),
+                title: "Renew the leases".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    w.svc.claim_task(&bob, &ops, None, None).await.unwrap();
+    usage_attempt(&w, &bob, &ops, "m-ops", usage_of(300, 30, 0.25)).await;
     let all = json_and_shell(&w, "/usage", "/usage.json").await;
+    assert!(all["scorecard"].to_string().contains("m-ops"), "{all}");
     assert!(all["project_filter"].is_null(), "{all}");
     assert!(all["project_note"].is_null(), "{all}");
     assert_eq!(all["project_keys"], serde_json::json!(["OPS", "WEB"]));
@@ -4009,8 +4033,10 @@ async fn usage_page_narrows_to_one_project() {
     )
     .await;
     assert_eq!(u["scorecard"], card, "{u}");
+    assert_ne!(u["scorecard"], all["scorecard"], "{u}");
     // OPS's spend is not shown.
     assert!(!u.to_string().contains("lead-ops"), "{u}");
+    assert!(!u.to_string().contains("m-ops"), "{u}");
     assert!(!u["projects"].to_string().contains("OPS"), "{u}");
     // The period links and the JSON link keep the filter.
     assert_eq!(u["period_links"][0]["href"], "/usage?project=WEB&days=7");
@@ -4064,6 +4090,14 @@ async fn usage_page_notes_an_unknown_project() {
             assert!(!body.contains(s), "{path} shows {s}: {body}");
         }
     }
+    // A repeated `project` is refused, as a repeated `days` is.
+    for path in [
+        "/usage?project=WEB&project=OPS",
+        "/usage.json?project=WEB&project=OPS",
+    ] {
+        let (status, _, _) = fetch(&w, path).await;
+        assert_eq!(status, 400, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -4082,6 +4116,11 @@ async fn task_page_shows_usage_per_attempt() {
         "{body}"
     );
     assert!(body.contains("no usage</td>"), "{body}");
+    // The project's spend: one link, to /usage filtered to the project.
+    assert!(
+        body.contains("The project's spend is on <a href=\"/usage?project=WEB\">Usage</a>."),
+        "{body}"
+    );
 }
 
 #[tokio::test]

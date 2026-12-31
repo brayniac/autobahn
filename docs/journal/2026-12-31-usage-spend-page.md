@@ -105,7 +105,12 @@ L7). The heatmaps stay on `/` until W2 removes them.
 
 ## Verification
 
-On 2026-12-31: `cargo test --locked -p autobahn-server` passes (every
-binary; `--test web` 96 passed, 1 ignored after the last fix), and
-`bash scripts/ci-web.sh` exits 0 (eslint, prettier, svelte-check, 277
-vitest tests, "web-dist matches the source").
+On 2026-12-31, after the review fixes: `cargo test --locked -p
+autobahn-server` passes (every binary; `--test web` 96 passed, 1 ignored),
+and `bash scripts/ci-web.sh` exits 0 (eslint, prettier, svelte-check, 278
+vitest tests, "web-dist matches the source"). The old method text fails
+the new vitest fixture ("left out of the rates" twice); a scorecard over
+every project fails `usage_page_narrows_to_one_project`; a `coverage()`
+that titles a fully costed cell fails the new vitest case. In headless
+Chromium at 1,024 px, a 3,000-character unknown key leaves the page 1,009
+px wide, against 29,934 px without the wrap rule.

@@ -34,12 +34,14 @@ pub(super) const OFFERED_DAYS: [i64; 4] = [7, 30, 90, 365];
 const MAX_DAYS: i64 = 365;
 /// Days a heatmap covers, today included.
 const HEATMAP_DAYS: i64 = 365;
-/// Top tasks by spend on `/usage` and on a project page.
+/// Top tasks by spend on `/usage` (with or without `?project=`) and in
+/// `/p/KEY/usage.json`.
 const TOP_TASKS_ALL: usize = 20;
 const TOP_TASKS_PROJECT: usize = 10;
 
-/// What the usage figures do not count, stated on every page that shows
-/// them.
+/// What the usage figures do not count, stated in the method notes of
+/// `/usage` and of the overview's heatmaps. The project page's usage line
+/// links to `/usage`, which states it.
 pub(super) const NOT_COVERED: &str = "Not counted: lead sessions before server 0.1.20, and lead \
     sessions that never called record_lead_usage; tokens and cost of attempts and reviews \
     recorded without usage (they count as records only); work done outside autobahn attempts, \
