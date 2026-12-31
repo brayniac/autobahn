@@ -9654,7 +9654,7 @@ async fn a_tree_whose_git_names_another_clone_gets_no_finish_commit_there() {
     // through the clone or otherwise. Read through the clone, it would show
     // `work.txt`, as the clone starts at the same commit.
     let stored = s.svc.training_attempts().await.unwrap();
-    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored.len(), 1);
     let diff = stored[0].diff.as_deref().unwrap_or("");
     assert!(diff.is_empty(), "{diff}");
 }
@@ -9864,7 +9864,9 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
     let mut o = opts(None);
     o.hooks.exit_after = Some("after_gate".into());
     let (d, state) = linux_isolated(&s, worker(&probe), o);
-    let job = d
+    // The supervisor dies after the gate, so dispatch returns an error that
+    // names the job, which recovery then takes over.
+    let r = d
         .dispatch_opts(
             "WEB-1",
             "pi-local",
@@ -9874,9 +9876,21 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+        .await;
+    let id = match r {
+        Ok(j) => j.id,
+        Err(_) => {
+            let ids: Vec<String> = std::fs::read_dir(state.path().join("supervisors"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            assert_eq!(ids.len(), 1, "{ids:?}");
+            ids[0].clone()
+        }
+    };
+    let job = d.wait(&id, Duration::from_secs(300)).await.unwrap();
     assert!(
         job.phase.as_deref() == Some("done"),
         "the job did not end: {job:?}"
