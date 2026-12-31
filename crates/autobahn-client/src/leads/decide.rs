@@ -24,48 +24,109 @@ pub fn backoff(count: u32) -> Duration {
 }
 
 /// `d`, counted in whole minutes of `minute_ms` milliseconds each (60,000
-/// outside tests).
+/// outside tests). Saturates: a huge `stale_demand_minutes`, set to mean
+/// "never expire", must not wrap to a window in the past (AB-4263).
 pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
-    (d.as_secs() / 60) as i64 * minute_ms
+    i64::try_from(d.as_secs() / 60)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(minute_ms)
 }
 
-/// The reasons that count: after a clean suspend, only those that became
-/// true after that session's launch, or after its end for
+/// The server's demand reasons as the filter sorts them after the last
+/// end (AB-3981, AB-4263).
+///
+/// After a clean end the session is presumed to have handled a reason
+/// that became true before its launch, or before its end for
 /// `ready_dispatch`. The server dates that one from the newest handoff doc
 /// version, and each lead writes a new one listing a still-waiting task
 /// again, so filtering it by the launch would relaunch a lead for the same
-/// task until the daily cap. Demand the lead was launched for and left
-/// (owner questions it waits on) does not relaunch a lead every
-/// cooldown; demand that arose while it ran counts, because a suspend takes
-/// minutes and a reason arriving between the lead's last demand check and
-/// its clean end goes unseen — filtering against the end dropped such a
-/// reason forever and stalled the project (AB-3981; 48 seconds were
+/// task at every cooldown. Demand that arose while it ran counts, because
+/// a suspend takes minutes and a reason arriving between the lead's last
+/// demand check and its clean end goes unseen (AB-3981; 48 seconds were
 /// enough). The server's times are whole seconds, so a reason of the
-/// launch's own second counts: a relaunch too many rather than a reason
+/// boundary's own second counts: a relaunch too many rather than a reason
 /// lost. A `last_end` record written before AB-3981 has no launch time and
 /// falls back to the end.
-pub fn effective_reasons<'a>(d: &'a Demand, last: Option<&LastEnd>) -> Vec<&'a Reason> {
-    d.reasons
-        .iter()
-        .filter(|r| match last {
-            Some(e) if e.clean => {
-                // The session's own handoff doc dates these: its listing
-                // is not news to the next lead.
-                let from = if r.kind == "ready_dispatch" {
-                    e.at_ms
-                } else {
-                    e.filter_from()
-                };
-                r.since >= from.div_euclid(1000) * 1000
-            }
-            _ => true,
-        })
-        .collect()
+///
+/// The presumption holds for `stale_demand` after the end and no longer
+/// (AB-4263): a lead may defer a reason on purpose, and the window keeps it
+/// from launching lead after lead for it, but a lead may also drop one (an
+/// owner's answer carried out without `apply_answer`, a review it never
+/// got to, the listed work a suspend dates), and a reason still there past
+/// the window launches a lead again.
+#[derive(Debug, Default)]
+pub struct Sorted<'a> {
+    /// Not presumed handled: no clean end, or newer than its boundary.
+    pub fresh: Vec<&'a Reason>,
+    /// Presumed handled, inside the window: they hold no launch.
+    pub held: Vec<&'a Reason>,
+    /// Presumed handled, but the window has passed: they count again.
+    pub expired: Vec<&'a Reason>,
+    /// When the window ends (or ended): the clean end plus
+    /// `stale_demand`. `None` without a clean end.
+    pub expires_ms: Option<i64>,
+}
+
+impl<'a> Sorted<'a> {
+    /// The reasons that count toward a launch.
+    pub fn effective(&self) -> Vec<&'a Reason> {
+        self.fresh.iter().chain(&self.expired).copied().collect()
+    }
+}
+
+/// Sort `d`'s reasons at `now_ms` against `last`, with `stale_ms` the
+/// window, already scaled to the loop's minute.
+pub fn sort_reasons<'a>(
+    d: &'a Demand,
+    last: Option<&LastEnd>,
+    now_ms: i64,
+    stale_ms: i64,
+) -> Sorted<'a> {
+    let mut out = Sorted::default();
+    let Some(e) = last.filter(|e| e.clean) else {
+        out.fresh = d.reasons.iter().collect();
+        return out;
+    };
+    let expires = e.at_ms.saturating_add(stale_ms);
+    out.expires_ms = Some(expires);
+    for r in &d.reasons {
+        // The session's own handoff doc dates these: its listing is not
+        // news to the next lead.
+        let from = if r.kind == "ready_dispatch" {
+            e.at_ms
+        } else {
+            e.filter_from()
+        };
+        if r.since >= from.div_euclid(1000) * 1000 {
+            out.fresh.push(r);
+        } else if now_ms < expires {
+            out.held.push(r);
+        } else {
+            out.expired.push(r);
+        }
+    }
+    out
+}
+
+/// The reasons that count at `now_ms`: [`Sorted::effective`].
+pub fn effective_reasons<'a>(
+    d: &'a Demand,
+    last: Option<&LastEnd>,
+    now_ms: i64,
+    stale_ms: i64,
+) -> Vec<&'a Reason> {
+    sort_reasons(d, last, now_ms, stale_ms).effective()
 }
 
 /// The debounce counter after a pass that saw `d`.
-pub fn next_count(prev: u32, d: &Demand, last: Option<&LastEnd>) -> u32 {
-    if effective_reasons(d, last).is_empty() {
+pub fn next_count(
+    prev: u32,
+    d: &Demand,
+    last: Option<&LastEnd>,
+    now_ms: i64,
+    stale_ms: i64,
+) -> u32 {
+    if effective_reasons(d, last, now_ms, stale_ms).is_empty() {
         0
     } else {
         prev.saturating_add(1)
@@ -77,6 +138,8 @@ pub struct Input<'a> {
     pub now_ms: i64,
     /// The length of a minute in ms: 60,000, shorter in tests.
     pub minute_ms: i64,
+    /// `[leads] stale_demand_minutes` (AB-4263).
+    pub stale_demand: Duration,
     pub project: &'a LeadProject,
     pub launches: &'a Launches,
     pub deaths: &'a Deaths,
@@ -107,6 +170,10 @@ pub struct Input<'a> {
 pub enum Verdict {
     Launch,
     Wait(String),
+    /// The day's last launch is kept for new demand, and every reason is
+    /// one whose suppression expired (AB-4263). Apart from `Wait`, so the
+    /// loop logs it as seldom as the filtered line and `leads` shows it.
+    Reserved(String),
 }
 
 pub fn decide(i: &Input) -> Verdict {
@@ -158,7 +225,8 @@ pub fn decide(i: &Input) -> Verdict {
             .unwrap_or_else(|| format!("missing {}", i.demand.missing.join(", ")));
         return wait(format!("this client is not capable: {why}"));
     }
-    let reasons = effective_reasons(i.demand, i.last_end);
+    let sorted = sort_reasons(i.demand, i.last_end, i.now_ms, ms(i.stale_demand));
+    let reasons = sorted.effective();
     let Some(oldest) = reasons.iter().map(|r| r.since).min() else {
         return wait("no demand".into());
     };
@@ -185,8 +253,20 @@ pub fn decide(i: &Input) -> Verdict {
             super::rfc3339(next)
         ));
     }
-    if i.launches.today(i.now_ms) >= i.project.max_sessions_per_day() {
+    let cap = i.project.max_sessions_per_day();
+    if i.launches.today(i.now_ms) >= cap {
         return wait("max_sessions_per_day reached".into());
+    }
+    // A launch for expired reasons alone leaves the day's last launch to
+    // new demand (AB-4263): a task that waits all day and is listed again
+    // by each lead would otherwise spend the cap, and an owner's answer
+    // later that day would wait for the next. A cap of 1 keeps no reserve.
+    if sorted.fresh.is_empty() && cap > 1 && i.launches.today(i.now_ms) >= cap - 1 {
+        return Verdict::Reserved(format!(
+            "max_sessions_per_day less one reached: the last launch of the day is kept for \
+             new demand, and every reason is one whose suppression expired at {}",
+            super::rfc3339(sorted.expires_ms.unwrap_or(i.now_ms))
+        ));
     }
     if i.running >= i.max_concurrent {
         return wait(format!(
@@ -204,6 +284,7 @@ mod tests {
 
     const MIN: i64 = 60_000;
     const NOW: i64 = 1_000 * MIN;
+    const HOUR: i64 = 60 * MIN;
 
     fn project() -> LeadProject {
         toml::from_str("repo = \"/r\"").unwrap()
@@ -239,6 +320,7 @@ mod tests {
         over_budget: Option<String>,
         host_gate: Option<String>,
         preflight: Option<String>,
+        stale: Duration,
         now: i64,
     }
 
@@ -258,6 +340,7 @@ mod tests {
                 over_budget: None,
                 host_gate: None,
                 preflight: None,
+                stale: Duration::from_secs(3600),
                 now: NOW,
             }
         }
@@ -265,6 +348,7 @@ mod tests {
             decide(&Input {
                 now_ms: self.now,
                 minute_ms: MIN,
+                stale_demand: self.stale,
                 project: &self.project,
                 launches: &self.launches,
                 deaths: &self.deaths,
@@ -283,7 +367,9 @@ mod tests {
         }
         fn waits(&self, what: &str) {
             match self.run() {
-                Verdict::Wait(w) => assert!(w.contains(what), "{w} lacks {what}"),
+                Verdict::Wait(w) | Verdict::Reserved(w) => {
+                    assert!(w.contains(what), "{w} lacks {what}")
+                }
                 Verdict::Launch => panic!("launched; expected a wait for {what}"),
             }
         }
@@ -315,9 +401,9 @@ mod tests {
     #[test]
     fn debounce_needs_two_consecutive_passes() {
         let d = demand(&[NOW - 20 * MIN]);
-        assert_eq!(next_count(0, &d, None), 1);
-        assert_eq!(next_count(1, &d, None), 2);
-        assert_eq!(next_count(2, &demand(&[]), None), 0);
+        assert_eq!(next_count(0, &d, None, NOW, HOUR), 1);
+        assert_eq!(next_count(1, &d, None, NOW, HOUR), 2);
+        assert_eq!(next_count(2, &demand(&[]), None, NOW, HOUR), 0);
         let mut c = Case::new();
         c.passes = 1;
         c.waits("1 of 2 passes");
@@ -359,7 +445,10 @@ mod tests {
         });
         // The reason the last lead was launched for.
         c.demand = demand(&[NOW - 60 * MIN]);
-        assert_eq!(next_count(1, &c.demand, c.last_end.as_ref()), 0);
+        assert_eq!(
+            next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR),
+            0
+        );
         c.waits("no demand");
         // One that arose while it ran (launched -50, ended -40) counts:
         // the suspending lead may never have seen it (AB-3981).
@@ -368,7 +457,10 @@ mod tests {
         // A record from before AB-3981 has no launch time and filters
         // against the end.
         c.last_end.as_mut().unwrap().started_ms = None;
-        assert_eq!(next_count(1, &c.demand, c.last_end.as_ref()), 0);
+        assert_eq!(
+            next_count(1, &c.demand, c.last_end.as_ref(), c.now, HOUR),
+            0
+        );
         c.waits("no demand");
         // A new reason after the end, old enough.
         c.demand = demand(&[NOW - 60 * MIN, NOW - 15 * MIN]);
@@ -376,6 +468,124 @@ mod tests {
         // After a death, the old reason counts again.
         c.last_end.as_mut().unwrap().clean = false;
         c.demand = demand(&[NOW - 60 * MIN]);
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    /// AB-4263: a reason the filter holds back holds a launch back for
+    /// `stale_demand` after the clean end, and no longer: one older than
+    /// the session's launch, and a `ready_dispatch` dated just before its
+    /// end (a suspending lead's own handoff doc).
+    #[test]
+    fn a_held_back_reason_suppresses_a_launch_inside_the_window_and_not_after() {
+        let end = NOW - 30 * MIN;
+        let last = LastEnd {
+            at_ms: end,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(end - 40 * MIN),
+        };
+        let older_than_launch = demand(&[end - 50 * MIN]);
+        let mut listed = demand(&[end - 5_000]);
+        listed.reasons[0].kind = "ready_dispatch".into();
+        for d in [older_than_launch, listed] {
+            let mut c = Case::new();
+            c.last_end = Some(last.clone());
+            c.demand = d;
+            // Inside the default 60 minutes of the end: held.
+            for at in [end, end + 59 * MIN, end + 60 * MIN - 1] {
+                c.now = at;
+                let s = sort_reasons(&c.demand, c.last_end.as_ref(), at, HOUR);
+                assert_eq!((s.held.len(), s.expired.len()), (1, 0), "at {at}");
+                assert_eq!(s.expires_ms, Some(end + HOUR));
+                assert_eq!(next_count(1, &c.demand, c.last_end.as_ref(), at, HOUR), 0);
+                c.waits("no demand");
+            }
+            // From the window's end on, it counts again.
+            c.now = end + 60 * MIN;
+            let s = sort_reasons(&c.demand, c.last_end.as_ref(), c.now, HOUR);
+            assert_eq!((s.held.len(), s.expired.len()), (0, 1));
+            assert_eq!(c.run(), Verdict::Launch);
+            // The window is configurable.
+            c.stale = Duration::from_secs(90 * 60);
+            c.waits("no demand");
+            c.now = end + 90 * MIN;
+            assert_eq!(c.run(), Verdict::Launch);
+        }
+        // `[leads] stale_demand_minutes` defaults to 60.
+        let cfg: crate::config::LeadsConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.stale_demand(), Duration::from_secs(3600));
+        let cfg: crate::config::LeadsConfig = toml::from_str("stale_demand_minutes = 15").unwrap();
+        assert_eq!(cfg.stale_demand(), Duration::from_secs(900));
+    }
+
+    /// AB-4263: a huge `stale_demand_minutes`, meant as "never expire",
+    /// saturates instead of wrapping to a window that has already ended.
+    #[test]
+    fn a_huge_stale_demand_window_never_expires() {
+        assert_eq!(scaled(Duration::MAX, MIN), i64::MAX);
+        assert_eq!(
+            scaled(Duration::from_secs(u64::MAX), 1),
+            (u64::MAX / 60) as i64
+        );
+        assert_eq!(scaled(Duration::from_secs(3600), MIN), HOUR);
+        let cfg: crate::config::LeadsConfig =
+            toml::from_str(&format!("stale_demand_minutes = {}", u64::MAX)).unwrap();
+        let mut c = Case::new();
+        c.stale = cfg.stale_demand();
+        c.last_end = Some(LastEnd {
+            at_ms: NOW - 30 * MIN,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(NOW - 70 * MIN),
+        });
+        c.demand = demand(&[NOW - 80 * MIN]);
+        for at in [NOW, NOW + 365 * 24 * HOUR] {
+            c.now = at;
+            let s = sort_reasons(&c.demand, c.last_end.as_ref(), at, scaled(c.stale, MIN));
+            assert_eq!((s.held.len(), s.expired.len()), (1, 0), "at {at}");
+            assert_eq!(s.expires_ms, Some(i64::MAX));
+            c.waits("no demand");
+        }
+    }
+
+    /// AB-4263: expired reasons alone do not take the day's last launch;
+    /// a fresh reason does.
+    #[test]
+    fn expired_reasons_alone_leave_the_last_launch_of_the_day_to_new_demand() {
+        let mut c = Case::new();
+        c.last_end = Some(LastEnd {
+            at_ms: NOW - 61 * MIN,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(NOW - 70 * MIN),
+        });
+        c.demand = demand(&[NOW - 80 * MIN]);
+        for i in 0..4 {
+            c.launches.push(NOW - (100 + i) * MIN);
+        }
+        assert_eq!(c.run(), Verdict::Launch, "4 of 6");
+        c.launches.push(NOW - 99 * MIN);
+        assert!(matches!(c.run(), Verdict::Reserved(_)));
+        c.waits("the last launch of the day is kept for new demand");
+        // A reason newer than the session's launch takes it.
+        c.demand = demand(&[NOW - 80 * MIN, NOW - 65 * MIN]);
+        assert_eq!(c.run(), Verdict::Launch);
+        c.launches.push(NOW - 98 * MIN);
+        c.waits("max_sessions_per_day reached");
+        // A cap of 1 keeps no reserve.
+        let mut c = Case::new();
+        c.project = toml::from_str("repo = \"/r\"\nmax_sessions_per_day = 1").unwrap();
+        c.last_end = Some(LastEnd {
+            at_ms: NOW - 61 * MIN,
+            clean: true,
+            session: "s".into(),
+            reason: None,
+            started_ms: Some(NOW - 70 * MIN),
+        });
+        c.demand = demand(&[NOW - 80 * MIN]);
         assert_eq!(c.run(), Verdict::Launch);
     }
 

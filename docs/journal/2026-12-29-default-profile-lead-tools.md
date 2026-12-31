@@ -92,9 +92,9 @@ paragraph, the claim timeout, the subscriptions paragraph), CHANGELOG.md.
 - **Remove the variable with `env -u`, not `-e CLAUDE_CONFIG_DIR=`.**
   Claude Code reads an empty value as unset (capture above), but the
   empty variable would still reach every process the lead starts, each
-  of which would have to read empty as unset. `env -u` is in coreutils and BSD `env`. The removal applies only
-  when the preflight is on (the service always sets it), so tests without
-  a preflight launch as before.
+  of which would have to read empty as unset. `env -u` is in coreutils
+  and BSD `env`. The removal applies only when the preflight is on (the
+  service always sets it), so tests without a preflight launch as before.
 - **The plugin is checked, not only documented.** `settings.json` can be
   read safely by deserializing `enabledPlugins` alone; other keys (`env`,
   `apiKeyHelper`) are never parsed into values. Both `autobahn-skills@*`
@@ -149,6 +149,38 @@ paragraph, the claim timeout, the subscriptions paragraph), CHANGELOG.md.
 
 ## Left to do
 
-- Nothing for this task. A worker's `env = ["CLAUDE_CONFIG_DIR"]` passes
-  the variable through as set, so a worker profile of `~/.claude` has the
-  same mismatch; not changed here.
+- Nothing for AB-4113. A worker's `env = ["CLAUDE_CONFIG_DIR"]` passes the
+  variable through as set, so a worker profile of `~/.claude` has the same
+  mismatch; not changed here.
+
+## Follow-up (AB-4148)
+
+Review remarks from AB-4113 addressed on `task/ab-4148`:
+
+- **Empty or truncated `.mcp.json` or `.claude/settings.local.json`:**
+  read errors are collected per side (MCP servers, plugins) and reported
+  only when a server or the plugin is still missing after reading every
+  file. A valid user-scope server or plugin still passes when another file
+  is unreadable or truncated.
+- **`null` entry under `projects`:** `GlobalNames.projects` now holds
+  `Option<ProjectEntry>`, so a `null` project entry is skipped instead of
+  failing the whole global config.
+- **Git worktrees and parent `.mcp.json`:** when `<repo>/.git` is a
+  gitfile with a `commondir`, the main checkout path is also checked under
+  `projects`. `.mcp.json` is now read from `repo` and every ancestor
+  folder.
+- **False passes:** `disabledMcpServers` on matching `projects` entries
+  excludes disabled servers even if defined at user scope or in
+  `.mcp.json`. Plugin settings files are merged in precedence order
+  (user `settings.json`, repo `.claude/settings.json`, repo
+  `.claude/settings.local.json`) by key, so a `false` in repo settings
+  turns off a plugin enabled in user settings.
+- **Not seen by the check:** servers or plugins from managed settings,
+  servers bundled by a plugin, and plugins enabled through `--settings`
+  are not inspected. Pass `--mcp-config` (skips the server check) or
+  `--plugin-dir` (skips the plugin check) when a lead gets them that way.
+- **`lead-tools` notice refresh:** moved above the running-lead and
+  no-demand early continues in `leads/mod.rs` so fixing a profile clears
+  the notice while a lead is running.
+- **Text:** wrapped line 95 above, updated the `record_usage` comment in
+  `leads/server.rs`, and noted `leads reset` in `CHANGELOG.md`.

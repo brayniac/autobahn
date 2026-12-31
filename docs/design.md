@@ -3458,7 +3458,38 @@ worker left in the repository's config is what the next job's remote reads,
 so the remote is chosen by URL where dispatch has one (AB-192):
 
 - A task with a handoff uses the remote whose fetch URL is the handoff's
-  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+  `code.repo` (`find_remote`), and the dispatch is refused when none is. A
+  handoff can name another project's repository, written from the wrong
+  checkout, and the server allows it (AB-188). Dispatch does not fall back
+  to HEAD or to the project's repository, because work is pushed only to a
+  repository someone named. The refusal names the handoff (id, author,
+  time), its repository and the project's, and the two fixes: if the work is
+  in that repository, dispatch with `repo_path` set to a checkout of it; if
+  the handoff is wrong, `claim_task`, then `write_handoff` with the right
+  `code.repo`, a commit pushed there, no `code.branch` and the latest
+  handoff's body copied over (the new handoff replaces it in the next
+  worker's prompt), then `release_task`, which with no `state` puts the task
+  in `ready`, also from `review` or `blocked`, and dispatch again. When a
+  remote does fetch from the handoff's repository but it is none of the
+  project's (its `repo`, or a repository in its `repos`, compared after
+  `normalize_project_repo`, so an HTTPS and an SSH URL of one repository
+  match), the job starts and its `warnings` name the handoff and both
+  repositories. The job holds the task's lease, so the warning's fix starts
+  with stopping it (`cancel_job` with the job's id) or waiting until it
+  ends; the handoff the job writes then names the wrong repository again,
+  and the same steps correct it. A project with no repository gives no
+  warning, nor does a dispatch with `repo_url`, which names the repository
+  itself, nor a `no_push` job, which pushes nothing. An attempt group gets
+  the same refusal and warning when it is made; its fix starts with
+  abandoning the group (`cancel_job` with the group's id), because the
+  claim is refused while the group is open, also between its jobs, and ends
+  with making a new group. Each job of a group made without `repo_url`
+  gets a warning when the group's repository is none of the project's,
+  whether it came from the task's handoff or the project's `repo` has
+  changed since the group was made. A group job looks up the project's
+  repositories only for this warning: when the lookup fails, the job starts
+  and its `warnings` say the check was left out, and a group made with
+  `repo_url` makes no lookup.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
@@ -3889,13 +3920,35 @@ so a worktree of the shared repository would let a worker change what
 Every git command the client runs in a job's worktree (the supervisor's
 commit, status and branch reads, the handoff-history check, the attempt
 diff, the side-branch push, `complete`, gc and the progress watcher) opens
-it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+it with `Repo::open_job_tree` or, after the check described below,
+`Repo::open_checked_job_tree`. Both set `-c core.fsmonitor=false`,
 `submodule.recurse=false`, `push.recurseSubmodules=no`,
 `fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
 the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
 billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
+
+S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
+check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
+worker can rewrite it to name another repository. The worktree path must
+not be a symlink. `.git` must be either a sandboxed job's own clone (a
+directory with no `commondir`, accepted only when the job's spec has a
+sandbox) or a linked worktree of the shared repository whose `gitdir:`
+line, read as git reads it, names a directory in `<common>/worktrees` that
+names it back.
+git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
+the checked directories (`Repo::open_checked_job_tree`), so it does not
+read `.git` or `core.worktree` again. S9 removes `index.lock` from the
+checked directory with no git. When the check refuses, that step is
+skipped: S9 leaves the lock, branch cleanup keeps the local branch and
+`complete` keeps the tree, each with a warning. The worker can write its
+own clone's config, so gc's git there runs under the job's sandbox. When
+the sandbox is not known or cannot start, gc runs no git there, keeps the
+tree and skips its build output (AB-2546). The other git commands in a job
+tree do not have the check yet (AB-4850). Every git command in a job tree runs
+with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
+asked for a missing object.
 
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
@@ -3959,9 +4012,9 @@ nanoseconds), a checked-out nested submodule, an untracked file git would
 ignore, a HEAD it cannot resolve, a reftable repository, an unborn HEAD with
 entries, and a `diff-index` that fails or runs past 60 s (a FIFO the worker
 left among the objects would block it; it is killed then). Such a submodule
-counts as one uncommitted change. A job directory with no spec gets the same
-check when its worktree is a sandboxed job's own clone; it needs no profile,
-because it starts no git in a submodule.
+counts as one uncommitted change. A job directory with no spec whose
+worktree is a sandboxed job's own clone gets no git at all: its work is
+unknown, so it is kept.
 
 A job with no sandbox gets neither the submodule setting nor the profile:
 its worker can already run any program, and gc and `complete` must see a
@@ -5613,6 +5666,9 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 `autobahn-client notices` (AB-78) is a reader that never recovers. It takes
 a free lock only to probe it, re-reads `state.json` under it, reports the
 job as `supervisor_gone` if it is still not `done`, and unlocks at once.
+The notice adds the job's error and, when the last owner stopped because
+the server refused its token, `token_refused` from `state.json`, which
+names the place in client.toml to correct it (AB-4042).
 While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
 owner as alive. `wait_job` and the queue's `find_if_dead` and `try_slots`
 try again on their next poll; a single `job_status` call returns the
@@ -7818,7 +7874,18 @@ push to the task branch and again before each `release_task`:
    nothing, adds the warning "the server did not respond before <push |
    release>; the next recovery retries", and exits with the job at its
    resume point (`finishing` for a supervisor, `recovering` with its
-   `recovering_from` for a recovery). Its exit frees `supervisor.lock`, so
+   `recovering_from` for a recovery). A 401 for the owner's token is handled
+   the same way, since the token can be corrected in client.toml, but the
+   warning reads "the server refused the token before <push | release>
+   (HTTP 401); <where the token is corrected>; the next recovery retries",
+   and the same sentence, without the error, goes to `token_refused` in
+   `state.json` (AB-4042). Where the token is corrected names the worker and
+   `token`, or the variable that `token_env` names and a restart of the
+   client, or for a role job `[roles.<role>].token_env`; it never holds a
+   token. Recovery's first call, `whoami`, words a 401 the same way ("the
+   server refused the token for whoami (HTTP 401); ..."). Every recovery
+   clears `token_refused` when it starts, and an owner that exits here
+   sets it or clears it. Its exit frees `supervisor.lock`, so
    the next finder (`job_status`, `wait_job` or the client's startup scan)
    starts a recovery that runs S2 again. This replaces, for these two
    steps, stage 1's side-branch push and `release.pending.json` ("A
@@ -7912,19 +7979,19 @@ fallback after a failed `finish`, recovery, the stop path):
      the newest handoff over that session's own.
 
    A server that does not respond is not a refusal. `get_task` and
-   `write_handoff` are both repeated within the retry budget
-   (`repeat_for_tool`, `tracker.rs:217-226`, lists both as safe to send
-   twice). If the budget runs out on either, the owner applies S2 step 5:
-   it records no error about the handoff, adds the warning "the server did
-   not respond before the side-branch handoff; the next recovery retries",
-   and exits at its resume point. `side_branch` is already recorded, so the
-   next recovery's step 1 pushes a tip the remote has, and its step 2 runs
-   the three tests above again; the second test finds a `write_handoff`
-   that was applied but whose response was lost, so it is not written
-   twice. A `write_handoff` repeated within one budget after a lost
-   response can store a second handoff with the same body and code; stage
-   1 accepts that ("Retrying server calls"), since the newest handoff a
-   reader takes is the same.
+   `write_handoff` are both repeated within the retry budget (`repeat_for_tool`,
+   `tracker.rs:217-226`, lists both as safe to send twice). If the budget runs
+   out on either, the owner applies S2 step 5: it records no error about the
+   handoff, adds the warning "the server did not respond before the side-branch
+   handoff; the next recovery retries", or for a 401 for its token the warning
+   of S2 step 5 that names the refused token, and exits at its resume point.
+   `side_branch` is already recorded, so the next recovery's step 1 pushes a tip
+   the remote has, and its step 2 runs the three tests above again; the second
+   test finds a `write_handoff` that was applied but whose response was lost, so
+   it is not written twice. A `write_handoff` repeated within one budget after a
+   lost response can store a second handoff with the same body and code; stage 1
+   accepts that ("Retrying server calls"), since the newest handoff a reader
+   takes is the same.
 3. Keep the worktree.
 4. Upload the attempt with `outcome = failed`, an error naming the lost
    lease and the side branch, and `code` set to the side branch's commit,
@@ -8237,9 +8304,10 @@ by S2.
   the error. Stage 1 pushed nothing here, so a SIGTERM followed by SIGKILL
   lost the work; it still never pushes to the task branch from `stopping`.
 - `finishing` with `finish_returned` false: remove a leftover `index.lock`
-  from the worktree's git directory (`git rev-parse --git-path index.lock`
-  in the worktree; the dead owner's group and the worker's group are dead,
-  so no git process holds it, and a commit with it present fails). If
+  from the worktree's git directory, found from the files and checked with
+  no git (`git::remove_leftover_index_lock`, see "Git outside the
+  sandbox"; the dead owner's group and the worker's group are dead, so no
+  git process holds it, and a commit with it present fails). If
   `finish_input.body` is not recorded (the supervisor died in step 1 or 2
   of "After the worker"), read the handoff file and record the body as step
   2 does. Run `finish` with that body, the push target, and `succeeded`
@@ -9266,6 +9334,7 @@ max_concurrent = 2                 # all projects on this client
 tmux = "tmux"                      # default tmux on PATH
 labels = []                        # registered as label:<x>
 allow_unsandboxed_workers = false
+stale_demand_minutes = 60          # how long a clean end holds reasons back
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"
@@ -9325,10 +9394,31 @@ these, as its `since` is the task's crossing of the threshold, which no
 lead's handoff moves. `ready_dispatch` is the
 exception: it counts only if its `since` is at or after the session's
 end, because the server dates it from the newest handoff doc version and
-every lead's doc lists a still-waiting task again. When the server reports
-demand but every reason is filtered this way, the round logs one line about
-it per 60 passes (about hourly), so the wait is visible in the journal. No
-launch without a successful `lead_demand`.
+every lead's doc lists a still-waiting task again. The filter holds a
+reason back for `[leads] stale_demand_minutes` (default 60) after the clean
+end and no longer (AB-4263): a lead may defer a reason on purpose, and an
+hour keeps it from launching lead after lead for it, but a lead may also
+drop one (an owner's answer carried out without `apply_answer`, a review
+it never reached, the listed work its own handoff doc dates a few seconds
+before its release), and a reason still reported past the window counts
+again, of every kind. A task that waits all day, listed again by each
+lead, so launches a lead about once per window (an hour plus the session
+and two passes after each end); a launch for such expired reasons alone is
+not made when it would take the day's last launch under
+`max_sessions_per_day` (a cap of 1 keeps no reserve), so an owner's answer
+later that day usually still launches one. With the defaults that is 5
+launches a day for the waiting task and the sixth for new demand. It is
+not a guarantee: after a lead that died every reason is fresh, so the
+retry may take the last launch for the same task, and so may any other
+fresh reason that comes first. With a cap of 2 one expired-reason launch
+holds the rest until midnight UTC. When the server reports demand but
+every reason is held back, the round logs one line about it per 60 passes
+(about hourly), with the time the suppression expires ("suppressed,
+expires at T"), so the wait is visible in the journal; the reserve's wait
+is logged the same way, and `leads` names it in the project's row until
+midnight UTC or the next other verdict; a launch whose reasons include
+expired ones says so in its own line. No launch without a successful
+`lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9457,7 +9547,8 @@ when the doc was found by `list_docs` and written later
 (`min_gap_minutes` counts from the session's last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for `ready_dispatch`, which it compares with the end: the doc's own
-listing does not launch the next lead. Died: the client
+listing launches no lead until `stale_demand_minutes` after that end
+(AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
@@ -9473,7 +9564,10 @@ it with `ask_owner` (`applied_by: "client"`, its own `client` id): the last
 `lead_demand`'s `client_questions`: `reset` clears the count, `disable`
 writes the `disabled` file; it then calls `apply_answer` with its `client`
 id. `autobahn-client leads reset KEY` clears the count, the question file
-and the disable answer.
+and the disable answer. The keeps-dying notice is cleared with the count
+(by the answer, `leads reset` or a count under 3 when the notices are
+read), and is not shown while a session of the project's own runs
+(AB-4263).
 
 Restart and reboot: the tmux server is a separate daemon and the units
 leave started processes alive (`KillMode=process`, `AbandonProcessGroup`),
@@ -13417,12 +13511,25 @@ recording; the timer records for the project of the session's latest
 `record_lead_usage` call. A held actor cannot record lead usage.
 
 After a process's first successful `record_lead_usage` for a session, the
-client records that session again every 30 minutes in a background task
-until it exits; no tool call waits on it. There is one timer per session,
-and it records for the project of the session's latest `record_lead_usage`
-call. A call whose send is refused because another recording (the timer,
-or a second call) moved the mark after the call read it reads the
-transcript again from the new mark and sends once more.
+client records that session again every 10 minutes in a background task
+until it exits; no tool call waits on it. Each recording renews the lead
+lease the session holds, also with no new message (it sends no window, and
+the server renews the lease), so a lead whose turn waits on a background
+agent keeps its 30-minute lease (AB-4294). A background recording with no
+new message renews only while the latest message of the session or of one
+of its subagents, by its timestamp, is at most 2 hours old
+(`LEAD_QUIET_LIMIT`); a message stamped after now does not count. So a
+session nobody uses gives the lease up, also when Claude Code refreshes its
+idle transcript's modification time. A lead's own call always renews. A
+call that switches away from the default session after `/clear` sends the
+default no empty call, but a default with a message not yet recorded is
+sent, which renews its lease once. The server refuses a renewal once
+the lease was released, expired or taken over by another session. There is
+one timer per session, and it records for the project of the session's
+latest `record_lead_usage` call. A call whose send is refused because
+another recording (the timer, or a second call) moved the mark after the
+call read it reads the transcript again from the new mark and sends once
+more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
@@ -13458,7 +13565,7 @@ case it was; under pi there is no default and the call fails. A transcript is
 never taken for being newer: two Claude Code sessions open in one directory are
 common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
-skill at the end, so a session's usage is in the tracker within 30 minutes
+skill at the end, so a session's usage is in the tracker within 10 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
 
@@ -13474,13 +13581,17 @@ windows were recorded as lead usage deletes the windows it covers (see
 Review usage). This counts watcher and search agents, and reviewers of
 reviews that have no attempt (a re-review after the lead's own fixes, the
 pre-merge review of a release PR), which no review records. A subagent that
-fails to record is reported in the result's `subagent_errors` and does not
-stop the others; against a server older than migration 0016, whose
-`lead_usage_mark` returns no `agent_id`, every subagent fails this way with
-an error saying to upgrade the server first. A subagent's recording that
-races another is read again once, as the session's is: the server's refusal
-of a straddling window ends with `autobahn_types::lead::MARK_STRADDLE` for
-both kinds of stream, and the client matches on it. Subagent windows are
+fails to record is reported in the result's `subagent_errors`. A refusal or
+an unreadable file does not stop the others; against a server older than
+migration 0016, whose `lead_usage_mark` returns no `agent_id`, every
+subagent fails this way with an error saying to upgrade the server first. A
+call the server does not answer stops the later subagents, named there as
+not tried, but not the session's own stream, so a dead server costs two
+retry budgets at most; the next call records what was left. A subagent's
+recording that races another is read again once, as the session's is: the
+server's refusal of a straddling window ends with
+`autobahn_types::lead::MARK_STRADDLE` for both kinds of stream, and the
+client matches on it. Subagent windows are
 attributed to tasks by the same lease-interval rule as the session's own
 windows.
 

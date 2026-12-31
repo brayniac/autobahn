@@ -391,6 +391,10 @@ pub struct DispatchHooks {
     /// Debug builds only: stands in for the cost endpoint of the API-credit
     /// guard (AB-3041).
     pub fake_credit: Option<crate::credit::FakeCredit>,
+    /// Debug builds only: a group job's `list_projects` lookup, made for
+    /// the warning about a repository none of the project's (AB-188),
+    /// fails.
+    pub project_lookup_fails: bool,
 }
 
 /// The client.toml a [`Dispatcher`] was built from.
@@ -624,6 +628,10 @@ pub(crate) struct Base {
     /// The code of the job's failure handoffs.
     pub code: Option<CodeRef>,
     pub warnings: Vec<String>,
+    /// When the latest handoff's repository is none of the project's, a
+    /// sentence naming the handoff and both (AB-188). The caller makes it a
+    /// warning, with the fix that applies once its job or group exists.
+    pub foreign: Option<String>,
 }
 
 /// Who wrote the parts of the prompt `render_prompt` makes.
@@ -1625,15 +1633,48 @@ impl Dispatcher {
         // `--repo` directory, which need not be a clone of the project's
         // repository, and pushes nothing, so it is not anchored.
         let prepared = async {
+            // The project's repositories also decide whether a handoff from
+            // another repository gets a warning (AB-188); a dispatch that
+            // names its repository has chosen it, and so has a group made
+            // with `repo_url`. A group job makes this call only for the
+            // warning, so a failure leaves the check out and the job starts:
+            // an error here would release its slot as `not_started`, which
+            // the resume pass does not start again. A single dispatch
+            // needs the project's `repo` and is refused, as before.
+            let key = claim.task["project"].as_str().unwrap_or_default();
+            let mut lookup_note = None;
+            let project = if opts.repo_url.is_some() || opts.no_push {
+                None
+            } else if let Some(g) = &opts.group {
+                let looked_up = if g.file.args.repo_url.is_some() {
+                    Ok(None)
+                } else if cfg!(debug_assertions) && self.dispatch_hooks.project_lookup_fails {
+                    Err(anyhow!("list_projects failed (test hook)"))
+                } else {
+                    crate::project_repos(&tracker, key).await.map(Some)
+                };
+                match looked_up {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let m = format!(
+                            "could not look up the repositories of project {key} ({e:#}), so \
+                             whether group {} pushes to one of them was not checked",
+                            g.file.id
+                        );
+                        tracing::warn!("{m}");
+                        lookup_note = Some(m);
+                        None
+                    }
+                }
+            } else {
+                Some(crate::project_repos(&tracker, key).await?)
+            };
             let project_repo = if opts.group.is_some() {
                 None
             } else if let Some(url) = &opts.repo_url {
                 Some(url.clone())
-            } else if opts.no_push {
-                None
             } else {
-                let project = claim.task["project"].as_str().unwrap_or_default();
-                crate::project_repo(&tracker, project).await?
+                project.as_ref().and_then(|p| p.repo.clone())
             };
             self.prepare(
                 &repo,
@@ -1645,6 +1686,7 @@ impl Dispatcher {
                 &worktree,
                 project_repo.as_deref(),
                 opts.repo_url.is_some(),
+                project.as_ref(),
                 opts.group.as_ref().map(|g| g.file.as_ref()),
                 &tracker,
                 server,
@@ -1652,6 +1694,10 @@ impl Dispatcher {
                 memory_enabled,
             )
             .await
+            .map(|mut p| {
+                p.warnings.extend(lookup_note);
+                p
+            })
         };
         let mut prepared = match prepared.await {
             Ok(p) => p,
@@ -2534,7 +2580,9 @@ impl Dispatcher {
     /// remote: from the task's latest handoff, else the default branch of
     /// the remote that fetches from `project_repo` (the repository URL
     /// recorded on the task's project, or the dispatch's `repo_url` when
-    /// `from_dispatch`), else of the default remote.
+    /// `from_dispatch`), else of the default remote. `project` is the
+    /// project's repositories when the dispatch names none: a handoff whose
+    /// repository is not one of them is followed, with a warning (AB-188).
     pub(crate) async fn choose_base(
         &self,
         repo: &Repo,
@@ -2542,6 +2590,7 @@ impl Dispatcher {
         latest_handoff: Option<&Handoff>,
         project_repo: Option<&str>,
         from_dispatch: bool,
+        project: Option<&ProjectRepos>,
     ) -> Result<Base> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
@@ -2556,6 +2605,7 @@ impl Dispatcher {
         // The URL the job's remote must fetch from, checked again at spawn
         // (`Spec::remote_url`).
         let mut remote_url = None;
+        let mut foreign_note = None;
         if let Some(c) = &code {
             // The handoff's repository decides; a `repo_url` naming another
             // one is a mistake in the dispatch, not an override.
@@ -2570,7 +2620,37 @@ impl Dispatcher {
                     c.repo
                 );
             }
-            remote = find_remote(repo, &c.repo).await?;
+            // The handoff can name another project's repository, written
+            // from the wrong checkout (AB-188). The server allows that, so
+            // dispatch follows it when it can and says so, and refuses with
+            // the handoff named when no remote fetches from it.
+            let h = latest_handoff.expect("code comes from the latest handoff");
+            let named = format!(
+                "the task's latest handoff {} (by {}, {}) names repository {}",
+                h.id, h.author, h.created_at, c.repo
+            );
+            let foreign = project.and_then(|p| p.foreign(&c.repo));
+            remote = find_remote(repo, &c.repo).await.with_context(|| {
+                let project = match &foreign {
+                    Some(p) => format!(", and the task's project records {p}"),
+                    None => String::new(),
+                };
+                format!(
+                    "{named}{project}; dispatch starts from the handoff's commit and pushes \
+                     only to its repository. If the work is in {}, dispatch with repo_path set \
+                     to a checkout of it. If the handoff names the wrong repository, {}, and \
+                     dispatch again",
+                    c.repo,
+                    handoff_fix(task)
+                )
+            })?;
+            foreign_note = foreign.map(|p| {
+                format!(
+                    "{named}, which is not the task's project's ({p}); dispatch starts from \
+                     the handoff's commit and pushes to {}",
+                    c.repo
+                )
+            });
             remote_url = Some(c.repo.clone());
             let refspec = c
                 .branch
@@ -2652,13 +2732,24 @@ impl Dispatcher {
             remote_url,
             code,
             warnings,
+            foreign: foreign_note,
         })
     }
 
     /// What [`Self::choose_base`] is for a group job: the group file's base
     /// commit and repository URL, whose remote is looked up for each job,
-    /// and a branch of the job's own.
-    async fn group_base(&self, repo: &Repo, task: &str, g: &GroupFile, id: &str) -> Result<Base> {
+    /// and a branch of the job's own. A group made without `repo_url` whose
+    /// repository is none of `project`'s gets a warning on each job, whether
+    /// the repository came from the task's handoff or the project's `repo`
+    /// has changed since the group was made (AB-188).
+    async fn group_base(
+        &self,
+        repo: &Repo,
+        task: &str,
+        g: &GroupFile,
+        id: &str,
+        project: Option<&ProjectRepos>,
+    ) -> Result<Base> {
         let remote = find_remote(repo, &g.repo).await.map_err(|e| {
             Refusal::of(e.context(format!(
                 "group {} pushes to {}, the repository chosen when it was made (an earlier job's \
@@ -2689,6 +2780,25 @@ impl Dispatcher {
         present()
             .await
             .with_context(|| format!("the group's base commit {} is gone", g.base_commit))?;
+        let mut warnings = Vec::new();
+        if g.args.repo_url.is_none()
+            && let Some(p) = project.and_then(|p| p.foreign(&g.repo))
+        {
+            let from = match &g.handoff_id {
+                Some(h) => format!(", from the task's handoff {h}"),
+                None => String::new(),
+            };
+            warnings.push(format!(
+                "group {} pushes to {}, the repository chosen when it was made{from}, which is \
+                 not the task's project's ({p}). If that is wrong, abandon the group with \
+                 cancel_job {}; if the task's latest handoff names the wrong repository, {}; \
+                 then make a new group",
+                g.id,
+                g.repo,
+                g.id,
+                handoff_fix(task)
+            ));
+        }
         Ok(Base {
             rev: g.base_commit.clone(),
             desc: format!("group {} base {}", g.id, g.base_commit),
@@ -2700,7 +2810,8 @@ impl Dispatcher {
                 branch: None,
                 commit: g.base_commit.clone(),
             }),
-            warnings: Vec::new(),
+            warnings,
+            foreign: None,
         })
     }
 
@@ -2708,7 +2819,8 @@ impl Dispatcher {
     /// the base, the branches, the prompt, the handoff-path check, hook
     /// isolation, and the command. `project_repo` is the repository URL
     /// recorded on the task's project, if any, or the dispatch's `repo_url`
-    /// when `from_dispatch`.
+    /// when `from_dispatch`. `project` is the project's repositories, for
+    /// the warning about a handoff from another repository.
     #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
@@ -2721,6 +2833,7 @@ impl Dispatcher {
         worktree: &Path,
         project_repo: Option<&str>,
         from_dispatch: bool,
+        project: Option<&ProjectRepos>,
         group: Option<&GroupFile>,
         tracker: &Tracker,
         server: &str,
@@ -2735,8 +2848,9 @@ impl Dispatcher {
             remote_url,
             code,
             mut warnings,
+            foreign,
         } = match group {
-            Some(g) => self.group_base(repo, task, g, id).await?,
+            Some(g) => self.group_base(repo, task, g, id, project).await?,
             None => {
                 self.choose_base(
                     repo,
@@ -2744,10 +2858,20 @@ impl Dispatcher {
                     claim.latest_handoff.as_ref(),
                     project_repo,
                     from_dispatch,
+                    project,
                 )
                 .await?
             }
         };
+        if let Some(f) = foreign {
+            // The job holds the task's lease, so the correction waits until
+            // it has ended.
+            warnings.push(format!(
+                "{f}. If the handoff names the wrong repository, stop this job with cancel_job \
+                 {id} (or wait until it ends), then {}, and dispatch again",
+                handoff_fix(task)
+            ));
+        }
         // A branch checked out in another worktree cannot be checked out
         // again, so a worker that would collide gets its own local name.
         // It still pushes to remote_branch, through its upstream config.
@@ -5237,6 +5361,55 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     shared_state::delete_job_branch(&repo, branch).await
 }
 
+/// The repositories a task's project records: `repo`, a URL, and `repos`,
+/// the GitHub repositories (`owner/name`) its maintainer sweeps.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectRepos {
+    pub repo: Option<String>,
+    pub repos: Vec<String>,
+}
+
+impl ProjectRepos {
+    /// The project's repositories, as a message names them, when `url` is
+    /// none of them; `None` when it is one, or when the project records no
+    /// repository. URLs are compared after [`normalize_url`] (an HTTPS and an
+    /// SSH URL of one repository are the same), and `repos` entries after
+    /// `normalize_project_repo`.
+    pub fn foreign(&self, url: &str) -> Option<String> {
+        let want = normalize_url(url);
+        if self
+            .repo
+            .as_deref()
+            .is_some_and(|r| normalize_url(r) == want)
+            || self
+                .repos
+                .iter()
+                .any(|r| autobahn_types::repo::normalize_project_repo(r) == want)
+        {
+            return None;
+        }
+        let mut names: Vec<String> = self.repo.iter().cloned().collect();
+        names.extend(self.repos.iter().cloned());
+        if names.is_empty() {
+            return None;
+        }
+        Some(names.join(", "))
+    }
+}
+
+/// How to correct a handoff of `task` that names the wrong repository, once
+/// no job or group of the task holds its lease: the end of a sentence that
+/// begins with "If the handoff names the wrong repository," (AB-188).
+pub(crate) fn handoff_fix(task: &str) -> String {
+    format!(
+        "record a corrected one: claim_task {task}, then write_handoff with code.repo set to \
+         the URL of the task's repository, code.commit to a commit pushed there, no \
+         code.branch, and the latest handoff's body copied over (the new handoff replaces it \
+         in the next worker's prompt), then release_task, which with no state puts the task \
+         in ready, also from review or blocked"
+    )
+}
+
 pub(crate) async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
     let want = normalize_url(url);
     for r in repo.git(&["remote"]).await?.lines() {
@@ -6738,5 +6911,32 @@ mod tests {
         // count. The full timeout is 30 s, leaving wide headroom either way.
         let took = written.elapsed();
         assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+
+    /// A handoff's repository is foreign to the project unless it is the
+    /// project's `repo` in any form, or one of its `repos`; a project with
+    /// no repository has nothing to differ from (AB-188).
+    #[test]
+    fn a_repository_is_foreign_to_a_project_only_when_it_is_none_of_its() {
+        let p = ProjectRepos {
+            repo: Some("https://github.com/acme/web.git".into()),
+            repos: vec![],
+        };
+        assert_eq!(p.foreign("git@github.com:acme/web.git"), None);
+        assert_eq!(p.foreign("ssh://git@github.com/acme/web"), None);
+        assert_eq!(
+            p.foreign("git@github.com:acme/infra.git").as_deref(),
+            Some("https://github.com/acme/web.git")
+        );
+        let several = ProjectRepos {
+            repo: Some("https://github.com/acme/web.git".into()),
+            repos: vec!["acme/web".into(), "acme/Infra".into()],
+        };
+        assert_eq!(several.foreign("git@github.com:acme/infra.git"), None);
+        assert_eq!(
+            several.foreign("git@github.com:acme/other.git").as_deref(),
+            Some("https://github.com/acme/web.git, acme/web, acme/Infra")
+        );
+        assert_eq!(ProjectRepos::default().foreign("/tmp/x.git"), None);
     }
 }
