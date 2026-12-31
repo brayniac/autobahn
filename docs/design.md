@@ -16993,9 +16993,9 @@ Limits: a board column shows 20 cards, and a `?state=` board 500; per project th
 The usage pages are `/usage` (which also has the model scorecard,
 `Scorecard.svelte`, and the heatmaps), a usage line on `/p/{KEY}`, heatmaps
 and a spend column on `/`, the JSON endpoints in the table above, and
-per-attempt cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
-and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`
-and `Heatmap.svelte`.
+per-attempt cost on the task page. The code is
+`crates/autobahn-server/src/web/usage.rs` and the Svelte components
+`web/src/lib/UsageChart.svelte`, `UsageTables.svelte` and `Heatmap.svelte`.
 
 Data. Every figure comes from the service layer:
 
