@@ -946,6 +946,7 @@ async fn a_day_of_lists(list: impl Fn(usize) -> Vec<String>) -> (Vec<i64>, Vec<i
     let mut ends = vec![w.pd("AB").last_end().unwrap().at_ms];
     let answer_at = day + 20 * 60 * MIN;
     let mut answered = false;
+    let mut row_seen = false;
     while w.clock.now() < day + state::DAY_MS - MIN {
         w.clock.advance(MIN);
         if !answered && w.clock.now() >= answer_at {
@@ -960,7 +961,8 @@ async fn a_day_of_lists(list: impl Fn(usize) -> Vec<String>) -> (Vec<i64>, Vec<i
         }
         let n = w.mux.launches().len();
         lp.round(&c).await;
-        if w.clock.now() == answer_at - MIN {
+        if (answer_at - MIN..answer_at).contains(&w.clock.now()) {
+            row_seen = true;
             // Every reason is the last lead's own listing, and the row of
             // `leads` does not blame an expired suppression alone.
             let row = super::cli::list(&c, w.tmp.path(), w.clock.now());
@@ -983,6 +985,10 @@ async fn a_day_of_lists(list: impl Fn(usize) -> Vec<String>) -> (Vec<i64>, Vec<i
             ends.push(w.pd("AB").last_end().unwrap().at_ms);
         }
     }
+    assert!(
+        row_seen,
+        "a session ran across the minute before the answer"
+    );
     let hm = |t: i64| crate::leads::rfc3339(t)[11..16].to_string();
     eprintln!(
         "launches {:?}, ends {:?}",
