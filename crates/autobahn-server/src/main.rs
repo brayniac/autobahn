@@ -239,6 +239,38 @@ enum Cmd {
             value_parser = clap::value_parser!(i64).range(1..=10080)
         )]
         no_lead_alert_minutes: i64,
+        /// Minutes between stuck-state scans (docs/stuck-scan.md); 0 turns
+        /// the scan off.
+        #[arg(
+            long = "stuck-scan-minutes",
+            env = "AUTOBAHN_STUCK_SCAN_MINUTES",
+            default_value_t = autobahn_server::service::stuck::DEFAULT_SCAN_MINUTES,
+            value_parser = clap::value_parser!(u32).range(0..=1440)
+        )]
+        stuck_scan_minutes: u32,
+        /// A stuck detector's threshold in minutes, as DETECTOR=MINUTES
+        /// (demand_unserved 60, ready_undemanded 360, attempt_untouched 180,
+        /// group_idle 30 by default). Repeat for several.
+        #[arg(
+            long = "stuck-threshold",
+            env = "AUTOBAHN_STUCK_THRESHOLDS",
+            value_delimiter = ',',
+            value_name = "DETECTOR=MINUTES"
+        )]
+        stuck_thresholds: Vec<String>,
+    },
+    /// Print the last stuck-state scan, its open findings and the silenced
+    /// detectors (docs/stuck-scan.md), from the local database.
+    Stuck {
+        /// Only this project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Also list the newest 50 cleared findings.
+        #[arg(long)]
+        cleared: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Create a user.
     UserAdd {
@@ -718,7 +750,35 @@ async fn main() -> anyhow::Result<()> {
             public_url,
             notify_payload,
             no_lead_alert_minutes,
+            stuck_scan_minutes,
+            stuck_thresholds,
         } => {
+            let stuck = autobahn_server::service::stuck::StuckConfig::with_overrides(
+                &stuck_thresholds,
+            )?;
+            if stuck_scan_minutes == 0 {
+                tracing::info!("--stuck-scan-minutes 0: the stuck-state scan is off");
+            } else {
+                let scanner = svc.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(
+                        u64::from(stuck_scan_minutes) * 60,
+                    ));
+                    loop {
+                        tick.tick().await;
+                        match scanner.stuck_scan(&stuck).await {
+                            Ok(r) if r.raised + r.cleared > 0 => tracing::info!(
+                                raised = r.raised,
+                                cleared = r.cleared,
+                                open = r.open,
+                                "stuck scan"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => tracing::error!(error = %e, "stuck scan failed"),
+                        }
+                    }
+                });
+            }
             let notify = notify_config(notify_command, notify_url, public_url, notify_payload)?;
             match (&notify.command, &notify.url) {
                 (None, None) => tracing::info!(
@@ -1241,6 +1301,20 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", format_memory_impact(&report));
+            }
+        }
+        Cmd::Stuck {
+            project,
+            cleared,
+            json,
+        } => {
+            let report = svc
+                .stuck_report_admin(project.as_deref(), cleared)
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", autobahn_server::service::stuck::format_report(&report));
             }
         }
         Cmd::SearchEval { .. } => unreachable!("handled above"),

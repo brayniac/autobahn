@@ -29,6 +29,7 @@ use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
 use crate::service::scorecard::Scorecard;
+use crate::service::stuck::{StuckReport, StuckSilence};
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
     KnowledgeQuery, MemoryFilter, MemoryReview, MemoryReviewAction, MemoryRoute, NewGroup,
@@ -866,6 +867,27 @@ pub struct GetGroupArgs {
 pub struct AttentionArgs {
     /// Project key. Omit for every project you can see.
     pub project: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StuckFindingsArgs {
+    /// Project key. Omit for every project you can see.
+    pub project: Option<String>,
+    /// Also return the newest 50 cleared findings. Default false.
+    #[serde(default)]
+    pub include_cleared: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StuckSilenceArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// demand_unserved, ready_undemanded, attempt_untouched or group_idle.
+    pub detector: String,
+    /// True to silence the detector for the project, false to lift it.
+    pub silenced: bool,
+    /// Why, required when silencing (e.g. "parked until Q2").
+    pub reason: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1851,6 +1873,37 @@ impl Mcp {
     ) -> Out<List<AttentionItem>> {
         let a = actor(&parts)?;
         list(self.svc.attention(&a, p.project.as_deref()).await)
+    }
+
+    #[tool(
+        description = "What the server's stuck-state scan found (AB-4879; docs/stuck-scan.md): the last scan (started_at, finished_at, projects, open, raised, cleared), the open findings in one project or every project you can see, and the silenced detectors. A finding has id, project, detector, task (if about a task), group (for group_idle), text, since (when the stuck shape began), found_at, seen_at (the last scan that still saw it) and, among cleared ones, cleared_at and cleared_reason (resolved, silenced, project_inactive). Detectors: demand_unserved (lead_demand needed, no lead lease, a capable client alive, for longer than the threshold since the oldest reason or the last lead's end), ready_undemanded (a ready, unheld, unproposed task past the threshold in a lead-enabled project whose lead demand is empty), attempt_untouched (a task's newest attempt unreviewed past the threshold, task unheld and touched by no one else since), group_idle (an open or abandoning attempt group with no job running and no activity past the threshold). The scan only files: each finding records a stuck_found event naming the detector and queues a lead_alert notification; it changes no task. include_cleared adds the newest 50 cleared findings."
+    )]
+    async fn stuck_findings(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckFindingsArgs>,
+    ) -> Out<StuckReport> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .stuck_report(&a, p.project.as_deref(), p.include_cleared)
+            .await)
+    }
+
+    #[tool(
+        description = "Silence one stuck-scan detector for a project, or lift the silence (silenced false). A silenced detector is not run for the project and its open findings are cleared at once (reason silenced); a parked project trips ready_undemanded by design. reason is required when silencing. Records stuck_silenced or stuck_unsilenced. Returns the project's silenced detectors. Refused for a held actor."
+    )]
+    async fn stuck_silence(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckSilenceArgs>,
+    ) -> Out<List<StuckSilence>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .stuck_silence(&a, &p.project, &p.detector, p.silenced, p.reason.as_deref())
+                .await,
+        )
     }
 
     #[tool(

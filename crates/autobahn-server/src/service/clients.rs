@@ -303,6 +303,23 @@ async fn matches(
         && user_sees(conn, &row.owner_user, &p.customer_id).await?)
 }
 
+/// Whether a client that could lead `p` (it lists `p`, has every required
+/// tag and its owner sees `p`) is alive at `now`: the half of
+/// `check_lead_alerts`'s test the stuck scan's `demand_unserved` needs.
+pub(crate) async fn capable_client_alive(
+    conn: &mut SqliteConnection,
+    p: &ProjectRef,
+    now: i64,
+) -> Result<bool> {
+    let requires = lead_settings(conn, &p.id).await?.requires;
+    for row in project_client_rows(conn, &p.id).await? {
+        if row.alive(now) && matches(conn, &row, p, &requires).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether client `client` can lead `p` now, asked by `actor`. A client
 /// registered by another person is treated as not registered, so one
 /// person cannot borrow another's client.
@@ -361,7 +378,7 @@ pub(crate) async fn capability(
 
 /// The actor the background loop reads `lead_demand` as: an admin that
 /// exists only in memory and is never recorded.
-fn system_actor() -> Actor {
+pub(crate) fn system_actor() -> Actor {
     Actor {
         id: "server-lead-alerts".into(),
         user_id: "server-lead-alerts".into(),

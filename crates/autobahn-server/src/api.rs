@@ -116,6 +116,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/activity", get(activity))
         .route("/attention", get(attention))
         .route("/lead_demand", get(lead_demand))
+        .route("/stuck", get(stuck))
         .route("/clients/{id}", put(register_client))
         .route("/catchup", get(catch_up));
 
@@ -736,6 +737,24 @@ async fn attention(
     Query(q): Query<AttentionQ>,
 ) -> Result<Json<Vec<crate::service::AttentionItem>>> {
     Ok(Json(svc.attention(&a, q.project.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+struct StuckQ {
+    project: Option<String>,
+    #[serde(default)]
+    include_cleared: bool,
+}
+
+async fn stuck(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Query(q): Query<StuckQ>,
+) -> Result<Json<crate::service::stuck::StuckReport>> {
+    Ok(Json(
+        svc.stuck_report(&a, q.project.as_deref(), q.include_cleared)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

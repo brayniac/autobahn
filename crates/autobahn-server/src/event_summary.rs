@@ -177,6 +177,29 @@ pub fn event_summary(kind: &str, data: &Value) -> String {
             Some(r) => format!("lead alert cleared: {r}"),
             None => "lead alert cleared".into(),
         },
+        "stuck_found" => {
+            let det = d.str("detector").unwrap_or_else(|| "a detector".into());
+            match d.text("text") {
+                Some(t) => format!("stuck: {det} filed: {t}"),
+                None => format!("stuck: {det} filed"),
+            }
+        }
+        "stuck_cleared" => {
+            let det = d.str("detector").unwrap_or_else(|| "a detector".into());
+            match d.str("reason") {
+                Some(r) => format!("stuck: {det} cleared: {r}"),
+                None => format!("stuck: {det} cleared"),
+            }
+        }
+        "stuck_silenced" => match (d.str("detector"), d.text("reason")) {
+            (Some(det), Some(r)) => format!("stuck detector {det} silenced: {r}"),
+            (Some(det), None) => format!("stuck detector {det} silenced"),
+            _ => "stuck detector silenced".into(),
+        },
+        "stuck_unsilenced" => match d.str("detector") {
+            Some(det) => format!("stuck detector {det} unsilenced"),
+            None => "stuck detector unsilenced".into(),
+        },
         "owner_question_asked" => {
             let mut s = format!("{} asked", question(d));
             let mut extra = Vec::new();
@@ -739,6 +762,26 @@ mod tests {
                 "lead_alert_cleared",
                 json!({ "alert": "x", "reason": "client back" }),
                 "lead alert cleared: client back",
+            ),
+            (
+                "stuck_found",
+                json!({ "finding": "f", "detector": "group_idle", "action": "filed", "text": "idle", "since": "t" }),
+                "stuck: group_idle filed: idle",
+            ),
+            (
+                "stuck_cleared",
+                json!({ "finding": "f", "detector": "group_idle", "action": "cleared", "reason": "resolved" }),
+                "stuck: group_idle cleared: resolved",
+            ),
+            (
+                "stuck_silenced",
+                json!({ "detector": "ready_undemanded", "reason": "parked" }),
+                "stuck detector ready_undemanded silenced: parked",
+            ),
+            (
+                "stuck_unsilenced",
+                json!({ "detector": "ready_undemanded", "reason": null }),
+                "stuck detector ready_undemanded unsilenced",
             ),
             (
                 "owner_question_asked",
