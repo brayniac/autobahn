@@ -2564,6 +2564,52 @@ async fn sigterm_stops_the_job_and_pushes_a_side_branch() {
     );
 }
 
+/// SIGTERM to the supervisor of an unsandboxed job whose worker pointed its
+/// tree's `.git` at another clone of the same remote, on the job's branch
+/// (AB-4850): the side-branch commit checks the tree first, so nothing is
+/// committed in that clone or pushed, the job's warning says why and that
+/// the worker's files are kept, and they are.
+#[tokio::test]
+async fn sigterm_commits_no_side_branch_in_a_clone_the_trees_git_names() {
+    let s = setup().await;
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "echo work > work.txt\n\
+         b=$(git symbolic-ref --short HEAD)\n\
+         git clone --quiet \"$(git remote get-url origin)\" {d}\n\
+         git -C {d} checkout --quiet -b \"$b\"\n\
+         echo DECOY-ONLY > {d}/decoy.txt\n\
+         printf 'gitdir: %s/.git\\n' {d} > .git\n\
+         touch \"$AUTOBAHN_JOB_DIR/started\"\n\
+         while :; do sleep 0.1; done",
+        d = decoy.display()
+    );
+    let d = D::new(worker(&script(&s, "redirect.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("side branch push refused")
+                && w.contains("failed its check")
+                && w.contains("the worker's files are kept")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(
+        git(&decoy, &["rev-parse", "HEAD"]),
+        git(&decoy, &["rev-parse", "origin/main"])
+    );
+    let st = git(&decoy, &["status", "--porcelain"]);
+    assert!(st.contains("?? decoy.txt"), "{st}");
+    let subjects = git(&s.remote, &["log", "--all", "--format=%s"]);
+    assert!(!subjects.contains("worker output"), "{subjects}");
+    assert!(j.worktree.join("work.txt").exists());
+}
+
 /// SIGTERM to the supervisor of a `no_push` job (a maintainer sweep's
 /// triage, AB-147): no side branch is pushed.
 #[tokio::test]
@@ -8175,6 +8221,53 @@ async fn recovery_of_a_worker_with_no_handoff_file_releases_to_ready() {
         "{body}"
     );
     assert!(body.contains("gated worker done"), "{body}");
+}
+
+/// Recovery reads the worker's HEAD only in a tree that passes its check
+/// (AB-4850). The worker pointed its tree's `.git` at another clone and
+/// committed there; finish refuses the tree, and the supervisor dies after
+/// that error. Recovery's handoff then names no "last commit" from that
+/// clone, and no push of it is looked for.
+#[tokio::test]
+async fn recovery_reads_no_head_through_a_clone_the_trees_git_names() {
+    let s = setup().await;
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "echo work > work.txt\n\
+         b=$(git symbolic-ref --short HEAD)\n\
+         git clone --quiet \"$(git remote get-url origin)\" {d}\n\
+         git -C {d} checkout --quiet -b \"$b\"\n\
+         git -C {d} -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m decoy\n\
+         printf 'gitdir: %s/.git\\n' {d} > .git\n\
+         echo redirected worker done",
+        d = decoy.display()
+    );
+    let w = worker(&script(&s, "redirect.sh", &body));
+    let mut b = D::new(w.clone());
+    b.hooks.exit_after = Some("after_finish_error".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    wait_file(&ctl(&s, &id).join("hook-exited-after_finish_error"), 60).await;
+    wait_lock_free(&s, &id, 10).await;
+    let d2 = D::new(w).build(&s);
+    d2.job(&id).await.unwrap();
+    let j = wait_done(&d2, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    let decoy_head = git(&decoy, &["rev-parse", "HEAD"]);
+    assert_ne!(
+        decoy_head,
+        git(&decoy, &["rev-parse", "origin/main"]),
+        "the worker's commit in the clone is not there"
+    );
+    let t = task(&s, "WEB-1").await;
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(body.contains("died in phase finishing"), "{body}");
+    assert!(body.contains("failed its check"), "{body}");
+    assert!(!body.contains(&decoy_head), "{body}");
+    assert!(!body.contains("The worker's last commit is"), "{body}");
 }
 
 /// S8: `cancel_job` while recovery watches stops the worker.

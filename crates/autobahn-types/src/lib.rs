@@ -149,6 +149,12 @@ pub struct Handoff {
     /// a server before AB-2258.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Whether it says on purpose that the task's factory role should go:
+    /// a trusted actor that may accept tasks wrote it with no job token, and
+    /// it has the line `autobahn-role: none` (AB-4670). False for any other
+    /// handoff, and from a server before AB-4670.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drops_role: bool,
     /// RFC 3339.
     pub created_at: String,
 }

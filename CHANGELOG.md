@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web usage page `/usage` is the spend page
+  (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
+  gains the three heatmaps (they stay on `/` until the overview is
+  slimmed) and `?project=KEY`, which narrows the page, its heatmaps and
+  its scorecard to that project, names the filter as `project: KEY ✕`
+  with a link that clears it, keeps it in the period and JSON links, and
+  offers a project select. An unknown or hidden key shows a note and
+  lists no project. Every note on how the figures are counted (cost,
+  what is not counted, unattributed lead, task spend, cost coverage, the
+  heatmap legend and the scorecard's method) is said once, in a closed
+  "How these numbers are counted" `<details>` under the heading; the
+  By-project and Top-tasks cells show the dollar value, with the share
+  of records with a recorded cost as the cell's title. The project page
+  `/p/{KEY}`'s usage section is one line, `Spend 30 d: $X · N attempts ·
+  N reviews · N lead windows`, linking to `/usage?project=KEY`; its
+  chart, tables, heatmaps and notes are gone, and the period links move
+  under the pipeline's done count, which they also set. Its data carries
+  `usage` as that line (`days`, `total`, the three counts and `href`) in
+  place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
+  unchanged. A repeated `?project=` answers 400. The task page's usage
+  section links the project's spend to `/usage?project=KEY` alone.
 - researcher: when two profiles post to one autobahn project and both flag a
   paper, `match post` creates one task. The second profile's `posted` row is
   kind `link:<profile>` with no `task_ref`; a stronger verdict raises the
@@ -48,6 +69,40 @@ package when that version is new.
   get the same refusal and a warning whose fix starts with abandoning the
   group; a group job that cannot look up the project's repositories starts
   without the check, with a note in its `warnings`.
+- A role-parked task is no longer resumed or dispatched with no role after a
+  later handoff (AB-4670). A handoff with no role that repeats or changes the
+  park lines, written by a lead or by a worker running under its own token, no
+  longer lets the resume pass start the task with no role: the pass looks back
+  over the task's handoffs (up to 100, `list_handoffs`' most) for the newest one
+  a role job parked, on any ids, and refuses as for a role that cannot be used,
+  with a note naming both handoffs (a new `RoleMissing` outcome; exit status 1;
+  no try counted). A full window of 100 with neither a role job's park nor a
+  drop is refused too. `dispatch` with no role refuses such a task before its
+  claim, naming the role; an `experiment` task with a full window is refused the
+  same way, and a new group dispatch is refused before `create_group`, so it
+  leaves no open group. The role lasts until it is dropped, also after the resumed job
+  has finished. To let the role go on purpose, a trusted actor that may accept
+  tasks writes a handoff, with no job token, with the line `autobahn-role:
+  none`; the server stores it as `drops_role` (`list_handoffs` returns it), and
+  for a held actor, a worker actor or a job the line is text, as it is in a
+  handoff the server composes from another one (`select_attempt`'s). For the
+  resume pass to dispatch the task with no role, keep the park lines in that
+  handoff. The refusals are the client's, so upgrade every client that resumes
+  or dispatches; a new client on a server without 0035 refuses every role-parked
+  task with no role, and the drop line has no effect until the server is
+  upgraded. `autobahn-client resume --dry-run` now prints the role refusal a
+  pass would give. The experiment skill tells the lead to pass `role` when
+  dispatching a parked task by hand; autobahn-skills goes to 0.4.30. Migration
+  0035 adds `handoffs.drops_role`, default 0, with no backfill. To go back, stop
+  the service, then run on the database as root with sqlite3 and install the
+  previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE handoffs DROP COLUMN drops_role;
+  DELETE FROM _sqlx_migrations WHERE version = 35;
+  COMMIT;
+  ```
 - autobahn-client: after a clean lead end, a task the suspend's own handoff
   doc lists under Next dispatches starts the next lead after
   `min_gap_minutes` when the ended session was not launched for it
@@ -93,6 +148,34 @@ package when that version is new.
   must now be https or http on a loopback host; before, none was checked, so
   the client secret could be sent in clear to an http token endpoint on
   another host (AB-4566).
+- autobahn-client: the supervisor's git in a job's tree after its worker
+  started checks the tree's `.git` from its files first and runs with the
+  checked directories set, under the job's sandbox when it has one
+  (AB-4850): the finish commit, the side-branch commit, the attempt diff,
+  and the progress watcher's and recovery's `HEAD` reads. A tree that fails
+  the check gets no commit: the job fails with an error that says nothing
+  was committed or pushed and the worker's files are kept in the worktree
+  (for the side branch, the job's "side branch push refused" warning says
+  so), and the attempt has no diff. The push check's `ls-remote` never
+  runs in a sandboxed job's own clone: it runs in the supervisor's own
+  repository with a bundle push, else in the shared repository, and in
+  the checked tree for an unsandboxed job; for a `no_push` job it runs no
+  git. gc checks an unsandboxed job's linked worktree against the shared
+  repository of its spec, and, for a tree whose spec is gone, refuses a
+  repository inside the job's own directory. Job-tree git runs with
+  `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule rewrites
+  no index there, and `complete`'s status and `worktree remove` pass
+  `--no-optional-locks`. The job end warns when the build output of a
+  kept tree was not searched because git cannot run there.
+- autobahn-client: gc removes a sandboxed job's kept clone after its
+  retention when the remote holds its work (AB-4850). A push from the
+  supervisor's own repository does not move the clone's remote-tracking
+  refs, so gc counted the pushed commits as on no remote and kept the
+  clone past every retention; it now asks the remote, as it did for an
+  attempt group's job. The clone's branches and tags count with its
+  `HEAD`, except those the shared repository holds for the same object, and
+  a clone with a stash, or with a branch, tag or stash ref that cannot be
+  read, is kept: these go with the clone when it is removed.
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
@@ -137,6 +220,12 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a lead session's exit status is kept when the service
+  stops while it reads the journal for an OOM kill; before, a lead that
+  handed off and then failed could be recorded as ended clean. When
+  `systemd-run` gives no answer or fails without a message, the lead's pane
+  says so, and the log line for a lead outside its own scope also covers
+  leads started by an older client (AB-4114).
 - autobahn-client: a worker that fails on its own, by exiting with a
   failing status or by being stopped after a failing result, and whose
   last Claude Code result event in its stream (`trajectory_stdout`)

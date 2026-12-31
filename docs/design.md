@@ -3929,26 +3929,86 @@ billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
 
-S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
-check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
-worker can rewrite it to name another repository. The worktree path must
-not be a symlink. `.git` must be either a sandboxed job's own clone (a
-directory with no `commondir`, accepted only when the job's spec has a
-sandbox) or a linked worktree of the shared repository whose `gitdir:`
-line, read as git reads it, names a directory in `<common>/worktrees` that
-names it back.
-git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
-the checked directories (`Repo::open_checked_job_tree`), so it does not
-read `.git` or `core.worktree` again. S9 removes `index.lock` from the
-checked directory with no git. When the check refuses, that step is
-skipped: S9 leaves the lock, branch cleanup keeps the local branch and
-`complete` keeps the tree, each with a warning. The worker can write its
-own clone's config, so gc's git there runs under the job's sandbox. When
-the sandbox is not known or cannot start, gc runs no git there, keeps the
-tree and skips its build output (AB-2546). The other git commands in a job
-tree do not have the check yet (AB-4850). Every git command in a job tree runs
-with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
-asked for a missing object.
+A git command the client runs in a job's tree after its worker started
+first checks the tree's `.git` from the files (`git::job_tree_git_dir`),
+because a worker can rewrite it to name another repository; the few that
+do not run in the tree, or run under the job's sandbox, are named below.
+The worktree path must not be a symlink. `.git` must be either a sandboxed
+job's own clone (a directory with no `commondir`, accepted only when the job's
+spec has a sandbox) or a linked worktree of the shared repository whose
+`gitdir:` line, read as git reads it, names a directory in
+`<common>/worktrees` that names it back. git then runs with `GIT_DIR`,
+`GIT_WORK_TREE` and `GIT_COMMON_DIR` set to the checked directories
+(`Repo::open_checked_job_tree`), so it does not read `.git` or `core.worktree`
+again, and, for a sandboxed job, every local command (the open's own
+`core.sshCommand` read too) runs under the job's sandbox. The supervisor's
+sites go through `git::open_job_tree_of`, which takes the shared repository's
+common directory from `repo_root` in the spec: the finish commit, the
+side-branch commit, the attempt diff, and the progress watcher's and
+recovery's `HEAD` reads (AB-4850). gc (`gc::open_worktree`), `complete`
+(`registered_job_tree`) and branch cleanup (`git::detach_job_head`) make the
+same check through their own entry points. S9 removes `index.lock` from the
+checked directory with no git (AB-2546).
+
+The push check after a push error, and recovery's, run `ls-remote`, which
+runs outside the sandbox (`git::NETWORK_COMMANDS`), so it never runs in a
+sandboxed job's own clone: with a bundle push it runs in the supervisor's
+own repository, else, for a sandboxed job, in the shared repository, as
+gc's remote check does; for an unsandboxed job it runs in the checked
+tree. A `no_push` job pushed nothing, and its check runs no git. The
+finish push itself runs from a sandboxed job's clone only on macOS, whose
+profile denies the worker writes to the clone's config and hooks; on
+Linux it goes through a bundle.
+
+When the check refuses, that step is skipped, and nothing is lost
+silently. The finish commit fails the job before anything is committed or
+pushed; its error says so and that the worker's files are kept in the
+worktree, which a failed job keeps, and the fallback handoff repeats it.
+The side-branch commit's refusal is the job's "side branch push refused"
+warning, with the same words. The attempt has no diff. The watcher sees
+no commits, only the other marks. S9 leaves the lock, branch cleanup keeps
+the local branch and `complete` keeps the tree, each with a warning.
+
+gc checks a linked worktree against the shared repository of the job's
+spec (`repo_root`), for an unsandboxed job too. For a tree whose spec is
+gone it takes the repository from the tree's `.git`
+(`git::linked_worktree_common_dir`) and refuses one inside the job's own
+directory; that repository must have registered the tree. The worker can
+write its own clone's config, so gc's git there runs under the job's
+sandbox. When the sandbox is not known or cannot start, gc runs no git
+there, keeps the tree and skips its build output (AB-2546); the job end
+names that in the job's warnings ("was not searched or removed"), and
+nothing more is said before the retention ends. A sandboxed job's clone
+whose only local work is commits is checked against the remote itself
+(`gc::check_work`), as an attempt group's job is: a push from the supervisor's
+own repository does not move the clone's remote-tracking refs (AB-4850). The
+clone's own refs go with it, so its branches and tags count as well as `HEAD`,
+except one the shared repository holds under the same name for the same object
+(the tags copied in when the clone was made), and a clone with a `refs/stash`
+is kept, since older stash entries are only in its reflog. git skips a branch,
+tag or stash ref it cannot read and still succeeds, so gc reads those files
+first (`Repo::check_loose_refs`) and keeps the clone when one is damaged or a
+directory of them cannot be opened. Not counted: a commit that only a reflog
+reaches (a detached `HEAD` the worker left), as for a linked worktree, whose
+`HEAD` reflog goes with `git worktree remove`; and what only another kind of
+ref (`refs/notes`, `refs/bisect`) or an annotated tag's own message holds.
+
+Every git command in a job tree runs with `GIT_NO_LAZY_FETCH=1`, so a
+promisor remote the tree's config names is not asked for a missing object.
+This costs one legitimate setup: in a partial clone with a sparse
+checkout, a file outside the cone that the worker removed has no blob
+locally, so the attempt diff fails and the attempt has none. It is kept
+for every job, sandboxed or not, because gc and `complete` run after the
+job with no worker to blame. Every git command in a job tree also runs with
+`GIT_OPTIONAL_LOCKS=0` (as `--no-optional-locks`): a `status` that looks
+into a submodule starts git there without the checked directories, and a
+submodule whose `.git` named another clone had that clone's index
+rewritten by the refresh; with the variable, which that git inherits, it
+is not (AB-4850).
+
+`push_target` and the clone setup (`add_job_clone`) open the tree with
+`Repo::open_job_tree` and no check: they run before the worker starts,
+when the tree is the one the supervisor made.
 
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
@@ -8855,14 +8915,23 @@ shortest retention wins. For each `jobs/<id>/`:
      untracked cargo build directories;
    - `git rev-list HEAD --not --remotes` lists nothing, and the job's local
      branch has no commit on no remote-tracking ref either (a worker may
-     have switched branches, leaving it ahead of `HEAD`);
+     have switched branches, leaving it ahead of `HEAD`). In a sandboxed
+     job's own clone, whose refs go with it, the clone's branches and tags
+     count with `HEAD` (except those the shared repository holds under
+     the same name for the same object), and a `refs/stash`, or one of
+     these refs that cannot be read, keeps the clone. Such a clone's
+     remote-tracking refs are not moved by the push, which goes from the
+     supervisor's own repository, so when it has no uncommitted change only
+     the next check decides, as for an attempt group's job;
    - for a job whose spec names a remote, `git ls-remote --heads <remote>`
-     returns branch tips that contain the worktree's `HEAD` and the job
-     branch's tip (`git rev-list --count <tips> --not <remote tips>` is 0).
-     A remote-tracking ref can outlive the branch it tracked, so the
-     remote is read, not the local refs. A remote that cannot be read
-     within 30 s keeps the worktree. A directory with no control directory
-     has no spec; it gets only the local-ref checks, which do not fetch.
+     returns branch tips that contain the worktree's `HEAD`, the job
+     branch's tip and, for an own clone, the tips above (`git rev-list
+     --count <tips> --not <remote tips>` is 0). `ls-remote` runs in the
+     shared repository for an own clone, never in the clone. A
+     remote-tracking ref can outlive the branch it tracked, so the remote
+     is read, not the local refs. A remote that cannot be read within
+     30 s keeps the worktree. A directory with no control directory has
+     no spec; it gets only the local-ref checks, which do not fetch.
 
    The removal is the success path's: `git worktree remove --force`, `git
    worktree prune`, `git branch -D` of the job's branch (which removes its
@@ -9486,32 +9555,39 @@ its own scope, the client reads the pane pid's `/proc/<pid>/cgroup` once
 and records its unit as `current`'s `unit` (none when the pane shares the
 tmux server's cgroup). A pid that still shows the tmux server's command
 line (forked, not yet exec'd), the wrapper or `systemd-run` is still
-starting and is read again the next round. The first time a pane is seen
-settled in another unit, the round logs "lead session <uuid> runs in
-<unit>, not in a scope of its own with OOMPolicy=continue ...". On macOS
-the pane runs the bare command, nothing is read or logged, and no unit is
-recorded. `leads check` says what a launch does and whether `systemd-run`
-works from its own environment. The owner's systemd configuration and tmux
-server are not touched.
+starting and is read again the next round. The first time a running
+service sees a pane settled in another unit, the round logs "lead session
+<uuid> runs in <unit>, not in a scope of its own with OOMPolicy=continue
+(started by a client without the scope wrapper, or systemd-run failed and
+the pane says why), so an OOM kill of any process in it may stop the whole
+session". It logs this once for each session; a restarted service logs it
+again. On macOS the pane runs the bare command, nothing is read or logged,
+and no unit is recorded. `leads check` says what a launch does and whether
+`systemd-run` works from its own environment. The owner's systemd
+configuration and tmux server are not touched.
 
 A pane's end is read as its exit status and, apart, the signal that ended
 it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
 status alone (a pane ended by a signal has none), so a lead that suspended
 properly and was then killed ended clean. When a session ends, unless the
-client killed it, the client reads the journal (`journalctl --user
---since=<the session's start> -u <unit>`, at most 10 s, without blocking
-the service) of the session's own scope, whose name is always known, and
-of the unit last read for it if that is another. So a lead that dies
-before any round read its unit, after a slow launch or a client restart,
-is still found in its own scope's journal. The death's reason names an OOM
-kill only where it ended the lead: "systemd stopped its scope after an OOM
-kill in it, signal 15" when the journal has "Failed with result
-'oom-kill'" (a scope with `stop`, such as tmux's), or "killed by the OOM
-killer, signal 9" when the journal has "killed by the OOM killer" and the
-lead itself was killed with SIGKILL (status 137 or signal 9). Otherwise an
-OOM kill in the unit is added after the real reason: "exit status 1 (an
-earlier OOM kill in its scope)". The reason is in the death's log line and
-in `last_end` (`reason`), and `leads list` shows it after "died".
+client killed it, the client saves the end first with `oom: None` and then
+reads the journal (`journalctl --user --since=<the session's start> -u
+<unit>`, at most 10 s, without blocking the service) of the session's own
+scope, whose name is always known, and of the unit last read for it if
+that is another. So a stop during the journal read keeps the exit status,
+and the next service reads the journal again before it classifies the end.
+A lead that dies in its own scope before any round read its unit is still
+found in its own scope's journal; a lead in tmux's own scope that dies
+before its unit is first read gets no OOM reason (only the journal says
+it). The death's reason names an OOM kill only where it ended the lead:
+"systemd stopped its scope after an OOM kill in it, signal 15" when the
+journal has "Failed with result 'oom-kill'" (a scope with `stop`, such as
+tmux's), or "killed by the OOM killer, signal 9" when the journal has
+"killed by the OOM killer" and the lead itself was killed with SIGKILL
+(status 137 or signal 9). Otherwise an OOM kill in the unit is added after
+the real reason: "exit status 1 (an earlier OOM kill in its scope)". The
+reason is in the death's log line and in `last_end` (`reason`), and `leads
+list` shows it after "died".
 
 Watching a running session, every round:
 
@@ -11182,14 +11258,61 @@ limited to the job (AB-2258). The rule:
   job's directory after `job_dir_retention_days` (14 by default), which an
   experiment can outlast. Reopen if the server stops recording handoffs per
   job.
-- Only the latest handoff counts. When an actor that may claim tasks records
-  a later one without a job token and repeats the park lines (a lead, or a
-  worker running with no role under its own token, that claims the parked
-  task and releases it to `blocked` again), that handoff has no role, and the
-  task is dispatched with none. A lead's own `dispatch` of a parked task also
-  has only the role it names. A role job's worker can do neither: the server
-  refuses its job token `claim_task`, `release_task` and `write_handoff`, and
-  its client refuses `dispatch`. Both are left to AB-4670.
+- A later handoff does not end the role (AB-4670). An actor that may claim
+  tasks can record a later handoff without a job token that repeats the
+  park lines: a lead, or a worker running with no role under its own token,
+  also a held one (`claim_task` checks `can_claim`, not trust), that claims
+  the parked task and releases it to `blocked` again. That handoff has no
+  role. So the pass reads the task's handoffs, newest first, up to 100 (the
+  most one `list_handoffs` returns), and takes the newest one that parks
+  (has park lines, on any ids) and has a role
+  (`experiment::parked_role`). When the latest has no role and such an
+  earlier one exists, the task is refused as for a role that cannot be used
+  (below), with a note naming both handoffs (`Outcome::RoleMissing`). The
+  ids are not compared: a later handoff that adds an id, leaves one out or
+  parks on others entirely would otherwise be a way around it, and a
+  handoff in between with no park lines does not end the look either. Only
+  a handoff that parks names its job's role here, since only a parked task
+  is resumed; but the look goes past handoffs that do not park, so once a
+  role job has parked the task, the role lasts until a handoff drops it,
+  also after the resumed job has finished with no park lines. That fails
+  safe: a later dispatch with no role is refused with a message that names
+  the way out. When all 100 handoffs read neither park from a role job nor
+  drop the role, an older one might, and the task is refused the same way;
+  reopen when `list_handoffs` pages.
+- A trusted actor lets the role go on purpose with a handoff that has the
+  line `autobahn-role: none` (outside a fence, as park lines are read). The
+  server stores it as `drops_role` (migration 0035; `list_handoffs` returns
+  it) only for an actor that is not held, may accept tasks, and writes with
+  no job token: a lead or the owner's own agent. For a held actor, a worker
+  actor (`can_accept` off, so also a trusted worker running with no role)
+  or a job of any role the line is text. It is stored when written, as
+  `role` is, because `actor-intake` may change the actor later. The look
+  back stops at the newest such handoff, so the handoff that drops the role
+  may also park, and a role job that parks after it names its role again.
+  The pass dispatches only a task whose latest handoff parks, so for the
+  pass to resume the task with no role, the handoff that drops it keeps the
+  `autobahn-park:` lines; without them the pass skips the task, and the lead
+  dispatches it. A handoff the server composes from another one never drops
+  a role, whoever writes it: `select_attempt` writes, as the lead, a
+  handoff made from the chosen attempt's handoff or from the group's base
+  handoff, whose lines may be a held worker's (`handoffs::Body::Server`).
+  Ruled out: a task label, whose setter the client cannot see when it reads
+  the task; and reading the author's trust at resume time, which a later
+  change of intake would rewrite.
+- A `dispatch` with no role of a task whose handoffs name a role this way
+  is refused before the claim, naming the role and the handoff (also for an
+  attempt group slot, which takes no role). Refused rather than warned: a
+  warning on the job comes after the worker has been given its own token,
+  which is the thing to prevent, and the dispatching session may be a
+  worker's. The lead dispatches with `role`, or drops the role as above. An
+  `experiment` task whose 100 latest handoffs say neither is refused too;
+  any other task is dispatched. A new group dispatch runs the check before
+  `create_group`, so a refused one leaves no open group. A repeated call
+  and added slots get only the slot's own check, so the group stays open
+  until `cancel_job`. A role job's worker cannot get around the pass either
+  way: the server refuses its job token `claim_task`, `release_task` and
+  `write_handoff`, and its client refuses `dispatch`.
 - When that role cannot be used where the pass runs, the task is refused:
   the role has no `[roles.<role>]` table or `token_env`, the variable is not
   set, or the `[resume.projects]` worker does not meet the role's
@@ -11201,6 +11324,8 @@ limited to the job (AB-2258). The rule:
   counted and nothing is claimed, minted or started, so another client, the
   service, or this one once the token is set, dispatches it with the role on
   its next pass; the lead may also dispatch it with the role.
+  `autobahn-client resume --dry-run` prints the refusal a pass would give
+  each parked task, whatever its experiments' states.
 - A refusal the pre-check does not see (a mint the server refuses, a
   `whoami` role other than the dispatched one) is a failed dispatch, counted
   against `MAX_TRIES` as before.
@@ -11209,7 +11334,15 @@ limited to the job (AB-2258). The rule:
   as no role. A client before this change ignores `role` and dispatches with
   none. Rolling back 0034 drops the stored roles. So before roles are
   deployed, upgrade the server and every client that resumes tasks, and
-  before a rollback let no task stay parked by a role job. No role job has
+  before a rollback let no task stay parked by a role job. The refusals of
+  AB-4670 (a later handoff, a dispatch with no role) are made by the
+  client, so every client that resumes or dispatches tasks needs the
+  upgrade; an older one dispatches with no role. A new client on a server
+  without migration 0035 reads no `drops_role` and refuses every
+  role-parked task with no role until it is dispatched with its role, and
+  the line `autobahn-role: none` has no effect until the server is
+  upgraded. Rolling back 0035 drops the stored drops, which fails safe the
+  same way. No role job has
   run outside tests: this change comes first, and the deploy of stage 1
   waits until the owner says so (2026-12-30, `AB-2258#q1`).
 
@@ -16815,14 +16948,14 @@ The app:
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
-| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage section for the period (`?days=`, default 30; the period links keep the shown view and its known filters: `?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
+| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage line for the period (`?days=`, default 30): the project's notional spend and its attempts, reviews and lead windows, as one link to `/usage?project={KEY}&days=N`, with the coverage as its title; it covers the whole project and ignores `?ws=`. The period links sit under the pipeline's done count, which reads the same `?days=`, and keep the shown view and its known filters (`?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`); the board does not show them. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the `UsageLine` (no heatmaps), the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
 | `/inbox` | First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
-| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
+| `/usage?days=N&project=KEY` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead; a cell shows the dollars, with the coverage as its title), per day by kind (chart), the three heatmaps (last 365 days), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). Every note on how the figures are counted (`COST_NOTE`, `NOT_COVERED`, unattributed lead, task spend, partial coverage, the heatmaps, the scorecard's note) is in one `<details>` under the H1, closed by default. `?project=KEY` narrows the figures, the heatmaps and the scorecard to one visible project (a key matched as the project page matches it: any case, trimmed, a former key resolving to the current one); the page names the filter with a link that clears it, and the period and JSON links keep it. A key that names no visible project, a hidden one included, gives a note (`no project with key "KEY"`) and lists no project; the links drop it. An empty `?project=` is no filter. The filter is a select that navigates in script, since the CSP's `form-action 'none'` blocks a plain GET submit. Served by `web/src/pages/Usage.svelte`. |
 | `/research` | Research portal overview (mounted only when `--researcher-url` / `AUTOBAHN_RESEARCHER_URL` is configured; `docs/research-portal.md` P2a, AB-576 & AB-577b): judge activity line, 7-day / 30-day / all-time paper and flag totals, papers-per-day and flags-per-day calendar heatmaps (reusing `web/src/lib/heatmap.ts` and `theme.css` `--heat-0..4` with `/research/day/{date}` cell links), a Runs & Mirror status section fetched in parallel from `/api/v1/runs` (active/last judge and daily runs, fast mirror PDF/text/wanted summary, and recent runs table; degrading cleanly to `runs: null` with a muted note on `404 unknown_route` / non-JSON `404` from an older `researcher serve`), and a sortable, filterable, paginated flag table linking paper titles to `/research/papers/{id}` beside external arXiv links and joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs`. Filter form uses CSP-safe `onsubmit` + `preventDefault()` + `window.location.assign(...)`, keeping `form-action 'none'` unchanged. Served by `web/src/pages/Research.svelte`; `app::shell` emits `#autobahn-ui` (`{"research":true}`) so `Layout.svelte` (and Askama `base.html`) shows the `Research` nav tab. |
 | `/research/day/{date}` | All strong and weak research flags for one UTC submission day (`YYYY-MM-DD`, years `1000..=9999`), grouped by profile with paper titles linked to `/research/papers/{id}` beside external arXiv links, live `autobahn` task triage status, recorded feedback, and prev/next day links. Served by `web/src/pages/ResearchDay.svelte` (mounted only when `--researcher-url` is configured). |
 | `/research/papers` | Stored arXiv papers newest submission first (`docs/research-portal.md` P2b & AB-577b, mounted only when `--researcher-url` is configured): search/filter form (`title`, `author`, `category` datalist, `since`, `until`) via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` + `window.location.assign(...)` (`form-action 'none'` unchanged), plain `<a href>` `Clear` and `Previous`/`Next` pagination, paper titles linked to `/research/papers/{id}` beside Rust-validated external arXiv links (`rel="noopener noreferrer"`), collapsible abstracts, and flagged verdicts joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs` (with `exclude_projects` + defense-in-depth post-filtering on profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`, keeping public arXiv paper rows visible). Served by `web/src/pages/ResearchPapers.svelte`. |
@@ -16839,9 +16972,9 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
 | `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `research_flags`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
-| `/usage.json?days=N` | The `/usage` page's figures. |
+| `/usage.json?days=N&project=KEY` | The `/usage` page's data: the report, `heatmaps` (as `/heatmaps.json`, for the listed projects), `scorecard`, `project_filter` (the key as shown, or the value given when it names no visible project; null without `?project=`), `project_note` (set when it names none), `project_clear_href`, `project_keys` (every visible project, for the select), `period_links` and `json_href`. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
-| `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
+| `/p/{KEY}/usage.json?days=N` | One project's usage figures, which the project page does not show (`/usage?project=KEY` does): `usage` (as `/usage.json`'s report, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
 | `/research.json` | The `/research` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/overview` and parallel `/api/v1/runs` (`runs`, `runs_note`, degrading cleanly to `runs: null` on `404 unknown_route` / non-JSON `404`) joined with live `autobahn` task triage status and open flag counts, filtered by `--ui-exclude-project` (including rename/merge aliases). Errors return `application/json` `{"error": "..."}` with `400`/`404`/`501`/`502`/`503`/`504`. |
 | `/research/day.json/{date}` | The `/research/day/{date}` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/day/{date}` grouped by profile and joined with live task triage status. |
 | `/research/papers.json` | The `/research/papers` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/papers` filtered by `title`, `author`, `category`, `since`, `until`, `page`, `page_size` (`1..=100`), and `include_categories`, joined with live `autobahn` task triage status and post-filtered by `--ui-exclude-project` aliases across profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`. |
@@ -16991,11 +17124,11 @@ Limits: a board column shows 20 cards, and a `?state=` board 500; per project th
 ### Usage pages and heatmaps
 
 The usage pages are `/usage` (which also has the model scorecard,
-`Scorecard.svelte`), a usage section on `/p/{KEY}`, heatmaps and a
-spend column on `/`, the JSON endpoints in the table above, and per-attempt
-cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
-and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`
-and `Heatmap.svelte`.
+`Scorecard.svelte`, and the heatmaps), a usage line on `/p/{KEY}`, heatmaps
+and a spend column on `/`, the JSON endpoints in the table above, and
+per-attempt cost on the task page. The code is
+`crates/autobahn-server/src/web/usage.rs` and the Svelte components
+`web/src/lib/UsageChart.svelte`, `UsageTables.svelte` and `Heatmap.svelte`.
 
 Data. Every figure comes from the service layer:
 
@@ -17018,18 +17151,20 @@ The period is the last N whole UTC days, today included. `?days=` is read
 leniently on every page and endpoint: an integer is clamped to 1 to 365, and
 anything else (empty, text, a number too large for 64 bits) means 30; none of
 them answers 400. A repeated `days` parameter (`?days=7&days=30`) is refused
-with 400. The usage section of `/p/{KEY}?ws=...` covers the whole
-project and ignores the workstream filter. A heatmap covers
+with 400, and so is a repeated `project` on `/usage`. The usage line of
+`/p/{KEY}?ws=...` covers the whole project and ignores the workstream
+filter. A heatmap covers
 the last 365 days. Tokens are input, output, cache read and cache write
 together. The overview and `/usage` sum over visible projects only: each
 reads `list_projects` and drops hidden keys before any usage call, so a
 hidden project contributes to no row, total, chart or heatmap cell.
 
 Every page that shows a cost repeats `COST_NOTE` and states what is not
-counted: lead sessions before server 0.1.20 and ones that never called
-`record_lead_usage`; tokens and cost of attempts and reviews recorded
-without usage (they count as records only); work outside autobahn attempts,
-reviews and lead sessions; hidden projects.
+counted, except the project page: its usage line links to `/usage`, which
+states both. What is not counted: lead sessions before server 0.1.20 and
+ones that never called `record_lead_usage`; tokens and cost of attempts and
+reviews recorded without usage (they count as records only); work outside
+autobahn attempts, reviews and lead sessions; hidden projects.
 
 Charts. Chart.js 4.6.3 is an npm dependency of `web/`, pinned to the exact
 version; `npm ci` checks the tarball's integrity hash from the lockfile. Only

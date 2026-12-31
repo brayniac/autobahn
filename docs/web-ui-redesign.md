@@ -122,8 +122,12 @@ L3-L8 fix the audit's three failure patterns.
   in the server feeds `/activity`, `/p/{key}` events and `/t/{ref}`
   history, so they cannot drift.
 - **L7 — filters are forms.** When a page supports query filtering, it
-  shows the research pages' pattern: a `.filters` form of selects/inputs
-  submitting as a plain GET (CSP-safe, no JS state), plus a `Clear` link.
+  shows the research pages' pattern: a `.filters` form of selects/inputs,
+  plus a `Clear` link. The CSP's `form-action 'none'` blocks a plain GET
+  submit, so the form's `onsubmit` calls `preventDefault()` and navigates
+  with `window.location.assign` to the URL the form names, keeping no JS
+  state (`web/src/pages/ResearchPapers.svelte`, `web/src/pages/Usage.svelte`;
+  corrected in AB-4426).
   An active filter renders as `label ✕` where ✕ is the clear link. URL
   parameters remain the API; the form is their affordance. A form offers
   only combinations the page can show; one it cannot show gets a note

@@ -2962,11 +2962,12 @@ const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 
     connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The new pages and JSON endpoints.
-const USAGE_PAGES: [&str; 3] = ["/usage", "/", "/p/WEB"];
-const USAGE_JSON: [&str; 5] = [
+const USAGE_PAGES: [&str; 4] = ["/usage", "/usage?project=WEB", "/", "/p/WEB"];
+const USAGE_JSON: [&str; 6] = [
     "/overview.json",
     "/usage.json",
     "/usage.json?days=7",
+    "/usage.json?project=WEB",
     "/heatmaps.json",
     "/p/WEB/usage.json",
 ];
@@ -3751,8 +3752,8 @@ async fn the_overview_heatmaps_leave_out_hidden_projects() {
     assert!(cents(&d["cost_usd"], 4.25), "{h}");
     assert_eq!(d["tokens"], 4200, "{h}");
     assert!(!h.to_string().contains(SECRET_TOKENS), "{h}");
-    // The project page's own heatmaps are WEB's alone.
-    let p = heatmaps_of("/p/WEB", &page(&w, "/p/WEB").await);
+    // Under ?project=WEB, /usage's heatmaps are WEB's alone.
+    let p = heatmaps_of("/usage?project=WEB", &page(&w, "/usage?project=WEB").await);
     let d = p["days"]
         .as_array()
         .unwrap()
@@ -3956,42 +3957,38 @@ async fn overview_shows_heatmaps_and_a_spend_column() {
 }
 
 #[tokio::test]
-async fn project_page_has_a_usage_section_over_the_whole_project() {
+async fn project_page_has_a_usage_line_over_the_whole_project() {
     let w = usage_world().await;
     let data = project_data(&w, "/p/WEB").await;
-    // The sections' data: board, legend, usage report, heatmaps, activity.
-    for k in [
-        "columns",
-        "workstreams",
-        "usage",
-        "heatmaps",
-        "events",
-        "docs",
-    ] {
+    for k in ["columns", "workstreams", "usage", "events", "docs"] {
         assert!(data.get(k).is_some(), "{k} missing: {data}");
     }
+    // The figures behind the line are on /usage?project=WEB, not here.
+    assert!(data.get("heatmaps").is_none(), "{data}");
     let usage = &data["usage"];
-    assert_eq!(usage["days"], 30);
-    assert!(usage["note"].as_str().unwrap().contains("is notional"));
-    assert!(
-        usage["not_covered"]
-            .as_str()
-            .unwrap()
-            .starts_with("Not counted:")
-    );
-    assert_eq!(usage["projects"].as_array().unwrap().len(), 1, "{usage}");
-    assert_eq!(usage["projects"][0]["key"], "WEB");
-    assert!(cents(&usage["kinds"]["total"]["cost_usd"], 1.75), "{usage}");
-    let by_model = usage["by_model"].to_string();
-    assert!(
-        by_model.contains("pi-usage") && by_model.contains("m-usage"),
-        "{usage}"
-    );
-    assert_eq!(usage["top_tasks"][0]["task"], "WEB-1", "{usage}");
-    assert!(!data["heatmaps"]["days"].as_array().unwrap().is_empty());
+    assert_eq!(usage["days"], 30, "{usage}");
+    assert!(cents(&usage["total"]["cost_usd"], 1.75), "{usage}");
+    // The base world's rejected attempt and its review, and usage_world's
+    // attempt.
+    assert_eq!(usage["attempts"], 2, "{usage}");
+    assert_eq!(usage["reviews"], 1, "{usage}");
+    assert_eq!(usage["lead_windows"], 1, "{usage}");
+    assert_eq!(usage["href"], "/usage?project=WEB&days=30", "{usage}");
+    for k in ["note", "not_covered", "by_model", "top_tasks", "daily"] {
+        assert!(usage.get(k).is_none(), "{k} on the usage line: {usage}");
+    }
     // OPS's spend is not WEB's.
     assert!(!data.to_string().contains("2.5"), "{data}");
-    // The offered periods, each a link back to this page.
+    // ?days= sets the line's period, and ?ws= does not narrow it.
+    let ws = project_data(&w, "/p/WEB?ws=login&days=90").await;
+    assert_eq!(ws["usage"]["days"], 90);
+    assert_eq!(ws["usage"]["href"], "/usage?project=WEB&days=90");
+    assert_eq!(
+        ws["usage"]["total"],
+        project_data(&w, "/p/WEB?days=90").await["usage"]["total"]
+    );
+    // The offered periods, each a link back to this page that keeps a known
+    // workstream filter and drops an unknown one.
     let links: Vec<(i64, String, bool)> = data["period_links"]
         .as_array()
         .unwrap()
@@ -4013,27 +4010,157 @@ async fn project_page_has_a_usage_section_over_the_whole_project() {
             (365, "/p/WEB?days=365".to_string(), false),
         ]
     );
-    // A period link keeps a known workstream filter, and the usage section
-    // does not narrow to it.
-    let ws = project_data(&w, "/p/WEB?ws=login&days=90").await;
-    assert_eq!(ws["usage"]["days"], 90);
-    let links = ws["period_links"].to_string();
-    assert!(links.contains("/p/WEB?ws=login&days=7"), "{links}");
     assert!(
         ws["period_links"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["days"] == 90 && l["current"] == true)
+            .to_string()
+            .contains("/p/WEB?ws=login&days=7"),
+        "{ws}"
     );
-    assert_eq!(
-        ws["usage"]["kinds"],
-        project_data(&w, "/p/WEB?days=90").await["usage"]["kinds"]
-    );
-    assert_eq!(ws["heatmaps"], data["heatmaps"]);
-    // An unknown slug is not kept.
     let bad = project_data(&w, "/p/WEB?ws=nope").await;
-    assert!(bad["period_links"][0]["href"] == "/p/WEB?days=7", "{bad}");
+    assert_eq!(bad["period_links"][0]["href"], "/p/WEB?days=7", "{bad}");
+}
+
+/// The `/usage` page under `?project=`: only that project's figures, the
+/// filter named with a link that clears it, and links that keep it.
+#[tokio::test]
+async fn usage_page_narrows_to_one_project() {
+    let w = usage_world().await;
+    // An OPS attempt, so an unfiltered scorecard differs from WEB's. OPS is
+    // bob's customer's project.
+    let (bob, _) = w
+        .svc
+        .create_token("bob", Some("ops-worker"), "")
+        .await
+        .unwrap();
+    let ops = w
+        .svc
+        .create_task(
+            &bob,
+            NewTask {
+                project: "OPS".into(),
+                title: "Renew the leases".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    w.svc.claim_task(&bob, &ops, None, None).await.unwrap();
+    usage_attempt(&w, &bob, &ops, "m-ops", usage_of(300, 30, 0.25)).await;
+    let all = json_and_shell(&w, "/usage", "/usage.json").await;
+    assert!(all["scorecard"].to_string().contains("m-ops"), "{all}");
+    assert!(all["project_filter"].is_null(), "{all}");
+    assert!(all["project_note"].is_null(), "{all}");
+    assert_eq!(all["project_keys"], serde_json::json!(["OPS", "WEB"]));
+    assert_eq!(all["json_href"], "/usage.json?days=30");
+    assert_eq!(all["period_links"][0]["href"], "/usage?days=7");
+    assert!(!all["heatmaps"]["days"].as_array().unwrap().is_empty());
+
+    let u = json_and_shell(&w, "/usage?project=WEB", "/usage.json?project=WEB").await;
+    assert_eq!(u["project_filter"], "WEB", "{u}");
+    assert!(u["project_note"].is_null(), "{u}");
+    assert_eq!(u["project_clear_href"], "/usage?days=30");
+    // The select still offers every project.
+    assert_eq!(u["project_keys"], serde_json::json!(["OPS", "WEB"]));
+    let keys: Vec<&str> = u["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["WEB"], "{u}");
+    assert!(cents(&u["kinds"]["total"]["cost_usd"], 1.75), "{u}");
+    assert!(
+        cents(&u["kinds"]["lead_unattributed"]["cost_usd"], 0.0)
+            || u["kinds"]["lead_unattributed"]["cost_usd"].is_null(),
+        "{u}"
+    );
+    assert_eq!(u["top_tasks"][0]["task"], "WEB-1", "{u}");
+    let day = &u["daily"].as_array().unwrap()[0];
+    assert!(cents(&day["cost_usd"], 1.75), "{u}");
+    // The heatmaps are WEB's: its attempt and lead window, and WEB-1 done.
+    let h = u["heatmaps"]["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap()
+        .clone();
+    assert_eq!(h["tokens"], 1700, "{h}");
+    assert_eq!(h["completed"], 1, "{h}");
+    // The scorecard is WEB's too: the base world's m1 attempt is on WEB.
+    let card = mcp_scorecard(
+        &w,
+        serde_json::json!({"project": "WEB", "from": u["from"].as_str().unwrap()}),
+    )
+    .await;
+    assert_eq!(u["scorecard"], card, "{u}");
+    assert_ne!(u["scorecard"], all["scorecard"], "{u}");
+    // OPS's spend is not shown.
+    assert!(!u.to_string().contains("lead-ops"), "{u}");
+    assert!(!u.to_string().contains("m-ops"), "{u}");
+    assert!(!u["projects"].to_string().contains("OPS"), "{u}");
+    // The period links and the JSON link keep the filter.
+    assert_eq!(u["period_links"][0]["href"], "/usage?project=WEB&days=7");
+    assert_eq!(u["json_href"], "/usage.json?project=WEB&days=30");
+    let week = json_and_shell(
+        &w,
+        "/usage?project=WEB&days=7",
+        "/usage.json?project=WEB&days=7",
+    )
+    .await;
+    assert_eq!(week["days"], 7);
+    assert_eq!(week["project_clear_href"], "/usage?days=7");
+
+    // A key is matched as the project page matches it: any case, trimmed.
+    let lower = json(&w, "/usage.json?project=%20web%20").await;
+    assert_eq!(lower["project_filter"], "WEB", "{lower}");
+    assert_eq!(lower["projects"], u["projects"]);
+    // An empty value is no filter.
+    let empty = json(&w, "/usage.json?project=").await;
+    assert!(empty["project_filter"].is_null(), "{empty}");
+    assert_eq!(empty["projects"], all["projects"]);
+}
+
+/// An unknown or hidden `?project=` gets a note naming what was asked and
+/// lists no project; a hidden one reads like an unknown one.
+#[tokio::test]
+async fn usage_page_notes_an_unknown_project() {
+    let w = usage_world().await;
+    for (q, given) in [("NOPES", "NOPES"), ("SECRET", "SECRET"), ("a%20b", "a b")] {
+        let path = format!("/usage?project={q}");
+        let u = json_and_shell(&w, &path, &format!("/usage.json?project={q}")).await;
+        assert_eq!(u["project_filter"], given, "{u}");
+        assert_eq!(
+            u["project_note"],
+            format!("no project with key {given:?}"),
+            "{u}"
+        );
+        assert_eq!(u["project_clear_href"], "/usage?days=30");
+        assert!(u["projects"].as_array().unwrap().is_empty(), "{u}");
+        assert!(u["top_tasks"].as_array().unwrap().is_empty(), "{u}");
+        assert!(u["daily"].as_array().unwrap().is_empty(), "{u}");
+        assert!(u["heatmaps"]["days"].as_array().unwrap().is_empty(), "{u}");
+        assert!(u["scorecard"]["rows"].as_array().unwrap().is_empty(), "{u}");
+        // The links do not keep a key that names nothing.
+        assert_eq!(u["period_links"][0]["href"], "/usage?days=7");
+        assert_eq!(u["json_href"], "/usage.json?days=30");
+        let (status, _, body) = fetch(&w, &path).await;
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(status, 200, "{path}");
+        for s in [SECRET_COST, SECRET_TOKENS, "m-secret", "lead-secret"] {
+            assert!(!body.contains(s), "{path} shows {s}: {body}");
+        }
+    }
+    // A repeated `project` is refused, as a repeated `days` is.
+    for path in [
+        "/usage?project=WEB&project=OPS",
+        "/usage.json?project=WEB&project=OPS",
+    ] {
+        let (status, _, _) = fetch(&w, path).await;
+        assert_eq!(status, 400, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -4052,6 +4179,11 @@ async fn task_page_shows_usage_per_attempt() {
         "{body}"
     );
     assert!(body.contains("no usage</td>"), "{body}");
+    // The project's spend: one link, to /usage filtered to the project.
+    assert!(
+        body.contains("The project's spend is on <a href=\"/usage?project=WEB\">Usage</a>."),
+        "{body}"
+    );
 }
 
 #[tokio::test]

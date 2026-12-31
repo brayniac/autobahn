@@ -115,3 +115,10 @@ article.question textarea {
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   }
 }
+
+/* /usage echoes ?project= as given when it names no project; a long value
+   wraps rather than widening the page (AB-4426). */
+.filters .clear,
+.project-note {
+  overflow-wrap: anywhere;
+}
