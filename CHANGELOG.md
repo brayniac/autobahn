@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: dispatch checks that the task's latest handoff's commit
+  was pushed to the handoff's repository before the job starts (AB-4705).
+  A commit that is not in the checkout, or whose history shares nothing
+  with the repository's branches, is refused, and the error names the
+  handoff, the commit and the repository and says what to do. A commit on
+  no branch of the repository whose history meets them (a branch deleted
+  after a squash merge, a force-pushed branch, or a commit pushed only to a
+  fork) starts with a warning, unless a remote-tracking ref or its reflog
+  in the checkout shows it was there. A handoff whose branch was deleted on
+  the remote no longer fails at the fetch. An attempt group gets the same
+  check when it is made; a `no_push` job is not checked.
+
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`
