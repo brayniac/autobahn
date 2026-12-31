@@ -231,17 +231,39 @@ fn todo(db: &Db, retry: bool) -> Result<Vec<Job>> {
 }
 
 fn record(db: &Db, job: &Job, outcome: &Outcome, extractor: &str) -> Result<()> {
+    record_text(
+        db,
+        &job.paper_id,
+        job.version,
+        job.generation,
+        &job.path,
+        outcome,
+        extractor,
+    )
+}
+
+/// Record the extraction of the PDF version stored at `pdf_path` (relative
+/// to the root) in `texts`, replacing an earlier row for that version.
+pub(crate) fn record_text(
+    db: &Db,
+    paper_id: &str,
+    version: u32,
+    generation: i64,
+    pdf_path: &str,
+    outcome: &Outcome,
+    extractor: &str,
+) -> Result<()> {
     let (status, path, bytes, pages, error) = match outcome {
         Outcome::Ok { bytes, pages } => (
             "ok",
-            Some(text_path(&job.path)),
+            Some(text_path(pdf_path)),
             Some(*bytes as i64),
             Some(*pages),
             None,
         ),
         Outcome::Empty { bytes, pages } => (
             "empty",
-            Some(text_path(&job.path)),
+            Some(text_path(pdf_path)),
             Some(*bytes as i64),
             Some(*pages),
             None,
@@ -257,9 +279,9 @@ fn record(db: &Db, job: &Job, outcome: &Outcome, extractor: &str) -> Result<()> 
              pages = excluded.pages, error = excluded.error, extractor = excluded.extractor,
              extracted_at = excluded.extracted_at",
         params![
-            job.paper_id,
-            job.version,
-            job.generation,
+            paper_id,
+            version,
+            generation,
             status,
             path,
             bytes,

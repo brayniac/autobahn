@@ -187,7 +187,7 @@ struct RawVerdict {
 
 /// Every category a paper is in. Each step seeks the next one in the
 /// index, so this does not read the whole of `paper_categories`.
-fn categories(db: &Db) -> Result<Vec<String>> {
+pub(crate) fn categories(db: &Db) -> Result<Vec<String>> {
     let mut stmt = db.conn.prepare_cached(
         "WITH RECURSIVE t (c) AS (
              SELECT min(category) FROM paper_categories

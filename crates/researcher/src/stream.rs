@@ -27,6 +27,7 @@ use tracing::{info, warn};
 use crate::api::{self, ApiRoute, JsonResponse};
 use crate::db::{Db, SCHEMA_VERSION};
 use crate::fetch_write::FetchWriter;
+use crate::fulltext::FullText;
 use crate::portal::{self, Portal};
 use crate::write::{Counts, StreamCategory, StreamCursor, StreamRow, Target};
 
@@ -378,13 +379,26 @@ impl Server {
     /// ([`crate::papers`]), and the read-only JSON API (`/api/v1/*`; see
     /// [`crate::api`]).
     pub fn start_with(db_path: &Path, addr: &str, portal: Option<Portal>) -> Result<Self> {
-        Self::start_with_limits(db_path, addr, portal, RequestLimits::default())
+        Self::start_full(db_path, addr, portal, None)
+    }
+
+    /// As [`Server::start_with`], and with `text`, also fetch and extract
+    /// papers for `/api/v1/papers/<id>/text` ([`crate::fulltext`]). Without
+    /// it that route answers `503 no_mirror`.
+    pub fn start_full(
+        db_path: &Path,
+        addr: &str,
+        portal: Option<Portal>,
+        text: Option<FullText>,
+    ) -> Result<Self> {
+        Self::start_with_limits(db_path, addr, portal, text, RequestLimits::default())
     }
 
     fn start_with_limits(
         db_path: &Path,
         addr: &str,
         portal: Option<Portal>,
+        text: Option<FullText>,
         limits: RequestLimits,
     ) -> Result<Self> {
         // Fail at start, not on the first request, if the database is unusable.
@@ -394,12 +408,14 @@ impl Server {
                 .map_err(|e| anyhow::anyhow!("listening on {addr}: {e}"))?,
         );
         let portal = Arc::new(portal);
+        let text = Arc::new(text);
         let slots = Arc::new(HeavySlots::new(limits.heavy_limit));
         let mut threads = Vec::new();
         for _ in 0..SERVE_THREADS {
             let mut db = Db::from_read_only(open_read_only(db_path)?);
             let http = Arc::clone(&http);
             let portal = Arc::clone(&portal);
+            let text = Arc::clone(&text);
             let slots = Arc::clone(&slots);
             threads.push(std::thread::spawn(move || {
                 for request in http.incoming_requests() {
@@ -410,7 +426,14 @@ impl Server {
                     // workers for good while the process stayed up.
                     let url = request.url().to_string();
                     let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        respond(&mut db, portal.as_ref().as_ref(), &slots, limits, request)
+                        respond(
+                            &mut db,
+                            portal.as_ref().as_ref(),
+                            text.as_ref().as_ref(),
+                            &slots,
+                            limits,
+                            request,
+                        )
                     }));
                     // Unconditionally clear the SQLite progress_handler and
                     // restore the 30 s busy_timeout after catch_unwind returns
@@ -535,6 +558,7 @@ fn send_html(
 fn respond(
     db: &mut Db,
     portal: Option<&Portal>,
+    text_cfg: Option<&FullText>,
     slots: &HeavySlots,
     limits: RequestLimits,
     request: tiny_http::Request,
@@ -595,12 +619,25 @@ fn respond(
     } else if let Some((p, api_route)) = portal.and_then(|p| api::classify(path).map(|r| (p, r))) {
         match api_route {
             ApiRoute::Health => {
-                let resp = api::handle(db, p, api_route, path, query);
+                let resp = api::handle(db, p, text_cfg, api_route, path, query);
                 send_json(request, &url, started, resp)
             }
             ApiRoute::Unknown => send_json(request, &url, started, api::unknown_route(path)),
+            // Light reads of a few rows and one file; the one fetch at a
+            // time is limited by its own lock, not a heavy slot.
+            ApiRoute::PaperText(_) => {
+                apply_query_limits(
+                    db,
+                    limits.short_timeout,
+                    limits.api_busy_timeout,
+                    limits.progress_steps,
+                );
+                let resp = api::handle(db, p, text_cfg, api_route, path, query);
+                send_json(request, &url, started, resp)
+            }
             ApiRoute::Overview
             | ApiRoute::Papers
+            | ApiRoute::PaperSearch
             | ApiRoute::Day(_)
             | ApiRoute::PaperDetail(_)
             | ApiRoute::Runs
@@ -617,11 +654,15 @@ fn respond(
                     | ApiRoute::Runs
                     | ApiRoute::Digest
                     | ApiRoute::Feedback => limits.short_timeout,
-                    ApiRoute::Overview | ApiRoute::Papers => limits.overview_papers_timeout,
-                    ApiRoute::Health | ApiRoute::Unknown => unreachable!(),
+                    ApiRoute::Overview | ApiRoute::Papers | ApiRoute::PaperSearch => {
+                        limits.overview_papers_timeout
+                    }
+                    ApiRoute::Health | ApiRoute::Unknown | ApiRoute::PaperText(_) => {
+                        unreachable!()
+                    }
                 };
                 apply_query_limits(db, timeout, limits.api_busy_timeout, limits.progress_steps);
-                let resp = api::handle(db, p, api_route, path, query);
+                let resp = api::handle(db, p, text_cfg, api_route, path, query);
                 send_json(request, &url, started, resp)
             }
         }
@@ -646,7 +687,8 @@ fn respond(
     } else if path != "/stream" {
         let msg = if portal.is_some() {
             "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers, \
-             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers,papers/<id>,runs,digest,feedback} \
+             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers,papers/search,papers/<id>,\
+             papers/<id>/text,runs,digest,feedback} \
              and /stream"
         } else {
             "not found; the only endpoint is /stream"
@@ -1190,7 +1232,7 @@ mod tests {
             ..RequestLimits::default()
         };
         let server =
-            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), limits).unwrap();
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, limits).unwrap();
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1251,6 +1293,7 @@ mod tests {
                 post_from: None,
                 autobahn_url: None,
             }),
+            None,
             short_only_limits,
         )
         .unwrap();
@@ -1428,7 +1471,7 @@ mod tests {
             ..RequestLimits::default()
         };
         let server =
-            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), limits).unwrap();
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, limits).unwrap();
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
