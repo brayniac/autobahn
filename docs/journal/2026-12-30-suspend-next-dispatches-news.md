@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-30
-updated: 2026-12-30
+updated: 2026-12-31
 task: AB-4867
 branch: task/ab-4867
 prs: []
@@ -44,8 +44,12 @@ after the end
   its end at ...)".
 - `decide.rs`: after a clean end, a `ready_dispatch` is compared with the
   end only when `was_launched_for` its task; any other `ready_dispatch` is
-  compared with the launch, like every other kind. The window and the
-  reserve from #335 are unchanged.
+  compared with the launch, like every other kind. The window from #335
+  is unchanged.
+- `decide.rs`: such a listing, dated after the launch and before the end,
+  goes to `Sorted::listed`, not `fresh`. It counts toward a launch, but,
+  like an expired reason, not toward the day's last one (the reserve from
+  #335). The `Reserved` line says which of the two it saw.
 - `docs/design.md` ("Lead sessions in tmux"), README `[leads]`, CHANGELOG.
 
 ## Decisions
@@ -74,7 +78,24 @@ after the end
   The filter then behaves as on main for the first end after the upgrade.
   With an empty default, every listing at that end would count as news,
   so each project would get one extra launch.
-- **The cost is unchanged.** `a_task_listed_all_day_launches_once_per_window_and_an_answer_still_launches`
+- **A first listing does not take the day's last launch.** A review of
+  the first version found that a listing the session was not launched for
+  was `fresh`, and `decide()` keeps the reserve only when nothing is
+  fresh. So a list that changes each session spent it: the skills have a
+  lead promote up to five tasks a session and list them. With 20-minute
+  sessions, a cap of 6 and an owner's answer at 20:00, two tasks listed
+  alternately, three rotating, one new task each session, a growing list,
+  or a second task added by the fifth lead spent the cap between 04:21 and
+  05:54, and the answer got no launch that day; on main it launched at
+  20:00 (the reviewer's simulation, not a test here). A separate class in
+  `Sorted` was chosen over a check in `decide()` on the kind and the end,
+  so the rule lives where the reasons are sorted. Tests:
+  `two_tasks_listed_alternately_leave_the_last_launch_to_an_answer` and
+  `a_new_task_listed_each_session_leaves_the_last_launch_to_an_answer`
+  (`leads/tests.rs`), and
+  `a_suspends_own_listing_leaves_the_last_launch_of_the_day_to_new_demand`
+  (`decide.rs`).
+- **The cost at the default cap is unchanged.** `a_task_listed_all_day_launches_once_per_window_and_an_answer_still_launches`
   (#335's simulated day) launched at 00:22, 01:43, 03:04, 04:25, 05:46
   and 20:00 UTC after this change. Those are the times #335 recorded,
   once yesterday's lead was launched for the task. That is the "listed
@@ -116,6 +137,22 @@ after the end
 
 ## Known costs
 
+- A list that changes each session launches a lead after each cooldown,
+  since each listing is new, up to `max_sessions_per_day` less one. At
+  the default cap of 6 that is 5 launches by about 03:00 UTC with
+  20-minute sessions; at a high cap it is all of it but the last. Accepted:
+  each such lead has a task it has not seen. Reopen if a project's day is
+  seen spent on lists that change without dispatches.
+- At a cap of 24, a task's first listing may cost one launch more a day
+  than on main (19 against 18, from the reviewer's simulation), since the
+  next lead comes after the cooldown rather than the window. Accepted.
+- A task sent back from review that the lead then lists is a task the
+  lead was launched for, so its listing is held for the window (60
+  minutes) instead of the cooldown (30). The lead chose to leave it in
+  this change: it is a delay, not a stall. Reopen if such a delay is seen
+  to matter; counting only `ready_dispatch` tasks in `launched_for`, or
+  leaving out tasks whose reason was `review`, is the change.
+
 - A task that becomes dispatchable while the lead runs (a job returns it
   to ready), and that the lead's handoff then lists, was not a reason at
   the launch. It starts the next lead after the cooldown. That closes the
@@ -125,6 +162,11 @@ after the end
   record.
 
 ## Verification
+
+`a_launch_records_the_tasks_of_held_reasons_too` (`leads/tests.rs`)
+checks that a launch records the tasks of held reasons too, not only of
+those that launched it: filling `launched_for` from `Sorted::effective`
+passed every other test.
 
 `cargo test --locked -p autobahn-client --lib leads::`: 155 passed. The new
 tests are `a_suspends_own_next_dispatches_launch_the_next_lead`,

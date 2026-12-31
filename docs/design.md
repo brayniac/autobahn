@@ -9384,7 +9384,10 @@ lists a still-waiting task again. A `ready_dispatch` for a task the
 session was not launched for is filtered by the launch like the rest, so
 a suspend's own Next dispatches, dated seconds before its release, start
 the next lead after `min_gap_minutes` (AB-4867); that lead is launched for
-the task, and its own listing of it again is held. The launch records the
+the task, and its own listing of it again is held. Such a listing, dated
+before the end, launches a lead but counts as an expired reason does for
+the reserve below, so a list that changes each session, one lead after
+each cooldown, does not spend the day's last launch. The launch records the
 tasks it was launched for (`launched_for` in `current` and `last_end`); a
 record without it counts every task as one. The filter holds a
 reason back for `[leads] stale_demand_minutes` (default 60) after the clean
@@ -9395,8 +9398,9 @@ it never reached, the listed work its own handoff doc dates a few seconds
 before its release), and a reason still reported past the window counts
 again, of every kind. A task that waits all day, listed again by each
 lead, so launches a lead about once per window (an hour plus the session
-and two passes after each end); a launch for such expired reasons alone is
-not made when it would take the day's last launch under
+and two passes after each end); a launch for such expired reasons and
+the ended lead's own listings alone is not made when it would take the
+day's last launch under
 `max_sessions_per_day` (a cap of 1 keeps no reserve), so an owner's answer
 later that day usually still launches one. With the defaults that is 5
 launches a day for the waiting task and the sixth for new demand. It is

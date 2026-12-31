@@ -193,9 +193,10 @@ pub struct LastEnd {
     /// When the ended session was launched. A clean end filters demand
     /// reasons against this, so a reason that arose while the session ran
     /// is not presumed handled (AB-3981); a `ready_dispatch` for a task in
-    /// `launched_for` is filtered against `at_ms`. Either holds for `[leads] stale_demand_minutes`
-    /// after `at_ms` only (AB-4263). See [`super::decide::sort_reasons`]. A
-    /// record written before AB-3981 lacks it.
+    /// `launched_for` is filtered against `at_ms`. Either holds for
+    /// `[leads] stale_demand_minutes` after `at_ms` only (AB-4263). See
+    /// [`super::decide::sort_reasons`]. A record written before AB-3981
+    /// lacks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<i64>,
     /// [`Current::launched_for`] of the ended session: the tasks its

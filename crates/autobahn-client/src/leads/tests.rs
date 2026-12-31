@@ -899,6 +899,12 @@ async fn a_task_aged_before_the_launch_starts_no_lead_inside_the_window_after_it
 /// round classifies the end. The project's demand is then that listing
 /// alone.
 async fn lists_waiting_task_and_suspends(w: &World, lp: &mut L<'_>, c: &Config) {
+    lists_and_suspends(w, lp, c, &["AB-2".to_string()]).await;
+}
+
+/// As [`lists_waiting_task_and_suspends`], with the handoff listing
+/// `tasks`.
+async fn lists_and_suspends(w: &World, lp: &mut L<'_>, c: &Config, tasks: &[String]) {
     w.doc_written("handoffs/lead-2026-12-29");
     let doc_at = w.clock.now();
     w.clock.advance(5_000);
@@ -909,12 +915,149 @@ async fn lists_waiting_task_and_suspends(w: &World, lp: &mut L<'_>, c: &Config) 
     assert!(w.pd("AB").last_end().unwrap().clean);
     w.server.set("AB", |d| {
         d.needed = true;
-        d.reasons = vec![Reason {
-            kind: "ready_dispatch".into(),
-            task: "AB-2".into(),
-            since: doc_at,
-        }];
+        d.reasons = tasks
+            .iter()
+            .map(|t| Reason {
+                kind: "ready_dispatch".into(),
+                task: t.clone(),
+                since: doc_at,
+            })
+            .collect();
     });
+}
+
+/// A simulated UTC day with the default limits (AB-4867): the day's first
+/// lead is launched for a review at 00:10, and each lead runs 20 minutes,
+/// lists `list(n)` (the `n`th lead of the day, from 0) and suspends clean.
+/// An owner answers at 20:00; the lead launched after it applies the
+/// answer. Returns the launch times, the end times and the answer's time.
+async fn a_day_of_lists(list: impl Fn(usize) -> Vec<String>) -> (Vec<i64>, Vec<i64>, i64) {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    let day = (T0.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+    w.clock.set(day + 10 * MIN);
+    launched(&w, &mut lp, &c).await;
+    let mut starts = vec![w.clock.now()];
+    w.lead_claims("AB");
+    w.clock.advance(20 * MIN);
+    lp.round(&c).await;
+    lists_and_suspends(&w, &mut lp, &c, &list(0)).await;
+    let mut ends = vec![w.pd("AB").last_end().unwrap().at_ms];
+    let answer_at = day + 20 * 60 * MIN;
+    let mut answered = false;
+    while w.clock.now() < day + state::DAY_MS - MIN {
+        w.clock.advance(MIN);
+        if !answered && w.clock.now() >= answer_at {
+            answered = true;
+            w.server.set("AB", |d| {
+                d.reasons.push(Reason {
+                    kind: "owner_answered".into(),
+                    task: "AB-3".into(),
+                    since: answer_at,
+                })
+            });
+        }
+        let n = w.mux.launches().len();
+        lp.round(&c).await;
+        if w.mux.launches().len() > n {
+            starts.push(w.clock.now());
+            w.lead_claims("AB");
+            w.clock.advance(20 * MIN);
+            lp.round(&c).await;
+            if answered {
+                w.server
+                    .set("AB", |d| d.reasons.retain(|r| r.kind != "owner_answered"));
+            }
+            lists_and_suspends(&w, &mut lp, &c, &list(starts.len() - 1)).await;
+            ends.push(w.pd("AB").last_end().unwrap().at_ms);
+        }
+    }
+    let hm = |t: i64| crate::leads::rfc3339(t)[11..16].to_string();
+    eprintln!(
+        "launches {:?}, ends {:?}",
+        starts.iter().map(|t| hm(*t)).collect::<Vec<_>>(),
+        ends.iter().map(|t| hm(*t)).collect::<Vec<_>>()
+    );
+    (starts, ends, answer_at)
+}
+
+/// The day's launches of [`a_day_of_lists`]: the cap is reached only by
+/// the answer's launch, on its first passes.
+fn the_answer_takes_the_last_launch(starts: &[i64], answer_at: i64) {
+    assert_eq!(starts.len(), 6, "the cap, the last for the answer");
+    assert!(starts[..5].iter().all(|s| *s < answer_at));
+    assert!(starts[5] >= answer_at && starts[5] <= answer_at + 2 * MIN);
+}
+
+/// AB-4867: two tasks, each left waiting and listed by every other lead.
+/// Each listing is a task the lead was not launched for, so it starts the
+/// next lead after the cooldown, but it does not take the day's last
+/// launch: the cap less one is spent by about 03:00 and the 20:00 answer
+/// still launches, as on main.
+#[tokio::test]
+async fn two_tasks_listed_alternately_leave_the_last_launch_to_an_answer() {
+    let (starts, ends, answer_at) =
+        a_day_of_lists(|n| vec![if n % 2 == 0 { "AB-2" } else { "AB-4" }.to_string()]).await;
+    // Each listing is news: the cooldown, not the window.
+    for i in 1..5 {
+        assert!(
+            starts[i] <= ends[i - 1] + 32 * MIN,
+            "launch {i} waited the window"
+        );
+    }
+    the_answer_takes_the_last_launch(&starts, answer_at);
+}
+
+/// AB-4867: each lead promotes and lists a task never listed before. The
+/// same as [`two_tasks_listed_alternately_leave_the_last_launch_to_an_answer`].
+#[tokio::test]
+async fn a_new_task_listed_each_session_leaves_the_last_launch_to_an_answer() {
+    let (starts, ends, answer_at) = a_day_of_lists(|n| vec![format!("AB-{}", 10 + n)]).await;
+    for i in 1..5 {
+        assert!(
+            starts[i] <= ends[i - 1] + 32 * MIN,
+            "launch {i} waited the window"
+        );
+    }
+    the_answer_takes_the_last_launch(&starts, answer_at);
+}
+
+/// AB-4867: a launch records every task the demand names, held reasons
+/// included, not only those that launched it. Here an owner's answer
+/// launches the lead while the last lead's listing of a task it was
+/// launched for is held: the new lead is launched for both, so its own
+/// listing of AB-2 is held too.
+#[tokio::test]
+async fn a_launch_records_the_tasks_of_held_reasons_too() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched_listing(&w, &mut lp, &c, &["AB-2"]).await;
+    w.lead_claims("AB");
+    w.clock.advance(20 * MIN);
+    lp.round(&c).await;
+    lists_waiting_task_and_suspends(&w, &mut lp, &c).await;
+    let end = w.pd("AB").last_end().unwrap().at_ms;
+    w.clock.advance(30 * MIN);
+    w.server.set("AB", |d| {
+        d.reasons.push(Reason {
+            kind: "owner_answered".into(),
+            task: "AB-3".into(),
+            since: end + MIN,
+        })
+    });
+    let n = w.mux.launches().len();
+    for _ in 0..2 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(w.mux.launches().len(), n + 1);
+    assert!(w.clock.now() < end + 60 * MIN, "inside the window");
+    assert_eq!(
+        w.pd("AB").current().unwrap().launched_for,
+        Some(vec!["AB-2".to_string(), "AB-3".to_string()])
+    );
 }
 
 /// AB-4263's cost, simulated over a UTC day at the service's 60 s pass

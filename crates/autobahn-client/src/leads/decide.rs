@@ -45,7 +45,10 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 /// launched for, which its own handoff lists, is filtered by the launch
 /// like any other reason, so a suspend's Next dispatches start the next
 /// lead (AB-4867); that lead is launched for the task, and its listing of
-/// it again is held. Demand that arose while it ran counts, because
+/// it again is held. Such a listing, dated before the end, is
+/// [`Sorted::listed`]: it launches a lead but does not take the day's
+/// last launch, which a list that changes each session would otherwise
+/// spend. Demand that arose while it ran counts, because
 /// a suspend takes minutes and a reason arriving between the lead's last
 /// demand check and its clean end goes unseen (AB-3981; 48 seconds were
 /// enough). The server's times are whole seconds, so a reason of the
@@ -63,6 +66,11 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 pub struct Sorted<'a> {
     /// Not presumed handled: no clean end, or newer than its boundary.
     pub fresh: Vec<&'a Reason>,
+    /// A `ready_dispatch` for a task the ended session was not launched
+    /// for, dated after its launch and before its end: the ended lead's
+    /// own handoff listing it (AB-4867). It counts toward a launch, but,
+    /// like an expired reason, not toward the day's last one.
+    pub listed: Vec<&'a Reason>,
     /// Presumed handled, inside the window: they hold no launch.
     pub held: Vec<&'a Reason>,
     /// Presumed handled, but the window has passed: they count again.
@@ -75,7 +83,12 @@ pub struct Sorted<'a> {
 impl<'a> Sorted<'a> {
     /// The reasons that count toward a launch.
     pub fn effective(&self) -> Vec<&'a Reason> {
-        self.fresh.iter().chain(&self.expired).copied().collect()
+        self.fresh
+            .iter()
+            .chain(&self.listed)
+            .chain(&self.expired)
+            .copied()
+            .collect()
     }
 }
 
@@ -94,17 +107,23 @@ pub fn sort_reasons<'a>(
     };
     let expires = e.at_ms.saturating_add(stale_ms);
     out.expires_ms = Some(expires);
+    let second = |ms: i64| ms.div_euclid(1000) * 1000;
     for r in &d.reasons {
+        let listing = r.kind == "ready_dispatch";
         // A task the session was launched for that its handoff doc lists
         // (again) is not news to the next lead; one it was not launched
         // for is (AB-4867).
-        let from = if r.kind == "ready_dispatch" && e.was_launched_for(&r.task) {
+        let from = if listing && e.was_launched_for(&r.task) {
             e.at_ms
         } else {
             e.filter_from()
         };
-        if r.since >= from.div_euclid(1000) * 1000 {
-            out.fresh.push(r);
+        if r.since >= second(from) {
+            if listing && r.since < second(e.at_ms) {
+                out.listed.push(r);
+            } else {
+                out.fresh.push(r);
+            }
         } else if now_ms < expires {
             out.held.push(r);
         } else {
@@ -177,8 +196,9 @@ pub enum Verdict {
     Launch,
     Wait(String),
     /// The day's last launch is kept for new demand, and every reason is
-    /// one whose suppression expired (AB-4263). Apart from `Wait`, so the
-    /// loop logs it as seldom as the filtered line and `leads` shows it.
+    /// one whose suppression expired (AB-4263) or the ended lead's own
+    /// listing of a task (AB-4867). Apart from `Wait`, so the loop logs it
+    /// as seldom as the filtered line and `leads` shows it.
     Reserved(String),
 }
 
@@ -263,15 +283,28 @@ pub fn decide(i: &Input) -> Verdict {
     if i.launches.today(i.now_ms) >= cap {
         return wait("max_sessions_per_day reached".into());
     }
-    // A launch for expired reasons alone leaves the day's last launch to
-    // new demand (AB-4263): a task that waits all day and is listed again
-    // by each lead would otherwise spend the cap, and an owner's answer
-    // later that day would wait for the next. A cap of 1 keeps no reserve.
+    // A launch for expired reasons and the ended lead's own listings
+    // alone leaves the day's last launch to new demand (AB-4263, AB-4867):
+    // a task that waits all day and is listed again by each lead, or a
+    // list that changes each session, would otherwise spend the cap, and
+    // an owner's answer later that day would wait for the next. A cap of 1
+    // keeps no reserve.
     if sorted.fresh.is_empty() && cap > 1 && i.launches.today(i.now_ms) >= cap - 1 {
+        let why = match (sorted.expired.is_empty(), sorted.listed.is_empty()) {
+            (false, true) => format!(
+                "every reason is one whose suppression expired at {}",
+                super::rfc3339(sorted.expires_ms.unwrap_or(i.now_ms))
+            ),
+            (true, _) => "every reason is a task the last lead's handoff lists".to_string(),
+            (false, false) => format!(
+                "every reason is a task the last lead's handoff lists or one whose \
+                 suppression expired at {}",
+                super::rfc3339(sorted.expires_ms.unwrap_or(i.now_ms))
+            ),
+        };
         return Verdict::Reserved(format!(
             "max_sessions_per_day less one reached: the last launch of the day is kept for \
-             new demand, and every reason is one whose suppression expired at {}",
-            super::rfc3339(sorted.expires_ms.unwrap_or(i.now_ms))
+             new demand, and {why}"
         ));
     }
     if i.running >= i.max_concurrent {
@@ -561,7 +594,11 @@ mod tests {
         for launched_with in [&[][..], &["AB-1"], &["AB-3", "AB-5"]] {
             c.last_end = Some(clean_end(end, Some(launched_with)));
             let s = sort_reasons(&c.demand, c.last_end.as_ref(), c.now, HOUR);
-            assert_eq!((s.fresh.len(), s.held.len()), (1, 0), "{launched_with:?}");
+            assert_eq!(
+                (s.fresh.len(), s.listed.len(), s.held.len()),
+                (0, 1, 0),
+                "{launched_with:?}"
+            );
             assert_eq!(c.run(), Verdict::Launch, "{launched_with:?}");
             // Not inside the cooldown, as for any reason.
             c.now = end + 29 * MIN;
@@ -710,6 +747,58 @@ mod tests {
             launched_for: None,
         });
         c.demand = demand(&[NOW - 80 * MIN]);
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    /// AB-4867: the ended lead's own listing of a task it was not
+    /// launched for launches a lead, but not the day's last one, with or
+    /// without an expired reason beside it. A listing dated after the end
+    /// (an amended doc) is new demand and takes it.
+    #[test]
+    fn a_suspends_own_listing_leaves_the_last_launch_of_the_day_to_new_demand() {
+        let end = NOW - 30 * MIN;
+        let mut c = Case::new();
+        c.last_end = Some(clean_end(end, Some(&["AB-1"])));
+        c.demand = listing("AB-2", end - 4_000);
+        for i in 0..5 {
+            c.launches.push(NOW - (100 + i) * MIN);
+        }
+        let Verdict::Reserved(why) = c.run() else {
+            panic!("{:?}", c.run())
+        };
+        assert!(
+            why.contains("a task the last lead's handoff lists"),
+            "{why}"
+        );
+        assert!(!why.contains("expired"), "{why}");
+        // With an expired reason too.
+        c.demand.reasons.push(Reason {
+            kind: "review".into(),
+            task: "AB-1".into(),
+            since: end - 2 * HOUR,
+        });
+        c.now = end + HOUR;
+        let Verdict::Reserved(why) = c.run() else {
+            panic!("{:?}", c.run())
+        };
+        assert!(
+            why.contains("lists or one whose suppression expired"),
+            "{why}"
+        );
+        // An amended doc, dated after the end, takes it.
+        c.demand = listing("AB-2", end);
+        assert_eq!(c.run(), Verdict::Launch);
+        // So does an owner's answer beside the listing.
+        c.demand = listing("AB-2", end - 4_000);
+        c.demand.reasons.push(Reason {
+            kind: "answered_question".into(),
+            task: "AB-9".into(),
+            since: end + MIN,
+        });
+        assert_eq!(c.run(), Verdict::Launch);
+        // Below the cap less one, the listing launches.
+        c.demand = listing("AB-2", end - 4_000);
+        c.launches = Launches::default();
         assert_eq!(c.run(), Verdict::Launch);
     }
 

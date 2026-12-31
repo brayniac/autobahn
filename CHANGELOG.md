@@ -28,8 +28,13 @@ package when that version is new.
   stale_demand_minutes`. A launch now records the tasks its demand named
   (`launched_for` in `current` and `last_end`), and a listing of one of
   those again is held as before, so a task that waits all day costs no
-  more launches. A record written before this counts every task as one the
-  session was launched for. A task left in `review` after a clean end
+  more launches at the default `max_sessions_per_day` of 6 (at a cap of 24,
+  one more a day for its first listing). A list that changes each session
+  starts a lead after each cooldown, up to the cap less one: such a
+  listing, like an expired reason, does not take the day's last launch,
+  which stays for new demand such as an owner's answer. A record written
+  before this counts every task as one the session was launched for. A
+  task left in `review` after a clean end
   already launches a lead once that window ends; no `review_aged` option
   was added.
 - autobahn-client: the background recorder of a lead session's usage runs
