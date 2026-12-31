@@ -51,6 +51,18 @@ package when that version is new.
   pipeline now open the pipeline filtered to that workstream, not the
   board; the legend under `?view=board` and the board's cards keep to the
   board.
+- autobahn-client: the leads' `lead tools` preflight reads the
+  `projects` entry Claude Code uses (AB-5290): for a linked git worktree
+  the main checkout's only, for a worktree of a bare repository the bare
+  directory's, for a subdirectory of a checkout the root's. The key's
+  `.claude/settings.local.json` is read after the repo's own, except for a
+  bare repository or the home folder, as in the CLI. A server in
+  `deniedMcpServers`, or a `.mcp.json` server in `disabledMcpjsonServers`,
+  counts as off. A disabled or denied server and a plugin set to `false`
+  are reported as such, with the file and the project key, instead of as
+  missing. An unrelated project entry such as `"mcpServers": []` no longer
+  fails the global config, and a disabled project gets no `lead-tools`
+  notice.
 - autobahn-client: a dispatch refused because no remote of the checkout
   fetches from the repository of the task's latest handoff names the
   handoff (id, author, time), its repository and the project's, and says
