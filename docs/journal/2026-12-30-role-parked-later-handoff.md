@@ -89,7 +89,7 @@ in `src/experiment.rs` once the fake backend kept each note's text (commit
 `gc`, supervisor handoffs), `tests/notices.rs` (broken pipe) and
 `tests/sandbox.rs` were timeouts and host faults in tests this change does
 not touch, and they have not been run again on an idle machine.
-`-p autobahn-server` passed every binary up to `tests/cli.rs`, where
-`roles_are_set_at_token_create_and_by_actor_role` failed on a token create,
-which this change does not touch. The binaries after it, `tests/roles.rs`
-among them, and the mutations have not been run yet.
+`-p autobahn-server` passed in full on a second run; on the first,
+`tests/cli.rs` `roles_are_set_at_token_create_and_by_actor_role` failed on a
+token create under load and passed when run again. The new tests have not
+yet been checked against mutations.
