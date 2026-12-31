@@ -1102,6 +1102,33 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             if pd.deaths().count >= MAX_DEATHS && pd.asked().is_none() && pd.disabled().is_none() {
                 self.ask_keeps_dying(k, now, &mut did).await;
             }
+            // A subscription whose login lacks the lead's MCP servers or
+            // its skills plugin for this project drops out of the routing
+            // (AB-4113): a lead launched there could not claim its lease.
+            // Refresh the notice even while a lead runs or there is no
+            // demand, so fixing a profile clears it at once (AB-4148).
+            let unfit = logins
+                .as_deref()
+                .map(|l| unfit_logins(p, l))
+                .unwrap_or_default();
+            set_notice(
+                &self.state_dir,
+                k,
+                "lead-tools",
+                (!unfit.is_empty())
+                    .then(|| {
+                        let named: Vec<String> = unfit
+                            .iter()
+                            .map(|(n, why)| format!("subscription {n}'s login: {why}"))
+                            .collect();
+                        format!(
+                            "no lead is launched under a login without the lead's tools: {}",
+                            named.join("; ")
+                        )
+                    })
+                    .as_deref(),
+                now,
+            );
             if pd.current().is_some() {
                 continue;
             }
@@ -1186,31 +1213,6 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // those with no vendor. Per vendor, so one vendor's spent quota
             // never pauses another's leads.
             let vendor = vendor_of(&p.command);
-            // A subscription whose login lacks the lead's MCP servers or
-            // its skills plugin for this project drops out of the routing
-            // (AB-4113): a lead launched there could not claim its lease.
-            let unfit = logins
-                .as_deref()
-                .map(|l| unfit_logins(p, l))
-                .unwrap_or_default();
-            set_notice(
-                &self.state_dir,
-                k,
-                "lead-tools",
-                (!unfit.is_empty())
-                    .then(|| {
-                        let named: Vec<String> = unfit
-                            .iter()
-                            .map(|(n, why)| format!("subscription {n}'s login: {why}"))
-                            .collect();
-                        format!(
-                            "no lead is launched under a login without the lead's tools: {}",
-                            named.join("; ")
-                        )
-                    })
-                    .as_deref(),
-                now,
-            );
             let route = if unfit.is_empty() {
                 routes
                     .entry(vendor.clone())
