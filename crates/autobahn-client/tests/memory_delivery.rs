@@ -1796,3 +1796,70 @@ async fn a_role_worker_with_only_the_autobahn_server_gets_memories() {
         assert_eq!(warned, !gets, "{:?}", done.warnings);
     }
 }
+
+/// AB-4316, switch completeness: `[memory] enabled = false` turns delivery
+/// off in an attempt group too (`groups.rs` reads the switch on its own, not
+/// through `JobOptions`). Neither slot fetches, neither prompt names a
+/// memory, and neither attempt records one. The switch is read from
+/// client.toml text, not set on the struct.
+#[tokio::test]
+async fn memory_off_in_client_toml_makes_an_attempt_group_fetch_nothing() {
+    let s = setup().await;
+    let (owner_id, agent_id) = seed_owner_and_agent_memories(&s).await;
+    let worker = |name: &str| {
+        let bin = fake_binary(&s, &format!("pi-{name}"), "pi");
+        base_worker(
+            "pi",
+            vec![
+                bin.display().to_string(),
+                "--no-mcp".into(),
+                "{prompt}".into(),
+            ],
+            "WORKER_TOKEN",
+        )
+    };
+    let mut cfg: Config = toml::from_str("[memory]\nenabled = false\n").unwrap();
+    cfg.server = Some(s.base.clone());
+    cfg.workers.insert("pi-a".into(), worker("off-a"));
+    cfg.workers.insert("pi-b".into(), worker("off-b"));
+    let d = dispatcher_of(&s, cfg, vec![]);
+    let lead_tracker = Tracker::new(&s.base, &s.lead_token);
+    let group = d
+        .dispatch_group(
+            &lead_tracker,
+            "NW-1",
+            &s.repo,
+            GroupArgs {
+                workers: vec!["pi-a".into(), "pi-b".into()],
+                samples: None,
+                base: None,
+                handoff: HandoffChoice::None,
+                repo_url: None,
+            },
+        )
+        .await
+        .unwrap();
+    let slot0 = wait_job_done(&d, &group.jobs[0].id).await;
+    assert_eq!(slot0.state, JobState::Succeeded, "{slot0:?}");
+    let group2 = d
+        .dispatch_slot(&lead_tracker, "NW-1", &group.group)
+        .await
+        .unwrap();
+    let slot1 = wait_job_done(&d, &group2.jobs[1].id).await;
+    assert_eq!(slot1.state, JobState::Succeeded, "{slot1:?}");
+    assert_eq!(s.context_calls.load(Ordering::SeqCst), 0);
+    for id in [&slot0.id, &slot1.id] {
+        let p = read_job_prompt(&s, id);
+        assert!(!p.contains(&owner_id) && !p.contains(&agent_id), "{p}");
+    }
+    let attempts = s.svc.list_attempts(&s.alice, "NW-1").await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    for a in &attempts {
+        assert!(
+            a.delivered_memories.is_empty(),
+            "{:?}",
+            a.delivered_memories
+        );
+        assert_eq!(a.memory_arm, None);
+    }
+}

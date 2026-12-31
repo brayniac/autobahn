@@ -285,3 +285,58 @@ fn install_writes_every_roles_token() {
         assert!(env.lines().any(|x| x == l), "{l} missing from\n{env}");
     }
 }
+
+/// AB-4316: every name `service install` captures is read from the
+/// environment it runs in and written to the env file, so the service, and
+/// what it starts, has it. `SYSTEMSLAB_URL` is read by no code of the
+/// client: the SystemsLab CLI that experiment resume runs inherits it from
+/// the service. The names are written out here, not taken from the list,
+/// so a name dropped from `CAPTURED_ENV` or `BASE_ENV` fails.
+#[test]
+fn install_captures_every_listed_variable_from_its_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = [
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ];
+    let captured = ["AUTOBAHN_URL", "AUTOBAHN_MACHINE", "SYSTEMSLAB_URL"];
+    let values: Vec<(String, String)> = base
+        .iter()
+        .chain(&captured)
+        .map(|k| {
+            let v = match *k {
+                "AUTOBAHN_URL" => "http://127.0.0.1:1".to_string(),
+                "XDG_CONFIG_HOME" => tmp.path().join(".config").display().to_string(),
+                _ => format!("v-{}", k.to_ascii_lowercase()),
+            };
+            (k.to_string(), v)
+        })
+        .collect();
+    let extra: Vec<(&str, &str)> = values
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let o = install(tmp.path(), &["--kind", "systemd"], &extra);
+    assert!(o.status.success(), "{}", text(&o));
+    let env = std::fs::read_to_string(tmp.path().join("state/autobahn-work/service/env")).unwrap();
+    for (k, v) in &values {
+        let line = format!("{k}={v}");
+        assert!(env.lines().any(|l| l == line), "{line} missing from\n{env}");
+    }
+    for k in ["AUTOBAHN_CONFIG", "AUTOBAHN_STATE_DIR", "HOME"] {
+        assert!(
+            env.lines().any(|l| l.starts_with(&format!("{k}="))),
+            "{k} missing from\n{env}"
+        );
+    }
+}
