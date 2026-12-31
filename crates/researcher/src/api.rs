@@ -23,7 +23,9 @@ use crate::portal::{
     Portal, ProfileInfo, TaskFilter, UnknownProject, decode, parse_day, parse_exclude_projects,
     sqlite_error_code,
 };
+use crate::fulltext::{self, FullText};
 use crate::profile;
+use crate::search::{self, Hit, Matched, SearchQuery};
 use crate::runs::{
     self, DEFAULT_RECENT_LIMIT, MAX_RECENT_LIMIT, MirrorSummary, RunRow, RunSlot, RunsData,
 };
@@ -40,6 +42,8 @@ pub const CAPABILITIES: &[&str] = &[
     "paper_detail",
     "digest",
     "feedback",
+    "paper_search",
+    "paper_text",
 ];
 
 /// Maximum `page_size` honoured by `GET /api/v1/overview`.
@@ -53,6 +57,22 @@ pub const DEFAULT_REASONS_LIMIT: usize = 50;
 
 /// Maximum per-profile cap on `not_relevant_reasons` honoured by `GET /api/v1/feedback`.
 pub const MAX_REASONS_LIMIT: usize = 200;
+
+/// `GET /api/v1/papers/search`.
+#[derive(Debug, Serialize)]
+pub struct SearchResponse {
+    pub api_version: u32,
+    pub q: String,
+    pub k: usize,
+    /// The FTS5 query that found the hits.
+    pub fts_query: String,
+    /// `all`: every term is in each hit; `any`: no paper had them all, so
+    /// the hits have at least one.
+    pub matched: Matched,
+    /// The markers around matched terms in each snippet.
+    pub highlight: [&'static str; 2],
+    pub hits: Vec<Hit>,
+}
 
 /// A serialized JSON HTTP response ready for `tiny_http`.
 #[derive(Debug, Clone)]
@@ -71,6 +91,8 @@ pub(crate) enum ApiRoute<'a> {
     Day(&'a str),
     Papers,
     PaperDetail(&'a str),
+    PaperSearch,
+    PaperText(&'a str),
     Runs,
     Digest,
     Feedback,
@@ -94,6 +116,17 @@ pub(crate) fn classify(path: &str) -> Option<ApiRoute<'_>> {
         Some(ApiRoute::Overview)
     } else if path == "/api/v1/papers" {
         Some(ApiRoute::Papers)
+    } else if path == "/api/v1/papers/search" {
+        Some(ApiRoute::PaperSearch)
+    } else if let Some(id) = path
+        .strip_prefix("/api/v1/papers/")
+        .and_then(|rest| rest.strip_suffix("/text"))
+    {
+        if !id.is_empty() {
+            Some(ApiRoute::PaperText(id))
+        } else {
+            Some(ApiRoute::Unknown)
+        }
     } else if let Some(id) = path.strip_prefix("/api/v1/papers/") {
         if !id.is_empty() {
             Some(ApiRoute::PaperDetail(id))
@@ -661,6 +694,7 @@ fn from_error(default_status: u16, err: anyhow::Error) -> JsonResponse {
 pub(crate) fn handle(
     db: &Db,
     portal: &Portal,
+    text: Option<&FullText>,
     route: ApiRoute<'_>,
     path: &str,
     query: &str,
@@ -702,6 +736,25 @@ pub(crate) fn handle(
                 Ok(None) => not_found(format!("paper {id:?} not found")),
                 Err(e) => from_error(500, e),
             },
+        },
+        ApiRoute::PaperSearch => match parse_search_query(query) {
+            Err(e) => from_error(400, e),
+            Ok(q) => match search::search(db, &q) {
+                Ok(found) => json_ok(&SearchResponse {
+                    api_version: API_VERSION,
+                    q: q.q,
+                    k: q.k,
+                    fts_query: found.fts_query,
+                    matched: found.matched,
+                    highlight: [search::HIGHLIGHT.0, search::HIGHLIGHT.1],
+                    hits: found.hits,
+                }),
+                Err(e) => from_error(500, e),
+            },
+        },
+        ApiRoute::PaperText(raw_id) => match parse_paper_text_request(raw_id, query) {
+            Err(e) => from_error(400, e),
+            Ok(id) => fulltext::handle(db, text, id),
         },
         ApiRoute::Runs => match parse_runs_query(query) {
             Err(e) => from_error(400, e),
@@ -792,6 +845,75 @@ fn parse_paper_detail_request<'a>(
         }
     }
     Ok((raw_id, exclude_projects))
+}
+
+fn parse_paper_text_request<'a>(raw_id: &'a str, query: &str) -> Result<&'a str> {
+    if !profile::is_unversioned_arxiv_id(raw_id) {
+        bail!("invalid arXiv id: {raw_id:?}");
+    }
+    if let Some(pair) = query.split('&').find(|p| !p.is_empty()) {
+        let (k, _) = pair.split_once('=').unwrap_or((pair, ""));
+        bail!("unknown parameter {:?}", decode(k)?);
+    }
+    Ok(raw_id)
+}
+
+/// Parse `GET /api/v1/papers/search`: `q` (required), `k` (1 to
+/// [`search::MAX_K`], default [`search::DEFAULT_K`]), `category`, `since`
+/// and `until` (`YYYY-MM-DD`, v1 submission day, inclusive).
+fn parse_search_query(query: &str) -> Result<SearchQuery> {
+    let mut q = None;
+    let mut k = search::DEFAULT_K;
+    let mut category = None;
+    let mut since = None;
+    let mut until = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode(key)?;
+        let v = decode(v)?;
+        let trimmed = v.trim();
+        let set = (!trimmed.is_empty()).then_some(trimmed);
+        match key.as_str() {
+            "q" => {
+                if trimmed.len() > search::MAX_QUERY_BYTES {
+                    bail!("q must be at most {} bytes", search::MAX_QUERY_BYTES);
+                }
+                q = set.map(str::to_string);
+            }
+            "k" => {
+                k = trimmed
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=search::MAX_K).contains(n))
+                    .with_context(|| {
+                        format!(
+                            "k must be a whole number from 1 to {}: {trimmed:?}",
+                            search::MAX_K
+                        )
+                    })?;
+            }
+            "category" => {
+                if trimmed.len() > 64 {
+                    bail!("category must be at most 64 bytes");
+                }
+                category = set.map(str::to_string);
+            }
+            "since" => since = set.map(parse_day).transpose()?,
+            "until" => until = set.map(parse_day).transpose()?,
+            _ => bail!("unknown parameter {key:?}"),
+        }
+    }
+    let q = q.context("q is required: the words to search titles and abstracts for")?;
+    if search::fts_queries(&q).is_none() {
+        bail!("q has no word to search for: {q:?}");
+    }
+    Ok(SearchQuery {
+        q,
+        k,
+        category,
+        since,
+        until,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
