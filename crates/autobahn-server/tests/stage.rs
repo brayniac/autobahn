@@ -1167,6 +1167,76 @@ async fn only_the_first_lease_ending_event_counts() {
     expect(&w, &e, "review", "not yet recorded", false).await;
 }
 
+/// A rework job's stretch on an accepted task, then an edit by alice, then
+/// a release with no lease and no handoff (not forced over anyone, so it
+/// would open the gate if the stretch were still open).
+#[tokio::test]
+async fn a_state_change_by_update_task_ends_the_job_stretch() {
+    let w = world().await;
+    let t = accepted_task(&w, "rework, state changed by hand", 1).await;
+    claim_job(&w, &t, 2).await;
+    // The state change clears the job's lease and ends its stretch: the job
+    // may still upload its attempt, so the gate stays shut.
+    set_state(&w, &t, TaskState::Review).await;
+    w.svc
+        .release_task(&w.alice, &t, Some(TaskState::Review), None, None, true)
+        .await
+        .unwrap();
+    expect(&w, &t, "review", "not yet recorded", false).await;
+}
+
+#[tokio::test]
+async fn an_edit_without_a_state_change_does_not_end_the_job_stretch() {
+    let w = world().await;
+    let t = accepted_task(&w, "rework, title edited", 1).await;
+    claim_job(&w, &t, 2).await;
+    patch(
+        &w,
+        &t,
+        TaskPatch {
+            title: Some("rework, title edited again".into()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    // The job is then canceled before its worker ran (no handoff): that
+    // release is the first lease-ending event, so the claim records no
+    // attempt and the accepted task reads merge again.
+    w.svc
+        .release_task_job(
+            &w.pi,
+            &t,
+            Some(TaskState::Review),
+            None,
+            None,
+            false,
+            Some(&job(2)),
+            Some(JobOutcome::Canceled),
+        )
+        .await
+        .unwrap();
+    expect(&w, &t, "merge", "accepted", false).await;
+}
+
+#[tokio::test]
+async fn a_needs_owner_label_on_an_accepted_task_keeps_merge() {
+    // The label alone does not make a task needs-you (AB-3986): an accepted
+    // task in review with it is merge, flagged by needs_owner.
+    let w = world().await;
+    let t = accepted_task(&w, "accepted, labelled", 1).await;
+    patch(
+        &w,
+        &t,
+        TaskPatch {
+            labels: Some(vec!["needs-owner".into()]),
+            ..Default::default()
+        },
+    )
+    .await;
+    expect(&w, &t, "merge", "unmerged", true).await;
+}
+
 #[tokio::test]
 async fn an_accepted_failed_attempt_does_not_open_the_gate() {
     let w = world().await;

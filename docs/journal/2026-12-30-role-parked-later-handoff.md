@@ -44,7 +44,7 @@ job".
   `dispatch_job` after `get_task` and before the claim, for every dispatch
   with no role.
 - `plugins/autobahn-skills/skills/experiment/SKILL.md`: the hand dispatch
-  names `role` and the drop line; autobahn-skills 0.4.29.
+  names `role` and the drop line; autobahn-skills 0.4.30.
 
 ## Decisions
 

@@ -58,7 +58,9 @@ the CHANGELOG. Say so in a commit message of the branch with a line
 `Journal: not needed, because <reason>` or
 `Changelog: not needed, because <reason>`. The script prints the reason, and
 the reviewer reads it. A line with no reason does not count. A waiver counts
-only once it is committed, so commit it and then run the script again.
+only once it is committed, so commit it and then run the script again. A
+waiver is for a branch that has no such change at all; do not add one to a
+later commit of a branch that has the entry.
 
 Only the worker runs the script; the supervisor does not, because a worker can
 edit it. `scripts/test-pre-handoff` tests it and runs in rack-ci.

@@ -385,34 +385,40 @@ impl Mcp {
         }
     }
 
-    /// Record `session` every `LEAD_USAGE_INTERVAL`, for the project of
-    /// the latest call that recorded it, until this process exits or a
-    /// call without a session id switches away from `asked` (the session it
-    /// asked for) to another session ([`crate::lead_usage::LeadCadence::follow`]).
-    /// One timer per session. Runs in its own task, so no tool call waits
-    /// on it; a failed recording is reported on stderr and tried again at
-    /// the next interval, and the next call sends what it missed.
+    /// Record `session` every `LEAD_USAGE_INTERVAL`, for the project of the
+    /// latest call that recorded it, until this process exits or a call
+    /// without a session id switches away from `asked` (the session it
+    /// asked for) to another session
+    /// ([`crate::lead_usage::LeadCadence::follow`]). Each recording renews
+    /// the session's lead lease while the latest message of the session or
+    /// of one of its subagents is within `LEAD_QUIET_LIMIT`. One timer per
+    /// session. Runs in its own task, so no tool call waits on it; a failed
+    /// recording is reported on stderr and tried again at the next
+    /// interval, and the next call sends what it missed.
     fn start_lead_cadence(&self, profile: PathBuf, project: String, asked: &str, session: String) {
         let Some(generation) = self.lead_cadence.follow(asked, &session, &project) else {
             return;
         };
         let this = self.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(crate::lead_usage::LEAD_USAGE_INTERVAL).await;
-                let Some(project) = this.lead_cadence.project(&session, generation) else {
-                    return;
-                };
-                if let Err(e) = this
-                    .client()
-                    .record_lead_usage(&profile, &project, &session)
-                    .await
-                {
-                    eprintln!(
-                        "autobahn-client: recording lead usage of {session} for {project}: {e:#}"
-                    );
-                }
-            }
+            crate::lead_usage::record_on_cadence(
+                &this.lead_cadence,
+                &session,
+                generation,
+                crate::lead_usage::LEAD_USAGE_INTERVAL,
+                crate::lead_usage::now_ms,
+                &profile,
+                || this.client(),
+                |project, r| {
+                    if let Err(e) = r {
+                        eprintln!(
+                            "autobahn-client: recording lead usage of {session} for {project}: \
+                             {e:#}"
+                        );
+                    }
+                },
+            )
+            .await
         });
     }
 
@@ -753,7 +759,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's transcript - Claude Code's under the profile (CLAUDE_CONFIG_DIR, else ~/.claude), or, for a lead running under pi, pi's session file (*_<session id>.jsonl in PI_CODING_AGENT_SESSION_DIR or one level down when that is set, else in <agent dir>/sessions/*/ with the agent dir from PI_CODING_AGENT_DIR, else ~/.pi/agent; a session stored elsewhere with pi's --session-dir or sessionDir setting is not found) - after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice; in a forked pi session, the messages copied from its parent are not counted (they count when the session they came from is recorded, by a call with its id). After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. A session_id given is recorded as given. Under pi, session_id is required: run `echo $PI_SESSION_ID` with the shell tool and pass the result, because pi does not give its MCP servers the session id. With none, the default session is CLAUDE_CODE_SESSION_ID, and the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id), and when that is not the default (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. Under pi there is no default, and a call without session_id fails. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices; for a pi transcript it is the cost pi reports."
+        description = "Record this lead session's token usage for a project: reads the session's transcript - Claude Code's under the profile (CLAUDE_CONFIG_DIR, else ~/.claude), or, for a lead running under pi, pi's session file (*_<session id>.jsonl in PI_CODING_AGENT_SESSION_DIR or one level down when that is set, else in <agent dir>/sessions/*/ with the agent dir from PI_CODING_AGENT_DIR, else ~/.pi/agent; a session stored elsewhere with pi's --session-dir or sessionDir setting is not found) - after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice; in a forked pi session, the messages copied from its parent are not counted (they count when the session they came from is recorded, by a call with its id). After the first call, this server records the session again every 10 minutes in the background until it exits, for the project of the latest call. Each recording renews the session's lead lease (lease_renewed says whether it held one), also with no new message, but the background one only while the session or one of its subagents has a message from the last 2 hours. A session_id given is recorded as given. Under pi, session_id is required: run `echo $PI_SESSION_ID` with the shell tool and pass the result, because pi does not give its MCP servers the session id. With none, the default session is CLAUDE_CODE_SESSION_ID, and the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id), and when that is not the default (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. Under pi there is no default, and a call without session_id fails. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices; for a pi transcript it is the cost pi reports."
     )]
     async fn record_lead_usage(
         &self,

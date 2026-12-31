@@ -891,7 +891,7 @@ async fn the_board_shows_the_inbox_apart() {
     }
     let triage = task_by(&w, &w.scout, "RES", "Triage", TaskState::Ready).await;
 
-    let data = page_data(&w, "/p/RES").await;
+    let data = page_data(&w, "/p/RES?view=board").await;
     assert_eq!(
         column_titles(&data),
         [
@@ -922,7 +922,7 @@ async fn the_board_shows_the_inbox_apart() {
     assert_eq!(inbox["cards"].as_array().unwrap().len(), 23);
     assert!(inbox["more"].is_null());
     assert_eq!(data["proposed_filter"], "Inbox only");
-    assert_eq!(data["proposed_clear_href"], "/p/RES");
+    assert_eq!(data["proposed_clear_href"], "/p/RES?view=board");
     assert!(data["proposed_note"].is_null());
 
     let data = page_data(&w, "/p/RES?proposed=false").await;
@@ -942,7 +942,7 @@ async fn the_board_shows_the_inbox_apart() {
     assert!(column(&data, "Inbox").is_none());
     assert_eq!(column(&data, "Backlog").unwrap()["count"], 0);
 
-    for q in ["?state=backlog", "?ws=-"] {
+    for q in ["?state=backlog", "?view=board&ws=-"] {
         let data = page_data(&w, &format!("/p/RES{q}")).await;
         assert!(column(&data, "Inbox").is_none(), "{q}: {data}");
         let back = column(&data, "Backlog").unwrap();
