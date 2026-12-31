@@ -132,6 +132,7 @@ const DATA: ProjectData = {
       kind: "task_created",
       task: "WEB-1",
       doc: null,
+      summary: "created in ready",
       data: "{}",
     },
     {
@@ -140,6 +141,7 @@ const DATA: ProjectData = {
       kind: "doc_written",
       task: null,
       doc: { project: "WEB", path: "notes/a b.md" },
+      summary: "doc written, version 2",
       data: "",
     },
   ],
