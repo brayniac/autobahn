@@ -24,15 +24,17 @@ scan runs, the response ladder, and the threshold and silence settings.
 - Design note: [docs/stuck-scan.md](../stuck-scan.md).
 - `crates/autobahn-server/migrations/0036_stuck_scan.sql`: three tables.
   `stuck_findings` has at most one open row per (project, detector,
-  subject). `stuck_silences` holds the per-project silences. `stuck_scans`
-  keeps the newest 100 scans.
+  subject), and `quiet` for a finding filed without a push.
+  `stuck_silences` holds the per-project silences. `stuck_scans` keeps the
+  newest 100 scans, with `failed`, the projects whose detectors failed.
 - `crates/autobahn-server/src/service/stuck.rs`: `Service::stuck_scan`
   with four detectors, `demand_unserved`, `ready_undemanded`,
   `attempt_untouched` and `group_idle`. The module also holds
   `stuck_report`, `stuck_report_admin`, `stuck_silence`, `StuckConfig`
-  (defaults 60, 360, 180 and 30 minutes) and `format_report`.
-  `clients.rs` gains `capable_client_alive`, and `system_actor` becomes
-  `pub(crate)`.
+  (defaults 120, 360, 720 and 30 minutes) and `format_report`.
+  `clients.rs` gains `capable_client_alive`, and `system_actor` and
+  `check_text` become `pub(crate)`. `notifications.rs` gains
+  `queue_lead_alert_linked`, a `lead_alert` with its own link.
 - `autobahn-server serve` takes `--stuck-scan-minutes` (default 5, 0 off)
   and `--stuck-threshold DETECTOR=MINUTES`, and runs the scan on its own
   interval (`main.rs`). A new command, `autobahn-server stuck`, prints the
@@ -44,36 +46,52 @@ scan runs, the response ladder, and the threshold and silence settings.
   and have summaries (`event_summary.rs`).
 - `docs/design.md` MCP tools table row; CHANGELOG.
 
-Tests, in `crates/autobahn-server/tests/stuck.rs`. Each detector has a
-test with the stuck shape, checked one minute before and at its threshold:
+Tests, in `crates/autobahn-server/tests/stuck.rs` (27). Each detector has
+a test with the stuck shape, checked one minute before and at its
+threshold:
 
-- `demand_unserved_files_demand_no_lead_has_acted_on_for_an_hour`
+- `demand_unserved_files_demand_no_lead_has_acted_on_for_two_hours`
 - `ready_undemanded_files_ready_work_no_demand_reports`
 - `attempt_untouched_files_a_finished_job_nobody_reviewed`
 - `group_idle_files_an_open_group_with_no_job_and_no_activity`
 
-Each also has a test with the healthy shape next to it:
+Each also has tests with the healthy shapes next to it, one condition of
+the detector's query each, so that removing the condition fails a test:
 
 - `demand_unserved_is_quiet_while_a_lead_runs_or_no_client_is_alive`
-- `ready_undemanded_is_quiet_with_demand_a_lead_or_leads_off`
-- `attempt_untouched_is_quiet_once_reviewed_or_touched`
-- `group_idle_is_quiet_while_a_slot_runs`
+- `a_lead_detector_does_not_run_with_leads_off`
+- `ready_undemanded_is_not_filed_while_other_demand_or_a_lead_runs`
+- `ready_undemanded_leaves_out_what_is_not_waiting_ready_work` (proposed,
+  held, `needs-owner`, backlog, a running group, a group that ended
+  recently; it asserts that WEB has no demand, so no other demand hides a
+  check)
+- `attempt_untouched_waits_for_the_lead_and_counts_from_its_end`
+- `attempt_untouched_is_quiet_once_reviewed_or_touched` (send-back by
+  another actor and by the job's own token, blocked, canceled, done, a
+  review row alone)
+- `attempt_untouched_reads_the_newest_attempt_and_ignores_the_sweep`
+- `attempt_untouched_is_quiet_while_its_group_runs`
+- `group_idle_is_quiet_while_a_slot_is_claimed` (the task's lease has
+  lapsed, so only the claimed-slot check keeps it quiet)
+- `group_idle_is_quiet_while_its_task_is_held_or_moving`
 
-The other tests:
+Pushes, failures, silences and the report:
 
-- `a_silenced_detector_is_honored_per_project` checks the silence, that
-  it clears the open finding, that the other detectors still run, and
-  that lifting it brings the detector back.
-- `a_held_actor_cannot_silence`.
-- `the_report_shows_the_last_scan_to_those_who_see_the_project`.
-- `a_paused_project_has_its_findings_cleared`.
-- Two threshold tests.
-- `http::stuck_over_mcp_and_http`.
+- `ready_undemanded_two_lead_cycles_push_once`
+- `the_first_scan_files_quietly_in_one_event`
+- `the_same_shape_seen_again_is_not_pushed_again`
+- `a_merged_project_s_finding_is_not_pushed_again`
+- `a_lost_push_is_sent_by_the_next_scan`
+- `a_failing_project_is_counted_and_the_scan_goes_on`
+- `a_silenced_detector_is_honored_per_project` (with the control-character
+  refusal)
+- `a_held_actor_or_a_job_worker_cannot_silence`
+- `the_report_shows_the_last_scan_to_those_who_see_the_project`
+- `a_paused_project_has_its_findings_cleared`
+- Two threshold tests, and `http::stuck_over_mcp_and_http`.
 
-The filing test also checks the `stuck_found` event: its detector, its
-`action`, and the one notification per project. The `attempt_untouched`
-test checks that the event clearing a finding is not written to a task a
-job has just claimed.
+The `stuck_events` helper fails any test that finds a stuck event on a
+task.
 
 Verification is recorded under Verification below.
 
@@ -85,19 +103,43 @@ Verification is recorded under Verification below.
   group or a lead session. A person or a lead has to choose which of those
   to make. The client's own sessions are where a self-heal is the
   service's own act. `docs/stuck-scan.md` has the ladder.
-- **Filing is a `stuck_findings` row, a `stuck_found` event and one
-  `lead_alert` notification per project per scan.** The row and the
-  `stuck_cleared` event follow the pattern of `lead_alerts`
-  (`check_lead_alerts`, `clients.rs`). Pushing once per project per scan
-  keeps the first scan after a deploy from sending one push per task. The
-  attention feed was not used, because a new attention kind changes the
-  output of `attention` that every client reads. Reopen when the
-  attention-feed blocked-kind task lands; it is the intended surface.
-- **`demand_unserved` requires a capable client alive.** Otherwise
-  `check_lead_alerts` already raises its no-capable-client alert, and
-  filing the same thing twice would be noise. The server cannot read a
-  client's daily cap, so a project that has used its day's launches is
-  filed. That is still demand nobody served.
+- **Filing is a `stuck_findings` row per finding, one `stuck_found` event
+  per project per scan, and one `lead_alert` push per project for the
+  findings not pushed yet.** The row and the cleared event follow the
+  pattern of `lead_alerts` (`check_lead_alerts`, `clients.rs`). The first
+  version wrote one event per finding, on its task: the first scan on a
+  server with many old tasks would fill the project brief's 20 recent
+  events with them. One event per project per scan names the first ten
+  findings and counts the rest. The attention feed was not used, because a
+  new attention kind changes the output of `attention` that every client
+  reads. Reopen when the attention-feed blocked-kind task lands; it is the
+  intended surface.
+- **A finding is pushed once.** Each push reaches the owner's phone. The
+  review of the first version found that `ready_undemanded` read "not
+  evaluated now" (a lead runs, other demand exists) as "gone", so each lead
+  session cleared every finding and filed it again with a push. A detector
+  now reports each matching subject with whether it may be filed now; an
+  open finding stays while its subject matches. A finding whose detector,
+  subject and `since` match a cleared one is filed quiet, as is everything
+  the first scan files. The push is sent from the table (open, not quiet,
+  no notification), so a push lost to an error goes with the next scan.
+- **The push links to `/activity`.** The inbox shows no findings, and the
+  activity page lists the `stuck_found` events, as catch-up kinds. A web
+  view of the findings themselves is left to do.
+- **A failing project does not stop the scan.** It is logged and counted
+  in `failed`, which the report shows, and the scan row is always written.
+- **A non-admin sees the last scan's times and the open findings it can
+  see, not the counts over every customer's projects.**
+- **`demand_unserved` is filed only while a capable client is alive.**
+  Otherwise `check_lead_alerts` already raises its no-capable-client
+  alert, and filing the same thing twice would be noise; an open finding
+  stays. The server cannot read a client's daily cap, so a project that has
+  used its day's launches is filed. That is still demand nobody served.
+- **`demand_unserved` defaults to 120 minutes.** The client holds back
+  demand left over from a clean lead end for `stale_demand_minutes`
+  (default 60, `DEFAULT_LEADS_STALE_DEMAND_MINUTES`,
+  `crates/autobahn-client/src/config.rs`) and waits `min_gap_minutes`
+  (default 30) between launches; at 60 the scan filed every such hold.
 - **`demand_unserved` counts from the later of the oldest reason and the
   last lead's end.** A lead that ran and ended clean may have deferred the
   reason on purpose (AB-3981, AB-4263). The scan waits a full threshold
@@ -112,9 +154,18 @@ Verification is recorded under Verification below.
   compared times. With `>` it missed an edit in the same millisecond, and
   with `>=` it counted the task's creation in the same millisecond. The
   test clock showed both. The time is the fallback for an attempt with no
-  such event, such as a backfill. Events with no actor (lease sweeps, the
-  scan's own) and events by the attempt's actor (the job's release) do
-  not count.
+  such event, such as a backfill.
+- **`attempt_untouched` leaves out only the job's own events.** The first
+  version left out every event by the attempt's actor, so where a lead and
+  a worker share a token a send-back was not seen. Now the job's own events
+  run up to its `task_released`; after it, any actor's event is a touch.
+  Events with no actor (lease sweeps) never are. A job whose lease ran out
+  has no release, and then only another actor's event counts.
+- **`attempt_untouched` waits for the lead and defaults to 12 hours.** A
+  review here often takes more than 3 hours, and an attended lead without a
+  lease on the task leaves no other sign. It is not filed while the lead
+  lease is held, and it counts from the later of the attempt and the last
+  lead's end.
 - **Blocked tasks are left out of `attempt_untouched`.** A blocked task
   waits on purpose. A parked experiment, for example, has an attempt and
   can wait for hours.
@@ -122,9 +173,10 @@ Verification is recorded under Verification below.
   matches the task ("threshold in config with a default, and a way to
   silence one per project"). Reopen if a project needs a different
   threshold, not just none.
-- **An event goes on a task only if no live lease holds it, checked in the
-  same transaction.** That keeps the standing rule even if the task is
-  claimed between the scan's read and its write.
+- **The scan's events go on the project, never on a task.** The first
+  version attached an event to a task when no live lease held it, checked
+  in the same transaction. With one event per project per scan there is
+  no task to attach it to, and the standing rule holds without the check.
 
 ## Ruled out
 
@@ -135,8 +187,11 @@ Verification is recorded under Verification below.
 - **Running the scan in the one-minute sweep loop.** Its interval is fixed,
   and the scan's should be configurable. It got its own interval.
 - **One finding per project for `ready_undemanded`.** Per-task findings
-  clear one by one and name the task, so an event can be attached to it.
-  The notification is still one per project.
+  clear one by one and name the task. The event and the push are still
+  one per project.
+- **Per-project thresholds.** The lead's answer for round 2: thresholds
+  stay per server. Reopen if a project needs a different threshold, not
+  just none.
 
 ## Verification
 

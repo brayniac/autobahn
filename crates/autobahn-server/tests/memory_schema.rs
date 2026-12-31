@@ -730,6 +730,7 @@ async fn snapshot(pool: &SqlitePool) -> Vec<String> {
 const ROLLBACK: &[&str] = &[
     "DROP TABLE stuck_scans",
     "DROP TABLE stuck_silences",
+    "DROP INDEX stuck_findings_subject",
     "DROP INDEX stuck_findings_project",
     "DROP INDEX stuck_findings_open",
     "DROP TABLE stuck_findings",

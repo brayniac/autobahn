@@ -433,15 +433,18 @@ async fn demand_unserved_is_quiet_while_a_lead_runs_or_no_client_is_alive() {
 #[tokio::test]
 async fn a_lead_detector_does_not_run_with_leads_off() {
     let w = world().await;
-    let t = task(&w, "to review").await;
-    set_state(&w, &t, TaskState::Review).await;
+    // Only old ready work, and no demand: ready_undemanded would file it.
     task(&w, "ready").await;
     leads_enabled(&w, false).await;
     w.clock.advance(7 * HOUR);
+    assert_no_demand(&w).await;
+    assert!(scan(&w, "ready_undemanded").await.is_empty());
+    let t = task(&w, "to review").await;
+    set_state(&w, &t, TaskState::Review).await;
+    w.clock.advance(3 * HOUR);
     client_alive(&w).await;
     w.svc.stuck_scan(&w.cfg).await.unwrap();
     assert!(open(&w, "demand_unserved").await.is_empty());
-    assert!(open(&w, "ready_undemanded").await.is_empty());
     // Back on: both file. Off again: both clear as lead_disabled.
     leads_enabled(&w, true).await;
     w.svc.stuck_scan(&w.cfg).await.unwrap();
