@@ -774,9 +774,11 @@ fn a_project_two_profiles_post_to_names_the_profile() {
         deadline: None,
         ref_retry_for: post::REF_RETRY_FOR,
     };
-    // One paper both SCHED profiles flag, and one GPU's own.
+    // A paper for each SCHED profile (a paper both flag gets one task: see
+    // `two_profiles_flagging_one_paper_into_one_project_share_a_task`), and
+    // one GPU's own.
     s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
-    s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
+    s.flag("2612.00003", "gpukern", "weak", "2026-12-15");
     s.flag("2612.00002", "telemetry", "weak", "2026-12-15");
     assert_eq!(post_with(&s, &fake, &both).created, 3);
     let created = fake.calls("create_task");
@@ -796,7 +798,12 @@ fn a_project_two_profiles_post_to_names_the_profile() {
         assert_eq!(
             call["title"],
             json!(format!(
-                "research: [{profile}] A paper on paging, 2612.00001"
+                "research: [{profile}] A paper on paging, {}",
+                if profile == "scheduler" {
+                    "2612.00001"
+                } else {
+                    "2612.00003"
+                }
             ))
         );
         let body = call["body"].as_str().unwrap();
@@ -4549,4 +4556,120 @@ fn against_an_older_serve() {
         .query_row("SELECT count(*) FROM feedback", [], |r| r.get(0))
         .unwrap();
     assert_eq!(answers, 2);
+}
+
+/// A plan with `scheduler` and `gpukern` posting to `sched` and `gpu` keys.
+fn plan_to(scheduler: &str, gpukern: &str) -> PostPlan {
+    PostPlan {
+        projects: BTreeMap::from([
+            ("scheduler".to_string(), scheduler.to_string()),
+            ("gpukern".to_string(), gpukern.to_string()),
+        ]),
+        ..plan("2026-12-15")
+    }
+}
+
+/// `posted.kind` and `posted.task_ref` of a pair.
+fn posted_link(s: &Setup, id: &str, profile: &str) -> (String, Option<String>) {
+    s.conn()
+        .query_row(
+            "SELECT kind, task_ref FROM posted WHERE paper_id = ?1 AND profile = ?2",
+            params![id, profile],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// Two profiles posting to one project and flagging one paper get one task.
+/// The second pair's row links to the first's task, a stronger verdict
+/// raises it once, and later runs do nothing.
+#[test]
+fn two_profiles_flagging_one_paper_into_one_project_share_a_task() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-15");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked, r.raised), (2, 1, 0));
+    assert_eq!(fake.calls("create_task").len(), 2);
+    let (kind, task_ref) = posted_link(&s, "2612.00001", "gpukern");
+    assert_eq!((kind.as_str(), task_ref), ("link:scheduler", None));
+    assert_eq!(
+        s.task_ref("2612.00001", "scheduler").as_deref(),
+        Some("SCHED-1")
+    );
+
+    // The link is not tried again, and creates nothing.
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked, r.raised, r.failed), (0, 0, 0, 0));
+    assert_eq!(fake.calls("create_task").len(), 2);
+
+    // The second profile's flag turns strong: the shared task is raised.
+    s.flag("2612.00001", "gpukern", "strong", "2026-12-17");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.raised), (0, 1));
+    assert_eq!(
+        fake.calls("update_task"),
+        vec![json!({"task": "SCHED-1", "priority": 2})]
+    );
+    assert_eq!(posted_verdict(&s, "2612.00001", "gpukern"), "strong");
+    assert_eq!(posted_verdict(&s, "2612.00001", "scheduler"), "strong");
+    // Neither pair's own weak-to-strong flag raises it a second time.
+    s.flag("2612.00001", "scheduler", "strong", "2026-12-17");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!(r.raised, 0);
+    assert_eq!(fake.calls("update_task").len(), 1);
+}
+
+/// A flag that is already stronger than the shared task when the link is
+/// made raises the task in the same run.
+#[test]
+fn a_stronger_second_profile_raises_the_existing_task_when_it_links() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    // scheduler's judgement is older, so its task is created first.
+    judge_under(
+        &s.path,
+        "2612.00001",
+        "scheduler",
+        "m",
+        "hash1",
+        "weak",
+        "2026-12-15T00:00:00Z",
+    );
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "strong", "2026-12-16");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked, r.raised), (1, 1, 1));
+    assert_eq!(
+        fake.calls("update_task"),
+        vec![json!({"task": "SCHED-1", "priority": 2})]
+    );
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!(posted_verdict(&s, "2612.00001", "gpukern"), "strong");
+    assert_eq!(posted_verdict(&s, "2612.00001", "scheduler"), "strong");
+}
+
+/// Two profiles posting to different projects still get a task each.
+#[test]
+fn two_profiles_flagging_one_paper_into_different_projects_get_two_tasks() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let split = plan_to("SCHED", "GPU");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
+    let r = post_with(&s, &fake, &split);
+    assert_eq!((r.created, r.linked), (2, 0));
+    assert_eq!(fake.calls("create_task").len(), 2);
+    assert_eq!(
+        s.task_ref("2612.00001", "scheduler").as_deref(),
+        Some("SCHED-1")
+    );
+    assert_eq!(
+        s.task_ref("2612.00001", "gpukern").as_deref(),
+        Some("GPU-1")
+    );
 }

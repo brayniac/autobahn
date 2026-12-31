@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use crate::autobahn::{CallError, Client};
 use crate::db::Db;
 use crate::write::{
-    self, Conflict, Counts, FeedbackRecordArgs, Inserted, PostedRaiseArgs, PostedRowArgs,
-    PostedSetTaskRefArgs, PostedStampArgs, Retry, Target,
+    self, Conflict, Counts, FeedbackRecordArgs, Inserted, PostedLinkArgs, PostedRaiseArgs,
+    PostedRowArgs, PostedSetTaskRefArgs, PostedStampArgs, Retry, Target,
 };
 
 /// Label every posted task carries.
@@ -131,6 +131,11 @@ pub struct PostReport {
     pub recovered: usize,
     /// Tasks raised to priority 2 because their weak flag turned strong.
     pub raised: usize,
+    /// Pairs not given a task of their own because another profile's task
+    /// for the same paper is in the same project; the pair's row links to
+    /// it. Counted when the link is made, not when a later strong flag
+    /// raises the linked task.
+    pub linked: usize,
     /// Pairs not posted this run because a call or a `posted` insert failed.
     /// A failed call is tried again by a run 30 minutes or more later; a
     /// failed `posted` insert leaves no row and is tried by the next run. Old
@@ -178,14 +183,31 @@ pub struct PostReport {
 }
 
 impl PostReport {
+    fn tally(&mut self, done: Created) {
+        match done {
+            Created::Task => self.created += 1,
+            Created::Linked(raise) => {
+                self.linked += 1;
+                match raise {
+                    Some(Raise::Raised) => self.raised += 1,
+                    Some(Raise::AlreadyHigh) => self.already_high += 1,
+                    Some(Raise::Missing) => self.missing += 1,
+                    None => {}
+                }
+            }
+        }
+    }
+
     /// The line `match post` prints at the end of a run that is not a dry
     /// run.
     pub fn summary(&self, model: &str) -> String {
         let mut s = format!(
-            "created {} tasks, found {} created by an earlier run, raised {} to priority 2 \
+            "created {} tasks, linked {} pairs to another profile's task for the same paper, \
+             found {} created by an earlier run, raised {} to priority 2 \
              ({} already at 2 or lower, {} not found); {} failed, {} raises failed; \
              {} pairs flagged by models other than {model} are not posted",
             self.created,
+            self.linked,
             self.recovered,
             self.raised,
             self.already_high,
@@ -338,12 +360,30 @@ impl PostWrites<'_> {
         )
     }
 
+    /// Link the pair's row to `link_of`'s task, which stands for the pair's.
+    fn link(&mut self, args: &PostedLinkArgs) -> Result<()> {
+        let retry = self.bounded()?;
+        let db = self.db;
+        self.client.write(
+            "posted.link",
+            args,
+            retry,
+            || posted_link(&db.conn, args).map(drop),
+            |_| Ok(()),
+        )
+    }
+
     /// Record that the pair's task is at priority 2 or needs no raise.
     fn raised(&mut self, c: &Candidate) -> Result<()> {
+        self.raised_pair(&c.paper_id, &c.profile)
+    }
+
+    /// [`PostWrites::raised`] for a pair named by its key.
+    fn raised_pair(&mut self, paper_id: &str, profile: &str) -> Result<()> {
         let retry = self.bounded()?;
         let args = PostedRaiseArgs {
-            paper_id: c.paper_id.clone(),
-            profile: c.profile.clone(),
+            paper_id: paper_id.to_string(),
+            profile: profile.to_string(),
         };
         let db = self.db;
         self.client.write(
@@ -443,6 +483,28 @@ pub(crate) fn posted_prepare(conn: &rusqlite::Connection, a: &PostedRowArgs) -> 
         "UPDATE posted SET verdict = ?3, prompt = ?4, posted_at = ?5
          WHERE paper_id = ?1 AND profile = ?2",
         params![a.paper_id, a.profile, a.verdict, a.prompt, a.posted_at],
+    )?)
+}
+
+/// The kind of a row linked to `profile`'s task: `link:<profile>`.
+fn link_kind(profile: &str) -> String {
+    format!("link:{profile}")
+}
+
+/// `posted.link` on `conn`: turn the pair's row, which has no task, into a
+/// link to `a.link_of`'s task. Rows changed.
+pub(crate) fn posted_link(conn: &rusqlite::Connection, a: &PostedLinkArgs) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE posted SET kind = ?3, verdict = ?4, prompt = ?5, posted_at = ?6
+         WHERE paper_id = ?1 AND profile = ?2 AND task_ref IS NULL",
+        params![
+            a.paper_id,
+            a.profile,
+            link_kind(&a.link_of),
+            a.verdict,
+            a.prompt,
+            a.posted_at
+        ],
     )?)
 }
 
@@ -569,19 +631,22 @@ macro_rules! not_reported_before {
 /// [`FLAGS_INDEX`], or SQLite does not use the partial index.
 pub const CANDIDATES: &str = concat!(
     "SELECT j.paper_id, j.verdict, j.judged_at, coalesce(p.title, ''),
-            coalesce(p.abstract, ''), x.paper_id IS NOT NULL, x.task_ref,
-            x.verdict, x.posted_at
+            coalesce(p.abstract, ''), x.paper_id IS NOT NULL,
+            coalesce(x.task_ref, h.task_ref), x.verdict, x.posted_at
      FROM judgements j
      JOIN papers p ON p.id = j.paper_id
      LEFT JOIN posted x ON x.paper_id = j.paper_id AND x.profile = j.profile
+     LEFT JOIN posted h ON h.paper_id = x.paper_id AND x.kind = 'link:' || h.profile
      WHERE j.model = ?1 AND j.profile = ?2 AND j.prompt = ?3
        AND j.verdict IN ('strong', 'weak')
        AND p.deleted = 0
        AND ((x.paper_id IS NULL AND ",
     not_reported_before!("j"),
     ")
-            OR (x.task_ref IS NOT NULL AND x.verdict = 'weak' AND j.verdict = 'strong'
-                AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.task_ref = x.task_ref)))"
+            OR (coalesce(x.task_ref, h.task_ref) IS NOT NULL
+                AND x.verdict = 'weak' AND j.verdict = 'strong'
+                AND NOT EXISTS (SELECT 1 FROM feedback f
+                                WHERE f.task_ref = coalesce(x.task_ref, h.task_ref))))"
 );
 
 /// The pair `?5`'s flag by model `?1` under profile `?2`'s current prompt
@@ -948,8 +1013,19 @@ pub fn run_post(
             Action::Create => w
                 .insert_row(&c, prompt, clock())
                 .map_err(CallError::from)
-                .and_then(|()| create(&mut w, client, project, &c, prompt, named, clock()))
-                .map(|()| r.created += 1),
+                .and_then(|()| {
+                    create(
+                        &mut w,
+                        client,
+                        &mut projects,
+                        project,
+                        &c,
+                        prompt,
+                        named,
+                        clock(),
+                    )
+                })
+                .map(|done| r.tally(done)),
             Action::Recover => w
                 .stamp(&c, clock())
                 .map_err(CallError::from)
@@ -965,10 +1041,17 @@ pub fn run_post(
                         r.recovered += 1;
                         Ok(())
                     }
-                    None if c.verdict.is_some() => {
-                        create(&mut w, client, project, &c, prompt, named, clock())
-                            .map(|()| r.created += 1)
-                    }
+                    None if c.verdict.is_some() => create(
+                        &mut w,
+                        client,
+                        &mut projects,
+                        project,
+                        &c,
+                        prompt,
+                        named,
+                        clock(),
+                    )
+                    .map(|done| r.tally(done)),
                     None => Err(CallError::Transport(anyhow!(
                         "no task found, and the pair is not flagged under its profile's \
                          current prompt by {}, so it is not created; searching again in \
@@ -1132,7 +1215,57 @@ fn raise(
         );
     }
     w.raised(c)?;
+    // A linked pair raises the task of the pair that holds it: mark that
+    // pair's row too, so its own weak flag is not raised a second time.
+    if let Some((paper, profile)) = task_holder(w.db, task_ref)?
+        && !(paper == c.paper_id && profile == c.profile)
+    {
+        w.raised_pair(&paper, &profile)?;
+    }
     Ok(outcome)
+}
+
+/// The pair whose `posted` row has `task_ref`, if any.
+fn task_holder(db: &Db, task_ref: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .conn
+        .query_row(
+            "SELECT paper_id, profile FROM posted WHERE task_ref = ?1",
+            params![task_ref],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// What [`create`] did.
+enum Created {
+    /// A task was created.
+    Task,
+    /// Another profile's task for the paper in the same project stands for
+    /// the pair's; no task was created. Holds what raising that task did,
+    /// if the pair's flag is stronger than the one it was created for.
+    Linked(Option<Raise>),
+}
+
+/// The task another profile posted for `c`'s paper into `project`: the
+/// holder's profile, its task ref and the verdict it was created or last
+/// raised for. The oldest if there are several.
+fn project_holder(
+    db: &Db,
+    project: &str,
+    c: &Candidate,
+) -> Result<Option<(String, String, String)>> {
+    let mut stmt = db.conn.prepare(
+        "SELECT profile, task_ref, verdict FROM posted
+         WHERE paper_id = ?1 AND profile != ?2 AND kind = 'flag' AND task_ref IS NOT NULL
+         ORDER BY posted_at, profile",
+    )?;
+    let rows = stmt
+        .query_map(params![c.paper_id, c.profile], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
+    Ok(rows.into_iter().find(|(_, t, _)| project_of(t) == project))
 }
 
 /// Whether a call failed with a tool error whose message starts
@@ -1197,19 +1330,55 @@ impl Projects {
 /// ref is lost is recovered with the verdict its priority was created for.
 /// A held actor's task comes back proposed, in backlog; its ref is recorded
 /// the same way.
+#[allow(clippy::too_many_arguments)]
 fn create(
     w: &mut PostWrites,
     client: &mut Client,
+    projects: &mut Projects,
     project: &str,
     c: &Candidate,
     prompt: &str,
     named: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<(), CallError> {
+) -> Result<Created, CallError> {
     let verdict = c
         .verdict
         .as_deref()
         .context("creating a task for no flag")?;
+    if let Some((holder, task_ref, held)) = project_holder(w.db, project, c)? {
+        // Another profile's task for this paper is in the project. The
+        // pair's row records the link; if its flag is stronger and the
+        // answer is not in yet, the row is written as weak, so a failed
+        // raise is retried as any weak flag turned strong is.
+        let answered =
+            w.db.conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM feedback WHERE task_ref = ?1)",
+                    params![task_ref],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(anyhow::Error::from)?;
+        let stronger = verdict == "strong" && held == "weak" && !answered;
+        w.link(&PostedLinkArgs {
+            paper_id: c.paper_id.clone(),
+            profile: c.profile.clone(),
+            link_of: holder.clone(),
+            verdict: if stronger { "weak" } else { verdict }.to_string(),
+            prompt: prompt.to_string(),
+            posted_at: rfc3339(now),
+        })?;
+        tracing::info!(
+            "{} {}: {task_ref} of {holder} is in {project}; linked, no task created",
+            c.paper_id,
+            c.profile
+        );
+        let raised = if stronger {
+            Some(raise(w, client, projects, c, &task_ref)?)
+        } else {
+            None
+        };
+        return Ok(Created::Linked(raised));
+    }
     w.prepare(&PostedRowArgs {
         paper_id: c.paper_id.clone(),
         profile: c.profile.clone(),
@@ -1241,7 +1410,7 @@ fn create(
             c.profile
         );
     }
-    Ok(())
+    Ok(Created::Task)
 }
 
 /// The profile names whose `research-<profile>` label marks a task as
@@ -2272,6 +2441,106 @@ mod tests {
                 params![paper_id, profile, answer, at],
             )
             .unwrap();
+    }
+
+    /// A linked pair's row has no task of its own; a weak flag that turned
+    /// strong is a raise candidate on the holder's task, and a holder is
+    /// found only in the pair's own project.
+    #[test]
+    fn a_linked_pair_is_raised_on_its_holders_task() {
+        let db = Db::open_in_memory().unwrap();
+        let c = &db.conn;
+        c.execute(
+            "INSERT INTO papers (id, datestamp, submitted, title, abstract, harvested_at)
+             VALUES ('p1', '2026-12-10', '2026-12-10T10:00:00Z', 't', 'a', 'x')",
+            [],
+        )
+        .unwrap();
+        for (profile, verdict) in [("a", "weak"), ("b", "strong")] {
+            c.execute(
+                "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches,
+                                         reason, secs, judged_at)
+                 VALUES ('p1', ?1, 'm', 'h', ?2, '[]', 'r', 1, '2026-12-15T00:00:00Z')",
+                params![profile, verdict],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO posted VALUES ('p1', 'a', 'K-1', 'flag', 'weak', 'h', '2026-12-15T01:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO posted VALUES ('p1', 'b', NULL, 'flag', 'weak', 'h', '2026-12-15T02:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let cand = Candidate {
+            paper_id: "p1".into(),
+            profile: "b".into(),
+            verdict: Some("strong".into()),
+            title: String::new(),
+            abstract_text: String::new(),
+            posted_verdict: None,
+            posted_at: None,
+            judged_at: None,
+            action: Action::Create,
+        };
+        // Only a task in the pair's own project holds it.
+        assert_eq!(project_holder(&db, "K", &cand).unwrap().unwrap().1, "K-1");
+        assert!(project_holder(&db, "OTHER", &cand).unwrap().is_none());
+
+        let linked = PostedLinkArgs {
+            paper_id: "p1".into(),
+            profile: "b".into(),
+            link_of: "a".into(),
+            verdict: "weak".into(),
+            prompt: "h".into(),
+            posted_at: "2026-12-15T03:00:00Z".into(),
+        };
+        assert_eq!(posted_link(c, &linked).unwrap(), 1);
+        let kind: String = c
+            .query_row("SELECT kind FROM posted WHERE profile = 'b'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kind, "link:a");
+        // The holder's own weak flag is still weak, so only b's strong flag
+        // is a candidate, and it is a raise of K-1.
+        let plan = PostPlan {
+            post_from: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            projects: BTreeMap::from([("a".into(), "K".into()), ("b".into(), "K".into())]),
+            prompts: BTreeMap::from([("a".into(), "h".into()), ("b".into(), "h".into())]),
+            model: "m".into(),
+            skip_old: false,
+            dry_run: false,
+            writes: Target::Direct,
+            deadline: None,
+            ref_retry_for: REF_RETRY_FOR,
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let got: Vec<(String, String, bool)> = candidates(&db, &plan, today)
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.profile,
+                    c.paper_id,
+                    matches!(&c.action, Action::Raise(t) if t == "K-1"),
+                )
+            })
+            .collect();
+        assert_eq!(got, vec![("b".into(), "p1".into(), true)]);
+        // Never a recovery of the link row.
+        assert!(null_refs(&db, &plan, today).unwrap().is_empty());
+        // An answer on the holder's task ends the raise.
+        c.execute(
+            "INSERT INTO feedback (paper_id, profile, source, answer, task_ref, answered_at)
+             VALUES ('p1', 'a', 'x', 'relevant', 'K-1', '2026-12-16T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(candidates(&db, &plan, today).unwrap().is_empty());
     }
 
     /// A pair's label is its latest answer that is not `none`, and a pair is
