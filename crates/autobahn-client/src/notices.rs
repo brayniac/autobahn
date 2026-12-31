@@ -304,12 +304,16 @@ fn notice_for(id: &str, ctl: &Path, st: &State, scope: &Scope, now_ms: u64) -> O
         return Some(make(
             "supervisor_gone",
             Some(format!(
-                "no process owns this job; its record stopped in phase {}{}",
+                "no process owns this job; its record stopped in phase {}{}{}",
                 st.phase,
                 st.job
                     .error
                     .as_ref()
                     .map(|e| format!(" ({e})"))
+                    .unwrap_or_default(),
+                st.token_refused
+                    .as_ref()
+                    .map(|w| format!("; {w}"))
                     .unwrap_or_default()
             )),
             st.updated_at_ms,

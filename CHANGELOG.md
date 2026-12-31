@@ -7,6 +7,53 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a dispatch refused because no remote of the checkout
+  fetches from the repository of the task's latest handoff names the
+  handoff (id, author, time), its repository and the project's, and says
+  how to fix it: dispatch from a checkout of that repository, or record a
+  corrected handoff (`claim_task`, `write_handoff` with the right
+  `code.repo`, no `code.branch` and the old body copied over,
+  `release_task`) (AB-188). A handoff whose repository is none of the
+  project's (`repo` or `repos`, compared after normalizing) still
+  dispatches when a remote fetches from it, with a warning in the job's
+  `warnings` whose fix starts with `cancel_job` for the job. Attempt groups
+  get the same refusal and a warning whose fix starts with abandoning the
+  group; a group job that cannot look up the project's repositories starts
+  without the check, with a note in its `warnings`.
+- autobahn-client: the background recorder of a lead session's usage runs
+  every 10 minutes instead of 30, and renews the session's lead lease also
+  when the session has no new message, by sending `record_lead_usage` with
+  no window (AB-4294). A lead whose turn waits for a background reviewer
+  makes no call, so its lease expired after 30 minutes. The server refuses
+  the renewal once the lease was released, expired or taken over, and the
+  recorder ends with the client process. The background renewal stops once
+  the latest message of the session and of its subagents is 2 hours old,
+  by the messages' timestamps, not the files' modification times, and
+  starts again at the next message if the lease is still held, so a lead
+  left open does not hold the lease for good. A message stamped after now
+  does not count, nor hides the earlier ones. A subagent call the server
+  does not answer stops the later subagents but not the session's own
+  stream, so a dead server costs two retry budgets at most, not one per
+  subagent, and the next call records what was left.
+  `record_lead_usage`'s result gains
+  `lease_renewed`. autobahn-skills goes to 0.4.29: lead-resume's "Keeping
+  the lease" says what the client renews and its bound; `renew_lead`
+  before a merge, `select_attempt` and `dispatch`, after a long wait and on
+  `lease_renewed: false` once claimed stays.
+- autobahn-client: S9 recovery, branch cleanup and `complete` check a job
+  tree's `.git` before they use it, and gc's git in a sandboxed job's clone
+  runs under the job's sandbox (AB-2546). The check reads the files, not
+  git: the worktree path must not be a symlink, and `.git` must be a
+  sandboxed job's own clone or a linked worktree that the shared repository
+  registered for that path. git then runs with `GIT_DIR`, `GIT_WORK_TREE`
+  and `GIT_COMMON_DIR` set to the checked directories. S9 removes a
+  leftover `index.lock` there with no git. Branch cleanup's `update-ref`
+  runs under the job's sandbox, when it has one. A worker that rewrote
+  `.git` could make recovery remove another repository's `index.lock`, or
+  make branch cleanup detach its HEAD. Now that step is skipped with a
+  warning. gc runs no git in an own clone whose sandbox is not known or
+  cannot start: it keeps the tree and skips its build output. git in a job
+  tree runs with `GIT_NO_LAZY_FETCH=1`.
 - autobahn-client: tests only (AB-4316). An audit of every client.toml key,
   switch and environment variable against a test that reaches it through
   the parser (`docs/journal/2026-12-30-config-loader-audit.md`) found 15
@@ -17,6 +64,24 @@ package when that version is new.
   (`subscription`, `api_credit`, `idle_timeout_minutes`,
   `result_grace_seconds`, `gateway`, `needs_lease`, `autobahn_mcp_servers`),
   which nothing in a worker's client reads; the doc comment now says so.
+- autobahn-client: a job supervisor or recovery whose token the server
+  refuses (HTTP 401) says so (AB-4042). Before the push, at a release, at
+  the side-branch handoff and at recovery's `whoami`, the warning was "the
+  server did not respond", which sent the reader looking for a network
+  fault. It now reads, for example, "the server refused the token before the
+  push (HTTP 401); correct the variable WORKER_TOKEN that client.toml names
+  for worker pi-local, and restart the client; the next recovery retries
+  (...)". A worker whose token is inline is told to "correct the token
+  client.toml gives worker <name>", and a role job to correct the variable
+  that `[roles.<role>].token_env` names. The sentence, without the error, is
+  kept in `token_refused` in `state.json`, and the job's `supervisor_gone`
+  notice adds it; every recovery clears it when it starts. A repeated
+  `whoami` refusal leaves one warning. The job is still left to the next
+  recovery, as before, so a corrected token lets it finish. An unreachable
+  server keeps the old message. No warning or notice holds a token.
+
+## 0.1.37 - 2026-12-30
+
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in
   its `task_updated` event only when the value changes, as it already did for
   `labels` and `workstream` (AB-3909). A caller that resent an unchanged body
@@ -153,7 +218,8 @@ package when that version is new.
   AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
   instead of `~/.claude.json`, so the lead started without the `autobahn`
   MCP servers, could not claim its lease and died at the 3-minute timeout,
-  three in a row stopping the project. The launch now removes the variable
+  three in a row stopping the project (a stopped project needs
+  `autobahn-client leads reset`). The launch now removes the variable
   (also from the leads' tmux server's environment), and the preflight,
   the usage reading and the owner texts treat that profile as the default
   login. The preflight also checks, by name only, that the lead's login
@@ -162,6 +228,12 @@ package when that version is new.
   skipped by the routing (the `lead-tools` notice and `leads check` name
   the file and what is missing), and with none left nothing launches. A
   second profile needs a login, both servers and the plugin set up in it.
+- autobahn-client: the `lead-tools` check now ignores read errors when the
+  required MCP servers or plugin are found in another file, skips `null`
+  entries under `projects`, checks a git worktree's main checkout and
+  ancestor `.mcp.json` files, respects `disabledMcpServers` and repo
+  `enabledPlugins: false`, and refreshes the `lead-tools` notice even
+  while a lead is running or there is no demand (AB-4148).
 - autobahn-server: with web sign-in configured, an issuer spelled
   `HTTPS://` no longer skips the check that the provider's token endpoint
   and JWKS are https; the scheme is compared parsed (AB-4136).
@@ -233,7 +305,7 @@ package when that version is new.
   1,000 pairs exits 1 on any failed pair. On success the run's last line
   is now a summary with attempted, judged and failed counts (on failure
   the error follows it), so the next incident is diagnosable from the
-  daily log's tail.
+  daily log's tail. researcher goes to 0.9.10.
 - Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
   audit in `docs/web-ui-audit.md`, taken against the committed
   `seed_ui_fixture` example). The task page shows every time, History
@@ -584,6 +656,22 @@ package when that version is new.
   so the reason dated from before the group, and after a lead's clean end
   the client ignored it and started no lead for the task.
 
+- autobahn-client: an unattended lead session may dispatch only workers on
+  the subscription it was launched under or `billing = "local"` workers
+  (AB-3126). `dispatch` refuses any other worker before claiming the task,
+  with an error naming the worker's subscription and the lead's; an attempt
+  group with such a worker is refused whole. A dispatch from any other
+  caller of a worker off `[leads] subscription` carries a warning and runs.
+  A lead launch records its subscription in the session's
+  `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
+  older client has no such variable and may dispatch only local workers
+  until it is relaunched. An unattended lead's client leaves a group slot
+  or a parked experiment task off its subscription for the service or an
+  attended client: no `stopped` in the group file and no try counted.
+  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
+  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
+  Codex profile, whose lead is otherwise treated as attended.
+
 ## 0.1.36 - 2026-12-28
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
@@ -909,21 +997,6 @@ researcher to 0.9.9.
   paced limit and when the burn window opens. A reading whose reset has
   passed is now unknown (a notice, no pause) rather than a fresh window.
   Older clients refuse a client.toml with the new keys.
-- autobahn-client: an unattended lead session may dispatch only workers on
-  the subscription it was launched under or `billing = "local"` workers
-  (AB-3126). `dispatch` refuses any other worker before claiming the task,
-  with an error naming the worker's subscription and the lead's; an attempt
-  group with such a worker is refused whole. A dispatch from any other
-  caller of a worker off `[leads] subscription` carries a warning and runs.
-  A lead launch records its subscription in the session's
-  `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
-  older client has no such variable and may dispatch only local workers
-  until it is relaunched. An unattended lead's client leaves a group slot
-  or a parked experiment task off its subscription for the service or an
-  attended client: no `stopped` in the group file and no try counted.
-  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
-  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
-  Codex profile, whose lead is otherwise treated as attended.
 
 ### Changed
 
