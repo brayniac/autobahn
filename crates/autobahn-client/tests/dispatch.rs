@@ -9842,7 +9842,10 @@ async fn gc_checks_a_linked_worktree_against_its_shared_repository() {
 /// can write (AB-4850): the push check says the job pushed nothing
 /// without asking the remote. The worker set `remote.origin.uploadpack` to
 /// a command that leaves a marker; `ls-remote` in the clone outside the
-/// sandbox runs it.
+/// sandbox runs it. Recovery reaches the push check only after a finish
+/// error: the worker leaves a `.git/commondir`, so finish refuses the
+/// tree, the supervisor dies after that error, and the test removes the
+/// file before recovery runs.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
@@ -9856,16 +9859,14 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
          git add work.txt\n\
          git -c user.name=t -c user.email=t@example.com commit -q -m work\n\
          git config remote.origin.uploadpack 'touch {m}; git-upload-pack'\n\
-         sleep 2\n\
+         echo . > .git/commondir\n\
          exit 0",
         m = mark.display()
     );
     let probe = script(&s, "uploadpack.sh", &body);
     let mut o = opts(None);
-    o.hooks.exit_after = Some("after_gate".into());
+    o.hooks.exit_after = Some("after_finish_error".into());
     let (d, state) = linux_isolated(&s, worker(&probe), o);
-    // The supervisor dies after the gate, so dispatch returns an error that
-    // names the job, which recovery then takes over.
     let r = d
         .dispatch_opts(
             "WEB-1",
@@ -9890,18 +9891,35 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
             ids[0].clone()
         }
     };
-    let job = d.wait(&id, Duration::from_secs(300)).await.unwrap();
-    assert!(
-        job.phase.as_deref() == Some("done"),
-        "the job did not end: {job:?}"
-    );
-    let wt = state.path().join("jobs").join(&job.id).join("worktree");
+    let ctl = state.path().join("supervisors").join(&id);
+    let exited = ctl.join("hook-exited-after_finish_error");
+    let lock = ctl.join("supervisor.lock");
+    let t0 = std::time::Instant::now();
+    while !(exited.exists()
+        && autobahn_client::procs::try_lock_existing(&lock)
+            .unwrap()
+            .is_some())
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(300),
+            "the supervisor did not die after its finish error"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let wt = state.path().join("jobs").join(&id).join("worktree");
     assert!(wt.join(".git").is_dir(), "not an own clone");
+    std::fs::remove_file(wt.join(".git/commondir")).unwrap();
+    let job = d.wait(&id, Duration::from_secs(300)).await.unwrap();
+    assert_eq!(job.phase.as_deref(), Some("done"), "{job:?}");
     assert_ne!(
         git(&wt, &["rev-parse", "HEAD"]),
         git(&s.repo, &["rev-parse", "main"]),
         "the worker's commit is not there"
     );
+    // Recovery reached the push check: its handoff says nothing was pushed.
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let body = &hs[0].body;
+    assert!(body.contains("had not pushed the work"), "{body}");
     assert!(!mark.exists(), "recovery ran git's upload-pack from the clone's config");
     // The setup reaches the marker: `ls-remote` in the clone runs it.
     git(&wt, &["ls-remote", "origin"]);

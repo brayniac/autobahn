@@ -8224,9 +8224,10 @@ async fn recovery_of_a_worker_with_no_handoff_file_releases_to_ready() {
 }
 
 /// Recovery reads the worker's HEAD only in a tree that passes its check
-/// (AB-4850): a worker that pointed its tree's `.git` at another clone and
-/// committed there gets no "last commit" from that clone in the recovery
-/// handoff, and no push of it is looked for.
+/// (AB-4850). The worker pointed its tree's `.git` at another clone and
+/// committed there; finish refuses the tree, and the supervisor dies after
+/// that error. Recovery's handoff then names no "last commit" from that
+/// clone, and no push of it is looked for.
 #[tokio::test]
 async fn recovery_reads_no_head_through_a_clone_the_trees_git_names() {
     let s = setup().await;
@@ -8238,23 +8239,33 @@ async fn recovery_reads_no_head_through_a_clone_the_trees_git_names() {
          git -C {d} checkout --quiet -b \"$b\"\n\
          git -C {d} -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m decoy\n\
          printf 'gitdir: %s/.git\\n' {d} > .git\n\
-         touch \"$AUTOBAHN_JOB_DIR/started\"\n\
-         while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
          echo redirected worker done",
         d = decoy.display()
     );
-    let d = D::new(worker(&script(&s, "redirect.sh", &body))).build(&s);
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
-    let d2 = D::new(gated(&s)).build(&s);
-    d2.job(&job.id).await.unwrap();
-    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
-    let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let w = worker(&script(&s, "redirect.sh", &body));
+    let mut b = D::new(w.clone());
+    b.hooks.exit_after = Some("after_finish_error".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    wait_file(&ctl(&s, &id).join("hook-exited-after_finish_error"), 60).await;
+    wait_lock_free(&s, &id, 10).await;
+    let d2 = D::new(w).build(&s);
+    d2.job(&id).await.unwrap();
+    let j = wait_done(&d2, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
     let decoy_head = git(&decoy, &["rev-parse", "HEAD"]);
+    assert_ne!(
+        decoy_head,
+        git(&decoy, &["rev-parse", "origin/main"]),
+        "the worker's commit in the clone is not there"
+    );
     let t = task(&s, "WEB-1").await;
     let body = t["latest_handoff"]["body"].as_str().unwrap();
-    assert!(body.contains("redirected worker done"), "{body}");
+    assert!(body.contains("died in phase finishing"), "{body}");
+    assert!(body.contains("failed its check"), "{body}");
     assert!(!body.contains(&decoy_head), "{body}");
     assert!(!body.contains("The worker's last commit is"), "{body}");
 }
