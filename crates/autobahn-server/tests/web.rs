@@ -810,7 +810,6 @@ async fn task_page_renders_markdown_and_escapes_raw_html() {
         "<strong>reject</strong> by bob",
         // askama escapes `<` as `&#60;`.
         "the form still &#60;b&#62;fails&#60;/b&#62;",
-        "Rounds",
         "task_claimed",
     ] {
         assert!(body.contains(want), "{want} missing: {body}");
@@ -865,6 +864,103 @@ async fn task_history_escapes_the_summary() {
     // The summary's own cell, apart from the JSON in the <details>.
     let cell = "<span title=\"progress\">progress: &#60;script&#62;alert(";
     assert!(body.contains(cell), "{body}");
+}
+
+/// The task page's meta line and Usage line (W8 of docs/web-ui-redesign.md,
+/// section 4.5 items 2-3), on a manual clock: the creation age of a task
+/// made days ago, a live lease as "expires in", a lapsed one as "expired
+/// ... ago", each in a `<time datetime>`, and the usage tables in a closed
+/// `<details>` under a one-line summary.
+#[tokio::test]
+async fn task_page_meta_line_reads_ages_and_lease_expiry() {
+    let clock = Clock::manual(BADGE_START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "AGE", "Ages", "", None)
+        .await
+        .unwrap();
+    let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
+    task(
+        &svc,
+        &alice,
+        NewTask {
+            project: "AGE".into(),
+            title: "aged".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+    // Created three days ago; claimed now for 30 minutes.
+    clock.advance(3 * DAY);
+    svc.claim_task(&worker, "AGE-1", Some(30), None)
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+            researcher_url: None,
+            web_auth: None,
+        },
+    );
+    let w = World {
+        base: listen(app).await,
+        svc,
+        token: String::new(),
+    };
+    let meta = |body: &str| {
+        let start = body.find("created by ").expect("meta line");
+        body[start..start + body[start..].find("</p>").unwrap()].to_string()
+    };
+    let created = format!(
+        "created by alice <time datetime=\"{BADGE_START_UTC}\" \
+         title=\"{BADGE_START_UTC}\">3 d ago</time>"
+    );
+    let lease_at = "2023-11-17T22:43:20Z";
+
+    let body = page(&w, "/t/AGE-1").await;
+    let line = meta(&body);
+    assert!(line.contains(&created), "{line}");
+    assert!(line.contains("· updated <time datetime=\""), "{line}");
+    let live =
+        format!(", expires <time datetime=\"{lease_at}\" title=\"{lease_at}\">in 30 min</time>");
+    assert!(line.contains("· lease "), "{line}");
+    assert!(line.contains(&live), "{live} missing: {line}");
+    assert!(
+        !body.contains("<th>Created by</th>"),
+        "metadata table: {body}"
+    );
+
+    // Two hours on, the lease ended 90 minutes ago and the sweeper has not
+    // run: the page says so in words.
+    clock.advance(2 * HOUR);
+    let line = meta(&page(&w, "/t/AGE-1").await);
+    let lapsed =
+        format!(", expired <time datetime=\"{lease_at}\" title=\"{lease_at}\">1 h ago</time>");
+    assert!(line.contains(&lapsed), "{lapsed} missing: {line}");
+    assert!(line.contains(&created), "{line}");
+
+    // Usage: the one-line summary, then the tables in a closed <details>.
+    let body = page(&w, "/t/AGE-1").await;
+    let start = body.find("<h2>Usage</h2>").unwrap();
+    let usage = &body[start..start + body[start..].find("</section>").unwrap()];
+    assert!(
+        usage.contains("<p>0 rounds · no usage recorded · "),
+        "{usage}"
+    );
+    let details = usage.find("<details class=\"method\">").expect("details");
+    assert!(usage.find("<table>").unwrap() > details, "{usage}");
+    assert!(
+        usage.find("Turns / model calls:").unwrap() > details,
+        "{usage}"
+    );
 }
 
 /// `/activity.json` items and the project page's events carry `summary`.
@@ -4169,7 +4265,7 @@ async fn task_page_shows_usage_per_attempt() {
     let body = page(&w, "/t/WEB-1").await;
     assert!(body.contains("<section id=\"attempts\">"), "{body}");
     assert!(
-        body.contains("<a href=\"#attempts\">Usage per attempt</a>"),
+        body.contains("<a href=\"#attempts\">per attempt</a>"),
         "{body}"
     );
     // The attempt with usage shows its tokens and cost; the one without
@@ -4181,7 +4277,7 @@ async fn task_page_shows_usage_per_attempt() {
     assert!(body.contains("no usage</td>"), "{body}");
     // The project's spend: one link, to /usage filtered to the project.
     assert!(
-        body.contains("The project's spend is on <a href=\"/usage?project=WEB\">Usage</a>."),
+        body.contains("<a href=\"/usage?project=WEB\">project spend</a>"),
         "{body}"
     );
 }
@@ -4408,7 +4504,9 @@ async fn every_table_sits_in_a_scroll_box() {
             );
         }
     }
-    assert!(tables >= 5, "only {tables} tables found");
+    // The task page's attempts, usage and history tables (AB-4427 made its
+    // metadata and rounds tables into lines).
+    assert!(tables >= 3, "only {tables} tables found");
 }
 
 /// No page shows the description or the body of a person's own memory, in any

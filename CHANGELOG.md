@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the task page `/t/{ref}` shows its metadata as one
+  line and its usage as one line (AB-4427; `docs/web-ui-redesign.md`
+  section 4.5 items 2-3). The Created by / Updated / Workstream / Assignee
+  / Lease table becomes `created by alice 3 d ago · updated 26 h ago · ws
+  obs · assignee alice/pi · lease alice/pi, expires in 20 min`, each time
+  an age in a `<time datetime>`. Usage reads `2 rounds · $4.50 (1 of 2
+  records costed)` (", accepted" after the rounds once an attempt is
+  accepted; "no usage recorded" or "cost unknown" otherwise), with links
+  to the attempts and the project's spend; the per-kind table and the
+  counting note are in a closed `<details class="method">`, and the
+  Rounds / Accepted table is gone.
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`
