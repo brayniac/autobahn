@@ -65,7 +65,9 @@ refusal.
   `confirm_on_remote`): the clone's branches and tags count with `HEAD`,
   less those the shared repository holds under the same name at the same
   object (`own_clone_tips`; the clone setup copies the shared repository's
-  tags in), and a `refs/stash` keeps the clone (`has_stash`). A linked
+  tags in), and a `refs/stash` keeps the clone (`has_stash`). A loose ref
+  that cannot be read keeps it too (`Repo::check_loose_refs`): `git
+  for-each-ref` leaves such a ref out and exits 0. A linked
   worktree's branches and stash stay in the shared repository, so they
   are not counted there.
 - `GIT_OPTIONAL_LOCKS=0` for every job-tree git command (`run_output` in
@@ -100,6 +102,13 @@ refusal.
   job. Reason: rule 5 of the cleanup in `docs/design.md` never removes work
   on no remote, and a worker that times out after `git stash` would
   otherwise lose its work with no message.
+- Loose refs are checked by reading the files, not with git. Reason: on git
+  2.47.3 `for-each-ref` is silent about a directory it cannot open, and
+  `git refs verify` only warns and exits 0. Reopen if git gets a command
+  that fails on both.
+- Refs other than branches, tags and the stash (`refs/notes`,
+  `refs/bisect`) are not counted in an own clone. Reason: a worker has no
+  normal use for them; `docs/design.md` says so. Reopen if one does.
 - A commit that only a reflog reaches is not counted as work in an own
   clone. Reason: a linked worktree's `HEAD` reflog also goes with
   `git worktree remove`, and git expires such entries itself. Written in
@@ -156,7 +165,9 @@ On this Linux machine, git 2.47.3:
   they touch different tests):
   - `gc_keeps_a_sandboxed_clone_with_an_unpushed_branch_or_a_stash`
     (`tests/dispatch.rs`): with `has_stash` and `own_clone_tips` returning
-    nothing, "gc removed a clone with an unpushed branch".
+    nothing, "gc removed a clone with an unpushed branch". With
+    `Repo::check_loose_refs` returning Ok, "gc removed a clone with a
+    truncated refs/heads/extra".
   - `gc_checks_a_linked_worktree_against_its_shared_repository`: with the
     spec ignored in `gc::open_worktree`, the first assertion failed; with
     the refusal of a repository inside the job's directory removed, the

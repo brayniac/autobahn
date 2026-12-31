@@ -729,6 +729,7 @@ pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Wo
     let mut input = String::from("HEAD\n");
     if let (true, Some(s)) = (sandboxed, spec) {
         let tips = async {
+            repo.check_loose_refs().await?;
             if has_stash(&repo).await? {
                 return Ok(None);
             }
@@ -889,6 +890,7 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
         // Its branches, tags and stash go with it as well, so each tip
         // must be on the remote, and a stash keeps it.
         if crate::dispatch::is_own_clone(wt) {
+            w.check_loose_refs().await.map_err(unknown)?;
             if has_stash(&w).await.map_err(unknown)? {
                 return Err(Work::NotOnRemote(STASH_KEPT.into()));
             }

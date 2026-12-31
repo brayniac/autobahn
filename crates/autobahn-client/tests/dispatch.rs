@@ -9775,6 +9775,32 @@ exit 3
     kept("an unpushed branch and a stash").await;
     git(&wt, &["branch", "-D", "extra"]);
     git(&wt, &["update-ref", "-d", "refs/stash"]);
+    // Refs that git skips and still exits 0: a truncated branch and stash,
+    // and a directory it cannot open.
+    let refs = wt.join(".git/refs");
+    for name in ["heads/extra", "stash"] {
+        std::fs::write(refs.join(name), &extra[..20]).unwrap();
+        kept(&format!("a truncated refs/{name}")).await;
+        std::fs::remove_file(refs.join(name)).unwrap();
+    }
+    git(&wt, &["branch", "sub/extra", &extra]);
+    let mode = |m| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(refs.join("heads/sub"), p).unwrap();
+    };
+    mode(0o000);
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.path().join("supervisors").join(&job.id))
+            .unwrap();
+    let work = autobahn_client::gc::check_work(&wt, Some(&spec), false).await;
+    kept("an unreadable directory of branches").await;
+    mode(0o755);
+    assert!(
+        matches!(work, autobahn_client::gc::Work::Unknown(_)),
+        "{work:?}"
+    );
+    git(&wt, &["branch", "-D", "sub/extra"]);
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
     let r = autobahn_client::gc::sweep(&layout, &o).await;
     assert!(!wt.exists(), "gc kept the pushed clone: {r:?}");

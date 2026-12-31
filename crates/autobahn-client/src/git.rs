@@ -256,6 +256,16 @@ impl Repo {
         .for_job(sandbox))
     }
 
+    /// Fail unless every loose branch, tag and stash ref of this checked
+    /// job tree's repository can be read ([`check_loose_refs`]).
+    pub async fn check_loose_refs(&self) -> Result<()> {
+        let dirs = self.pinned.as_ref().context("not a checked job tree")?;
+        let dir = dirs.common_dir.as_ref().unwrap_or(&dirs.git_dir).clone();
+        tokio::task::spawn_blocking(move || check_loose_refs(&dir))
+            .await
+            .context("checking refs")?
+    }
+
     async fn open_with(dir: &Path, job_tree: bool) -> Result<Self> {
         let opts = RunOpts {
             job_tree,
@@ -1528,6 +1538,44 @@ fn read_gitdir_file(path: &Path) -> Result<String> {
         bail!("{} has more than one line", path.display());
     }
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
+/// Fail unless every loose branch, tag and stash ref under the git
+/// directory `git_dir` can be read. `git for-each-ref` exits 0 without
+/// naming a ref it cannot read: it warns about a truncated ref file and
+/// says nothing about a directory it cannot open, so a caller that must
+/// not miss a ref checks the files first. A file in `packed-refs` needs no
+/// check: git fails on one it cannot read. git ignores a `.lock` file, and
+/// so does this. A repository with reftable refs is refused, as its
+/// `refs/heads` is a file with other text.
+fn check_loose_refs(git_dir: &Path) -> Result<()> {
+    let refs = git_dir.join("refs");
+    let mut todo = vec![refs.join("heads"), refs.join("tags"), refs.join("stash")];
+    while let Some(p) = todo.pop() {
+        let ctx = || format!("a ref of the clone cannot be read: {}", p.display());
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(ctx),
+        };
+        if meta.is_dir() {
+            for e in std::fs::read_dir(&p).with_context(ctx)? {
+                todo.push(e.with_context(ctx)?.path());
+            }
+            continue;
+        }
+        if p.extension().is_some_and(|x| x == "lock") {
+            continue;
+        }
+        let text = read_gitdir_file(&p).with_context(ctx)?;
+        let object = matches!(text.len(), 40 | 64)
+            && text.bytes().all(|b| b.is_ascii_hexdigit())
+            && text.bytes().any(|b| b != b'0');
+        if !object && !text.starts_with("ref: ") {
+            bail!("{}: it names no object", ctx());
+        }
+    }
+    Ok(())
 }
 
 /// `p` resolved against `base` when it is relative, then canonicalized.

@@ -105,9 +105,9 @@ package when that version is new.
   refs, so gc counted the pushed commits as on no remote and kept the
   clone past every retention; it now asks the remote, as it did for an
   attempt group's job. The clone's branches and tags count with its
-  `HEAD`, except those the shared repository holds at the same commit, and
-  a clone with a stash is kept: these go with the clone when it is
-  removed.
+  `HEAD`, except those the shared repository holds for the same object, and
+  a clone with a stash, or with a branch, tag or stash ref that cannot be
+  read, is kept: these go with the clone when it is removed.
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
