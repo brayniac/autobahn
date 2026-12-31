@@ -99,9 +99,10 @@ job".
 
 ## Verification
 
-On 2026-12-31 a T2 review of the branch at fddde58 confirmed the design, the
-migration and its rollback SQL (run on a scratch database), and rack-ci/test
-passed on that head; the client failures seen earlier under load (load
+On 2026-12-31 a T2 review of the branch at fddde58 found that a handoff the
+server composes for a selection could store a worker's drop line (fixed
+here). It confirmed the migration and its rollback SQL (run on a scratch
+database), and rack-ci/test passed on that head; the client failures seen earlier under load (load
 average 130 to 470) were timeouts in tests this change does not touch.
 
 Each new test was checked against a mutation, each alone:
