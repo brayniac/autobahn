@@ -64,19 +64,33 @@ Keep `criteria`. Add to `exclude`:
 
 ## Cross-profile deduplication
 
-Checked in `crates/researcher/src/post.rs`: a flag is keyed by the pair
-(paper, profile) in the `posted` table, and `PostPlan::names_profile` only
-names the profile in the title when several profiles post to one project. No
-code checks for a task already posted for the same paper by another profile
-into the same project. So two profiles flagging one paper post two tasks.
+Checked in `crates/researcher/src/post.rs` and `db.rs`: a flag is keyed by the
+pair `(paper_id, profile)` in `posted` (`db.rs:280`), and
+`PostPlan::names_profile` (`post.rs:107-120`) names the profile in the title
+(`post.rs:1365`) and the `## Question` line (`post.rs:1388-1404`) when several
+profiles post to one project (`research-<profile>` is always attached as a
+label). No code checks for a task already posted for the same paper by another
+profile into the same project, so two profiles flagging one paper post two
+tasks.
 
-Design for a follow-up: before creating a task for (paper, profile P) into
-project K, look for a `posted` row for the same paper under another profile
-whose project is K. If one exists, record a row for P that points at the
-existing `task_ref` (kind `linked`) and create nothing; if P's verdict is
-stronger than the existing one, raise the existing task, as the weak-to-strong
-path does now. Count the case in `PostReport`. Cheaper stop-gap: map only one
-of the two profiles to `AB` in the post plan.
+Design constraints in the current schema:
+- `crates/researcher/src/db.rs:282` enforces `CREATE UNIQUE INDEX posted_task
+  ON posted (task_ref);`, and `task_ref_holder` / `posted_set_task_ref`
+  (`post.rs:478-501`) return a `Conflict` error if two `(paper_id, profile)`
+  rows share a `task_ref`.
+- `crates/researcher/src/db.rs:294` enforces `CREATE UNIQUE INDEX feedback_task
+  ON feedback (task_ref);`, so feedback from one shared task cannot be stored
+  separately for both profiles without a schema/feedback change.
+
+Design for a follow-up: before creating a task for `(paper_id, profile P)` into
+project `K`, look for a `posted` row for the same paper under another profile
+whose project is `K`. If one exists, create nothing and record the link either
+(a) by migrating `posted_task` and `feedback_task` off global `task_ref`
+uniqueness and relaxing `task_ref_holder`, or (b) by keeping `task_ref` unique
+and recording the cross-profile link in a separate column or table. If P's
+verdict is stronger than the existing one, raise the existing task, as the
+weak-to-strong path does now (`post.rs:1058`). Count the case in `PostReport`.
+Cheaper stop-gap: map only one of the two profiles to `AB` in the post plan.
 
 ## Left to do
 
