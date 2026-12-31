@@ -9504,9 +9504,10 @@ it). The death's reason names an OOM kill only where it ended the lead:
 journal has "Failed with result 'oom-kill'" (a scope with `stop`, such as
 tmux's), or "killed by the OOM killer, signal 9" when the journal has
 "killed by the OOM killer" and the lead itself was killed with SIGKILL
-(status 137 or signal 9). Otherwise an OOM kill in the unit is added after the real reason: "exit status 1 (an
-earlier OOM kill in its scope)". The reason is in the death's log line and
-in `last_end` (`reason`), and `leads list` shows it after "died".
+(status 137 or signal 9). Otherwise an OOM kill in the unit is added after
+the real reason: "exit status 1 (an earlier OOM kill in its scope)". The
+reason is in the death's log line and in `last_end` (`reason`), and `leads
+list` shows it after "died".
 
 Watching a running session, every round:
 
