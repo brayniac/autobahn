@@ -100,10 +100,12 @@ On this Linux machine, git 2.47.3:
   failed: the job succeeded and pushed the commit it made through the
   other clone to the remote's task branch. The third failed before the
   `check_work` change, with "0 uncommitted path(s) and 1 commit(s) on no
-  remote". The runs with `job_end_cleanup`'s and `confirm_on_remote`'s
-  sandbox dropped are recorded in the branch's handoff, not here: the
-  first attempts hit the tests' 60 s wait under a machine load of about
-  400, and the waits are now 300 s.
+  remote". With `job_end_cleanup`'s and
+  `confirm_on_remote`'s sandbox both replaced by `None` (one run), the
+  second failed with "the job end left the build output" and the third
+  with "gc kept the pushed clone". Earlier runs with a 60 s job wait
+  failed at the job-state assertion under a machine load of about 400;
+  the new tests wait 300 s.
 - `cargo test -p autobahn-client --test supervisor` for
   `sigterm_commits_no_side_branch_in_a_clone_the_trees_git_names`,
   `sigterm_stops_the_job_and_pushes_a_side_branch` and the four
