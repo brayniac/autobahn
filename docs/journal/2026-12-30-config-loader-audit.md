@@ -28,7 +28,7 @@ method to autobahn-client:
 
 This applies a method. It did not start from a known bug. The refuting
 result would be that every surface already had a loader-level test. That is
-not the outcome: 23 keys, two copy paths, the 12 `BASE_ENV` names other
+not the outcome: 25 keys, two copy paths, the 12 `BASE_ENV` names other
 than `PATH` and `HOME`, and 11 other environment variables had none
 (below). Five of those variables still have none ("Left to do").
 
@@ -79,11 +79,12 @@ it, or asserts only the default, does not count.
      client.toml, loads it with `Config::load`, dispatches, and checks each
      key it sets in spec.json, `api_credit` and `trajectory_stdout`
      included.
-- Keys no test reached through the loader, before this change (23):
-  `allow_api_billing`, `[leads] credentials_warn_hours`,
+- Keys no test reached through the loader, before this change (25):
+  `allow_api_billing`, `[leads] tmux` and `credentials_warn_hours`,
   `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes` and
   `idle_minutes` (only the defaults were asserted), `[isolation]
   deny_read`, `[gateway] lease_wait_s` and `lease_ttl_s`,
+  `[subscriptions.*] automatic_share`,
   `[subscriptions.*.api_credit] workspace_id`, `allow_over_credit`,
   `poll_minutes` and `stale_minutes` (the tests used the default values),
   `[push] urls`, `ssh_commands` and `receive_packs`, `[gc] build_dirs`,
@@ -185,7 +186,8 @@ it, or asserts only the default, does not count.
    these does not count. That check moved `allow_over_credit`, `max_jobs`,
    `[maintain] interval_minutes` and `worker`, `poll_minutes`,
    `stale_minutes`, `token`, `set_env_from_file`, `max_sessions_per_day`,
-   `suspend_grace_minutes` and `idle_minutes` to the gap list.
+   `suspend_grace_minutes` and `idle_minutes` to the gap list; the
+   mutation run of step 6 moved `[leads] tmux` and `automatic_share`.
 3. Copy paths. Every place the config is written out or copied after the
    parse:
 
@@ -268,11 +270,42 @@ it, or asserts only the default, does not count.
    `[]`) turns it off". Search the non-test code for each read site, compare
    it with what `README.md` and `docs/design.md` say the switch turns off,
    and look for a test of the off side.
-6. Each test added or cited anew was checked by a mutation: the key's
-   value was reset to its default at deserialization (a temporary
-   `#[serde(default, deserialize_with = ...)]` that ignores the value), or
-   the name removed from its list, and the test was run to see it fail.
-   The handoff of the branch lists the runs.
+6. Mutation check. A temporary patch (not committed) gave each field of
+   every deserialized struct in `config.rs` a `deserialize_with` that
+   returns the type's default when `AB4316_DROP=<Struct>.<field>` is set
+   (and `default` on an `Option` field), and made `AB4316_DROP` drop one
+   name from `BASE_ENV` or `CAPTURED_ENV`, one `env_get` name in
+   `sandbox.rs`, one tool from the worker guard, the group path's memory
+   switch, or `Config::default_path`'s read of `AUTOBAHN_CONFIG`. One build
+   then served every run: each cited test was run with one key dropped,
+   and first with none (the control). Results:
+   - 143 valid runs, of 104 config fields and 17 names or switches, against
+     the tests in the tables (two tests failed the control under the first
+     patch, which made required keys optional, and the `service install`
+     tests clear the child's environment; those were run again with a
+     corrected patch). Every cited test failed with its key dropped,
+     except five that the tables now mark: `parses_example` (`server`,
+     `agent`), `parses_sweep` (`keep`, where the patch's default `[]`
+     equals the test's value; a list is now set too),
+     `leads_check_prints_the_route` (`tmux`) and
+     `subscription_pacing_keys_parse_with_defaults` (`automatic_share`).
+     After 5d3f2da the four tests that now assert their key fail with it
+     dropped; `tmux` is caught by the spec test. `Config::default_path`'s
+     read of `AUTOBAHN_CONFIG` survived
+     `print_writes_nothing_and_redacts_secrets`, which reaches
+     `service::plan`'s own read instead (the table says so).
+   - The `BASE_ENV`, `CAPTURED_ENV`, sandbox and worker-guard tests failed
+     with each name dropped that was tried (`USER`, `XDG_STATE_HOME`,
+     `LANG`, `SYSTEMSLAB_URL`, `AUTOBAHN_MACHINE`, `AUTOBAHN_URL`, the six
+     sandbox names, `complete`, `cancel_job`, `record_lead_usage`), and the
+     group memory test with the group's switch ignored.
+   - Not mutation-checked: the "file" cells that the review did not sample
+     (`[gc]` retention days, `[resume.projects.*] systemslab`, `[memory]
+     human_token_cmd`, `[host] job_memory_max_mib`, worker `env`,
+     `[roles.*] token_env` in `tests/service_install.rs`), the `roles::tests`
+     cells (the module failed with `token_env` dropped, and with
+     `extra_mcp_servers` dropped), and the environment rows other than the
+     ones named above. The list of runs is in the branch's handoff.
 
 The scope is autobahn-client. The server's settings (for example the
 project's `lead.enabled`, enforced in three places per `docs/design.md`,
@@ -293,7 +326,7 @@ A sub-table parse is enough: the parent only nests it with
 
 | Key | Test through the loader before this change | Added |
 | --- | --- | --- |
-| `server` | parse: `config::tests::parses_example`; file: `tests/sandbox/linux.rs::a_workers_client_starts_when_client_toml_is_denied`, `mcp::tests::the_tools_use_the_current_server` | |
+| `server` | file: `tests/sandbox/linux.rs::a_workers_client_starts_when_client_toml_is_denied`, `mcp::tests::the_tools_use_the_current_server` (`parses_example` set it and did not assert it) | `parses_example` now asserts it |
 | `allow_api_billing` | none (struct: `tests/dispatch.rs::api_worker_gets_its_key_when_allowed`) | new: the unit test |
 | `dispatch_policy` | parse: `config::tests::dispatch_policy_parses_and_is_optional`; file: `tests/worker_guard.rs::initialize_instructions_send_a_non_worker_to_list_workers` | |
 | `autobahn_mcp_servers` (top and worker) | parse: `config::tests::autobahn_mcp_servers_per_worker_top_level_and_default` | new: the spec test (worker's list) |
@@ -309,7 +342,7 @@ A sub-table parse is enough: the parent only nests it with
 | `[gateway] url`, `token_file` | parse: `config::tests::parses_gateway` | new: the spec test |
 | `[gateway] lease_wait_s`, `lease_ttl_s` | none (default only, `parses_gateway`); inert by design | new: the unit test |
 | `[push] urls`, `ssh_commands`, `receive_packs` | none (struct: `tests/dispatch.rs` helper `dispatcher_push`) | new: the unit test and the spec test |
-| `[sweep] keep`, `engines` | parse: `config::tests::parses_sweep` | new: the spec test |
+| `[sweep] keep`, `engines` | parse: `config::tests::parses_sweep` (`keep = []`, which is not the default list) | new: the spec test; `parses_sweep` also sets a list |
 | `[review] tiers`, `t1_model` | parse: `config::tests::review_tiers_are_off_by_default` | |
 | `[memory] enabled` | parse: `config::tests::memory_delivery_is_off_by_default` (sets `enabled = true`) | |
 | `[memory] human_token_cmd` | file: `tests/memory_cli.rs::memory_cli_binary_token_handling_and_end_to_end` | |
@@ -318,7 +351,7 @@ A sub-table parse is enough: the parent only nests it with
 | `[isolation] deny_read` | none | new: the unit test |
 | `[leads] enabled`, `projects` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`; file: `leads::tests` test ending "[leads] turned off winds every lead down" | |
 | `[leads] max_concurrent` | parse: `leads::tests::max_concurrent_counts_every_project`, `a_lowered_max_concurrent_winds_the_newest_down` | |
-| `[leads] tmux` | parse: `leads::tests::leads_check_prints_the_route` | new: the spec test (`leads_tmux`) |
+| `[leads] tmux` | none (`leads::tests::leads_check_prints_the_route` passes with it dropped) | new: the spec test (`leads_tmux`) |
 | `[leads] labels` | parse: `leads::registry::tests::tags_name_headless_workers_isolation_and_labels` | |
 | `[leads] allow_unsandboxed_workers` | parse: `leads::registry::tests::unsandboxed_workers_refuse_leads_unless_allowed`, `leads::tests::unsandboxed_workers_refuse_launches_unless_opted_in` | |
 | `[leads] subscription`, `subscriptions` | parse: `config::tests::lead_subscriptions_route_by_profile_and_are_checked` | |
@@ -333,7 +366,8 @@ A sub-table parse is enough: the parent only nests it with
 | `[host] job_memory_high_mib` | parse: `config::tests::host_values_that_cannot_gate_are_refused` (`job_properties`) | |
 | `[host] job_memory_max_mib` | file: `tests/interrupt.rs::a_client_whose_binary_was_deleted_still_starts_scoped_jobs` | |
 | `[subscriptions.*] vendor`, `profile`, `profile_env` | parse: `config::tests::lead_subscriptions_route_by_profile_and_are_checked` | |
-| `[subscriptions.*] automatic_share`, `pacing`, `burn_window_hours`, `burn_share` | parse: `config::tests::subscription_pacing_keys_parse_with_defaults`; `budget::tests` helper `sub` | |
+| `[subscriptions.*] pacing`, `burn_window_hours`, `burn_share` | parse: `config::tests::subscription_pacing_keys_parse_with_defaults`; `budget::tests` helper `sub` | |
+| `[subscriptions.*] automatic_share` | none (`subscriptions_resolve_and_bad_references_are_refused` sets 0.5, the default) | `subscription_pacing_keys_parse_with_defaults` now asserts 0.25 |
 | `[subscriptions.*] credentials`, `keychain_service` | parse: `budget::tests::a_missing_credentials_file_reads_the_profiles_keychain_item` | |
 | `[subscriptions.*] usage_url` | parse: `budget::tests::the_budget_reads_usage_with_the_keychains_token` | |
 | `[subscriptions.*.api_credit] grant_usd`, `cycle_day`, `reserve_usd` | parse: `config::tests::api_credit_tables_parse_and_are_checked`; `credit::tests` helper `credit` | |
@@ -342,7 +376,7 @@ A sub-table parse is enough: the parent only nests it with
 | `[subscriptions.*.api_credit] poll_minutes`, `stale_minutes` | none (`credit::tests::readings_are_cached_for_poll_minutes` and `a_failed_read_fails_closed_after_the_stale_bound` set the defaults, 30 and 120) | new: the unit test (7 and 11) |
 | `[subscriptions.*.api_credit] workspace_id` | none | new: the unit test (parse and check; the query parameter in `CreditBudget::fetch` is still untested) |
 | `[subscriptions.*.api_credit] allow_over_credit` | none (default only; struct: `tests/dispatch.rs` helper `credit_cfg`) | new: the unit test |
-| worker `agent`, `model`, `billing`, `headless`, `command`, `token_env` | parse: `config::tests::parses_example` | |
+| worker `agent`, `model`, `billing`, `headless`, `command`, `token_env` | parse: `config::tests::parses_example` (`billing` and `token_env` through `check_dispatch` and `resolve_token`; `agent` was set and not asserted) | `parses_example` now asserts `agent`, `model`, `headless` and `command` |
 | worker `subscription` | parse: `config::tests::subscriptions_resolve_and_bad_references_are_refused` | |
 | worker `api_credit` | parse: `config::tests::api_credit_tables_parse_and_are_checked` | new: the spec test |
 | worker `token` | none (the isolated tests write it to a scratch client.toml the worker must not read; `worker_view_names_the_dispatched_server_and_drops_secrets` passes with it dropped) | new: the unit test (`resolve_token`) |
@@ -398,7 +432,8 @@ Left out, each with its reason:
 | `AUTOBAHN_AGENT` | clap `env` (`main.rs`) | none (tests pass `--agent`) |
 | `AUTOBAHN_MACHINE` | clap `env` (`main.rs`, `service.rs`); `CAPTURED_ENV` | captured: new `install_captures_every_listed_variable_from_its_environment`; the clap read: none (tests pass `--machine`) |
 | `AUTOBAHN_SESSION` | clap `env` (`notices.rs`) | `tests/notices.rs` |
-| `AUTOBAHN_CONFIG` | `Config::default_path`; `CAPTURED_ENV` | `tests/service_install.rs::print_writes_nothing_and_redacts_secrets` (the worker's `token_env` and `env` come from the file it names) |
+| `AUTOBAHN_CONFIG` | `service::plan` (service install's own lookup); `CAPTURED_ENV` | `tests/service_install.rs::print_writes_nothing_and_redacts_secrets` (the worker's `token_env` and `env` come from the file it names) |
+| `AUTOBAHN_CONFIG` | `Config::default_path` (every other command; a worker's own client finds its copy through it) | `tests/dispatch.rs::an_isolated_workers_own_client_calls_the_dispatching_server` (macOS) and `an_isolated_linux_worker_runs_sandboxed_and_still_hands_off` (Linux): the worker's client answers from the copy. Not mutation-checked; `print_writes_nothing_and_redacts_secrets` passes with this read dropped |
 | `XDG_CONFIG_HOME`, `HOME` | `Config::default_path`, `memory_cli::default_human_token_path` | `tests/memory_cli.rs` |
 | `AUTOBAHN_WORKER` | `main.rs` (`serve`), `notices.rs`, `service::run_main`, `gc.rs`, `Mcp::refuse_in_worker` | `tests/worker_guard.rs` (and `complete`, `cancel_job`, `record_lead_usage` now) |
 | `AUTOBAHN_LEAD_UNATTENDED`, `AUTOBAHN_LEAD_SUBSCRIPTION` | `dispatch::scope::check` (captured environment) | `tests/dispatch.rs` (`dispatcher_env`), `tests/supervisor/groups.rs` |
