@@ -221,8 +221,8 @@ struct NoAnswer {
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "the server did not answer, so the later subagent transcripts were not tried; \
-             the next call records them",
+            "the server did not answer, so no later subagent transcript of the session \
+             was tried; the next call records what was left",
         )
     }
 }
