@@ -252,8 +252,8 @@ CREATE TABLE oai_sets (
 /// `link:<profile>` (a flag whose task is `<profile>`'s row's task for the
 /// same paper in the same project; its own `task_ref` stays NULL, and its
 /// `verdict` is the pair's, written `weak` while a raise of the shared task
-/// for it is pending). `verdict` is the verdict the task's priority was set for: the
-/// verdict the task was created for (on recovery by search, `strong` if
+/// for it is pending). `verdict` is the verdict the task's priority was set
+/// for: the verdict the task was created for (on recovery by search, `strong` if
 /// the found task's priority is 2 or lower, else `weak`), and `strong` once
 /// a weak flag that turned strong has had its raise done or found not
 /// needed (the task already at 2 or lower, or not found). `prompt` is the

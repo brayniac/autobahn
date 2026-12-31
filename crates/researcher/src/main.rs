@@ -535,8 +535,8 @@ enum MatchCommand {
     /// Profiles without the key get no tasks. A pair a digest dated before
     /// post_from reported, at its verdict or a stronger one, gets none. A
     /// flag under an earlier prompt, or from another model, is not posted;
-    /// the summary line counts the other models' flags. A posted (paper, profile) pair
-    /// gets a `backlog` task labelled `research-flag` and
+    /// the summary line counts the other models' flags. A posted (paper,
+    /// profile) pair gets a `backlog` task labelled `research-flag` and
     /// `research-<profile>`, priority 2 for a strong flag and 3 for a weak
     /// one. The body has the arXiv link, the title, the abstract and how to
     /// answer, and nothing the judge wrote. A pair is posted at most once,

@@ -588,9 +588,9 @@ the current one, and then only if it is still a flag. A flag from another
 model is not posted; the summary line counts those pairs, and when some of
 them were judged in the last 24 hours the run logs a warning naming the
 models. `--dry-run` prints what a run would create, link, search for and
-raise, and makes no call to autobahn and no change to `posted`. Like every command
-that opens the database for writing, it creates the `judgements_flags`
-index if it is missing.
+raise, and makes no call to autobahn and no change to `posted`. Like every
+command that opens the database for writing, it creates the
+`judgements_flags` index if it is missing.
 
 The candidate query uses a partial index on `judgements`,
 `judgements_flags`. There is no manual step: every command that opens the
