@@ -9435,7 +9435,7 @@ async fn a_tree_whose_git_names_another_clone_gets_no_finish_commit_there() {
     let w = script(&s, "redirect.sh", &body);
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{job:?}");
     let err = job.error.as_deref().unwrap_or("");
     assert!(err.contains("failed its check"), "{err}");
@@ -9485,7 +9485,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.path().join("jobs").join(&job.id).join("worktree");
     assert!(wt.join("work.txt").exists(), "the worktree was not kept");
@@ -9516,7 +9516,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let code = job.code.clone().expect("the job's work was pushed");
     assert_eq!(
@@ -9554,7 +9554,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.path().join("jobs").join(&job.id).join("worktree");
     let spec =

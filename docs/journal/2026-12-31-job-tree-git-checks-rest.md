@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-31
 updated: 2026-12-31
 task: AB-4850
@@ -50,6 +50,12 @@ refusal.
 - `GIT_OPTIONAL_LOCKS=0` for every job-tree git command (`run_output` in
   `git.rs`), and `--no-optional-locks` named in `complete`'s status and
   `worktree remove` (`complete.rs`).
+- `gc::check_work` asks the remote for a job whose spec has a sandbox when
+  the local check finds only commits (no uncommitted path), as it already
+  did for an attempt group's job. A push from the supervisor's own
+  repository (`push_repo.rs`) does not move the clone's remote-tracking
+  refs, so a pushed clone counted "1 commit(s) on no remote" and was kept
+  past every retention: the new gc test failed so before this change.
 - `gc::build_output_unsearched`: the job end (`job_end_cleanup`) adds a
   warning when git cannot run in a kept tree, so its build output was not
   searched.
@@ -83,7 +89,33 @@ refusal.
 
 ## Measured
 
-Outcome open: the test run is not recorded yet.
+On this Linux machine, git 2.47.3:
+
+- `cargo test -p autobahn-client --test dispatch` for the new tests
+  `a_tree_whose_git_names_another_clone_gets_no_finish_commit_there`,
+  `the_job_end_removes_a_sandboxed_clones_build_output`,
+  `gc_removes_a_pushed_sandboxed_clone_after_its_retention` and
+  `the_sandboxed_detach_writes_no_reflog_outside_the_job`: passed. With
+  the finish and the diff reverted to `Repo::open_job_tree`, the first
+  failed: the job succeeded and pushed the commit it made through the
+  other clone to the remote's task branch. The third failed before the
+  `check_work` change, with "0 uncommitted path(s) and 1 commit(s) on no
+  remote". The runs with `job_end_cleanup`'s and `confirm_on_remote`'s
+  sandbox dropped are recorded in the branch's handoff, not here: the
+  first attempts hit the tests' 60 s wait under a machine load of about
+  400, and the waits are now 300 s.
+- `cargo test -p autobahn-client --test supervisor` for
+  `sigterm_commits_no_side_branch_in_a_clone_the_trees_git_names`,
+  `sigterm_stops_the_job_and_pushes_a_side_branch` and the four
+  `recovery_removes_no_index_lock_*`: 6 passed.
+- `cargo test -p autobahn-client --test complete`: 26 passed, with
+  `a_submodule_naming_another_repository_keeps_its_index`. By hand: a
+  submodule whose work tree held the decoy's file with a newer mtime had
+  the decoy's index rewritten by `git status` in the superproject, and
+  not by `git --no-optional-locks status`. Without a file in the
+  submodule's work tree there was nothing to refresh, and neither
+  rewrote it; the first version of the test asserted the opposite and
+  failed.
 
 ## Ruled out
 

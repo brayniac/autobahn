@@ -360,7 +360,7 @@ pub async fn build_output_unsearched(
     };
     r.err().map(|e| {
         format!(
-            "the build output in {} was not searched or removed, because git cannot run              there: {e:#}",
+            "the build output in {} was not searched or removed, because git cannot run there: {e:#}",
             worktree.display()
         )
     })

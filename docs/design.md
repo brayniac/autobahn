@@ -3963,7 +3963,10 @@ clone's config, so gc's git there runs under the job's sandbox. When the
 sandbox is not known or cannot start, gc runs no git there, keeps the tree
 and skips its build output (AB-2546); the job end names that in the job's
 warnings ("was not searched or removed"), and nothing more is said before
-the retention ends.
+the retention ends. A sandboxed job's clone whose only local work is
+commits is checked against the remote itself (`gc::check_work`), as an
+attempt group's job is: a push from the supervisor's own repository does
+not move the clone's remote-tracking refs (AB-4850).
 
 Every git command in a job tree runs with `GIT_NO_LAZY_FETCH=1`, so a
 promisor remote the tree's config names is not asked for a missing object.

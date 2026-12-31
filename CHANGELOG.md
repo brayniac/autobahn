@@ -21,6 +21,12 @@ package when that version is new.
   rewrites no index there, and `complete`'s status and `worktree remove`
   pass `--no-optional-locks`. The job end warns when the build output of a
   kept tree was not searched because git cannot run there.
+- autobahn-client: gc removes a sandboxed job's kept clone after its
+  retention when the remote holds its commits (AB-4850). A push from the
+  supervisor's own repository does not move the clone's remote-tracking
+  refs, so gc counted the pushed commits as on no remote and kept the
+  clone past every retention; it now asks the remote, as it did for an
+  attempt group's job.
 
 ## 0.1.37 - 2026-12-30
 
