@@ -9411,3 +9411,173 @@ async fn a_failed_job_over_a_broken_lease_returns_a_review_task_to_review() {
     assert!(t.assignee.is_some(), "{t:?}");
     assert_eq!(t.lease_holder, None);
 }
+
+/// An unsandboxed worker that points its tree's `.git` at another clone of
+/// the same remote, on the job's branch (AB-4850): the finish commit checks
+/// the tree first, so it commits nothing in that clone and pushes nothing,
+/// the job fails saying its files are kept in the worktree, and the
+/// attempt's diff is not read through the clone either.
+#[tokio::test]
+async fn a_tree_whose_git_names_another_clone_gets_no_finish_commit_there() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "echo work > work.txt\n\
+         printf '## Done\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         b=$(git symbolic-ref --short HEAD)\n\
+         git clone --quiet \"$(git remote get-url origin)\" {d}\n\
+         git -C {d} checkout --quiet -b \"$b\"\n\
+         echo DECOY-ONLY > {d}/decoy.txt\n\
+         printf 'gitdir: %s/.git\\n' {d} > .git",
+        d = decoy.display()
+    );
+    let w = script(&s, "redirect.sh", &body);
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    let err = job.error.as_deref().unwrap_or("");
+    assert!(err.contains("failed its check"), "{err}");
+    assert!(
+        err.contains("nothing was committed or pushed")
+            && err.contains("the worker's files are kept"),
+        "{err}"
+    );
+    assert!(job.code.is_none(), "{:?}", job.code);
+    // The clone's branch did not move, and its file is still uncommitted.
+    assert_eq!(
+        git(&decoy, &["rev-parse", "HEAD"]),
+        git(&decoy, &["rev-parse", "origin/main"])
+    );
+    let st = git(&decoy, &["status", "--porcelain"]);
+    assert!(st.contains("?? decoy.txt"), "{st}");
+    // Nothing reached the remote.
+    let subjects = git(&s.remote, &["log", "--all", "--format=%s"]);
+    assert!(!subjects.contains("worker output"), "{subjects}");
+    // The worker's files are kept.
+    assert!(job.worktree.join("work.txt").exists());
+    // The attempt has no diff read through the clone.
+    let stored = s.svc.training_attempts().await.unwrap();
+    let diff = stored[0].diff.as_deref().unwrap_or("");
+    assert!(!diff.contains("DECOY-ONLY"), "{diff}");
+}
+
+/// The job end removes a sandboxed job's cargo build output from its kept
+/// clone, with gc's git run under the job's sandbox (AB-4850). Without the
+/// sandbox no git runs in the clone, and `target/` would stay.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_end_removes_a_sandboxed_clones_build_output() {
+    let s = setup().await;
+    let body = r#"
+mkdir -p target/debug
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > target/CACHEDIR.TAG
+echo obj > target/debug/obj
+echo work > work.txt
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "build-output.sh", body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let wt = state.path().join("jobs").join(&job.id).join("worktree");
+    assert!(wt.join("work.txt").exists(), "the worktree was not kept");
+    assert!(
+        !wt.join("target").exists(),
+        "the job end left the build output: {:?}",
+        job.warnings
+    );
+}
+
+/// gc removes a sandboxed job's kept clone once its retention is over and
+/// the remote holds its work: rule 5's check asks the remote, with git in
+/// the clone under the job's sandbox (AB-4850). Without the sandbox no git
+/// runs in the clone, its work is unknown, and it would be kept for ever.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_removes_a_pushed_sandboxed_clone_after_its_retention() {
+    let s = setup().await;
+    let body = r#"
+echo work > work.txt
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "pushed.sh", body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let code = job.code.clone().expect("the job's work was pushed");
+    assert_eq!(
+        git(&s.remote, &["rev-parse", code.branch.as_deref().unwrap()]),
+        code.commit
+    );
+    let layout = autobahn_client::jobfiles::Layout::new(state.path());
+    let wt = layout.job_dir(&job.id).join("worktree");
+    assert!(wt.join(".git").is_dir(), "not an own clone");
+    let o = gc_a_day_later();
+    let r = autobahn_client::gc::sweep(&layout, &o).await;
+    assert!(!wt.exists(), "gc kept the pushed clone: {r:?}");
+}
+
+/// Branch cleanup's detach in a sandboxed job's clone runs under the job's
+/// sandbox (AB-2546, AB-4850). The worker made the clone's `.git/logs/HEAD`
+/// a link to a file outside the job; `update-ref` outside the sandbox
+/// appends the reflog line to that file, and under it nothing is written
+/// there.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sandboxed_detach_writes_no_reflog_outside_the_job() {
+    let s = setup().await;
+    let outside = s.tmp.path().join("outside-reflog");
+    std::fs::write(&outside, "").unwrap();
+    let body = r#"
+echo work > work.txt
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "detach.sh", body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let wt = state.path().join("jobs").join(&job.id).join("worktree");
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.path().join("supervisors").join(&job.id))
+            .unwrap();
+    let sb = spec.sandbox.as_ref().unwrap();
+    let logs = wt.join(".git/logs/HEAD");
+    let _ = std::fs::remove_file(&logs);
+    std::fs::create_dir_all(logs.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &logs).unwrap();
+    let branch = git(&wt, &["symbolic-ref", "--short", "HEAD"]);
+    let tip = git(&wt, &["rev-parse", "HEAD"]);
+    let common = s.repo.join(".git");
+    let _ = autobahn_client::git::detach_job_head(&wt, &common, Some(sb), &branch, &tip).await;
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "",
+        "the sandboxed detach wrote outside the job"
+    );
+    // The setup reaches the file: plain `update-ref` appends to it.
+    git(&wt, &["update-ref", "--no-deref", "HEAD", &tip]);
+    assert!(
+        !std::fs::read_to_string(&outside).unwrap().is_empty(),
+        "plain update-ref did not follow the link"
+    );
+}

@@ -341,6 +341,31 @@ pub async fn ignored_build_dirs(
     out
 }
 
+/// Why git cannot run in `worktree` as [`open_worktree`] says (the tree
+/// fails its check, or the job's sandbox cannot start), so that its build
+/// output is neither searched nor removed; `None` when it can, or when
+/// there is no worktree. For the job end, which names it in the job's
+/// warnings: gc then keeps the tree until its retention ends and says
+/// nothing more before that (AB-4850).
+pub async fn build_output_unsearched(
+    worktree: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Option<String> {
+    if !worktree.is_dir() {
+        return None;
+    }
+    let r = match open_worktree(worktree, sandbox).await {
+        Ok(repo) => repo.git(&["rev-parse", "--git-dir"]).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    r.err().map(|e| {
+        format!(
+            "the build output in {} was not searched or removed, because git cannot run              there: {e:#}",
+            worktree.display()
+        )
+    })
+}
+
 /// What [`worktree_common_dir`] found.
 #[derive(Debug, PartialEq)]
 pub enum CommonDir {
@@ -413,10 +438,14 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
 /// clone with no sandbox given (its spec is gone) is refused for the same
 /// reason (AB-2546).
 ///
-/// Otherwise (a linked worktree of a job with no sandbox, whose worker
-/// could run any program anyway), it is opened as [`Repo::open_job_tree`]
-/// does, refusing a directory that is not the top of a worktree (git
-/// would otherwise find an enclosing repository).
+/// Otherwise (a job with no sandbox), it must be a linked worktree that
+/// the repository its `.git` names registered
+/// ([`crate::git::linked_worktree_common_dir`], then the same check), and
+/// git runs with the checked directories set, so a `.git` pointed at
+/// another clone, or rewritten after the check, does not send gc's git
+/// there (AB-4850). As with [`Repo::open_job_tree`], `status` skips
+/// changes inside submodules unless the caller asks for them
+/// ([`Repo::with_submodule_changes`]).
 async fn open_worktree(
     worktree: &Path,
     sandbox: Option<&crate::sandbox::SandboxSpec>,
@@ -432,17 +461,11 @@ async fn open_worktree(
             worktree.display()
         );
     }
-    let repo = Repo::open_job_tree(worktree).await?;
-    let top = repo.root.canonicalize().ok();
-    let want = worktree.canonicalize().ok();
-    if top.is_none() || top != want {
-        bail!(
-            "{} is not the top of a git worktree (git found {})",
-            worktree.display(),
-            repo.root.display()
-        );
-    }
-    Ok(repo)
+    let common = crate::git::linked_worktree_common_dir(worktree)?;
+    let dirs = crate::git::job_tree_git_dir(worktree, Some(&common), false)?;
+    Ok(Repo::open_checked_job_tree(dirs, None)
+        .await?
+        .without_submodule_changes())
 }
 
 /// What rule 5 found in a worktree.

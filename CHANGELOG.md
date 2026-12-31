@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: every git command the supervisor runs in a job's tree
+  after its worker started checks the tree's `.git` from its files first
+  and runs with the checked directories set, under the job's sandbox when
+  it has one (AB-4850): the finish commit, the side-branch commit, the
+  attempt diff, the progress watcher's and recovery's `HEAD` reads, the
+  push check's `ls-remote` when there is no bundle, and gc in a linked
+  worktree. A tree that fails the check gets no commit: the job fails with
+  an error that says nothing was committed or pushed and the worker's files
+  are kept in the worktree (for the side branch, the job's "side branch
+  push refused" warning says so), and the attempt has no diff. Job-tree git
+  runs with `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule
+  rewrites no index there, and `complete`'s status and `worktree remove`
+  pass `--no-optional-locks`. The job end warns when the build output of a
+  kept tree was not searched because git cannot run there.
+
 ## 0.1.37 - 2026-12-30
 
 - autobahn-server: `update_task` records `title`, `body` and `acceptance` in

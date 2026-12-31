@@ -2564,6 +2564,50 @@ async fn sigterm_stops_the_job_and_pushes_a_side_branch() {
     );
 }
 
+/// SIGTERM to the supervisor of an unsandboxed job whose worker pointed its
+/// tree's `.git` at another clone of the same remote, on the job's branch
+/// (AB-4850): the side-branch commit checks the tree first, so nothing is
+/// committed in that clone or pushed, the job's warning says why and that
+/// the worker's files are kept, and they are.
+#[tokio::test]
+async fn sigterm_commits_no_side_branch_in_a_clone_the_trees_git_names() {
+    let s = setup().await;
+    let decoy = s.tmp.path().join("decoy");
+    let body = format!(
+        "echo work > work.txt\n\
+         b=$(git symbolic-ref --short HEAD)\n\
+         git clone --quiet \"$(git remote get-url origin)\" {d}\n\
+         git -C {d} checkout --quiet -b \"$b\"\n\
+         echo DECOY-ONLY > {d}/decoy.txt\n\
+         printf 'gitdir: %s/.git\\n' {d} > .git\n\
+         touch \"$AUTOBAHN_JOB_DIR/started\"\n\
+         while :; do sleep 0.1; done",
+        d = decoy.display()
+    );
+    let d = D::new(worker(&script(&s, "redirect.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert!(
+        j.warnings.iter().any(|w| w.contains("side branch push refused")
+            && w.contains("failed its check")
+            && w.contains("the worker's files are kept")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(
+        git(&decoy, &["rev-parse", "HEAD"]),
+        git(&decoy, &["rev-parse", "origin/main"])
+    );
+    let st = git(&decoy, &["status", "--porcelain"]);
+    assert!(st.contains("?? decoy.txt"), "{st}");
+    let subjects = git(&s.remote, &["log", "--all", "--format=%s"]);
+    assert!(!subjects.contains("worker output"), "{subjects}");
+    assert!(j.worktree.join("work.txt").exists());
+}
+
 /// SIGTERM to the supervisor of a `no_push` job (a maintainer sweep's
 /// triage, AB-147): no side branch is pushed.
 #[tokio::test]

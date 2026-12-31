@@ -3927,26 +3927,60 @@ billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
 
-S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
-check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
-worker can rewrite it to name another repository. The worktree path must
-not be a symlink. `.git` must be either a sandboxed job's own clone (a
-directory with no `commondir`, accepted only when the job's spec has a
-sandbox) or a linked worktree of the shared repository whose `gitdir:`
+Every git command the client runs in a job's tree after its worker started
+first checks the tree's `.git` from the files (`git::job_tree_git_dir`),
+because a worker can rewrite it to name another repository. The worktree
+path must not be a symlink. `.git` must be either a sandboxed job's own
+clone (a directory with no `commondir`, accepted only when the job's spec
+has a sandbox) or a linked worktree of the shared repository whose `gitdir:`
 line, read as git reads it, names a directory in `<common>/worktrees` that
 names it back.
 git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
 the checked directories (`Repo::open_checked_job_tree`), so it does not
-read `.git` or `core.worktree` again. S9 removes `index.lock` from the
-checked directory with no git. When the check refuses, that step is
-skipped: S9 leaves the lock, branch cleanup keeps the local branch and
-`complete` keeps the tree, each with a warning. The worker can write its
-own clone's config, so gc's git there runs under the job's sandbox. When
-the sandbox is not known or cannot start, gc runs no git there, keeps the
-tree and skips its build output (AB-2546). The other git commands in a job
-tree do not have the check yet (AB-4850). Every git command in a job tree runs
-with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
-asked for a missing object.
+read `.git` or `core.worktree` again, and, for a sandboxed job, every
+local command (the open's own `core.sshCommand` read too) runs under the
+job's sandbox. The supervisor's sites go through `git::open_job_tree_of`,
+which takes the shared repository's common directory from `repo_root` in
+the spec: the finish commit, the side-branch commit, the attempt diff, the
+progress watcher's and recovery's `HEAD` reads, and the push check's
+`ls-remote` when there is no bundle (AB-4850). S9 removes `index.lock` from
+the checked directory with no git (AB-2546).
+
+When the check refuses, that step is skipped, and nothing is lost
+silently. The finish commit fails the job before anything is committed or
+pushed; its error says so and that the worker's files are kept in the
+worktree, which a failed job keeps, and the fallback handoff repeats it.
+The side-branch commit's refusal is the job's "side branch push refused"
+warning, with the same words. The attempt has no diff. The watcher sees
+no commits, only the other marks. S9 leaves the lock, branch cleanup keeps
+the local branch and `complete` keeps the tree, each with a warning.
+
+gc checks a linked worktree against the repository its `.git` names
+(`git::linked_worktree_common_dir`), since it may have no spec: that
+repository must have registered the tree, which only its writers can do,
+and a worker that can write it is unsandboxed. The worker can write its own
+clone's config, so gc's git there runs under the job's sandbox. When the
+sandbox is not known or cannot start, gc runs no git there, keeps the tree
+and skips its build output (AB-2546); the job end names that in the job's
+warnings ("was not searched or removed"), and nothing more is said before
+the retention ends.
+
+Every git command in a job tree runs with `GIT_NO_LAZY_FETCH=1`, so a
+promisor remote the tree's config names is not asked for a missing object.
+This costs one legitimate setup: in a partial clone with a sparse
+checkout, a file outside the cone that the worker removed has no blob
+locally, so the attempt diff fails and the attempt has none. It is kept
+for every job, sandboxed or not, because gc and `complete` run after the
+job with no worker to blame. Every git command in a job tree also runs with
+`GIT_OPTIONAL_LOCKS=0` (as `--no-optional-locks`): a `status` that looks
+into a submodule starts git there without the checked directories, and a
+submodule whose `.git` named another clone had that clone's index
+rewritten by the refresh; with the variable, which that git inherits, it
+is not (AB-4850).
+
+`push_target` and the clone setup (`add_job_clone`) open the tree with
+`Repo::open_job_tree` and no check: they run before the worker starts,
+when the tree is the one the supervisor made.
 
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git

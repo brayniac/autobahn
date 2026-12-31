@@ -1348,6 +1348,8 @@ impl PushCheck {
 /// supervisor's own repository, not in the worktree.
 async fn check_pushed(
     worktree: &Path,
+    repo_root: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
     hooks: &Path,
     bundle: Option<&BundlePush>,
     target: &PushTarget,
@@ -1356,7 +1358,10 @@ async fn check_pushed(
 ) -> PushCheck {
     let opened = match bundle {
         Some(b) => b.repo().await,
-        None => Repo::open_job_tree(worktree)
+        // `ls-remote` runs outside the sandbox (`git::NETWORK_COMMANDS`),
+        // but in the checked tree, so it reads the remote of the job's
+        // tree and not of a repository its `.git` names (AB-4850).
+        None => crate::git::open_job_tree_of(worktree, repo_root, sandbox)
             .await
             .map(|r| r.with_hooks_path(hooks.to_path_buf())),
     };
@@ -3386,6 +3391,7 @@ async fn worker_stage(
         sup.worktree().join(HANDOFF_FILE),
         pgid.map(|p| p as i32),
     );
+    probe.checked_tree(sup.spec.repo_root.clone(), sup.spec.sandbox.clone());
     if cfg!(debug_assertions) {
         probe.slow_head(
             sup.hooks.head_delay_ms.map(Duration::from_millis),
@@ -4444,6 +4450,7 @@ async fn stop(
         } else {
             dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &job.base_commit,
                 sup.profile(),
@@ -4518,14 +4525,20 @@ async fn push_side_branch(
     target: &PushTarget,
     side: &str,
 ) -> std::result::Result<String, (Option<String>, anyhow::Error)> {
-    let r: Result<Repo> = async {
-        let repo = Repo::open_job_tree(sup.worktree())
-            .await?
-            .with_hooks_path(sup.hooks_dir());
-        Ok(repo.for_job(sup.profile()))
-    }
-    .await;
-    let repo = r.map_err(|e| (None, e))?;
+    // Checked as at finish (`git::open_job_tree_of`, AB-4850): a tree whose
+    // `.git` names another clone gets no commit there; the refusal is the
+    // job's "side branch push refused" warning, and the worktree, with the
+    // worker's files, is kept with the job's error.
+    let repo = crate::git::open_job_tree_of(sup.worktree(), &sup.spec.repo_root, sup.profile())
+        .await
+        .map(|r| r.with_hooks_path(sup.hooks_dir()))
+        .map_err(|e| {
+            let e = e.context(format!(
+                "nothing was committed or pushed; the worker's files are kept in {}",
+                sup.worktree().display()
+            ));
+            (None, e)
+        })?;
     let branch = repo.branch().await.map_err(|e| (None, e))?;
     let mut message = format!("wip({}): worker output", sup.spec.task);
     if let Some(a) = sup.spec.worker_config.attribution_line() {
@@ -5114,6 +5127,7 @@ async fn finish_job(
         } else {
             dispatch::finish(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 sup.spec.worker_config.attribution_line().as_deref(),
                 &sup.spec.task,
@@ -5218,6 +5232,7 @@ async fn finish_job(
     } else {
         dispatch::worktree_diff(
             sup.worktree(),
+            &sup.spec.repo_root,
             &sup.hooks_dir(),
             &st.job.base_commit,
             sup.profile(),
@@ -5362,6 +5377,8 @@ async fn fallback(
         FinishFail::Push { tip, .. } => {
             let c = check_pushed(
                 sup.worktree(),
+                &sup.spec.repo_root,
+                sup.profile(),
                 &sup.hooks_dir(),
                 sup.bundle_push().as_ref(),
                 &target,
@@ -5560,12 +5577,13 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .build_dirs
         .clone()
         .unwrap_or_else(|| crate::config::GcConfig::default().build_dirs());
+    let use_git = !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed);
     let items = gc::clean_scratch(
         &sup.id,
         &sup.spec.job_dir,
         &build_dirs,
         false,
-        !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed),
+        use_git,
         false,
         sup.profile(),
     )
@@ -5575,6 +5593,9 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .filter(|i| i.action == gc::Action::Kept)
         .map(|i| format!("{}: {}", i.path.display(), i.reason))
         .collect();
+    if use_git {
+        notes.extend(gc::build_output_unsearched(sup.worktree(), sup.profile()).await);
+    }
     if let Some(sb) = &sup.spec.sandbox {
         notes.extend(crate::sandbox::refusals_warning(&sup.ctl));
         notes.extend(crate::sandbox::cleanup_job(sb));
@@ -6434,6 +6455,7 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
         sup.worktree().join(HANDOFF_FILE),
         Some(w.pid),
     );
+    probe.checked_tree(sup.spec.repo_root.clone(), sup.spec.sandbox.clone());
     probe.check().await;
     let progress_every = sup.hooks.progress_every();
     let renew_every = sup.hooks.renew_every();
@@ -6854,6 +6876,7 @@ async fn recover_stopping(
             } else {
                 dispatch::worktree_diff(
                     sup.worktree(),
+                    &sup.spec.repo_root,
                     &sup.hooks_dir(),
                     &st.job.base_commit,
                     sup.profile(),
@@ -6893,8 +6916,16 @@ fn after_worker_limit_note(ctl: &Path) -> Option<String> {
     ))
 }
 
-async fn worktree_head(worktree: &Path) -> Option<String> {
-    Repo::open_job_tree(worktree).await.ok()?.head().await.ok()
+/// The HEAD of the job's tree, checked and read under the job's sandbox
+/// ([`crate::git::open_job_tree_of`], AB-4850); `None` when the tree fails
+/// its check.
+async fn worktree_head(sup: &Sup) -> Option<String> {
+    crate::git::open_job_tree_of(sup.worktree(), &sup.spec.repo_root, sup.profile())
+        .await
+        .ok()?
+        .head()
+        .await
+        .ok()
 }
 
 /// Resume the pending attempt in the control directory.
@@ -6934,6 +6965,7 @@ fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &st.job.base_commit,
                 sup.profile(),
@@ -6957,6 +6989,7 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
         } else {
             dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &st.job.base_commit,
                 sup.profile(),
@@ -6987,7 +7020,7 @@ async fn recovery_handoff(
     let head = if blocked.is_some() {
         None
     } else {
-        worktree_head(sup.worktree()).await
+        worktree_head(sup).await
     };
     let moved = head
         .as_deref()
@@ -7010,6 +7043,8 @@ async fn recovery_handoff(
         let bundle = sup.bundle_push();
         let mut c = check_pushed(
             sup.worktree(),
+            &sup.spec.repo_root,
+            sup.profile(),
             &sup.hooks_dir(),
             bundle.as_ref(),
             t,
@@ -7020,6 +7055,8 @@ async fn recovery_handoff(
         if c == PushCheck::NotMade
             && check_pushed(
                 sup.worktree(),
+                &sup.spec.repo_root,
+                sup.profile(),
                 &sup.hooks_dir(),
                 bundle.as_ref(),
                 &side,

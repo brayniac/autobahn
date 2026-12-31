@@ -440,6 +440,77 @@ async fn a_job_worktree_whose_git_file_has_two_lines_runs_no_git() {
     a_redirected_job_worktree_runs_no_git("two lines", "more than one line").await;
 }
 
+/// A job worktree with a submodule whose `.git` names a decoy repository
+/// (AB-4850): `complete`'s status looks into the submodule, where git
+/// starts without the checked directories and reads the decoy, but with
+/// no optional locks, so the decoy's index, which a status there would
+/// refresh, is unchanged.
+#[tokio::test]
+async fn a_submodule_naming_another_repository_keeps_its_index() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let wt = s._tmp.path().join("state/jobs/sub/worktree");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "task/web-1-sub",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let (decoy, index) = decoy_repo(&s);
+    let head = git(&decoy, &["rev-parse", "HEAD"]);
+    std::fs::create_dir(wt.join("sub")).unwrap();
+    std::fs::write(
+        wt.join("sub/.git"),
+        format!("gitdir: {}\n", decoy.join(".git").display()),
+    )
+    .unwrap();
+    git(
+        &wt,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},sub"),
+        ],
+    );
+    git(
+        &wt,
+        &[
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "sub",
+        ],
+    );
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(wt.exists(), "{w}");
+    assert_eq!(
+        std::fs::read(decoy.join(".git/index")).unwrap(),
+        index,
+        "complete's status rewrote the submodule's index in the decoy"
+    );
+    // Plain status there does rewrite it: the setup reaches the decoy.
+    git(&wt, &["status", "--porcelain"]);
+    assert_ne!(std::fs::read(decoy.join(".git/index")).unwrap(), index);
+}
+
 #[tokio::test]
 async fn a_local_branch_with_an_unpushed_commit_is_kept() {
     let s = setup().await;

@@ -355,6 +355,13 @@ impl Repo {
         self
     }
 
+    /// The reverse of [`Repo::with_submodule_changes`]: `status` and `diff`
+    /// skip changes inside submodules, as [`Repo::open_job_tree`] starts.
+    pub(crate) fn without_submodule_changes(mut self) -> Self {
+        self.hide_dirty_submodules = true;
+        self
+    }
+
     /// Whether `status` and `diff` here skip changes inside submodules
     /// ([`JOB_TREE_SUBMODULE_CONFIG`]).
     fn hides_dirty_submodules(&self) -> bool {
@@ -1374,6 +1381,13 @@ async fn run_output(
         // config, would otherwise start its upload-pack to fetch a missing
         // object.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
+        // No opportunistic index refresh, here or in the git a `status`
+        // starts in a submodule, which inherits this variable but not the
+        // pinned `GIT_DIR`: a submodule whose `.git` names another clone
+        // would otherwise have that clone's index rewritten (AB-4850).
+        // Commands that write the index (`add`, `commit`) still take its
+        // lock.
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
@@ -1649,6 +1663,54 @@ pub fn job_tree_git_dir(
         git_dir: gd,
         common_dir: Some(common),
     })
+}
+
+/// The job tree at `worktree` of the shared repository at `repo_root`,
+/// checked ([`job_tree_git_dir`]; an own clone only for a job with a
+/// `sandbox`) and opened with the checked directories set
+/// ([`Repo::open_checked_job_tree`]), under the job's `sandbox` when it has
+/// one. Every git command the supervisor runs in a job's tree after its
+/// worker started goes through this, so a `.git` the worker rewrote to
+/// name another clone is refused rather than followed (AB-4850). The error
+/// says the tree failed its check, and why.
+pub async fn open_job_tree_of(
+    worktree: &Path,
+    repo_root: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Result<Repo> {
+    let shared = Repo::open(repo_root).await?;
+    let common = crate::shared_state::common_dir(&shared).await?;
+    let dirs = job_tree_git_dir(worktree, Some(&common), sandbox.is_some())
+        .with_context(|| format!("the job's tree {} failed its check", worktree.display()))?;
+    Repo::open_checked_job_tree(dirs, sandbox).await
+}
+
+/// The common git directory a linked worktree at `worktree` names, read
+/// from its files: the `.git` file's `gitdir:` path must be a directory
+/// directly in a `worktrees` directory, whose parent is returned. For a
+/// caller that does not know the shared repository (gc of a tree whose
+/// spec is gone); [`job_tree_git_dir`] then checks that this repository
+/// registered the tree. That registration is written only by the
+/// repository's writers, and a worker that can write the repository is
+/// unsandboxed and could run git there itself.
+pub fn linked_worktree_common_dir(worktree: &Path) -> Result<PathBuf> {
+    let dot = worktree.join(".git");
+    let line = read_gitdir_file(&dot)?;
+    let Some(target) = line.strip_prefix("gitdir: ") else {
+        bail!("{} has no gitdir line", dot.display());
+    };
+    let gd = resolve_in(worktree, target)?;
+    match gd.parent() {
+        Some(reg) if reg.file_name().is_some_and(|n| n == "worktrees") => reg
+            .parent()
+            .map(Path::to_path_buf)
+            .with_context(|| format!("{} has no parent", reg.display())),
+        _ => bail!(
+            "{} points at {}, which is not in a worktrees directory",
+            dot.display(),
+            gd.display()
+        ),
+    }
 }
 
 /// Remove the `index.lock` a dead git process left in the job tree at
