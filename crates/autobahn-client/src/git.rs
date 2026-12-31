@@ -1257,6 +1257,84 @@ impl Repo {
         Ok(())
     }
 
+    /// Fetch from `remote` and tell whether a handoff's `commit` was pushed
+    /// there, as far as this repository can tell (AB-4705). The handoff's
+    /// `branch` is fetched first; one deleted on the remote is no error.
+    /// Then the whole remote, without pruning, so a remote-tracking ref of a
+    /// branch deleted since the last fetch still counts. Then the reflog of
+    /// the branch's remote-tracking ref, which keeps a commit the branch was
+    /// force-pushed away from, if this repository fetched it before.
+    pub(crate) async fn pushed_to(
+        &self,
+        remote: &str,
+        branch: Option<&str>,
+        commit: &str,
+    ) -> Result<HandoffCommit> {
+        if let Some(b) = branch {
+            let refspec = format!("+refs/heads/{b}:refs/remotes/{remote}/{b}");
+            if self
+                .git_ok(&["fetch", "--quiet", "--", remote, &refspec])
+                .await
+                && self.on_remote(remote, commit).await
+            {
+                return Ok(HandoffCommit::Yes);
+            }
+        }
+        self.git(&["fetch", "--quiet", "--no-prune", "--", remote])
+            .await?;
+        if self.on_remote(remote, commit).await {
+            return Ok(HandoffCommit::Yes);
+        }
+        if self
+            .git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .await
+            .is_err()
+        {
+            return Ok(HandoffCommit::Missing);
+        }
+        if let Some(b) = branch {
+            let tracking = format!("refs/remotes/{remote}/{b}");
+            let logged = self
+                .git(&["log", "--walk-reflogs", "--format=%H", &tracking, "--"])
+                .await
+                .unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            for entry in logged.lines().filter(|l| seen.insert(*l)) {
+                if self
+                    .git_ok(&["merge-base", "--is-ancestor", commit, entry])
+                    .await
+                {
+                    return Ok(HandoffCommit::Yes);
+                }
+            }
+        }
+        // The commits that would be new to the remote, and the boundary
+        // (`-<sha>`) where the commit's history meets the remote's branches.
+        let walked = self
+            .git(&[
+                "rev-list",
+                "--boundary",
+                commit,
+                "--not",
+                &format!("--remotes={remote}"),
+            ])
+            .await?;
+        let new = walked.lines().filter(|l| !l.starts_with('-')).count();
+        let has_branches = !self
+            .git(&[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                &format!("refs/remotes/{remote}/"),
+            ])
+            .await?
+            .is_empty();
+        if has_branches && !walked.lines().any(|l| l.starts_with('-')) {
+            return Ok(HandoffCommit::Unrelated);
+        }
+        Ok(HandoffCommit::Unknown { new })
+    }
+
     async fn on_remote(&self, remote: &str, commit: &str) -> bool {
         let pattern = format!("refs/remotes/{remote}/");
         self.git(&[
@@ -1270,6 +1348,25 @@ impl Repo {
         .await
         .is_ok_and(|out| !out.is_empty())
     }
+}
+
+/// What [`Repo::pushed_to`] found about a handoff's commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HandoffCommit {
+    /// On a branch of the remote, on a remote-tracking ref not yet pruned,
+    /// or in the reflog of the handoff's branch's remote-tracking ref.
+    Yes,
+    /// Not in this repository even after the fetch.
+    Missing,
+    /// On none of those, and its history shares no commit with any branch
+    /// of the remote, which has some: it was pushed to another repository,
+    /// or to none.
+    Unrelated,
+    /// On none of those, but its history meets the remote's branches (or
+    /// the remote has none), so it may be a branch deleted after a squash
+    /// merge or force-pushed before this repository saw it. `new` is the
+    /// number of its commits on no branch of the remote.
+    Unknown { new: usize },
 }
 
 /// Where [`Repo::start_task_branch`] left the tree.

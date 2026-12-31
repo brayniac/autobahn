@@ -720,6 +720,7 @@ impl Dispatcher {
                 project_repo.as_deref(),
                 args.repo_url.is_some(),
                 project.as_ref(),
+                false,
             )
             .await?;
         let Some(url) = chosen.remote_url.clone() else {
@@ -880,6 +881,13 @@ impl Dispatcher {
                 longest.len(),
                 crate::shared_state::MAX_JOB_BRANCH_LEN
             );
+        }
+        if let Some(u) = &chosen.unpushed {
+            warnings.push(format!(
+                "{u}. If so, abandon the group with cancel_job {id}, then {}, and make a new \
+                 group",
+                crate::dispatch::handoff_fix(&task)
+            ));
         }
         if let Some(f) = &chosen.foreign {
             // The server refuses the claim while the group is open, so the
