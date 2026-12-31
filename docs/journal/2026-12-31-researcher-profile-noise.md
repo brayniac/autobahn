@@ -9,8 +9,9 @@ prs: []
 
 # Researcher profile noise and cross-profile duplicates
 
-Shipped for the `researcher` profile: a stricter text, not the draft below, is
-live from the daily run of 2027-01-01. On pairs already answered it flags 77
+Shipped for the `researcher` profile: a stricter text, not the draft below, was
+committed on 2026-12-31 (2fef907 in the private profiles repository), and the
+service is to pull it before the daily run of 2027-01-01. On pairs already answered it flags 77
 of 181 not-relevant papers (138 before) and 85 of 125 relevant ones (121
 before). The `autobahn` profile is unchanged. The duplicates are AB-5395.
 
@@ -29,14 +30,22 @@ pairs (task text; counts not in the tree).
 
 The live profiles are in git, in a private repository the worker could not
 reach. The lead compared the drafts with them: the draft `criteria` would have
-replaced a longer text and dropped rules that work, so its points were added
-to the existing text instead. Two versions were measured before a choice:
+replaced a longer text and dropped existing rules (recall estimated from
+sampled labels, judges of generated answers as weak, `none` for serving and
+retrieval papers), so its points were added to the existing text instead. Two
+versions were measured before a choice:
 
-- mild: the draft's topics as one more `exclude` entry and added criteria;
-- strict: the same, and a rule ahead of the strong and weak lists that a
-  paper which judges, grades or annotates the material of one subject domain,
-  and tests its method only there, is `none`. Screening papers for a review
-  is not covered by the rule.
+- mild: the draft's topics as one more `exclude` entry, and added criteria. A
+  single-domain study still counts when it names a way to measure or correct a
+  judge's errors that works in another domain.
+- strict: the same without that exception, and a rule ahead of the strong and
+  weak lists: a paper that judges, grades or annotates the material of one
+  subject domain, and tests its method only there, is `none`, even when it
+  reports calibration, label sampling or rubric effects. Screening papers for
+  a review is not covered by the rule.
+
+`researcher profile check` passed on both (criteria of 517 and 521 words, the
+limit is 600).
 
 Measured with the service's own judge model on a scratch database, on the 306
 pairs of this profile that leads had answered:
@@ -52,19 +61,28 @@ pairs of this profile that leads had answered:
 The 5 sample hits stay flagged in both. The owner chose strict
 (`AB-5353#q2`).
 
+The labels, the verdicts and the profile texts are not in this tree, so these
+figures cannot be reproduced from it; `AB-5353#q2` has the main ones.
+
 Limits: the texts were adjusted on these same pairs, so expect somewhat less
-on new papers. A second run of the unchanged text moved 23 of the 181
+on new papers. The pairs also hold a larger share of relevant papers than the
+daily flags do, so most daily flags may still be not relevant. A second run of the unchanged text moved 23 of the 181
 not-relevant pairs and 1 of the 125 relevant ones between flagged and `none`.
 
 The `autobahn` draft was measured on its 140 answered pairs: not relevant
 flagged 58 before and 54 after, of 70. A second run of the unchanged text
-moved 6 of these 70, so it shows no effect beyond noise. It was left out,
-since an edited profile re-judges every paper since its start date (about
-22,000).
+moved 6 of these 70, so it shows no effect beyond noise. Each edited profile
+makes the service judge about 22,000 papers again, those since 2026-12-02;
+that was accepted for `researcher` and not for this draft.
 
-Reopen if the profile's answered flags after 2027-01-01 are still mostly not
-relevant, or if a lead finds a relevant paper that the domain rule dropped and
-no other profile flags.
+Reopen:
+
+- the strict text, if the share of relevant papers among the profile's
+  answered flags does not rise after 2027-01-01, or if a lead finds a relevant
+  paper that the domain rule dropped and no other profile flags. The mild text
+  is the first alternative in the second case;
+- the `autobahn` line, when that profile is edited for another reason, since
+  the papers are then judged again anyway.
 
 ## Draft: `researcher.toml` (not applied as written)
 
