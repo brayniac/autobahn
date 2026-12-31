@@ -1345,6 +1345,7 @@ mod tests {
         /// The role of each dispatch, in order.
         roles: std::sync::Mutex<Vec<Option<String>>>,
         notes: std::sync::Mutex<Vec<String>>,
+        note_texts: std::sync::Mutex<Vec<String>>,
         out_of_scope: std::sync::Mutex<Option<String>>,
         role_refusal: std::sync::Mutex<Option<String>>,
     }
@@ -1360,11 +1361,12 @@ mod tests {
             }
             Ok(format!("job-{task}"))
         }
-        async fn note(&self, task: &str, _: &str) -> Result<()> {
+        async fn note(&self, task: &str, note: &str) -> Result<()> {
             if self.fail_notes.load(std::sync::atomic::Ordering::SeqCst) {
                 bail!("server down");
             }
             self.notes.lock().unwrap().push(task.into());
+            self.note_texts.lock().unwrap().push(note.into());
             Ok(())
         }
         fn out_of_scope(&self) -> Option<String> {
@@ -1646,7 +1648,8 @@ mod tests {
             assert!(describe("AB", &out[0]).contains("h1"), "{out:?}");
         }
         assert!(b.dispatched.lock().unwrap().is_empty());
-        let notes = b.notes.lock().unwrap().clone();
+        assert_eq!(*b.notes.lock().unwrap(), vec!["AB-1".to_string()]);
+        let notes = b.note_texts.lock().unwrap().clone();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("h1") && notes[0].contains("h2"), "{notes:?}");
         assert!(notes[0].contains(DROP_ROLE_LINE), "{notes:?}");
