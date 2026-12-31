@@ -1810,7 +1810,11 @@ async fn memory_off_in_client_toml_makes_an_attempt_group_fetch_nothing() {
         let bin = fake_binary(&s, &format!("pi-{name}"), "pi");
         base_worker(
             "pi",
-            vec![bin.display().to_string(), "--no-mcp".into(), "{prompt}".into()],
+            vec![
+                bin.display().to_string(),
+                "--no-mcp".into(),
+                "{prompt}".into(),
+            ],
             "WORKER_TOKEN",
         )
     };
@@ -1851,7 +1855,11 @@ async fn memory_off_in_client_toml_makes_an_attempt_group_fetch_nothing() {
     let attempts = s.svc.list_attempts(&s.alice, "NW-1").await.unwrap();
     assert_eq!(attempts.len(), 2);
     for a in &attempts {
-        assert!(a.delivered_memories.is_empty(), "{:?}", a.delivered_memories);
+        assert!(
+            a.delivered_memories.is_empty(),
+            "{:?}",
+            a.delivered_memories
+        );
         assert_eq!(a.memory_arm, None);
     }
 }

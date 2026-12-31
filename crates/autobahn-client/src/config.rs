@@ -3359,7 +3359,10 @@ mod tests {
         const API: &str = "[workers.api]\nagent = \"claude-code\"\nbilling = \"api\"\n\
                            headless = true\ncommand = [\"claude\"]\n";
         // allow_api_billing: off refuses an API worker, on lets it through.
-        let e = format!("{:#}", parse(API).unwrap().check_dispatch("api").unwrap_err());
+        let e = format!(
+            "{:#}",
+            parse(API).unwrap().check_dispatch("api").unwrap_err()
+        );
         assert!(e.contains("allow_api_billing = true"), "{e}");
         let on = parse(&format!("allow_api_billing = true\n{API}")).unwrap();
         on.check_dispatch("api").unwrap();
@@ -3393,7 +3396,13 @@ mod tests {
             "{credit}workspace_id = \"w\"\nallow_over_credit = true\n"
         ))
         .unwrap();
-        assert!(c.subscriptions["a"].api_credit.as_ref().unwrap().allow_over_credit);
+        assert!(
+            c.subscriptions["a"]
+                .api_credit
+                .as_ref()
+                .unwrap()
+                .allow_over_credit
+        );
 
         // [maintain] interval_minutes.
         let c = parse("[maintain]\ninterval_minutes = 7\n").unwrap();
