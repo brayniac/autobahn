@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-30
-updated: 2026-12-30
+updated: 2026-12-31
 task: AB-4294
 branch: task/ab-4294
 prs: []
@@ -71,7 +71,10 @@ from doing so in time:
   quick 502 on one subagent (not retried for `lead_usage_mark`) would
   otherwise skip the session's own row and the renewal. The call fails only
   when the session's own call is not answered either, so a dead server
-  costs two retry budgets at most. The next call records what was left. A
+  costs two retry budgets at most for each session recorded. A default
+  call that switches after `/clear` (AB-179) records two sessions, the
+  default and the one holding the call, so it can cost four (AB-4851). The
+  next call records what was left. A
   refusal or an unreadable subagent file is still only collected in
   `subagent_errors` and does not stop the others.
 - The unanswered subagent's latest message counts for the renewal when it
@@ -155,6 +158,11 @@ a manual clock that the recorder also reads:
   as not tried, and the next call records the second and third, each
   window once. Fails when the unanswered call ends the recording, and when
   it does not stop the later subagents.
+- `an_unanswered_subagents_messages_renew_the_lease` (AB-4851): the
+  session's own message is 3 hours old, a subagent's is fresh, and that
+  subagent's `record_lead_usage` gets a 502; the recorder renews the lease.
+  Fails when `record_one` ignores `NoAnswer::recent`, and when
+  `record_from_mark` tags the `record_lead_usage` error with `None`.
 - `only_a_call_with_no_answer_is_tagged` (unit test in `lead_usage.rs`): a
   502 and a 504 are no answer; a tool error, a 404, a result of the wrong
   shape and one with no structured content are answers. Fails for the last
@@ -226,6 +234,12 @@ Known limits:
   error is collected and its messages do not count for the renewal. That is
   rare and fails safe, as the lease then expires as it would without the
   recorder.
+- A subagent that was not tried, because an earlier one's call was not
+  answered, does not count for that pass's renewal: its file is not read.
+  Nor does one whose `lead_usage_mark` was not answered. If the session's
+  own last message and the unanswered subagent's are past the bound, a
+  later subagent's fresh message does not renew the lease that pass; the
+  next pass tries it (AB-4851).
 
 ## Ruled out
 
