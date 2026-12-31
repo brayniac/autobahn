@@ -960,6 +960,16 @@ async fn a_day_of_lists(list: impl Fn(usize) -> Vec<String>) -> (Vec<i64>, Vec<i
         }
         let n = w.mux.launches().len();
         lp.round(&c).await;
+        if w.clock.now() == answer_at - MIN {
+            // Every reason is the last lead's own listing, and the row of
+            // `leads` does not blame an expired suppression alone.
+            let row = super::cli::list(&c, w.tmp.path(), w.clock.now());
+            assert!(row.contains("the day's last launch is kept"), "{row}");
+            assert!(
+                row.contains("or a task the last lead's handoff lists"),
+                "{row}"
+            );
+        }
         if w.mux.launches().len() > n {
             starts.push(w.clock.now());
             w.lead_claims("AB");

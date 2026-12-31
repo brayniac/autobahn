@@ -105,7 +105,8 @@ after the end
   lists the task, and the leads launched at 00:11, 01:01 (the cooldown
   after the 00:31 end, not the window), 02:22, 03:43, 05:04, and 20:00 for
   the answer. That is 6 launches, the same count. The reserve still binds
-  at the cap less one, because only the first listing is fresh. On main
+  at the cap less one, because neither a first listing nor an expired
+  reason is fresh. On main
   the second launch would come at about 01:32 instead of 01:01. That time
   is inferred from the window, not run.
 - **Case 1: no `review_aged` option.** The expiry from #335 is that
@@ -168,7 +169,7 @@ checks that a launch records the tasks of held reasons too, not only of
 those that launched it: filling `launched_for` from `Sorted::effective`
 passed every other test.
 
-`cargo test --locked -p autobahn-client --lib leads::`: 155 passed. The new
+`cargo test --locked -p autobahn-client --lib leads::`: 163 passed. The new
 tests are `a_suspends_own_next_dispatches_launch_the_next_lead`,
 `a_task_the_session_was_launched_for_and_lists_is_held_as_before` and
 `a_review_that_waits_on_ci_after_a_clean_end_launches_after_the_window`

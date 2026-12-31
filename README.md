@@ -995,8 +995,8 @@ lead about an hour after each one ends, and a list that changes each
 session can start one after each cooldown. Launches for such listings
 and expired reasons leave the day's last one under `max_sessions_per_day`
 for new demand, such as your answer, unless the cap is 1; `leads` says
-so in the project's row while that holds. A lead that dies, or other new demand,
-can still take that last launch first. A client.toml with
+so in the project's row while that holds. A lead that dies, or other new
+demand, can still take that last launch first. A client.toml with
 `stale_demand_minutes` is refused by older clients.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux

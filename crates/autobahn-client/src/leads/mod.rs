@@ -1191,7 +1191,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     sorted.expired.len(),
                     last.as_ref().map(|e| e.session.as_str()).unwrap_or("?"),
                     rfc3339(*t),
-                    if sorted.fresh.is_empty() {
+                    if sorted.fresh.is_empty() && sorted.listed.is_empty() {
                         ""
                     } else {
                         ", beside newer ones"

@@ -67,7 +67,7 @@ pub struct Sorted<'a> {
     /// Not presumed handled: no clean end, or newer than its boundary.
     pub fresh: Vec<&'a Reason>,
     /// A `ready_dispatch` for a task the ended session was not launched
-    /// for, dated after its launch and before its end: the ended lead's
+    /// for, dated from its launch on and before its end: the ended lead's
     /// own handoff listing it (AB-4867). It counts toward a launch, but,
     /// like an expired reason, not toward the day's last one.
     pub listed: Vec<&'a Reason>,
@@ -791,7 +791,7 @@ mod tests {
         // So does an owner's answer beside the listing.
         c.demand = listing("AB-2", end - 4_000);
         c.demand.reasons.push(Reason {
-            kind: "answered_question".into(),
+            kind: "owner_answered".into(),
             task: "AB-9".into(),
             since: end + MIN,
         });
