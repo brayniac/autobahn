@@ -480,6 +480,10 @@ actor: string, kind: string, project: string | null,
  */
 task: string | null, task_title: string | null, 
 /**
+ * The event in one line of words (`event_summary`).
+ */
+summary: string, 
+/**
  * The event's data as JSON text, clipped; empty when it has none.
  */
 data: string, 
@@ -1064,6 +1068,10 @@ actor: string, kind: string,
  * The task's reference, `KEY-N`.
  */
 task: string | null, doc: DocRef | null, 
+/**
+ * The event in one line of words (`event_summary`).
+ */
+summary: string, 
 /**
  * The event's data as JSON text, clipped; empty when it has none.
  */

@@ -70,6 +70,20 @@ pub fn prompt(key: &str, session: &str, died_at_ms: Option<i64>) -> String {
     p
 }
 
+/// The tasks `d`'s reasons name, of any kind, sorted and deduplicated: what
+/// a launch records in [`Current::launched_for`] (AB-4867).
+fn launched_for(d: &Demand) -> Vec<String> {
+    let mut t: Vec<String> = d
+        .reasons
+        .iter()
+        .filter(|r| !r.task.is_empty())
+        .map(|r| r.task.clone())
+        .collect();
+    t.sort();
+    t.dedup();
+    t
+}
+
 /// The argv of a launch: the configured command, Claude Code's
 /// `--session-id` so the lead's session id is `AUTOBAHN_LEAD_SESSION`
 /// (then `record_lead_usage` renews the lease), and the prompt.
@@ -1146,7 +1160,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                             at_ms,
                             ..
                         }) => format!(
-                            "launch at {} (ready_dispatch: its end at {})",
+                            "launch at {} (ready_dispatch for a task it was launched for: \
+                             its end at {})",
                             rfc3339(*s),
                             rfc3339(*at_ms)
                         ),
@@ -1176,7 +1191,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     sorted.expired.len(),
                     last.as_ref().map(|e| e.session.as_str()).unwrap_or("?"),
                     rfc3339(*t),
-                    if sorted.fresh.is_empty() {
+                    if sorted.fresh.is_empty() && sorted.listed.is_empty() {
                         ""
                     } else {
                         ", beside newer ones"
@@ -1310,6 +1325,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                             last.as_ref(),
                             cfg.host.lead_properties(),
                             expired_note.as_deref(),
+                            launched_for(d),
                             now,
                             &mut did,
                         )
@@ -2334,7 +2350,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // handoff doc written later (a lead that suspended when
             // nudged): min_gap_minutes counts from the session's last act.
             // Demand is filtered against `started_ms`, not this (AB-3981),
-            // except `ready_dispatch`, which is filtered against this: the
+            // except a `ready_dispatch` for a task the session was launched
+            // for (`launched_for`, AB-4867), which is filtered against this: the
             // server dates it from the newest handoff doc, which each lead
             // rewrites. A record without `started_ms` (written before
             // AB-3981) falls back to this for every reason. Either filter
@@ -2349,6 +2366,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 session: cur.session.clone(),
                 reason: None,
                 started_ms: Some(cur.started_ms),
+                launched_for: cur.launched_for.clone(),
             });
             did.push(format!("{key}: session {} ended clean", cur.session));
         } else {
@@ -2396,6 +2414,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 session: cur.session.clone(),
                 reason: Some(why.clone()),
                 started_ms: Some(cur.started_ms),
+                launched_for: cur.launched_for.clone(),
             });
             did.push(format!(
                 "{key}: session {} died ({why}); death {} in a row",
@@ -2451,6 +2470,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         last: Option<&LastEnd>,
         props: Vec<String>,
         expired: Option<&str>,
+        launched_for: Vec<String>,
         now: i64,
         did: &mut Vec<String>,
     ) -> bool {
@@ -2482,6 +2502,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 .filter(|(var, _)| var == crate::config::CLAUDE_PROFILE_ENV)
                 .map(|(_, dir)| PathBuf::from(dir)),
             converted: false,
+            launched_for: Some(launched_for),
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,

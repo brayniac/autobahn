@@ -10,6 +10,7 @@ const EVENT: ActivityItem = {
   project: "WEB",
   task: "WEB-1",
   task_title: "Rotate <b>certs</b>",
+  summary: "created in ready",
   data: '{"title":"x"}',
   handoff_title: null,
   left_to_do: null,
@@ -18,6 +19,7 @@ const EVENT: ActivityItem = {
 const HANDOFF: ActivityItem = {
   ...EVENT,
   kind: "handoff_written",
+  summary: "handoff written",
   data: "",
   handoff_title: "Fix it.",
   left_to_do: "Run <script>alert(1)</script> twice",

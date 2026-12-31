@@ -831,6 +831,69 @@ async fn task_page_renders_markdown_and_escapes_raw_html() {
     }
 }
 
+/// The task page's History reads each event as its summary
+/// (`event_summary`, rule L6), with the JSON only inside a `<details>`.
+#[tokio::test]
+async fn task_history_shows_summaries_and_keeps_json_in_details() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/t/WEB-1").await;
+    let start = body.find("<h2>History</h2>").unwrap();
+    let history = &body[start..start + body[start..].find("</section>").unwrap()];
+    assert!(history.contains("claimed for "), "{history}");
+    assert!(history.contains("handoff written"), "{history}");
+    // Strip every <details>…</details>; what is left has no JSON.
+    let mut rest = history.to_string();
+    while let Some(i) = rest.find("<details") {
+        let j = i + rest[i..].find("</details>").expect("closed details") + "</details>".len();
+        rest.replace_range(i..j, "");
+    }
+    for bad in ['{', '['] {
+        assert!(!rest.contains(bad), "JSON outside <details>: {rest}");
+    }
+    assert!(history.contains("<details"), "{history}");
+}
+
+/// A summary quotes text that a worker wrote, so History escapes it.
+#[tokio::test]
+async fn task_history_escapes_the_summary() {
+    let w = world(&["SECRET"]).await;
+    let worker = w.svc.authenticate(&w.token).await.unwrap();
+    let note = "<script>alert('note')</script>";
+    w.svc.log_progress(&worker, "WEB-1", note).await.unwrap();
+    let body = page(&w, "/t/WEB-1").await;
+    assert!(!body.contains("<script>alert('note')"), "{body}");
+    // The summary's own cell, apart from the JSON in the <details>.
+    let cell = "<span title=\"progress\">progress: &#60;script&#62;alert(";
+    assert!(body.contains(cell), "{body}");
+}
+
+/// `/activity.json` items and the project page's events carry `summary`.
+#[tokio::test]
+async fn activity_and_project_events_carry_the_summary() {
+    let w = world(&["SECRET"]).await;
+    let (_, json) = get_with(&w.base, "/activity.json?hours=48", None).await;
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let items = activity_items(&data);
+    assert!(!items.is_empty(), "{data}");
+    for i in items {
+        let s = i["summary"].as_str().unwrap_or_else(|| panic!("{i}"));
+        assert!(!s.is_empty() && !s.contains('{'), "{i}");
+    }
+    let claimed = &items[activity_pos(&data, "task_claimed")];
+    assert!(
+        claimed["summary"].as_str().unwrap().starts_with("claimed"),
+        "{claimed}"
+    );
+    let body = page(&w, "/p/WEB").await;
+    let project = page_data("/p/WEB", &body);
+    let events = project["events"].as_array().unwrap();
+    assert!(!events.is_empty(), "{project}");
+    for e in events {
+        let s = e["summary"].as_str().unwrap_or_else(|| panic!("{e}"));
+        assert!(!s.is_empty() && !s.contains('{'), "{e}");
+    }
+}
+
 /// The activity items of a page or endpoint's data, in order.
 fn activity_items(data: &serde_json::Value) -> &Vec<serde_json::Value> {
     data["items"].as_array().unwrap()

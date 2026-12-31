@@ -7,12 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+<<<<<<< HEAD
 - autobahn-client: a lead session's exit status is kept when the service
   stops while it reads the journal for an OOM kill; before, a lead that
   handed off and then failed could be recorded as ended clean. When
   `systemd-run` gives no answer or fails without a message, the lead's pane
   says so, and the log line for a lead outside its own scope also covers
   leads started by an older client (AB-4114).
+=======
+- autobahn-server: every recorded event has a one-line summary in words
+  (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
+  for 120 min, from ready", "released to review", "question #q1 asked (2
+  options, recommends keep)"; a kind with no summary of its own reads as its
+  name in words. The task page's History shows it, with the event's JSON in
+  a `<details>` on the row instead of a Data column. The event rows of
+  `/activity.json` and of the `/p/{KEY}` page data carry it in a new field
+  `summary`.
+>>>>>>> origin/main
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every
@@ -41,6 +52,23 @@ package when that version is new.
   get the same refusal and a warning whose fix starts with abandoning the
   group; a group job that cannot look up the project's repositories starts
   without the check, with a note in its `warnings`.
+- autobahn-client: after a clean lead end, a task the suspend's own handoff
+  doc lists under Next dispatches starts the next lead after
+  `min_gap_minutes` when the ended session was not launched for it
+  (AB-4867). lead-suspend writes the doc seconds before it releases, so the
+  listing was dated before the end and held for `[leads]
+  stale_demand_minutes`. A launch now records the tasks its demand named
+  (`launched_for` in `current` and `last_end`), and a listing of one of
+  those again is held as before, so a task that waits all day costs no
+  more launches at the default `max_sessions_per_day` of 6 (at a cap of 24,
+  one more a day for its first listing). A list that changes each session
+  starts a lead after each cooldown, up to the cap less one: such a
+  listing, like an expired reason, does not take the day's last launch,
+  which stays for new demand such as an owner's answer. A record written
+  before this counts every task as one the session was launched for. A
+  task left in `review` after a clean end
+  already launches a lead once that window ends; no `review_aged` option
+  was added.
 - autobahn-client: the background recorder of a lead session's usage runs
   every 10 minutes instead of 30, and renews the session's lead lease also
   when the session has no new message, by sending `record_lead_usage` with

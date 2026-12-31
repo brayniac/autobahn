@@ -441,9 +441,11 @@ impl Service {
         }
 
         // A task named in Next dispatches is reported under both kinds: the
-        // client filters ready_dispatch against a clean end and ready_aged
-        // against the ended lead's launch, so dropping either would lose a
-        // launch. A task labelled needs-owner waits on the owner, not a lead.
+        // client filters ready_dispatch against a clean end (for a task the
+        // ended lead was launched for; otherwise against its launch) and
+        // ready_aged against the ended lead's launch, so dropping either
+        // would lose a launch. A task labelled needs-owner waits on the
+        // owner, not a lead.
         if let Some(m) = q.ready_aged_minutes {
             let age = i64::from(m) * 60_000;
             // A task dates from the later of its update and the end of its
