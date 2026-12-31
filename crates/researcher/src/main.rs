@@ -535,7 +535,7 @@ enum MatchCommand {
     /// Profiles without the key get no tasks. A pair a digest dated before
     /// post_from reported, at its verdict or a stronger one, gets none. A
     /// flag under an earlier prompt, or from another model, is not posted;
-    /// the summary line counts the other models' flags. Each (paper, profile) pair
+    /// the summary line counts the other models' flags. A posted (paper, profile) pair
     /// gets a `backlog` task labelled `research-flag` and
     /// `research-<profile>`, priority 2 for a strong flag and 3 for a weak
     /// one. The body has the arXiv link, the title, the abstract and how to
@@ -548,7 +548,13 @@ enum MatchCommand {
     /// under the current prompt has its task raised to priority 2 if it is at 3, unless
     /// `match feedback` has recorded the task's answer; a priority a lead
     /// set to 2 or lower is left alone, and a task is not raised until 30
-    /// minutes after it was created, found or last tried. A failed call skips the pair, which is
+    /// minutes after it was created, found or last tried. When two profiles
+    /// post to one project and both flag a paper, the second gets no task
+    /// of its own: its pair links to the first's task (also one whose
+    /// create_task response was lost, found by search first), which gets a
+    /// progress note naming the second profile and is raised if the second
+    /// flag is strong and the task is not answered. A task autobahn reports
+    /// gone does not hold the paper. A failed call skips the pair, which is
     /// tried again by a run 30 minutes or more later, not sooner; the
     /// command then exits 1. A pair whose judgement is more than 7 days old
     /// does not make the command exit 1 when its call fails, unless
@@ -1523,10 +1529,16 @@ fn main() -> Result<()> {
             let r = post::run_post(&mut db, connect, &plan, Utc::now)?;
             if dry_run {
                 println!(
-                    "would create {} tasks, search for {} tasks whose create response was \
-                     lost, and raise {} to priority 2; {} pairs flagged by models other \
-                     than {} are not posted",
-                    r.would_create, r.would_recover, r.would_raise, r.other_model, plan.model
+                    "would create {} tasks, link {} pairs to another profile's task for the \
+                     same paper, search for {} tasks whose create response was lost, and \
+                     raise {} to priority 2; {} pairs flagged by models other than {} are \
+                     not posted",
+                    r.would_create,
+                    r.would_link,
+                    r.would_recover,
+                    r.would_raise,
+                    r.other_model,
+                    plan.model
                 );
                 return Ok(());
             }

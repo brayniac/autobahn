@@ -1029,6 +1029,15 @@ pub fn run_post(
             r.left += 1;
             continue;
         }
+        // Another pair's link may have found and recorded this pair's task
+        // earlier in the run ([`create`]); the candidate list is older.
+        if matches!(c.action, Action::Recover)
+            && posted_task(db, &c.paper_id, &c.profile)?
+                .flatten()
+                .is_some()
+        {
+            continue;
+        }
         r.old_attempted += old_retry;
         let client = match &mut session {
             Some(client) => client,
@@ -1289,12 +1298,7 @@ fn in_project(plan: &PostPlan, project: &str, profile: &str, task_ref: Option<&s
 /// first: rows of kind `flag` with a ref ([`in_project`]), leaving out a
 /// task autobahn reports gone (feedback `source` = [`MISSING_SOURCE`]). A
 /// declined, canceled or done task still holds the paper.
-fn project_holders(
-    db: &Db,
-    plan: &PostPlan,
-    project: &str,
-    c: &Candidate,
-) -> Result<Vec<Holder>> {
+fn project_holders(db: &Db, plan: &PostPlan, project: &str, c: &Candidate) -> Result<Vec<Holder>> {
     let mut stmt = db.conn.prepare_cached(
         "SELECT x.profile, x.task_ref, x.verdict,
                 EXISTS (SELECT 1 FROM feedback f WHERE f.task_ref = x.task_ref)
@@ -1336,7 +1340,9 @@ fn unrecorded_holders(
          ORDER BY posted_at, profile",
     )?;
     let rows = stmt
-        .query_map(params![c.paper_id, c.profile], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![c.paper_id, c.profile], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
     Ok(rows
         .into_iter()

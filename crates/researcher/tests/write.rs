@@ -2525,6 +2525,70 @@ fn posted_row(paper: &str, posted_at: &str) -> Value {
            "prompt": "h", "posted_at": posted_at})
 }
 
+/// `posted.link` through serve: a pair's row with no task becomes a link to
+/// another profile's task; a row that has a task is not changed, and a link
+/// to a profile name that is not one is refused.
+#[test]
+fn posted_link_is_written_through_serve() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 2);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let socket = listener.socket().to_path_buf();
+    let c = || Connection::open(&db).unwrap();
+    c().execute(
+        "INSERT INTO posted VALUES ('2611.00000', 'holder', 'NET-1', 'flag', 'weak', 'h',
+                                    '2026-12-18T11:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let r = send_op(
+        &socket,
+        &id(1),
+        "posted.insert",
+        posted_row("2611.00000", "2026-12-18T12:00:00Z"),
+    );
+    assert_eq!(
+        r.result,
+        Some(json!({"inserted": true, "same": false})),
+        "{r:?}"
+    );
+    let link = json!({"paper_id": "2611.00000", "profile": "valuecache",
+                      "link_of": "holder", "verdict": "strong", "prompt": "h2",
+                      "posted_at": "2026-12-18T12:01:00Z"});
+    let r = send_op(&socket, &id(2), "posted.link", link.clone());
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    let row: (Option<String>, String, String, String, String) = c()
+        .query_row(
+            "SELECT task_ref, kind, verdict, prompt, posted_at FROM posted
+             WHERE paper_id = '2611.00000' AND profile = 'valuecache'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            None,
+            "link:holder".into(),
+            "strong".into(),
+            "h2".into(),
+            "2026-12-18T12:01:00Z".into()
+        )
+    );
+    // The holder's row has a task: a link never overwrites it.
+    let mut onto_task = link.clone();
+    onto_task["profile"] = json!("holder");
+    onto_task["link_of"] = json!("valuecache");
+    let r = send_op(&socket, &id(3), "posted.link", onto_task);
+    assert_eq!(r.result, Some(json!({"changed": 0})), "{r:?}");
+    let mut bad = link;
+    bad["link_of"] = json!("");
+    assert_eq!(
+        kind_of(&send_op(&socket, &id(4), "posted.link", bad)),
+        Some("invalid")
+    );
+}
+
 /// The operations of `match post`, `match feedback` and `match digest`,
 /// each written and answered with its result.
 #[test]
