@@ -2037,6 +2037,61 @@ async fn a_rerun_slot_replaces_a_failed_one() {
     assert!(format!("{e:#}").contains("replaced"), "{e:#}");
 }
 
+/// A pending request the server never saw is sent by the next call with the
+/// same arguments, which then adds its slots: the warning says they were
+/// added after the call began, and does not promise that another identical
+/// call adds slots. With `replaces`, that call is refused, as the job's slot
+/// is already replaced (AB-4397).
+#[tokio::test]
+async fn a_reused_request_the_server_never_saw_adds_its_slots() {
+    let s = setup().await;
+    let d = two(fails_once(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let v = start(&d, &s).await;
+    let (g, first) = (v.group.clone(), v.jobs[0].id.clone());
+    let j = wait_done(&d, &first, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    groups::update(&layout(&s), &g, |f| {
+        f.pending_add = Some(groups::PendingAdd {
+            request: "r0123456789abcdef".into(),
+            workers: vec!["pi-local".into()],
+            replaces: Some(first.clone()),
+        })
+    })
+    .await
+    .unwrap();
+    let v = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["pi-local".into()],
+            Some(first.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 3, "{v:?}");
+    let w = v.warnings.join("\n");
+    assert!(
+        w.contains("repeated the pending add_group_jobs request r0123456789abcdef")
+            && w.contains("its slots [2] were added after this call began")
+            && w.contains("is a new add, which the server may refuse")
+            && !w.contains("had added")
+            && !w.contains("adds new slots"),
+        "{v:?}"
+    );
+    wait_done(&d, &v.jobs[1].id, 60).await;
+    let (n, rerun) = dispatched(pass(&d, &s).await);
+    assert_eq!(n, 2);
+    wait_done(&d, &rerun, 60).await;
+    let e = d
+        .add_slots(&lead, "WEB-1", &g, vec!["pi-local".into()], Some(first))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("cannot be replaced"), "{e:#}");
+    assert_eq!(slots(&s, &g).await.len(), 3);
+}
+
 /// Slots are added to an open group, a finished group is reopened, and a
 /// group with a selection refuses them. The retry of a lost call is in
 /// `a_lost_add_group_jobs_is_repeated_with_the_same_arguments`.
@@ -2071,6 +2126,13 @@ async fn slots_are_added_to_an_open_group() {
         .await
         .unwrap();
     assert_eq!(slots(&s, &g).await.len(), 4, "{v:?}");
+    // A first add repeated no request, so it says nothing of one (AB-4397).
+    assert!(
+        !v.warnings
+            .iter()
+            .any(|w| w.contains("repeated the pending")),
+        "{v:?}"
+    );
     // The call dispatched slot 1; the pass runs the rest after it.
     assert_eq!(v.jobs.len(), 2, "{v:?}");
     wait_done(&d, &v.jobs[1].id, 60).await;
@@ -2336,8 +2398,11 @@ async fn repeat_the_add(s: &Setup, cfg: &Path, g: &str) {
         .await;
     let all = slots(s, g).await;
     assert_eq!(all.len(), 3, "each slot once: {all:?} {v}");
+    let w = v["warnings"].to_string();
     assert!(
-        v["warnings"].to_string().contains("repeated the pending"),
+        w.contains("repeated the pending")
+            && w.contains("an earlier call had added its slots [2], so no new slots were added")
+            && w.contains("is a new add, which the server may refuse"),
         "the repeat says it added no new slots: {v}"
     );
     assert!(
@@ -2480,8 +2545,9 @@ async fn an_add_that_reuses_a_pending_request_says_it_added_no_slot() {
 
 /// When every added slot ran between the kill and the repeat, the repeat
 /// finds no slot to dispatch: its error says the slots were already added
-/// and that another identical call adds new ones, `pending_add` is gone,
-/// and an add with other arguments is no longer refused (AB-4059).
+/// and that another identical call is a new add, which the server may
+/// refuse (AB-4397), `pending_add` is gone, and an add with other arguments
+/// is no longer refused (AB-4059).
 /// Keeping `pending_add` on that answer left the group refusing every
 /// other add.
 #[tokio::test]
@@ -2502,8 +2568,13 @@ async fn a_repeat_on_a_finished_group_clears_the_request() {
     assert_eq!(r["isError"], true, "{r}");
     let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
     assert!(
-        m.contains("were already added")
-            && m.contains("another dispatch with the same arguments adds new slots"),
+        m.contains("is finished")
+            && m.contains("were already added")
+            && m.contains(
+                "another dispatch with the same arguments is a new add, which the server \
+                 may refuse"
+            )
+            && !m.contains("adds new slots"),
         "{m}"
     );
     assert_eq!(slots(&s, &g).await.len(), 3);
@@ -2529,6 +2600,247 @@ async fn a_repeat_on_a_finished_group_clears_the_request() {
     go(&s, &job);
     c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
         .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on a group abandoned in between,
+/// clears the request and says the group takes no more slots, not that
+/// another identical call adds new ones; the next add is refused
+/// (AB-4397).
+#[tokio::test]
+async fn a_repeat_on_an_abandoned_group_promises_no_more_slots() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let _: Value = other_tracker(&s)
+        .call("abandon_group", json!({ "group": g, "reason": "test" }))
+        .await
+        .unwrap();
+    assert_eq!(group(&s, &g).await["state"], "abandoned");
+    let mut c = McpProc::start(&s, &cfg).await;
+    let call = json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] });
+    let r = c.call_raw("dispatch", call.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("is abandoned")
+            && m.contains("were already added")
+            && m.contains("the group takes no more slots")
+            && !m.contains("adds new slots"),
+        "{m}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .is_none_or(|f| f.pending_add.is_none())
+    );
+    let r = c.call_raw("dispatch", call).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("takes no more slots"), "{r}");
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on a group that finished and then
+/// got a selection, says the group takes no more slots, not that another
+/// identical call is a new add (AB-4397).
+#[tokio::test]
+async fn a_repeat_on_a_selected_group_promises_no_more_slots() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    run_next_slot(&mut c, &s, &g).await;
+    run_next_slot(&mut c, &s, &g).await;
+    assert_eq!(group(&s, &g).await["state"], "finished");
+    let lead = other_tracker(&s);
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let a = attempt_of_slot(&s, n).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _: Value = lead
+            .call(
+                "review_attempt",
+                json!({ "task": "WEB-1", "attempt": a, "verdict": "accept",
+                        "agent": { "agent": "claude-code", "model": "opus" } }),
+            )
+            .await
+            .unwrap();
+        ids.push(a);
+    }
+    let _: Value = lead
+        .call(
+            "select_attempt",
+            json!({ "group": g, "chosen": ids[0], "ranking": [ids], "reason": "x",
+                    "agent": "claude-code", "model": "opus" }),
+        )
+        .await
+        .unwrap();
+    let r = c
+        .call_raw(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("is finished")
+            && m.contains("were already added")
+            && m.contains("the group takes no more slots")
+            && !m.contains("is a new add"),
+        "{m}"
+    );
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on a group abandoned while the added
+/// slot's job runs here, finds it abandoning and says the group takes no
+/// more slots (AB-4397).
+#[tokio::test]
+async fn a_repeat_on_an_abandoning_group_promises_no_more_slots() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    let v = c
+        .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+        .await;
+    let job = v["jobs"][1]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    let _: Value = other_tracker(&s)
+        .call("abandon_group", json!({ "group": g, "reason": "test" }))
+        .await
+        .unwrap();
+    assert_eq!(group(&s, &g).await["state"], "abandoning");
+    let r = c
+        .call_raw(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("is abandoning")
+            && m.contains("were already added")
+            && m.contains("the group takes no more slots")
+            && !m.contains("is a new add"),
+        "{m}"
+    );
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, while the added slot's job runs
+/// here, returns the group view and clears the request (AB-4397). Keeping
+/// it left the group refusing every other add.
+#[tokio::test]
+async fn a_repeat_while_a_slot_runs_here_clears_the_request() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    let v = c
+        .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+        .await;
+    let job = v["jobs"][1]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_some(),
+        "dispatch(task, group) leaves the request"
+    );
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(slots(&s, &g).await.len(), 3, "{v}");
+    assert!(
+        v["warnings"]
+            .to_string()
+            .contains("no new slots were added"),
+        "{v}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "a slot running here clears the request"
+    );
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A repeat after a kill past the add, on an open group whose last slot is
+/// claimed elsewhere, finds no planned slot: it clears the request, says
+/// the slots were already added, and that the group, being open, may take
+/// another add (AB-4397).
+#[tokio::test]
+async fn a_repeat_with_no_planned_slot_clears_the_request() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    run_next_slot(&mut c, &s, &g).await;
+    // Slot 2 is claimed by a job of no client of this state directory.
+    let _: Value = other_tracker(&s)
+        .call(
+            "claim_task",
+            json!({ "task": "WEB-1", "group": g, "slot": 2,
+                    "agent": { "agent": "claude-code", "model": "opus",
+                               "session_id": "6b3490dd-1-0-0123abcd" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group(&s, &g).await["state"], "open");
+    let r = c
+        .call_raw(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("has no planned slot")
+            && m.contains("were already added")
+            && m.contains("is a new add, which the server may refuse")
+            && !m.contains("takes no more slots"),
+        "{m}"
+    );
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "no planned slot clears the request"
+    );
     c.stdin = None;
     let _ = c.child.wait().await;
 }
@@ -2639,5 +2951,215 @@ async fn the_pass_starts_the_next_slot_over_a_failed_slots_dead_lease() {
     assert_eq!(
         slots(&s, &g).await,
         vec![slot("ended", 0), slot("ended", 0)]
+    );
+}
+
+/// A bare repository at `<tmp>/<name>` holding the checkout's `main`.
+fn other_repo(s: &Setup, name: &str) -> String {
+    let dir = s.tmp.path().join(name);
+    git(
+        s.tmp.path(),
+        &["init", "--quiet", "--bare", dir.to_str().unwrap()],
+    );
+    git(
+        &s.repo,
+        &["push", "--quiet", dir.to_str().unwrap(), "HEAD:main"],
+    );
+    dir.display().to_string()
+}
+
+/// Record a handoff on WEB-1 naming `repo` at `commit` with no branch, the
+/// latest handoff's body copied over: the steps of AB-188's messages, made
+/// by the lead. Returns the handoff's id.
+async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
+    let lead = other_tracker(s);
+    let claimed: Value = lead
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let body = claimed["latest_handoff"]["body"]
+        .as_str()
+        .unwrap_or("## Goal\nx\n")
+        .to_string();
+    let h: Value = lead
+        .call(
+            "write_handoff",
+            json!({ "task": "WEB-1", "body": body,
+                "code": { "repo": repo, "commit": commit } }),
+        )
+        .await
+        .unwrap();
+    let _: Value = lead
+        .call("release_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    h["id"]
+        .as_str()
+        .or(h["handoff"]["id"].as_str())
+        .unwrap_or_else(|| panic!("no handoff id in {h}"))
+        .to_string()
+}
+
+async fn set_project_repo(s: &Setup, url: &str) {
+    s.svc
+        .update_project(&s.admin, "WEB", None, None, None, Some(url), None, None)
+        .await
+        .unwrap();
+}
+
+/// The group's warnings among `warnings`: those naming a repository that is
+/// none of the project's.
+fn foreign(warnings: &[String]) -> Vec<&String> {
+    warnings
+        .iter()
+        .filter(|w| w.contains("not the task's project's"))
+        .collect()
+}
+
+/// The phrases of the fix that cross a join of its literal; no message has
+/// a run of blanks.
+fn assert_reads_whole(msg: &str, phrases: &[&str]) {
+    assert!(!msg.contains("  "), "a run of blanks in {msg}");
+    let fix = "record a corrected one: claim_task WEB-1, then write_handoff with code.repo set \
+               to the URL of the task's repository, code.commit to a commit pushed there, no \
+               code.branch, and the latest handoff's body copied over (the new handoff \
+               replaces it in the next worker's prompt), then release_task, which with no state \
+               puts the task in ready, also from review or blocked";
+    for p in phrases.iter().chain([&fix]) {
+        assert!(msg.contains(p), "{p:?} not in {msg}");
+    }
+}
+
+/// A group whose repository comes from a handoff the checkout has no remote
+/// for is refused with the full error and leaves nothing. With a remote for
+/// it, the group is made: its creation's result carries the warning, each
+/// job's record carries the per-job one exactly once, the claim the fix
+/// starts with is refused while the group is open, between its jobs, and
+/// once the group is abandoned with cancel_job the steps correct the
+/// handoff and a new group starts from it, with no warning (AB-188).
+#[tokio::test]
+async fn a_group_from_a_handoff_of_another_repository() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = other_repo(&s, "other.git");
+    let handoff = record_handoff(&s, &other, &head).await;
+    let a = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, a.clone())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [handoff.as_str(), other.as_str(), project.as_str()] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_reads_whole(
+        &msg,
+        &[
+            "dispatch with repo_path set to a checkout of it. If the handoff names the wrong \
+             repository, record a corrected one",
+            "also from review or blocked, and dispatch again",
+        ],
+    );
+    assert_eq!(group_files(&s), Vec::<String>::new());
+    assert_eq!(local_job_count(&s), 0);
+
+    git(&s.repo, &["remote", "add", "other", &other]);
+    let v = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, a.clone())
+        .await
+        .unwrap();
+    assert_eq!(v.base.repo, other);
+    let made = foreign(&v.warnings);
+    assert_eq!(made.len(), 1, "{:?}", v.warnings);
+    assert!(made[0].contains(&handoff) && made[0].contains(&project));
+    assert_reads_whole(
+        made[0],
+        &[&format!(
+            "dispatch starts from the handoff's commit and pushes to {other}. If the handoff \
+             names the wrong repository, abandon the group with cancel_job {}, then record a \
+             corrected one",
+            v.group
+        )],
+    );
+    let first = v.jobs[0].id.clone();
+    wait_done(&d, &first, 60).await;
+    // Between its jobs the group is open, and the fix's claim is refused.
+    let claim: Result<Value, _> = lead.call("claim_task", json!({ "task": "WEB-1" })).await;
+    assert!(claim.is_err(), "{claim:?}");
+    let (_, second) = dispatched(pass(&d, &s).await);
+    wait_done(&d, &second, 60).await;
+    for id in [&first, &second] {
+        let j = d.job(id).await.unwrap();
+        let w = foreign(&j.warnings);
+        assert_eq!(w.len(), 1, "job {id}: {:?}", j.warnings);
+        assert!(w[0].contains(&other) && w[0].contains(&project), "{}", w[0]);
+        assert_reads_whole(
+            w[0],
+            &[&format!(
+                "group {} pushes to {other}, the repository chosen when it was made, from the \
+                 task's handoff {handoff}, which is not the task's project's ({project}). If \
+                 that is wrong, abandon the group with cancel_job {}; if the task's latest \
+                 handoff names the wrong repository, record a corrected one",
+                v.group, v.group
+            )],
+        );
+        assert!(w[0].ends_with("; then make a new group"), "{}", w[0]);
+    }
+
+    // Abandoned with cancel_job, the steps correct the handoff.
+    d.cancel_group(&lead, &v.group).await.unwrap();
+    assert_eq!(group(&s, &v.group).await["state"], "abandoned");
+    record_handoff(&s, &project, &head).await;
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.base.repo, project);
+    assert_eq!(v.base.commit, head);
+    assert_eq!(foreign(&v.warnings), Vec::<&String>::new());
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(foreign(&j.warnings), Vec::<&String>::new());
+}
+
+/// A group job looks up the project's repositories only for the warning, so
+/// a failed lookup leaves the check out with a note and the job starts; a
+/// group made with `repo_url` makes no lookup (AB-188).
+#[tokio::test]
+async fn a_failed_project_lookup_does_not_strand_a_group_job() {
+    let s = setup().await;
+    let mut d = two(quick(&s));
+    d.dhooks.project_lookup_fails = true;
+    let d = d.build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let a = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.jobs.len(), 1, "{v:?}");
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    let note = format!(
+        "could not look up the repositories of project WEB (list_projects failed (test \
+         hook)), so whether group {} pushes to one of them was not checked",
+        v.group
+    );
+    assert!(j.warnings.contains(&note), "{:?}", j.warnings);
+    d.cancel_group(&lead, &v.group).await.unwrap();
+
+    let v = start(&d, &s).await;
+    let j = wait_done(&d, &v.jobs[0].id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert!(
+        !j.warnings.iter().any(|w| w.contains("could not look up")),
+        "{:?}",
+        j.warnings
     );
 }

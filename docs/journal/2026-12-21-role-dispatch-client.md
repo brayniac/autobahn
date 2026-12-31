@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-21
-updated: 2026-12-21
+updated: 2026-12-30
 task: AB-1284
 branch: task/ab-1284
 prs: []
@@ -151,7 +151,8 @@ model request, when one is allowed.
 ## Limits
 
 - A parked role job that `[resume.projects]` dispatches again runs with no
-  role. `resume` has no way to name one.
+  role. `resume` has no way to name one. Fixed by AB-2258
+  ([2026-12-30-resume-parked-role-job.md](2026-12-30-resume-parked-role-job.md)).
 - The checks read the configuration. A listed MCP server whose program reads a
   token from its own files is not seen, as the design says.
 

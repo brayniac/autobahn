@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, GatewayConfig, PushConfig, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, Job, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{ActorSettings, NewTask, Service};
@@ -1862,6 +1862,235 @@ async fn repo_url_differing_from_the_handoffs_repository_is_refused() {
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(git(&other, &["branch", "--list"]), "");
+}
+
+/// Record a handoff on WEB-1 whose code names `repo` at `commit`, with no
+/// branch and the latest handoff's body copied over: the steps AB-188's
+/// messages name to correct a handoff (`claim_task`, `write_handoff`,
+/// `release_task` with no state). Returns the handoff's id.
+async fn record_handoff(s: &Setup, repo: &str, commit: &str) -> String {
+    let (_, latest) = s
+        .svc
+        .claim_task_with_handoff(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    let h = s
+        .svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: latest.map_or("## Goal\nx\n".into(), |h| h.body),
+                code: Some(autobahn_types::CodeRef {
+                    repo: repo.to_string(),
+                    branch: None,
+                    commit: commit.to_string(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    h.id
+}
+
+/// A message of AB-188 reads as one text: no run of blanks where a line of
+/// the literal was joined, and each phrase that crosses a join is whole.
+fn assert_reads_whole(msg: &str, phrases: &[&str]) {
+    assert!(!msg.contains("  "), "a run of blanks in {msg}");
+    for p in phrases {
+        assert!(msg.contains(p), "{p:?} not in {msg}");
+    }
+}
+
+/// The phrases of `handoff_fix` that cross a join of its literal.
+const FIX_PHRASES: &[&str] = &[
+    "record a corrected one: claim_task WEB-1, then write_handoff with code.repo set to \
+     the URL of the task's repository, code.commit to a commit pushed there, no code.branch, \
+     and the latest handoff's body copied over (the new handoff replaces it in the next \
+     worker's prompt), then release_task, which with no state puts the task in ready, also \
+     from review or blocked",
+];
+
+/// The task's next dispatch starts from the corrected handoff: from `head`,
+/// pushing `task/web-1` to the project's repository, with no warning about
+/// another repository.
+async fn assert_dispatches_from_corrected(s: &Setup, d: &Arc<Dispatcher>, head: &str) {
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, head);
+    assert!(
+        !job.warnings
+            .iter()
+            .any(|w| w.contains("not the task's project's")),
+        "{:?}",
+        job.warnings
+    );
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+}
+
+/// A task whose latest handoff names a repository the checkout has no remote
+/// for (written from another project's checkout) is refused: no worker runs,
+/// the task is back in `ready`, and the error names the handoff, its
+/// repository, the project's, and the fixes. The fix it names (a handoff
+/// with the right repository and no branch) then dispatches (AB-188).
+#[tokio::test]
+async fn a_handoff_from_a_repository_with_no_remote_here_is_refused_naming_it() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let marker = s.tmp.path().join("worker-ran");
+    let w = script(
+        &s,
+        "marker.sh",
+        &format!("touch {}\n{GOOD}", marker.display()),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [
+        handoff.as_str(),
+        other_url,
+        s.remote.to_str().unwrap(),
+        "repo_path",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    let mut phrases = vec![
+        "dispatch starts from the handoff's commit and pushes only to its repository. If the \
+         work is in",
+        "dispatch with repo_path set to a checkout of it. If the handoff names the wrong \
+         repository, record a corrected one",
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(&msg, &phrases);
+    assert!(!marker.exists(), "the worker ran");
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    let task = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(task.task.state, "ready");
+    assert_eq!(task.task.lease_holder, None);
+
+    // The correction the error names.
+    record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    assert_dispatches_from_corrected(&s, &d, &head).await;
+}
+
+/// The warning on a job that follows a handoff from another repository,
+/// with the fix that applies while the job holds the task.
+fn foreign_warning<'a>(job: &'a Job, handoff: &str, other: &str, project: &Path) -> &'a String {
+    let warned = |w: &&String| {
+        w.contains(handoff) && w.contains(other) && w.contains(project.to_str().unwrap())
+    };
+    let found: Vec<&String> = job.warnings.iter().filter(warned).collect();
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    let w = found[0];
+    let stop = format!(
+        "dispatch starts from the handoff's commit and pushes to {other}. If the handoff \
+         names the wrong repository, stop this job with cancel_job {} (or wait until it \
+         ends), then record a corrected one",
+        job.id
+    );
+    let mut phrases = vec![
+        stop.as_str(),
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(w, &phrases);
+    w
+}
+
+/// A handoff whose repository is not the project's, with a remote for it in
+/// the checkout, is followed, and the job record carries a warning naming
+/// both repositories. The steps it names work once the job has ended, after
+/// the job's own handoff named the other repository again. A handoff naming
+/// the project's repository in another form (`file://`) gets none (AB-188).
+#[tokio::test]
+async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    git(&s.repo, &["remote", "add", "other", other_url]);
+    git(&s.repo, &["push", "--quiet", "other", "main"]);
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&other, &["branch", "--list", "task/web-1"]), "");
+    let job = d.job(&job.id).await.unwrap();
+    foreign_warning(&job, &handoff, other_url, &s.remote);
+
+    // The job ended in review with a handoff of its own on the other
+    // repository; the steps correct it, and its body is carried over.
+    let ended = job.handoff.clone().expect("the job's handoff");
+    assert_eq!(ended.code.as_ref().unwrap().repo, other_url);
+    let fixed = record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    let latest = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    assert_eq!(latest[0].id, fixed);
+    assert_eq!(latest[0].body, ended.body);
+    assert_eq!(
+        s.svc.get_task(&s.admin, "WEB-1").await.unwrap().task.state,
+        "ready"
+    );
+    assert_dispatches_from_corrected(&s, &d, &head).await;
+
+    let same = format!("file://{}", s.remote.display());
+    let handoff = record_handoff(&s, &same, &head).await;
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let job = d.job(&job.id).await.unwrap();
+    assert!(
+        !job.warnings.iter().any(|w| w.contains(&handoff)),
+        "{:?}",
+        job.warnings
+    );
+}
+
+/// While the job that follows a handoff from another repository runs, it
+/// holds the task, so the correction is refused; the warning's lead-in,
+/// `cancel_job` with the job's id, frees it, and the steps then correct
+/// the handoff (AB-188).
+#[tokio::test]
+async fn a_warned_job_is_stopped_before_the_handoff_is_corrected() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    let other_url = other.to_str().unwrap();
+    git(&s.repo, &["remote", "add", "other", other_url]);
+    git(&s.repo, &["push", "--quiet", "other", "main"]);
+    let handoff = record_handoff(&s, other_url, &head).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    foreign_warning(&job, &handoff, other_url, &s.remote);
+    assert!(
+        s.svc
+            .claim_task(&s.admin, "WEB-1", None, None)
+            .await
+            .is_err(),
+        "the running job's lease did not refuse the claim"
+    );
+    d.cancel(&job.id).await.unwrap();
+    record_handoff(&s, s.remote.to_str().unwrap(), &head).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_dispatches_from_corrected(&s, &d, &head).await;
 }
 
 /// A `no_push` job (a maintainer sweep's triage) is not anchored to the
@@ -6943,6 +7172,9 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
     let t = s.svc.resolve_task(&s.admin, &exp).await.unwrap();
     assert_eq!(t.state, "blocked");
     assert_eq!(t.lease_holder, None);
+    // A job with no role leaves a handoff with none (AB-2258).
+    let h = s.svc.list_handoffs(&s.admin, &exp, 1).await.unwrap();
+    assert_eq!(h[0].role, None);
 
     // 2. The experiment is still running: nothing is dispatched.
     let state_file = s.tmp.path().join("lab-state");
@@ -6987,6 +7219,8 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
     assert_eq!(task, &exp);
     let job = d.wait(job, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // Resumed with no role, as it was dispatched.
+    assert_eq!(job.role, None);
     let body = job.handoff.unwrap().body;
     assert!(
         body.contains(&format!("Measured: experiment {id}")),
@@ -7502,8 +7736,8 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     let wt = state.join("jobs").join(&job.id).join("worktree");
     if wt.exists() {
         let _ = autobahn_client::gc::unpushed_work(&wt, None).await;
-        let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
-        let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
+        let _ = autobahn_client::gc::cargo_cache_dirs(&wt, None).await;
+        let _ = autobahn_client::gc::ignored_cache_dirs(&wt, None).await;
     }
     let marker = state.join("fsmonitor-ran");
     assert!(
@@ -7678,7 +7912,8 @@ fn sandboxed(s: &Setup, probe: &Path) -> Option<(Arc<Dispatcher>, tempfile::Temp
 
 /// gc counts a change inside a submodule of a sandboxed job's clone,
 /// without running git in the submodule: it compares the submodule's files
-/// with its index (AB-2362). Without the spec, the same check runs.
+/// with its index (AB-2362). Without the spec, no git runs in the clone,
+/// whose sandbox is then not known, and its work is unknown (AB-2546).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job() {
@@ -7712,7 +7947,10 @@ exit 3
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 0);
     std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
-    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    assert!(matches!(
+        unpushed_work(&wt, None).await,
+        autobahn_client::gc::Work::Unknown(_)
+    ));
     // Staged only: the index differs from the submodule's HEAD, its files
     // match the index.
     std::thread::sleep(Duration::from_millis(20));
@@ -7723,7 +7961,10 @@ exit 3
         &["update-index", "--refresh", "--force-write-index"],
     );
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
-    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    assert!(matches!(
+        unpushed_work(&wt, None).await,
+        autobahn_client::gc::Work::Unknown(_)
+    ));
 }
 
 /// The uncommitted changes `w` counts. Only those: on Linux these tests
@@ -7799,6 +8040,109 @@ exit 3
     assert!(left.is_empty(), "left running after gc: {left:?}");
     // `sub/f` was rewritten after its index entry: it may hold a change.
     assert_eq!(uncommitted(&work), 1, "{work:?}");
+}
+
+/// A sandboxed job's clone whose own config names a clean filter, and a
+/// file the filter applies to rewritten after the index was written, so
+/// `git status` there runs it (AB-2546). The filter appends to a marker
+/// outside the job directory, which the worker cannot write. gc's git and
+/// the job end's run under the job's sandbox, or not at all when its
+/// sandbox is not known, so the marker never appears.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox() {
+    let s = setup().await;
+    let mark = s.tmp.path().join("clone-filter-ran");
+    let body = format!(
+        r#"
+wt="$(pwd -P)"
+touch "{m}.worker" 2>/dev/null
+cat > "$wt/.git/filter.sh" <<EOS
+#!/bin/sh
+echo ran >> "{m}"
+cat
+EOS
+chmod +x "$wt/.git/filter.sh"
+printf '* filter=x\n' > .gitattributes
+echo a > f
+mkdir -p target && printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > target/CACHEDIR.TAG
+git add .gitattributes f
+git -c user.name=t -c user.email=t@example.com commit -q -m f
+git config filter.x.clean "$wt/.git/filter.sh" || true
+sleep 1
+echo a > f
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#,
+        m = mark.display()
+    );
+    let probe = script(&s, "clone-filter.sh", &body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let state = state.path();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert!(
+        !s.tmp.path().join("clone-filter-ran.worker").exists(),
+        "the worker could write the marker's directory"
+    );
+    assert!(!mark.exists(), "the job's end ran the clone's filter");
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    let sb = spec.sandbox.as_ref().unwrap();
+    // Rewritten after the index the finish commit wrote, so status runs the
+    // filter on it again.
+    let dirty = || {
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(wt.join("f"), "a\n").unwrap();
+    };
+    use autobahn_client::gc;
+    dirty();
+    let _ = gc::unpushed_work(&wt, Some(&spec)).await;
+    dirty();
+    let _ = gc::cargo_cache_dirs(&wt, Some(sb)).await;
+    let _ = gc::ignored_cache_dirs(&wt, Some(sb)).await;
+    let _ = gc::ignored_build_dirs(&wt, &["target".to_string()], Some(sb)).await;
+    assert!(!mark.exists(), "gc ran the clone's filter");
+    // With the sandbox not known, no git runs in the clone at all.
+    assert!(gc::cargo_cache_dirs(&wt, None).await.is_empty());
+    assert!(gc::ignored_cache_dirs(&wt, None).await.is_empty());
+    assert!(matches!(
+        gc::unpushed_work(&wt, None).await,
+        gc::Work::Unknown(_)
+    ));
+    // Nor with the sandbox's ruleset gone (Linux): the command fails.
+    let rs = sb.dir.join(autobahn_client::sandbox::RULESET_FILE);
+    if rs.exists() {
+        std::fs::remove_file(&rs).unwrap();
+        assert!(gc::cargo_cache_dirs(&wt, Some(sb)).await.is_empty());
+        assert!(matches!(
+            gc::unpushed_work(&wt, Some(&spec)).await,
+            gc::Work::Unknown(_)
+        ));
+    }
+    assert!(!mark.exists(), "gc ran the clone's filter");
+    // Where the worker could set the filter (Linux), plain `git status`
+    // outside the sandbox runs it: the setup reaches the marker.
+    let set = std::process::Command::new("git")
+        .args(["config", "--get", "filter.x.clean"])
+        .current_dir(&wt)
+        .output()
+        .unwrap();
+    if set.status.success() {
+        dirty();
+        let _ = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert!(mark.exists(), "plain git status did not run the filter");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -8345,12 +8689,10 @@ fn credit_opts() -> Options {
     o
 }
 
-/// Sweep the state directory as gc would 25 hours from now with every
-/// retention at a day, and check that job `id`'s directory is gone.
-async fn sweep_job_away(s: &Setup, id: &str) {
-    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+/// gc's options for a sweep 25 hours from now with every retention at a day.
+fn gc_a_day_later() -> autobahn_client::gc::Options {
     let day = Duration::from_secs(86_400);
-    let o = autobahn_client::gc::Options {
+    autobahn_client::gc::Options {
         dry_run: false,
         now_ms: autobahn_client::jobfiles::now_ms() + 25 * 3_600_000,
         worktree_retention: day,
@@ -8358,7 +8700,14 @@ async fn sweep_job_away(s: &Setup, id: &str) {
         uploaded_retention: day,
         build_dirs: vec![],
         measure_kept: false,
-    };
+    }
+}
+
+/// Sweep the state directory as gc would 25 hours from now with every
+/// retention at a day, and check that job `id`'s directory is gone.
+async fn sweep_job_away(s: &Setup, id: &str) {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let o = gc_a_day_later();
     let t0 = std::time::Instant::now();
     while layout.job_dir(id).exists() && t0.elapsed() < Duration::from_secs(10) {
         autobahn_client::gc::sweep(&layout, &o).await;
@@ -8459,6 +8808,175 @@ async fn an_unreadable_credit_ledger_refuses_the_dispatch() {
         msg.contains("could not be read") && msg.contains("credit ledger"),
         "{msg}"
     );
+}
+
+/// Run one job of credit-backed worker `api` on `script` to its end, wait
+/// for its supervisor to write its entry to the credit's ledger, then
+/// remove the ledger, so the guard reads the job from its directory alone.
+/// Returns the job's id and its control directory.
+async fn credit_job_without_ledger(
+    s: &Setup,
+    d: &Arc<Dispatcher>,
+    task: &str,
+) -> (String, std::path::PathBuf) {
+    let state = s.tmp.path().join("state");
+    let job = d.dispatch(task, "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let t0 = std::time::Instant::now();
+    loop {
+        let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
+        if ledger.iter().any(|e| e.job == job.id) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no ledger entry");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::remove_file(autobahn_client::credit::ledger_path(&state, "anthropic")).unwrap();
+    let ctl = autobahn_client::jobfiles::Layout::new(&state).ctl(&job.id);
+    (job.id, ctl)
+}
+
+/// AB-3983: an ended job of a worker the credit backs now counts against
+/// the credit though its spec names no credit (it was dispatched before
+/// AB-3041, or before its worker got `api_credit`) and the ledger has no
+/// entry for it.
+#[tokio::test]
+async fn a_backed_workers_job_whose_spec_names_no_credit_spends_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("is exhausted") && msg.contains("$-5.00"),
+        "{msg}"
+    );
+}
+
+/// AB-3983: an ended job whose spec names no credit, of a worker the credit
+/// backs now, does not count when the worker ran it on a subscription: its
+/// notional cost spent no credit.
+#[tokio::test]
+async fn a_backed_workers_subscription_job_leaves_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.billing = Billing::Subscription;
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
+/// AB-3983: an ended API-billed job whose spec names no credit, of a worker
+/// the credit does not back, does not count against the credit.
+#[tokio::test]
+async fn an_unbacked_workers_job_whose_spec_names_no_credit_leaves_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut spec = autobahn_client::jobfiles::read_spec(&ctl).unwrap();
+    spec.api_credit = None;
+    autobahn_client::jobfiles::write_spec(&ctl, &spec).unwrap();
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.worker = "gone".into();
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
+/// AB-3041, AB-3983: the spec of a credit-backed worker's ended job that
+/// cannot be read, with no ledger entry for the job, refuses the dispatch:
+/// its cost and credit error are not known.
+#[tokio::test]
+async fn an_unreadable_spec_of_a_backed_workers_job_refuses_the_dispatch() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 1.0));
+    let sh = script(&s, "good.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (id, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    std::fs::write(ctl.join(autobahn_client::jobfiles::SPEC_FILE), "not json").unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains(&format!("reading the record of job {id}")) && msg.contains("api"),
+        "{msg}"
+    );
+}
+
+/// AB-3041, AB-3983: a failed job whose error says the credit balance is
+/// too low exhausts the credit, though nothing in its trajectory says so.
+#[tokio::test]
+async fn a_failed_jobs_credit_too_low_error_exhausts_the_credit() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 0.0));
+    let sh = script(&s, "good.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (_, ctl) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.job.state = JobState::Failed;
+    st.job.error = Some("Your credit balance is too low to access the Anthropic API.".into());
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("credit balance is too low"), "{msg}");
+}
+
+/// AB-3041, AB-3983: gc keeps an ended credit-backed job whose ledger entry
+/// it cannot write, so the job's cost stays counted; once the write works,
+/// gc writes the entry and removes the job.
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_keeps_a_job_whose_ledger_entry_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let (id, _) = credit_job_without_ledger(&s, &d, "WEB-1").await;
+    let state = s.tmp.path().join("state");
+    let dir = autobahn_client::credit::ledger_path(&state, "anthropic")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(dir.join("probe"), "").is_ok() {
+        // Root ignores the mode, so the write cannot be made to fail.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: the ledger's directory stays writable");
+        return;
+    }
+    let layout = autobahn_client::jobfiles::Layout::new(&state);
+    let o = gc_a_day_later();
+    let mut report = autobahn_client::gc::sweep(&layout, &o).await;
+    while report.busy {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        report = autobahn_client::gc::sweep(&layout, &o).await;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        report
+            .kept()
+            .any(|i| i.job == id && i.reason.contains("ledger entry could not be written")),
+        "{}",
+        report.render()
+    );
+    assert!(layout.job_dir(&id).exists());
+    sweep_job_away(&s, &id).await;
+    let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
+    assert!(ledger.iter().any(|e| e.job == id), "{ledger:?}");
 }
 
 /// AB-3041: the API-credit guard. A `billing = "api"` worker whose

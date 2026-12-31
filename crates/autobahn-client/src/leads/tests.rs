@@ -507,8 +507,9 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
         .pd("AB")
         .log_path(T0 + MIN, &w.pd("AB").last_end().unwrap().session);
     assert!(std::fs::read_to_string(log).unwrap().contains("scrollback"));
-    // The reason the lead left behind does not relaunch, past the cooldown.
-    w.clock.advance(60 * MIN);
+    // The reason the lead left behind does not relaunch, past the cooldown
+    // and inside stale_demand_minutes (AB-4263).
+    w.clock.advance(57 * MIN);
     lp.round(&c).await;
     lp.round(&c).await;
     assert!(!w.mux.exists("AB"));
@@ -822,21 +823,42 @@ async fn a_task_aging_past_the_threshold_while_a_lead_runs_starts_one_more_lead(
     let did = lp.round(&c).await;
     assert_eq!(w.mux.launches().len(), 2, "{did:?}");
     // That lead leaves it ready and lists it again: the task does not start
-    // a third, since neither reason is newer than the second lead.
+    // a third inside stale_demand_minutes, since neither reason is newer
+    // than the second lead; past it, it does (AB-4263).
     w.lead_claims("AB");
     w.clock.advance(MIN);
     lp.round(&c).await;
     lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
-    for _ in 0..6 {
-        w.clock.advance(60 * MIN);
-        lp.round(&c).await;
-        lp.round(&c).await;
+    held_then_relaunched(&w, &mut lp, &c, 2).await;
+}
+
+/// The project's last lead ended clean on the previous round, leaving
+/// reasons it is presumed to have handled: no launch until
+/// stale_demand_minutes (60) after the end, then one (AB-4263).
+async fn held_then_relaunched(w: &World, lp: &mut L<'_>, c: &Config, before: usize) {
+    let end = w.pd("AB").last_end().unwrap().at_ms;
+    while w.clock.now() < end + 59 * MIN {
+        w.clock.advance(MIN);
+        lp.round(c).await;
+        assert_eq!(
+            w.mux.launches().len(),
+            before,
+            "relaunched inside the window"
+        );
     }
-    assert_eq!(w.mux.launches().len(), 2, "relaunched for the same task");
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(c).await;
+    }
+    assert_eq!(
+        w.mux.launches().len(),
+        before + 1,
+        "the suppression did not expire"
+    );
 }
 
 #[tokio::test]
-async fn a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end() {
+async fn a_task_aged_before_the_launch_starts_no_lead_inside_the_window_after_its_clean_end() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -851,80 +873,324 @@ async fn a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end() {
     w.clock.advance(MIN);
     lp.round(&c).await;
     lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
-    for _ in 0..6 {
-        w.clock.advance(60 * MIN);
-        lp.round(&c).await;
-        lp.round(&c).await;
-    }
-    assert_eq!(w.mux.launches().len(), 1, "relaunched for the same task");
+    held_then_relaunched(&w, &mut lp, &c, 1).await;
 }
 
+/// The running lead writes its handoff doc, which lists AB-2 as still
+/// waiting, and releases its lease 5 seconds later, a clean suspend; the
+/// round classifies the end. The project's demand is then that listing
+/// alone.
+async fn lists_waiting_task_and_suspends(w: &World, lp: &mut L<'_>, c: &Config) {
+    w.doc_written("handoffs/lead-2026-12-29");
+    let doc_at = w.clock.now();
+    w.clock.advance(5_000);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    w.server.set("AB", |d| {
+        d.needed = true;
+        d.reasons = vec![Reason {
+            kind: "ready_dispatch".into(),
+            task: "AB-2".into(),
+            since: doc_at,
+        }];
+    });
+}
+
+/// AB-4263's cost, simulated over a UTC day at the service's 60 s pass
+/// with the default limits: one task stays waiting all day, and each lead
+/// lists it again in its handoff and suspends clean after 20 minutes. The
+/// listing launches a lead once per window (60 minutes after each end,
+/// plus the two debounce passes), at most `max_sessions_per_day` less one
+/// (5) times a day, and an owner's answer late that day still launches the
+/// sixth.
 #[tokio::test]
-async fn a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does() {
+async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_launches() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
-    for n in 0..3 {
-        // Each lead is launched for fresh demand, lists the same waiting
-        // task in a new doc version and suspends clean.
-        w.demand("AB", 20 * MIN);
-        lp.round(&c).await;
+    let day = (T0.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+    // Yesterday's last lead ran for a review and left AB-2 listed.
+    w.clock.set(day - 60 * MIN);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(20 * MIN);
+    lists_waiting_task_and_suspends(&w, &mut lp, &c).await;
+    let mut ends = vec![w.pd("AB").last_end().unwrap().at_ms];
+    let mut starts = vec![];
+    let answer_at = day + 20 * 60 * MIN;
+    let mut answered = false;
+    let reserve_line = "demand, no launch: max_sessions_per_day less one reached: the last \
+                        launch of the day is kept for new demand";
+    let reserve_row = "the day's last launch is kept for new demand until";
+    let mut reserve_said = vec![];
+    let mut reserve_rows = vec![];
+    while w.clock.now() < day + state::DAY_MS - MIN {
         w.clock.advance(MIN);
-        let did = lp.round(&c).await;
-        assert_eq!(w.mux.launches().len(), n + 1, "{did:?}");
-        w.lead_claims("AB");
-        w.clock.advance(MIN);
-        lp.round(&c).await;
-        w.doc_written("handoffs/lead-2026-12-29");
-        let doc_at = w.clock.now();
-        w.clock.advance(MIN);
-        w.lead_suspends("AB");
-        w.mux.with("AB", |p| p.dead = Some(Some(0)));
-        lp.round(&c).await;
-        assert!(w.pd("AB").last_end().unwrap().clean);
-        w.server.set("AB", |d| {
-            d.reasons.push(Reason {
-                kind: "ready_dispatch".into(),
-                task: "AB-2".into(),
-                since: doc_at,
-            })
-        });
-        // Hours pass: the listing is not news, and no lead launches.
-        for _ in 0..4 {
-            w.clock.advance(60 * MIN);
-            lp.round(&c).await;
-            lp.round(&c).await;
+        if !answered && w.clock.now() >= answer_at {
+            answered = true;
+            w.server.set("AB", |d| {
+                d.reasons.push(Reason {
+                    kind: "owner_answered".into(),
+                    task: "AB-3".into(),
+                    since: answer_at,
+                })
+            });
         }
-        assert_eq!(w.mux.launches().len(), n + 1, "relaunched for its listing");
+        let n = w.mux.launches().len();
+        let did = lp.round(&c).await;
+        let said = did.iter().any(|l| l.contains(reserve_line));
+        if said {
+            reserve_said.push(w.clock.now());
+        }
+        let row = super::cli::list(&c, w.tmp.path(), w.clock.now());
+        if row.contains(reserve_row) {
+            reserve_rows.push(w.clock.now());
+        }
+        if w.mux.launches().len() > n {
+            // The launch line says the listing's suppression expired, and
+            // for the answer's launch that a newer reason stands beside it.
+            let l = did.iter().find(|l| l.contains("launched session")).unwrap();
+            assert!(l.contains("presumed to have handled expired at"), "{l}");
+            assert_eq!(l.contains(", beside newer ones"), answered, "{l}");
+            starts.push(w.clock.now());
+            w.lead_claims("AB");
+            w.clock.advance(20 * MIN);
+            lp.round(&c).await;
+            if answered {
+                // This lead applies the answer.
+                w.server
+                    .set("AB", |d| d.reasons.retain(|r| r.kind != "owner_answered"));
+            }
+            lists_waiting_task_and_suspends(&w, &mut lp, &c).await;
+            ends.push(w.pd("AB").last_end().unwrap().at_ms);
+        }
     }
-    // An owner's answer that arrives while a lead runs does launch one.
-    w.demand("AB", 20 * MIN);
-    lp.round(&c).await;
-    w.clock.advance(MIN);
-    lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 4);
+    let hm = |t: i64| crate::leads::rfc3339(t)[11..16].to_string();
+    eprintln!(
+        "launches {:?}, ends {:?}",
+        starts.iter().map(|t| hm(*t)).collect::<Vec<_>>(),
+        ends.iter().map(|t| hm(*t)).collect::<Vec<_>>()
+    );
+    assert_eq!(starts.len(), 6, "5 for the listing and 1 for the answer");
+    for (i, s) in starts[..5].iter().enumerate() {
+        // Each listing launch comes past the window after the last end,
+        // within the two debounce passes: once per window, no more.
+        assert!(*s >= ends[i] + 60 * MIN, "launch {i} inside the window");
+        assert!(*s <= ends[i] + 62 * MIN, "launch {i} late");
+        assert!(*s < answer_at);
+    }
+    // The answer takes the day's sixth launch on its first pass: the
+    // expired listing beside it is already past start_after_minutes and
+    // the debounce.
+    assert!(starts[5] >= answer_at && starts[5] <= answer_at + 2 * MIN);
+    assert_eq!(w.pd("AB").launches().today(starts[5]), 6);
+    // The reserve binds from the sixth listing pass past the window to the
+    // answer, about 13 hours, and is said on its first pass and then once
+    // in FILTERED_DEMAND_LOG_EVERY, not on each (AB-4263).
+    let first = reserve_rows[0];
+    let passes = reserve_rows.len() as u32;
+    assert!(
+        first > ends[5] + 60 * MIN && first < answer_at,
+        "{}",
+        hm(first)
+    );
+    assert!(passes > 10 * FILTERED_DEMAND_LOG_EVERY, "{passes}");
+    assert_eq!(reserve_said[0], first);
+    assert_eq!(
+        reserve_said.len() as u32,
+        passes.div_ceil(FILTERED_DEMAND_LOG_EVERY)
+    );
+    // `leads` says so in the project's row, until the answer's launch.
+    assert!(reserve_rows.iter().all(|t| *t < starts[5]));
+    assert_eq!(*reserve_rows.last().unwrap(), starts[5] - MIN);
+}
+
+/// AB-4263: the suppression's log line names its expiry; the launch at
+/// expiry says the suppression expired. The shape of a suspend whose own
+/// handoff doc dates every listed task a few seconds before its release.
+#[tokio::test]
+async fn the_suppression_line_names_its_expiry_and_the_launch_says_it_expired() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    let session = w.pd("AB").current().unwrap().session;
     w.lead_claims("AB");
     w.clock.advance(MIN);
     lp.round(&c).await;
-    w.demand("AB", 0);
-    w.server
-        .set("AB", |d| d.reasons[0].kind = "owner_answered".into());
-    w.clock.advance(MIN);
+    w.doc_written("handoffs/lead-2026-12-30");
+    let doc_at = w.clock.now();
+    w.server.set("AB", |d| {
+        d.reasons = (2..10)
+            .map(|n| Reason {
+                kind: if n == 9 { "review" } else { "ready_dispatch" }.into(),
+                task: format!("AB-{n}"),
+                since: if n == 9 {
+                    T0 - 30 * MIN
+                } else {
+                    doc_at - 5_000
+                },
+            })
+            .collect()
+    });
     w.lead_suspends("AB");
     w.mux.with("AB", |p| p.dead = Some(Some(0)));
-    lp.round(&c).await;
-    w.clock.advance(60 * MIN);
-    lp.round(&c).await;
+    w.clock.advance(MIN);
+    // The round that classifies the end says it.
+    let did = lp.round(&c).await;
+    let end = w.pd("AB").last_end().unwrap().at_ms;
+    let want = format!(
+        "all 8 server demand reason(s) predate the last clean-ended session's launch at {} \
+         (ready_dispatch: its end at {}); suppressed, expires at {}",
+        crate::leads::rfc3339(T0 + MIN),
+        crate::leads::rfc3339(end),
+        crate::leads::rfc3339(end + 60 * MIN)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{want}\n{did:?}");
+    let mut launched_line = None;
+    while launched_line.is_none() && w.clock.now() < end + 63 * MIN {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        launched_line = did.into_iter().find(|l| l.contains("launched session"));
+    }
+    let l = launched_line.expect("no launch past the window");
+    assert!(w.clock.now() >= end + 60 * MIN, "{l}");
+    let want = format!(
+        "; the suppression of 8 demand reason(s) the clean-ended session {session} was \
+         presumed to have handled expired at {}",
+        crate::leads::rfc3339(end + 60 * MIN)
+    );
+    assert!(l.contains(&want), "{want}\n{l}");
+}
+
+/// AB-4263: the loop reads `[leads] stale_demand_minutes`: with 15, a
+/// reason held back after a clean end launches a lead 15 minutes after it,
+/// not 60.
+#[tokio::test]
+async fn the_loop_expires_the_suppression_after_the_configured_window() {
+    let w = World::new();
+    let mut lp = w.lp();
+    // A short min_gap_minutes, so that the window is the bound.
+    let c = cfg(&format!(
+        "{}min_gap_minutes = 5\n",
+        AB.replace(
+            "enabled = true\n",
+            "enabled = true\nstale_demand_minutes = 15\n"
+        )
+    ));
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
     w.clock.advance(MIN);
     lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 5, "the answer was dropped");
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    let end = w.pd("AB").last_end().unwrap().at_ms;
+    let want = format!(
+        "suppressed, expires at {}",
+        crate::leads::rfc3339(end + 15 * MIN)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{want}\n{did:?}");
+    let n = w.mux.launches().len();
+    while w.mux.launches().len() == n && w.clock.now() < end + 63 * MIN {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert!(w.mux.launches().len() > n, "no launch past the window");
+    let after = (w.clock.now() - end) / MIN;
+    assert!(
+        (15..=17).contains(&after),
+        "launched {after} minutes after the end"
+    );
+}
+
+/// AB-4263: the keeps-dying notice leaves the listing of `leads` once the
+/// gate no longer binds: after `leads reset`, and while a session of the
+/// project's own runs.
+#[tokio::test]
+async fn reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listing() {
+    let w = World::new();
+    let c = cfg(AB);
+    let sd = w.tmp.path();
+    let notice = "the automatic lead for AB died 3 times in a row; no more launches until";
+    let dying = || {
+        w.pd("AB")
+            .set_deaths(&Deaths {
+                count: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        set_notice(
+            sd,
+            "AB",
+            "keeps-dying",
+            Some(&format!("{notice} the owner answers")),
+            0,
+        );
+    };
+    dying();
+    assert!(super::cli::list(&c, sd, w.clock.now()).contains(notice));
+    // `leads reset` clears it, through the CLI.
+    let a = <super::cli::Args as clap::Parser>::parse_from([
+        "leads",
+        "--state-dir",
+        sd.to_str().unwrap(),
+        "reset",
+        "AB",
+    ]);
+    super::cli::run(a).unwrap();
+    // The reset itself removes it, before any listing could.
+    assert!(read_notices(sd).is_empty());
+    assert!(!super::cli::list(&c, sd, w.clock.now()).contains(notice));
+    assert!(read_notices(sd).is_empty());
+    // A reset that cleared only the death count (an older client's) too.
+    dying();
+    w.pd("AB").set_deaths(&Deaths::default()).unwrap();
+    assert!(!super::cli::list(&c, sd, w.clock.now()).contains(notice));
+    assert!(read_notices(sd).is_empty());
+    // A running session hides it; once the session is gone, it shows
+    // again while the count still stops launches.
+    dying();
+    w.pd("AB")
+        .set_current(Some(&Current {
+            session: "s".into(),
+            started_ms: w.clock.now(),
+            argv: vec![],
+            client: "client-1".into(),
+            subscription: None,
+            subscription_reason: None,
+            profile: None,
+            converted: true,
+            wind_down: None,
+            exit_sent_ms: None,
+            suspend_nudge_ms: None,
+            unit: None,
+            ended: None,
+        }))
+        .unwrap();
+    assert!(!super::cli::list(&c, sd, w.clock.now()).contains(notice));
+    assert!(
+        !crate::leads::current_notices(sd, w.clock.now())
+            .iter()
+            .any(|n| n.kind == "keeps-dying")
+    );
+    w.pd("AB").set_current(None).unwrap();
+    assert!(super::cli::list(&c, sd, w.clock.now()).contains(notice));
 }
 
 #[tokio::test]
 async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
     let w = World::new();
     let mut lp = w.lp();
-    let c = cfg(AB);
+    // A window longer than the passes below, so the reason stays held.
+    let c = cfg(&AB.replace(
+        "enabled = true\n",
+        "enabled = true\nstale_demand_minutes = 600\n",
+    ));
     launched(&w, &mut lp, &c).await;
     w.lead_claims("AB");
     w.clock.advance(MIN);
@@ -1455,7 +1721,7 @@ async fn a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the
 }
 
 #[tokio::test]
-async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
+async fn a_nudged_leads_own_dispatches_launch_another_lead_only_past_the_window() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -1483,10 +1749,9 @@ async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
             since: doc_at,
         }];
     });
-    w.clock.advance(60 * MIN);
-    lp.round(&c).await;
-    lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 1, "relaunched for its own doc");
+    // Inside stale_demand_minutes they launch nothing; past it they do
+    // (AB-4263).
+    held_then_relaunched(&w, &mut lp, &c, 1).await;
 }
 
 #[tokio::test]
@@ -2140,6 +2405,108 @@ async fn a_command_no_configured_subscription_serves_is_not_launched() {
             "{n:?}"
         );
     }
+}
+
+/// AB-3983: a project's launch notices (`lead-route` here, from a real
+/// round, and the others written as their round would) are cleared once the
+/// project is removed from the config, and once `[leads]` is turned off; its
+/// `keeps-dying` notice, which waits on the owner, stays.
+#[tokio::test]
+async fn launch_notices_are_cleared_when_their_project_is_unlisted() {
+    let base = "[leads]\nenabled = true\nsubscriptions = [\"a\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n\
+         [subscriptions.a]\nvendor = \"claude\"\n";
+    let removed = base.replace(
+        "[leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n",
+        "",
+    );
+    let off = base.replace("enabled = true", "enabled = false");
+    for next in [removed, off] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        w.demand("AB", 20 * MIN);
+        lp.round(&cfg(base)).await;
+        let now = w.clock.now();
+        for kind in [
+            "unsandboxed",
+            "lead-tools",
+            "preflight",
+            "launch",
+            "keeps-dying",
+        ] {
+            super::set_notice(w.tmp.path(), "AB", kind, Some("held"), now);
+        }
+        let kinds = || -> Vec<String> {
+            read_notices(w.tmp.path())
+                .into_iter()
+                .filter(|n| n.project == "AB")
+                .map(|n| n.kind)
+                .collect()
+        };
+        assert_eq!(kinds().len(), 6, "{:?}", kinds());
+        w.clock.advance(MIN);
+        lp.round(&cfg(&next)).await;
+        assert_eq!(kinds(), vec!["keeps-dying".to_string()], "{next}");
+    }
+}
+
+/// AB-3983: a service started with `[leads]` off, no registration and no
+/// session on record runs no round, yet [`run_every`] clears the notices
+/// only a round clears: every project's launch notices and the host gate
+/// notices, and the tmux, socket and lead-login notices. `keeps-dying`
+/// (AB-4263's subject) and the budget notices stay.
+#[tokio::test]
+async fn run_every_with_leads_off_clears_the_round_notices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+    let now = SystemClock.now_ms();
+    for kind in LAUNCH_NOTICES.iter().chain(["keeps-dying"].iter()) {
+        set_notice(&state_dir, "AB", kind, Some("held"), now);
+    }
+    for kind in [
+        "host-max_agent_jobs",
+        "host-min_available_mib",
+        "tmux",
+        "socket",
+        "credentials",
+        "credentials-expiring",
+        "budget-a-spent",
+    ] {
+        set_notice(&state_dir, "", kind, Some("held"), now);
+    }
+    let kinds = || -> Vec<String> {
+        let mut k: Vec<String> = read_notices(&state_dir)
+            .into_iter()
+            .map(|n| format!("{}/{}", n.project, n.kind))
+            .collect();
+        k.sort();
+        k
+    };
+    assert_eq!(kinds().len(), 13, "{:?}", kinds());
+    let d = crate::dispatch::Dispatcher::new(
+        Config::default(),
+        "http://127.0.0.1:9".into(),
+        state_dir.clone(),
+        Vec::new(),
+        None,
+    );
+    assert!(!d.current_config().leads.enabled);
+    let task = tokio::spawn(run_every(
+        d,
+        "token".into(),
+        state_dir.clone(),
+        Duration::from_millis(20),
+        Timing::default(),
+    ));
+    let want = vec!["/budget-a-spent".to_string(), "AB/keeps-dying".to_string()];
+    let t0 = std::time::Instant::now();
+    while kinds() != want && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.abort();
+    assert_eq!(kinds(), want);
 }
 
 /// AB-3041: `leads check` prints the route line `launch_lines` writes: no

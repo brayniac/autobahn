@@ -13,7 +13,7 @@ use autobahn_types::AgentInfo;
 use serde_json::{Value, json};
 
 use crate::jobfiles::{self, LeaseLost, State};
-use crate::tracker::{Tracker, is_refusal};
+use crate::tracker::{Tracker, is_refusal, is_unauthorized};
 
 /// The skew margin (S2): a renewal or claim must leave the lease at least
 /// this long by this machine's clock before a push or release.
@@ -364,8 +364,78 @@ pub enum Secured {
     Released { handoff_id: Option<String> },
     /// The lease is lost; `lease_lost` is written.
     Lost(LeaseLost),
-    /// The server gave no response within the retry budget (S2 step 5).
-    NoResponse(String),
+    /// The server gave no response within the retry budget (S2 step 5),
+    /// or refused the token the call was sent with.
+    NoResponse(NoAnswer),
+}
+
+/// A call the server gave no answer the job can act on: no response within
+/// the retry budget, or a 401 for the token, which is not an answer to the
+/// call either. Both are retried by the next recovery, but a refused token
+/// needs the owner to correct it in client.toml, so it is told apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoAnswer {
+    /// The error, with its causes.
+    pub error: String,
+    /// Whether the server refused the token (HTTP 401).
+    pub token_refused: bool,
+}
+
+impl NoAnswer {
+    pub fn of(e: &anyhow::Error) -> NoAnswer {
+        NoAnswer {
+            error: format!("{e:#}"),
+            token_refused: is_unauthorized(e),
+        }
+    }
+
+    /// What `call` got, for a log line: "<call> got no response", or that
+    /// the server refused the token.
+    pub fn of_call(&self, call: &str) -> String {
+        if self.token_refused {
+            format!("{call}: the server refused the token (HTTP 401)")
+        } else {
+            format!("{call} got no response")
+        }
+    }
+
+    /// This answer, its error prefixed with the step it came from.
+    pub fn during(self, step: &str) -> NoAnswer {
+        NoAnswer {
+            error: format!("{step}: {}", self.error),
+            ..self
+        }
+    }
+
+    /// What went wrong before `what`, for a message: "the server did not
+    /// respond before the push", or that it refused the token, followed by
+    /// `advice`, which says where the token is corrected. Without the
+    /// error, so it carries no server URL or response body.
+    pub fn before(&self, what: &str, advice: &str) -> String {
+        if self.token_refused {
+            format!("the server refused the token before {what} (HTTP 401); {advice}")
+        } else {
+            format!("the server did not respond before {what}")
+        }
+    }
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl From<&NoAnswer> for NoAnswer {
+    fn from(e: &NoAnswer) -> NoAnswer {
+        e.clone()
+    }
+}
+
+impl From<&anyhow::Error> for NoAnswer {
+    fn from(e: &anyhow::Error) -> NoAnswer {
+        NoAnswer::of(e)
+    }
 }
 
 /// What S2 needs: the server, the job, and its state file.
@@ -429,18 +499,18 @@ impl Secure {
         }
     }
 
-    async fn get(&self) -> Result<Value, (bool, String)> {
+    async fn get(&self) -> Result<Value, (bool, NoAnswer)> {
         match self
             .tracker
             .call::<Value>("get_task", json!({ "task": self.task, "detail": "full" }))
             .await
         {
             Ok(v) => Ok(v),
-            Err(e) => Err((is_refusal(&e), format!("{e:#}"))),
+            Err(e) => Err((is_refusal(&e), NoAnswer::of(&e))),
         }
     }
 
-    async fn claim(&self) -> Result<Value, (bool, String)> {
+    async fn claim(&self) -> Result<Value, (bool, NoAnswer)> {
         let mut agent = self.agent.clone();
         agent.session_id = Some(self.who.job_id.clone());
         let mut args = json!({
@@ -454,7 +524,7 @@ impl Secure {
         }
         match self.tracker.call::<Value>("claim_task", args).await {
             Ok(v) => Ok(v["task"].clone()),
-            Err(e) => Err((is_refusal(&e), format!("{e:#}"))),
+            Err(e) => Err((is_refusal(&e), NoAnswer::of(&e))),
         }
     }
 
@@ -526,7 +596,7 @@ impl Secure {
                             self.record_lost(&lost);
                             return Secured::Lost(lost);
                         }
-                        Err(e) => return Secured::NoResponse(format!("{e:#}")),
+                        Err(e) => return Secured::NoResponse(NoAnswer::of(&e)),
                     }
                 }
                 Class::Own { swept: true } => match self.claim().await {

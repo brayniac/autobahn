@@ -160,6 +160,34 @@ fn notices_dir(state_dir: &Path) -> PathBuf {
     state::root(state_dir).join("notices")
 }
 
+/// The per-project notices about a project's next launch, which only the
+/// launch pass of a round sets and clears.
+const LAUNCH_NOTICES: [&str; 5] = [
+    "unsandboxed",
+    "lead-tools",
+    "lead-route",
+    "preflight",
+    "launch",
+];
+
+/// Clear the launch notices of every project that is not in `enabled`
+/// (removed from the config, `enabled = false`, or `[leads]` off): no
+/// launch pass evaluates it again, so its notice would otherwise stay for
+/// good (AB-3983). A project's other notices are left: `keeps-dying` is
+/// left out here and is AB-4263's subject, and the credentials notices are
+/// about a login, not a project. With `[leads]` off and nothing on record
+/// no round runs at all, and [`clear_idle_notices`] clears them instead.
+fn clear_unlisted_launch_notices(state_dir: &Path, enabled: &[(String, &LeadProject)], now: i64) {
+    for n in read_notices(state_dir) {
+        if !n.project.is_empty()
+            && LAUNCH_NOTICES.contains(&n.kind.as_str())
+            && !enabled.iter().any(|(k, _)| *k == n.project)
+        {
+            set_notice(state_dir, &n.project, &n.kind, None, now);
+        }
+    }
+}
+
 /// The current lead notices.
 pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
     let Ok(rd) = std::fs::read_dir(notices_dir(state_dir)) else {
@@ -180,14 +208,43 @@ pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
 /// `dispatch` for a subscription no leads loop re-evaluates would otherwise
 /// outlive its window (a burn notice saying work may use 100% after the
 /// reset it named).
+///
+/// A project's keeps-dying notice is left out too once its gate no longer
+/// binds (AB-4263): its file is removed when the death count is under
+/// [`MAX_DEATHS`] (`leads reset`, or a reset written by an older client),
+/// and it is hidden while a session of the project's own runs, so a death
+/// of that session still finds it. Otherwise it stays until the owner's
+/// answer is applied.
 pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> {
-    let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir)
-        .into_iter()
-        .partition(|n| n.expires_ms.is_some_and(|t| now_ms >= t));
+    let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir).into_iter().partition(|n| {
+        n.expires_ms.is_some_and(|t| now_ms >= t)
+            || (n.kind == "keeps-dying"
+                && ProjectDir::new(state_dir, &n.project).deaths().count < MAX_DEATHS)
+    });
     for n in expired {
         set_notice(state_dir, &n.project, &n.kind, None, now_ms);
     }
     current
+        .into_iter()
+        .filter(|n| {
+            n.kind != "keeps-dying" || ProjectDir::new(state_dir, &n.project).current().is_none()
+        })
+        .collect()
+}
+
+/// Clear the notices that only a round sets and clears, for a pass of
+/// [`run_every`] that runs no round (`[leads]` off, no registration held
+/// and no session on record): every project's launch notices, the
+/// client-wide host gate notices, and the tmux, socket and lead-login
+/// notices. Without this, the notices of a service started with `[leads]`
+/// off would stay for good (AB-3983). The budget notices are left: dispatch
+/// writes them too, and each expires at its window's reset.
+fn clear_idle_notices(state_dir: &Path, now: i64) {
+    clear_unlisted_launch_notices(state_dir, &[], now);
+    host_notices(state_dir, None, now);
+    for kind in ["tmux", "socket", "credentials", "credentials-expiring"] {
+        set_notice(state_dir, "", kind, None, now);
+    }
 }
 
 /// The client-wide host gate notices (AB-4231): one kind per gate, so a
@@ -770,6 +827,9 @@ pub struct Loop<S, M, C> {
     /// Consecutive passes per project on which the server reported demand
     /// but every reason was filtered (AB-3981), for the periodic log line.
     filtered: HashMap<String, u32>,
+    /// Consecutive passes per project held back by the day's reserve
+    /// (AB-4263), for the same periodic log line.
+    reserved: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
     tmux_ok: Option<bool>,
@@ -837,6 +897,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             timing,
             debounce: HashMap::new(),
             filtered: HashMap::new(),
+            reserved: HashMap::new(),
             screens: HashMap::new(),
             registered: None,
             tmux_ok: None,
@@ -910,6 +971,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // Demand: each enabled project, and each project with a session on
         // record (to classify its end), listed or not.
         let enabled = leads.enabled_projects();
+        clear_unlisted_launch_notices(&self.state_dir, &enabled, now);
         let mut want: Vec<(String, DemandAsk)> = enabled
             .iter()
             .filter(|(k, _)| self.pd(k).disabled().is_none())
@@ -1026,63 +1088,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             if pd.deaths().count >= MAX_DEATHS && pd.asked().is_none() && pd.disabled().is_none() {
                 self.ask_keeps_dying(k, now, &mut did).await;
             }
-            if pd.current().is_some() {
-                continue;
-            }
-            let has_session = sessions.contains(&state::session_name(k));
-            let Some(d) = demands.get(k) else {
-                continue;
-            };
-            let last = pd.last_end();
-            let passes = next_count(self.debounce.get(k).copied().unwrap_or(0), d, last.as_ref());
-            self.debounce.insert(k.clone(), passes);
-            // Server demand with every reason filtered waits as "no
-            // demand" and the verdict is never logged (passes stays 0), so
-            // a stall of this shape says so itself, about once an hour
-            // (AB-3981).
-            if passes == 0 && !d.reasons.is_empty() {
-                let c = self.filtered.entry(k.clone()).or_insert(0);
-                if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
-                    let boundary = match last.as_ref() {
-                        Some(LastEnd {
-                            started_ms: Some(s),
-                            at_ms,
-                            ..
-                        }) => format!(
-                            "launch at {} (ready_dispatch: its end at {})",
-                            rfc3339(*s),
-                            rfc3339(*at_ms)
-                        ),
-                        Some(e) => format!("end at {}", rfc3339(e.at_ms)),
-                        None => format!("end at {}", rfc3339(now)),
-                    };
-                    did.push(format!(
-                        "{k}: no launch: all {} server demand reason(s) predate the last \
-                         clean-ended session's {boundary}",
-                        d.reasons.len()
-                    ));
-                }
-                *c = c.saturating_add(1);
-            } else {
-                self.filtered.remove(k);
-            }
-            let unsandboxed = registry::unsandboxed_refusal(cfg, k);
-            set_notice(
-                &self.state_dir,
-                k,
-                "unsandboxed",
-                unsandboxed.as_deref(),
-                now,
-            );
-            let refused = refusal.clone().or(unsandboxed);
-            // The launch routing (AB-3041): which subscription the launch
-            // would run under, among those of this project's vendor and
-            // those with no vendor. Per vendor, so one vendor's spent quota
-            // never pauses another's leads.
-            let vendor = vendor_of(&p.command);
             // A subscription whose login lacks the lead's MCP servers or
             // its skills plugin for this project drops out of the routing
             // (AB-4113): a lead launched there could not claim its lease.
+            // Refresh the notice even while a lead runs or there is no
+            // demand, so fixing a profile clears it at once (AB-4148).
             let unfit = logins
                 .as_deref()
                 .map(|l| unfit_logins(p, l))
@@ -1105,6 +1115,89 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     .as_deref(),
                 now,
             );
+            if pd.current().is_some() {
+                continue;
+            }
+            let has_session = sessions.contains(&state::session_name(k));
+            let Some(d) = demands.get(k) else {
+                continue;
+            };
+            let last = pd.last_end();
+            let stale_ms = scaled(leads.stale_demand(), self.timing.minute_ms);
+            let passes = next_count(
+                self.debounce.get(k).copied().unwrap_or(0),
+                d,
+                last.as_ref(),
+                now,
+                stale_ms,
+            );
+            self.debounce.insert(k.clone(), passes);
+            let sorted = decide::sort_reasons(d, last.as_ref(), now, stale_ms);
+            // Server demand with every reason filtered waits as "no
+            // demand" and the verdict is never logged (passes stays 0), so
+            // a stall of this shape says so itself, about once an hour
+            // (AB-3981), with the time the suppression expires (AB-4263).
+            if passes == 0 && !d.reasons.is_empty() {
+                let c = self.filtered.entry(k.clone()).or_insert(0);
+                if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
+                    let boundary = match last.as_ref() {
+                        Some(LastEnd {
+                            started_ms: Some(s),
+                            at_ms,
+                            ..
+                        }) => format!(
+                            "launch at {} (ready_dispatch: its end at {})",
+                            rfc3339(*s),
+                            rfc3339(*at_ms)
+                        ),
+                        Some(e) => format!("end at {}", rfc3339(e.at_ms)),
+                        None => format!("end at {}", rfc3339(now)),
+                    };
+                    let expires = sorted
+                        .expires_ms
+                        .map(|t| format!("; suppressed, expires at {}", rfc3339(t)))
+                        .unwrap_or_default();
+                    did.push(format!(
+                        "{k}: no launch: all {} server demand reason(s) predate the last \
+                         clean-ended session's {boundary}{expires}",
+                        d.reasons.len()
+                    ));
+                }
+                *c = c.saturating_add(1);
+            } else {
+                self.filtered.remove(k);
+            }
+            // What the launch line says of reasons whose suppression
+            // expired (AB-4263).
+            let expired_note = match (&sorted.expires_ms, sorted.expired.is_empty()) {
+                (Some(t), false) => Some(format!(
+                    "; the suppression of {} demand reason(s) the clean-ended session {} was \
+                     presumed to have handled expired at {}{}",
+                    sorted.expired.len(),
+                    last.as_ref().map(|e| e.session.as_str()).unwrap_or("?"),
+                    rfc3339(*t),
+                    if sorted.fresh.is_empty() {
+                        ""
+                    } else {
+                        ", beside newer ones"
+                    }
+                )),
+                _ => None,
+            };
+            let unsandboxed = registry::unsandboxed_refusal(cfg, k);
+            set_notice(
+                &self.state_dir,
+                k,
+                "unsandboxed",
+                unsandboxed.as_deref(),
+                now,
+            );
+            let refused = refusal.clone().or(unsandboxed);
+            // The launch routing (AB-3041): which subscription the launch
+            // would run under, among those of this project's vendor and
+            // those with no vendor. Per vendor, so one vendor's spent quota
+            // never pauses another's leads.
+            let vendor = vendor_of(&p.command);
             let route = if unfit.is_empty() {
                 routes
                     .entry(vendor.clone())
@@ -1167,6 +1260,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             let v = decide::decide(&Input {
                 now_ms: now,
                 minute_ms: self.timing.minute_ms,
+                stale_demand: leads.stale_demand(),
                 project: p,
                 launches: &launches,
                 deaths: &deaths,
@@ -1182,7 +1276,31 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
+            // The reserve is said on its first pass and then about once an
+            // hour, as the filtered line is (AB-4263): it can bind from the
+            // morning to midnight.
+            if let Verdict::Reserved(why) = &v {
+                let c = self.reserved.entry(k.clone()).or_insert(0);
+                if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
+                    did.push(format!("{k}: demand, no launch: {why}"));
+                }
+                *c = c.saturating_add(1);
+                if pd.reserve(now).is_none() {
+                    let until = (now.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+                    let r = state::Reserve {
+                        since_ms: now,
+                        until_ms: until,
+                    };
+                    if let Err(e) = pd.set_reserve(Some(&r)) {
+                        tracing::warn!("leads {k}: recording the reserve: {e:#}");
+                    }
+                }
+            } else {
+                self.reserved.remove(k);
+                let _ = pd.set_reserve(None);
+            }
             match v {
+                Verdict::Reserved(_) => {}
                 Verdict::Launch => {
                     if self
                         .launch(
@@ -1191,6 +1309,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                             chosen.as_ref(),
                             last.as_ref(),
                             cfg.host.lead_properties(),
+                            expired_note.as_deref(),
                             now,
                             &mut did,
                         )
@@ -2199,7 +2318,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // except `ready_dispatch`, which is filtered against this: the
             // server dates it from the newest handoff doc, which each lead
             // rewrites. A record without `started_ms` (written before
-            // AB-3981) falls back to this for every reason.
+            // AB-3981) falls back to this for every reason. Either filter
+            // ends `[leads] stale_demand_minutes` after this (AB-4263).
             let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
             if let Some(w) = doc_ms {
                 at = at.max(floor_s(w) + 1000);
@@ -2311,6 +2431,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         chosen: Option<&Chosen>,
         last: Option<&LastEnd>,
         props: Vec<String>,
+        expired: Option<&str>,
         now: i64,
         did: &mut Vec<String>,
     ) -> bool {
@@ -2384,12 +2505,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         match self.mux.launch(&l) {
             Ok(()) => {
                 set_notice(&self.state_dir, key, "launch", None, now);
+                let expired = expired.unwrap_or_default();
                 did.push(match chosen {
                     Some(c) => format!(
-                        "{key}: launched session {session} under subscription {} ({})",
+                        "{key}: launched session {session} under subscription {} ({}){expired}",
                         c.name, c.reason
                     ),
-                    None => format!("{key}: launched session {session}"),
+                    None => format!("{key}: launched session {session}{expired}"),
                 });
                 true
             }
@@ -2557,6 +2679,8 @@ pub async fn run_every(
             for line in lp.round(&cfg).await {
                 tracing::info!("leads {line}");
             }
+        } else {
+            clear_idle_notices(&state_dir, SystemClock.now_ms());
         }
         tokio::time::sleep(every).await;
     }

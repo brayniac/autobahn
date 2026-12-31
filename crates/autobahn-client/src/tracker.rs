@@ -51,6 +51,16 @@ impl std::fmt::Display for PostRejected {
 impl std::error::Error for PostRejected {}
 
 impl PostRejected {
+    /// A rejection with `status` and no `Retry-After`, for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(status: u16) -> Self {
+        PostRejected {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            retry_after: false,
+            message: format!("HTTP {status}"),
+        }
+    }
+
     /// Whether sending the same request again cannot succeed: a client
     /// error other than a timeout, a rate limit or a 401 (a rotated or stale
     /// token, which an operator can fix).
@@ -979,12 +989,29 @@ impl Tracker {
                 e.context(format!("autobahn {tool} call failed"))
             }
         })?;
-        let v = r
-            .structured_content
-            .ok_or_else(|| anyhow!("autobahn {tool} returned no structured content"))?;
+        let v = r.structured_content.ok_or_else(|| {
+            anyhow::Error::new(Unstructured {
+                tool: tool.to_string(),
+            })
+        })?;
         serde_json::from_value(v).with_context(|| format!("unexpected {tool} result shape"))
     }
 }
+
+/// A tool result with no structured content: the server answered, but not
+/// with what [`Tracker::call`] reads.
+#[derive(Debug)]
+pub struct Unstructured {
+    pub tool: String,
+}
+
+impl std::fmt::Display for Unstructured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "autobahn {} returned no structured content", self.tool)
+    }
+}
+
+impl std::error::Error for Unstructured {}
 
 /// Percent-encode a query key or value (RFC 3986 unreserved characters stay
 /// literal; every other byte becomes `%XX`).

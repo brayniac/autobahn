@@ -911,8 +911,9 @@ A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Set
 `systemslab_url` in the project's table, pass `--systemslab-url`, or set
 `SYSTEMSLAB_URL` in the unit (`Environment=` for systemd,
 `EnvironmentVariables` in the launchd plist); without it every state is unreadable. A run exits 1 when any
-experiment's state could not be read, a dispatch failed, or a task's
-handoffs or note could not be read or written; after 3 consecutive
+experiment's state could not be read, a dispatch failed, a task parked by a
+job with a role was refused because that role cannot be used here, or a
+task's handoffs or note could not be read or written; after 3 consecutive
 unreadable runs on one parked handoff the task gets a progress note. To
 stop a parked task from resuming, remove its `experiment` label or record a
 handoff with no park lines.
@@ -933,6 +934,8 @@ labels = ["gpu"]                    # optional: matched against the project's le
 # tmux = "/opt/homebrew/bin/tmux"   # optional: else tmux on PATH
 # allow_unsandboxed_workers = true  # see below
 # credentials_warn_hours = 48       # warn this long before the lead login expires
+# stale_demand_minutes = 60         # after a clean end, reasons that lead is
+#                                   #   presumed to have handled wait this long
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
@@ -982,6 +985,16 @@ is killed and counted as a death; a likely cause is a lead started
 without its MCP tools, which `leads check` checks. After 3 deaths in a
 row the client stops, and asks you on a task "automatic lead for AB keeps
 dying" whether to reset or disable.
+
+After a clean suspend, demand that lead was launched for, and the tasks
+its own handoff lists, launch no new lead for `stale_demand_minutes`
+(60); a reason still there after that launches one. So a task that waits
+all day starts a lead about an hour after each one ends. Such launches
+leave the day's last one under `max_sessions_per_day` for new demand,
+such as your answer, unless the cap is 1; `leads` says so in the
+project's row while that holds. A lead that dies, or other new demand,
+can still take that last launch first. A client.toml with
+`stale_demand_minutes` is refused by older clients.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any

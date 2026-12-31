@@ -132,6 +132,9 @@ pub fn run(a: Args) -> Result<(String, i32)> {
             let pd = ProjectDir::new(&sd, key);
             let asked = pd.asked();
             pd.reset()?;
+            // The gate no longer binds, so neither does its notice
+            // (AB-4263).
+            super::set_notice(&sd, &pd.key, "keeps-dying", None, 0);
             let mut s = format!(
                 "{}: death count, keeps-dying question and disable answer cleared\n",
                 pd.key
@@ -259,6 +262,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                     (false, None) => "died".to_string(),
                 },
                 rfc3339(e.at_ms)
+            );
+        }
+        // The day's reserve (AB-4263), while it binds and no session runs.
+        if pd.current().is_none()
+            && let Some(r) = pd.reserve(now_ms)
+        {
+            let _ = writeln!(
+                s,
+                "  the day's last launch is kept for new demand until {}: every reason is one \
+                 whose suppression expired (since {})",
+                rfc3339(r.until_ms),
+                rfc3339(r.since_ms)
             );
         }
         if let Some(why) = pd.disabled() {
