@@ -161,8 +161,8 @@ struct ProjectQuery {
     proposed: Option<String>,
     view: Option<String>,
     stage: Option<String>,
-    /// The usage section's period in days (default 30); see
-    /// [`usage::lenient_days`].
+    /// The usage line's period in days (default 30), which is also the
+    /// pipeline's done window; see [`usage::lenient_days`].
     #[serde(default, deserialize_with = "usage::lenient_days")]
     days: Option<i64>,
 }
@@ -1544,11 +1544,8 @@ async fn project_data(
         .as_deref()
         .filter(|_| !ws_known)
         .map(|s| format!("no workstream {s:?} in this project"));
-    // The period links keep the view and its known filters (?ws=, and
-    // ?state= and ?proposed= on the board, ?stage= on the pipeline) so
-    // changing the period does not drop them. A known slug is letters,
-    // digits and '-', a state letters and '_', and a stage letters and '-',
-    // so none needs encoding.
+    // A known slug is letters, digits and '-', a state letters and '_', and
+    // a stage letters and '-', so none needs encoding in the hrefs below.
     let state_known_sel = state_known.map(|(s, _)| s.as_str());
     let stage_known: Option<Stage> = stage_sel.as_deref().and_then(|sel| {
         PIPELINE_WAITING
@@ -1557,14 +1554,6 @@ async fn project_data(
             .map(|(s, _)| *s)
             .find(|s| s.as_str() == sel)
     });
-    let view_href = match view {
-        ProjectView::Board => board_href(&p.key, ws_known_sel, state_known_sel, proposed_known),
-        _ => pipeline_href(&p.key, ws_known_sel, stage_known.map(Stage::as_str)),
-    };
-    let filter_params = view_href
-        .split_once('?')
-        .map(|(_, q)| format!("{q}&"))
-        .unwrap_or_default();
     // Removing one filter keeps the others and the view.
     let ws_clear_href = match view {
         ProjectView::Board => board_href(&p.key, None, state_known_sel, proposed_known),
@@ -1575,14 +1564,9 @@ async fn project_data(
     let state_filter = state_sel
         .as_ref()
         .map(|s| state_known.map_or_else(|| s.clone(), |(_, title)| title.to_string()));
-    let usage_data = usage::project_usage_data(svc, &v, &p.key, &p.name, q.days).await?;
-    let periods = usage::period_links(
-        &format!("/p/{}", p.key),
-        &filter_params,
-        usage_data.usage.period.days,
-    );
+    let usage = usage::usage_line(svc, &v, &p.key, q.days).await?;
     let pipeline = if view == ProjectView::Pipeline {
-        let done_days = usage_data.usage.period.days;
+        let done_days = usage.days;
         Some(
             pipeline_section(
                 svc,
@@ -1618,7 +1602,6 @@ async fn project_data(
                 .unwrap_or_else(|| s.clone())
         }
     });
-    let usage::ProjectUsageData { usage, heatmaps } = usage_data;
     let now = svc.clock().now();
     let lead = lead_row(svc, &v, &p.key, now).await?;
     let clients = svc
@@ -1706,8 +1689,6 @@ async fn project_data(
         proposed_clear_href,
         proposed_note,
         usage,
-        heatmaps,
-        period_links: periods,
         events: brief
             .recent_events
             .into_iter()

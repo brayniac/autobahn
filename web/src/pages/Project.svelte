@@ -1,9 +1,6 @@
 <script lang="ts">
   import Layout from "../lib/Layout.svelte";
-  import Heatmap from "../lib/Heatmap.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
-  import UsageChart from "../lib/UsageChart.svelte";
-  import UsageTables from "../lib/UsageTables.svelte";
   import {
     boardWsHref,
     docHref,
@@ -11,9 +8,18 @@
     taskHref,
     wsHref,
   } from "../lib/data";
-  import type { ProjectData } from "../lib/types/api";
+  import { coverage, plural, usd } from "../lib/format";
+  import type { ProjectData, UsageLine } from "../lib/types/api";
 
   let { data }: { data: ProjectData } = $props();
+
+  const usageLine = (u: UsageLine) =>
+    [
+      `Spend ${u.days} d: ${u.total.cost_usd === null ? "no recorded cost" : "$" + usd(u.total.cost_usd)}`,
+      plural(u.attempts, "attempt"),
+      plural(u.reviews, "review"),
+      plural(u.lead_windows, "lead window"),
+    ].join(" · ");
 </script>
 
 <svelte:head>
@@ -291,45 +297,15 @@
     {/if}
   </section>
 
-  <!-- The usage section covers the whole project and ignores ?ws=. -->
-  <section>
+  <!-- The usage line covers the whole project and ignores ?ws=; the
+       figures behind it are on /usage?project=KEY (layout rule L1,
+       docs/web-ui-redesign.md). -->
+  <section class="usage">
     <h2>Usage</h2>
-    <p class="period">
-      Period:
-      {#each data.period_links as p (p.days)}
-        {#if p.current}
-          <strong>{p.days} days</strong>
-        {:else}
-          <a href={p.href}>{p.days} days</a>
-        {/if}
-      {/each}
-      <span class="muted">
-        {data.usage.from} to {data.usage.to} (UTC), today included
-      </span>
-    </p>
-    <p class="muted">{data.usage.note}</p>
-    <p class="muted">{data.usage.not_covered}</p>
-    <UsageChart
-      report={data.usage}
-      kind="daily"
-      label="Notional cost per day by kind"
-    />
-    <UsageTables report={data.usage} />
-    <h3>Activity, completions and spend</h3>
-    <Heatmap data={data.heatmaps} />
-    <p class="muted">
-      Each square is one UTC day over the last 365 days. Activity: events
-      recorded about the project, its tasks or its docs. Completed: events that
-      moved a task to done (complete_task, release_task or update_task). Spend:
-      attempts, reviews and lead windows on the day they were recorded (a lead
-      window on the day of its last message).
-    </p>
-    <p class="muted">
-      Data as JSON: <a
-        href="{projectHref(data.key)}/usage.json?days={data.usage.days}"
-      >
-        /p/{data.key}/usage.json?days={data.usage.days}
-      </a>.
+    <p>
+      <a href={data.usage.href} title={coverage(data.usage.total)}>
+        {usageLine(data.usage)}
+      </a>
     </p>
   </section>
 

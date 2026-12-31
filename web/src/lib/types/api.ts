@@ -672,7 +672,7 @@ reviewed_attempts: number, unreviewed_attempts: number,
  */
 min_tasks: number, note: string, };
 
-export type UsageData = { scorecard: Scorecard, 
+export type UsageData = { heatmaps: Heatmaps, scorecard: Scorecard, project_filter: string | null, project_note: string | null, project_clear_href: string, project_keys: Array<string>, period_links: Array<PeriodLink>, json_href: string, 
 /**
  * Per project, most spend first; on a project page, the one project.
  */
@@ -798,6 +798,8 @@ spend_records: number, spend_with_cost: number, };
 
 export type PeriodLink = { days: number, href: string, current: boolean, };
 
+export type UsageLine = { days: number, total: Spend, attempts: number, reviews: number, lead_windows: number, href: string, };
+
 export type ProjectData = { key: string, name: string, 
 /**
  * The customer's slug.
@@ -881,17 +883,7 @@ columns: Array<BoardColumn>,
  * The workstream legend, in creation order.
  */
 workstreams: Array<WsRow>, 
-/**
- * The usage section's report over the whole project.
- */
-usage: Report, heatmaps: Heatmaps, 
-/**
- * The offered periods as links that keep the shown view and its known
- * filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
- * `?proposed=` on the board, with `view=board` when neither of the last
- * two is set.
- */
-period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
+usage: UsageLine, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
  * The project's lead status, as on the inbox.
  */

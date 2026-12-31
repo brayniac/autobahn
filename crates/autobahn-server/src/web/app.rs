@@ -7,9 +7,9 @@
 //! JSON in a `<script type="application/json" id="autobahn-data">` element,
 //! where the shell has its `<!--autobahn:data-->` comment. Where a page has a
 //! `.json` endpoint, the same function serves it, so the page and the
-//! endpoint cannot differ. `/p/KEY` has none; its `usage` and `heatmaps`
-//! match `/p/KEY/usage.json`. The page's status code is the handler's: a hidden or missing
-//! project answers 404 before any shell is served.
+//! endpoint cannot differ. `/p/KEY` has none. The page's status code is the
+//! handler's: a hidden or missing project answers 404 before any shell is
+//! served.
 //!
 //! The JSON shapes are the Rust structs here. `web/src/lib/types/api.ts` is
 //! generated from them by ts-rs; the test `ts_bindings_are_current` fails
@@ -20,7 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
-use super::usage::{Heatmaps, Period, PeriodLink, Report, safe_json};
+use super::usage::{Heatmaps, Period, PeriodLink, UsageLine, safe_json};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -601,10 +601,10 @@ pub(super) struct OverviewRow {
 }
 
 /// `/p/KEY`: one project's pipeline or board, workstream legend, usage
-/// section, recent activity and docs. `?view=` picks the pipeline (the
+/// line, recent activity and docs. `?view=` picks the pipeline (the
 /// default) or the board; `?state=` or `?proposed=` without `?view=` opens
 /// the board. `?ws=` narrows the pipeline and the board only; the usage
-/// section covers the whole project.
+/// line covers the whole project.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ProjectData {
@@ -658,14 +658,9 @@ pub(super) struct ProjectData {
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
-    /// The usage section's report over the whole project.
-    pub usage: Report,
-    pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep the shown view and its known
-    /// filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
-    /// `?proposed=` on the board, with `view=board` when neither of the last
-    /// two is set.
-    pub period_links: Vec<PeriodLink>,
+    /// The usage line over the whole project, linking to
+    /// `/usage?project=KEY`.
+    pub usage: UsageLine,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
     /// The project's lead status, as on the inbox.
@@ -1417,6 +1412,7 @@ mod tests {
     use crate::service::scorecard::{KindSource, Scorecard, ScorecardRow};
     use crate::web::usage::{
         DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow, UsageData,
+        UsageLine,
     };
     use ts_rs::TS;
 
@@ -1465,6 +1461,7 @@ mod tests {
             OverviewBadge::decl(&cfg),
             OverviewRow::decl(&cfg),
             PeriodLink::decl(&cfg),
+            UsageLine::decl(&cfg),
             ProjectData::decl(&cfg),
             Pipeline::decl(&cfg),
             StageColumn::decl(&cfg),

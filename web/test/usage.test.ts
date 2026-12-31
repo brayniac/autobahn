@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Usage from "../src/pages/Usage.svelte";
 import {
@@ -120,6 +120,32 @@ afterEach(() => {
 
 const DATA: UsageData = {
   ...REPORT,
+  heatmaps: {
+    from: "2026-12-10",
+    to: "2026-12-10",
+    days: [
+      {
+        day: "2026-12-10",
+        events: 1,
+        completed: 0,
+        cost_usd: 1.75,
+        records: 4,
+        with_cost: 4,
+        tokens: 1700,
+      },
+    ],
+    note: "Cost is notional.",
+    not_covered: "Not counted: nothing.",
+  },
+  project_filter: null,
+  project_note: null,
+  project_clear_href: "/usage?days=3",
+  project_keys: ["OPS", "WEB"],
+  period_links: [
+    { days: 7, href: "/usage?days=7", current: false },
+    { days: 30, href: "/usage?days=30", current: false },
+  ],
+  json_href: "/usage.json?days=3",
   scorecard: {
     from: "2026-12-08",
     rows: [
@@ -208,6 +234,166 @@ describe("palette", () => {
     expect(palette().grid).toBe("#333");
     root.style.setProperty("--chart-attempts", "#999");
     expect(palette().attempts).toBe("#999");
+  });
+});
+
+const stubChart = () => {
+  // jsdom has no canvas or matchMedia; the chart is not under test here.
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  HTMLCanvasElement.prototype.getContext = (() =>
+    null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+};
+
+const FILTERED: UsageData = {
+  ...DATA,
+  project_filter: "WEB",
+  project_clear_href: "/usage?days=3",
+  period_links: [{ days: 7, href: "/usage?project=WEB&days=7", current: false }],
+  json_href: "/usage.json?project=WEB&days=3",
+};
+
+describe("Usage page layout", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("puts every method note once, in one closed details under the H1", () => {
+    stubChart();
+    const { container } = render(Usage, { data: DATA });
+    const details = container.querySelectorAll("details");
+    expect(details).toHaveLength(1);
+    const method = details[0];
+    expect(method.classList.contains("method")).toBe(true);
+    expect(method.open).toBe(false);
+    expect(method.querySelector("summary")!.textContent).toBe(
+      "How these numbers are counted",
+    );
+    expect(method.previousElementSibling!.tagName).toBe("H1");
+    const all = container.textContent!;
+    for (const text of [
+      "Cost is notional.",
+      "Not counted: nothing.",
+      "Unattributed lead is part of lead sessions",
+      "A task's spend is its attempts",
+      "records with a recorded cost / all records",
+      "each square is one UTC day",
+      "How it is counted.",
+      'Rows marked "few" have under 10 tasks.',
+    ]) {
+      const n = all.split(text).length - 1;
+      expect(n, text).toBe(1);
+      expect(method.textContent, text).toContain(text);
+    }
+  });
+
+  it("orders the sections: projects, per day, heatmaps, breakdown, scorecard", () => {
+    stubChart();
+    const { container } = render(Usage, { data: DATA });
+    expect(
+      [...container.querySelectorAll("section > h2")].map((h) => h.textContent),
+    ).toEqual([
+      "By project",
+      "Per day",
+      "Activity, completions and spend",
+      "Breakdown",
+      "Model scorecard",
+    ]);
+  });
+
+  it("renders the heatmaps with and without the project filter", () => {
+    stubChart();
+    for (const data of [DATA, FILTERED]) {
+      const { container, unmount } = render(Usage, { data });
+      expect(container.querySelectorAll(".heatmap")).toHaveLength(3);
+      unmount();
+    }
+  });
+
+  it("shows a partly costed cell's dollars, with the coverage as its title", () => {
+    stubChart();
+    const partial: UsageData = {
+      ...DATA,
+      projects: [{ ...DATA.projects[0], total: spend(1.75, 1700, 4, 3) }],
+      top_tasks: [{ ...DATA.top_tasks[0], ...spend(1.75, 1700, 4, 3) }],
+    };
+    const { container } = render(Usage, { data: partial });
+    const cells = [...container.querySelectorAll("td")].filter(
+      (td) => td.getAttribute("title") === "3/4 records with a recorded cost",
+    );
+    expect(cells).toHaveLength(2);
+    for (const td of cells) expect(td.textContent!.trim()).toBe("1.75");
+  });
+});
+
+describe("Usage page project filter", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("offers every project and names no filter without one", () => {
+    stubChart();
+    const { container } = render(Usage, { data: DATA });
+    const select = container.querySelector(
+      "select[name=project]",
+    ) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual(["", "OPS", "WEB"]);
+    expect(select.value).toBe("");
+    expect(screen.queryByText(/project: /)).toBeNull();
+    expect(container.querySelector(".project-note")).toBeNull();
+  });
+
+  it("names the filter with a link that clears it, and keeps it in links", () => {
+    stubChart();
+    const { container } = render(Usage, { data: FILTERED });
+    const clear = screen.getByRole("link", { name: "project: WEB ✕" });
+    expect(clear.getAttribute("href")).toBe("/usage?days=3");
+    expect(
+      (container.querySelector("select[name=project]") as HTMLSelectElement)
+        .value,
+    ).toBe("WEB");
+    expect(
+      screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
+    ).toBe("/usage?project=WEB&days=7");
+    expect(
+      screen
+        .getByRole("link", { name: "/usage.json?project=WEB&days=3" })
+        .getAttribute("href"),
+    ).toBe("/usage.json?project=WEB&days=3");
+  });
+
+  it("notes an unknown key and links every project", () => {
+    stubChart();
+    const { container } = render(Usage, {
+      data: {
+        ...DATA,
+        projects: [],
+        project_filter: "NOPE",
+        project_note: 'no project with key "NOPE"',
+      },
+    });
+    const note = container.querySelector(".project-note")!;
+    expect(note.textContent).toContain('no project with key "NOPE"');
+    expect(
+      within(note as HTMLElement)
+        .getByRole("link", { name: "every project" })
+        .getAttribute("href"),
+    ).toBe("/usage?days=3");
+    expect(screen.getByRole("link", { name: "project: NOPE ✕" })).toBeTruthy();
+  });
+
+  it("submits the select as a navigation that keeps the period", async () => {
+    stubChart();
+    const navigate = vi.fn();
+    const { container } = render(Usage, { data: DATA, navigate });
+    const select = container.querySelector(
+      "select[name=project]",
+    ) as HTMLSelectElement;
+    select.value = "WEB";
+    await fireEvent.submit(container.querySelector("form.filters")!);
+    expect(navigate).toHaveBeenLastCalledWith("/usage?project=WEB&days=3");
+    select.value = "";
+    await fireEvent.submit(container.querySelector("form.filters")!);
+    expect(navigate).toHaveBeenLastCalledWith("/usage?days=3");
   });
 });
 
