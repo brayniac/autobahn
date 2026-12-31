@@ -26,7 +26,8 @@ package when that version is new.
   under the pipeline's done count, which they also set. Its data carries
   `usage` as that line (`days`, `total`, the three counts and `href`) in
   place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
-  unchanged.
+  unchanged. A repeated `?project=` answers 400. The task page's usage
+  section links the project's spend to `/usage?project=KEY` alone.
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every

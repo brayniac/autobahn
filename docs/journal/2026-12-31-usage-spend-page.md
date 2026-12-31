@@ -60,6 +60,19 @@ L7). The heatmaps stay on `/` until W2 removes them.
   the filter, coverage titles, the filter link, the unknown-key note, the
   select's navigation); `web/test/project.test.ts` (one line, one link).
 
+- Review fixes (second pass, AB-4426): the method `<details>` no longer
+  repeats the scorecard note's sentence on unreviewed attempts (it says
+  only what "few" means) and says what `4.00 (1/2)` in By kind and By
+  model means; `web/test/usage.test.ts` uses the real `COST_NOTE` and
+  `SCORECARD_NOTE` texts, so a repeated sentence fails it (it failed on
+  the old page), and checks that a fully costed cell has no title. A
+  long `?project=` echo wraps (`web/src/app.css`). README, `docs/design.md`
+  and rule L7 of `docs/web-ui-redesign.md` describe the new pages; the
+  task page links the project's spend to `/usage?project=KEY` only. Router
+  tests: `usage_page_narrows_to_one_project` records an OPS attempt so an
+  unfiltered scorecard would fail it; a repeated `project` answers 400;
+  the task page's link.
+
 ## Decisions
 
 - The filter form navigates in script, like the research pages'

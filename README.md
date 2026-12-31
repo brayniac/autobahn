@@ -1132,27 +1132,29 @@ as Host). Limit access with the listen address or a firewall.
 | Page | Shows |
 |---|---|
 | `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); a "Recent memory activations" table (last 14 days, omitting descriptions for `user`-scoped activations) when any `owner` or `user` memory became active; heatmaps of events, completed tasks and spend per day across the listed projects |
-| `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
+| `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, recent activity and docs |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first, research flags left out; then open research flags as a count per project |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events, events of proposed tasks left out; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
-| `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
+| `/usage?days=N&project=KEY` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks; the three heatmaps; the model scorecard; how the figures are counted, in one closed "How these numbers are counted" box. `?project=KEY` narrows every figure to one project, names the filter with a link that clears it, and keeps it in the period links; an unknown or hidden key gives a note and no figures |
 
 `/overview.json?days=N`, `/inbox.json`, `/activity.json?hours=N`,
-`/p/KEY/about.json`, `/d.json/KEY/path`, `/usage.json?days=N`,
+`/p/KEY/about.json`, `/d.json/KEY/path`, `/usage.json?days=N&project=KEY`,
 `/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
-check. Every page except the task page is drawn by JavaScript in the browser,
-so it needs JavaScript enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`, `/p/KEY/about` and
+check; `/p/KEY/usage.json` is one project's figures and heatmaps, which
+`/usage?project=KEY` shows and the project page does not. Every page
+except the task page is drawn by JavaScript in the browser, so it needs
+JavaScript enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`, `/p/KEY/about` and
 `/d/KEY/path` are served by the Svelte app in `web/`; the task page is an
 askama template in `crates/autobahn-server/templates/web/` (see "Web UI
 development" below). Costs are notional (the agent's figure at list prices).
 Lead-session usage counts only from server 0.1.20 on, and only sessions that
 called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
-`/` and `/p/KEY` are drawn by `web/src/lib/Heatmap.svelte`.
+`/` and `/usage` are drawn by `web/src/lib/Heatmap.svelte`.
 
 The one change the UI can make is answering an owner question on `/inbox`
 (see "Web sign-in" below). Accept or decline a proposed task with the MCP
