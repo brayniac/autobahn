@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-31
 task: AB-3891
 branch: task/ab-3891
 prs: []
@@ -260,18 +260,28 @@ Review remarks from AB-3891 addressed on `task/ab-4114`:
 
 - **Save death before journal read:** `leads/mod.rs` now persists `Ended`
   with `oom: None` for both `Pane::Missing` and `Pane::Dead` before
-  awaiting `self.oom`, then writes again if an OOM reason is found. Tested
-  in `a_dead_pane_is_saved_before_the_oom_journal_read_returns`.
+  awaiting `self.oom`, then writes again if an OOM reason is found. A
+  service that starts with a saved end that has no OOM reason, and that the
+  client did not kill, reads the journal again, so a stop during the read
+  loses neither the status nor the reason. Tests:
+  `a_dead_pane_is_saved_before_the_oom_journal_read_returns` and
+  `a_stop_during_the_journal_read_*`.
 - **Empty `systemd-run` timeout reason:** `WRAPPER` in `leads/tmux.rs`
-  sets `why="systemd-run gave no answer within 10 s"` when `$why` is
-  empty.
+  says "systemd-run gave no answer within 10 s" when `timeout` ended the
+  last try (status 124), and names the status when `systemd-run` failed
+  without a message (`the_wrapper_says_why_systemd_run_gave_no_scope`).
 - **Fallback log line wording:** `fallback_line` now covers both a lead
-  started before this version and a `systemd-run` failure whose reason is
-  in the pane.
+  started by a client without the wrapper and a `systemd-run` failure whose
+  reason is in the pane.
 - **Design doc:** `docs/design.md` now notes that the fallback line is
-  logged once per running service (not once per session) and that a lead
-  in tmux's own scope dying before its unit is first read gets no OOM
+  logged once for each session, and again by a restarted service, and that
+  a lead in tmux's own scope dying before its unit is first read gets no OOM
   reason.
 - **Memory test guard:** `a_lead_scope_outlives_an_oom_kill_of_a_child`
   checks that the scope's `memory.max` reads `209715200` before allocating
   400 MB, skipping otherwise.
+- **Found, not fixed here:** the test harness removes every `AUTOBAHN_*`
+  variable before a test starts (`test-support/hygiene.rs`), so
+  `AUTOBAHN_TEST_SYSTEMD=1` does not make a skip fail, unlike what
+  "Verification" says above. Run with `--nocapture` and look for
+  `skipped:`.

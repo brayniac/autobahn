@@ -7,11 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: a dead or missing lead pane now saves `Ended` with
-  `oom: None` before awaiting the OOM journal read so a stop during that
-  wait keeps the exit status; the scope wrapper fills an empty timeout
-  reason, `fallback_line` covers leads started before AB-3891, and the
-  OOM scope test checks `memory.max` before allocating (AB-4114).
+- autobahn-client: a lead session's exit status is kept when the service
+  stops while it reads the journal for an OOM kill; before, a lead that
+  handed off and then failed could be recorded as ended clean. When
+  `systemd-run` gives no answer or fails without a message, the lead's pane
+  says so, and the log line for a lead outside its own scope also covers
+  leads started by an older client (AB-4114).
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every

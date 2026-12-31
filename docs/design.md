@@ -9478,13 +9478,13 @@ line (forked, not yet exec'd), the wrapper or `systemd-run` is still
 starting and is read again the next round. The first time a running
 service sees a pane settled in another unit, the round logs "lead session
 <uuid> runs in <unit>, not in a scope of its own with OOMPolicy=continue
-(started before this version, or systemd-run failed and the pane says
-why), so an OOM kill of any process in it may stop the whole session"
-(once per running service, not once per session). On macOS the pane runs
-the bare command, nothing is read or logged, and no unit is recorded.
-`leads check` says what a launch does and whether `systemd-run` works from
-its own environment. The owner's systemd configuration and tmux server are
-not touched.
+(started by a client without the scope wrapper, or systemd-run failed and
+the pane says why), so an OOM kill of any process in it may stop the whole
+session". It logs this once for each session; a restarted service logs it
+again. On macOS the pane runs the bare command, nothing is read or logged,
+and no unit is recorded. `leads check` says what a launch does and whether
+`systemd-run` works from its own environment. The owner's systemd
+configuration and tmux server are not touched.
 
 A pane's end is read as its exit status and, apart, the signal that ended
 it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
@@ -9495,16 +9495,16 @@ reads the journal (`journalctl --user --since=<the session's start> -u
 <unit>`, at most 10 s, without blocking the service) of the session's own
 scope, whose name is always known, and of the unit last read for it if
 that is another. So a stop during the journal read keeps the exit status,
-and a lead that dies in its own scope before any round read its unit is
-still found in its own scope's journal; a lead in tmux's own scope that
-dies before its unit is first read gets no OOM reason (only the journal
-says it). The death's reason names an OOM
-kill only where it ended the lead: "systemd stopped its scope after an OOM
-kill in it, signal 15" when the journal has "Failed with result
-'oom-kill'" (a scope with `stop`, such as tmux's), or "killed by the OOM
-killer, signal 9" when the journal has "killed by the OOM killer" and the
-lead itself was killed with SIGKILL (status 137 or signal 9). Otherwise an
-OOM kill in the unit is added after the real reason: "exit status 1 (an
+and the next service reads the journal again before it classifies the end.
+A lead that dies in its own scope before any round read its unit is still
+found in its own scope's journal; a lead in tmux's own scope that dies
+before its unit is first read gets no OOM reason (only the journal says
+it). The death's reason names an OOM kill only where it ended the lead:
+"systemd stopped its scope after an OOM kill in it, signal 15" when the
+journal has "Failed with result 'oom-kill'" (a scope with `stop`, such as
+tmux's), or "killed by the OOM killer, signal 9" when the journal has
+"killed by the OOM killer" and the lead itself was killed with SIGKILL
+(status 137 or signal 9). Otherwise an OOM kill in the unit is added after the real reason: "exit status 1 (an
 earlier OOM kill in its scope)". The reason is in the death's log line and
 in `last_end` (`reason`), and `leads list` shows it after "died".
 

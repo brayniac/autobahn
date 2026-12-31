@@ -429,9 +429,14 @@ for x in --expand-environment=no --quiet; do
   i=$((i+1))
   if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$i-$u" --property=OOMPolicy=continue $m "$x" -- true </dev/null 2>&1); then
     exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue $m "$x" -- "$@"
+  else
+    r=$?
   fi
 done
-[ -n "$why" ] || why="systemd-run gave no answer within 10 s"
+if [ -z "$why" ]; then
+  why="systemd-run failed with status $r and no message"
+  [ "$r" != 124 ] || why="systemd-run gave no answer within 10 s"
+fi
 echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead: $why" >&2
 exec "$@"
 "#;
@@ -538,8 +543,8 @@ pub fn fallback_line(session: &str, unit: Option<&str>) -> String {
     };
     format!(
         "lead session {session} {place}, not in a scope of its own with OOMPolicy=continue \
-         (started before this version, or systemd-run failed and the pane says why), so an \
-         OOM kill of any process in it may stop the whole session"
+         (started by a client without the scope wrapper, or systemd-run failed and the pane \
+         says why), so an OOM kill of any process in it may stop the whole session"
     )
 }
 
@@ -683,6 +688,37 @@ mod tests {
             Some(Oom::Killed)
         );
         assert_eq!(oom_in_journal("Started run-u1.scope.\n"), None);
+    }
+
+    /// The wrapper, run with a stand-in for `systemd-run`: it says what went
+    /// wrong, and still runs the command.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_wrapper_says_why_systemd_run_gave_no_scope() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        // 124 is what `timeout` answers when it ended the command.
+        for (body, want) in [
+            ("exit 1", "systemd-run failed with status 1 and no message"),
+            ("exit 124", "systemd-run gave no answer within 10 s"),
+            ("echo no bus >&2; exit 1", "no bus"),
+        ] {
+            let run = d.path().join("run");
+            std::fs::write(&run, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Command::new("sh")
+                .args(["-c", WRAPPER, WRAPPER_NAME])
+                .arg(&run)
+                .args(["u", "", "echo", "ran"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.trim_end().ends_with(&format!(": {want}")),
+                "{body}: {err}"
+            );
+            assert_eq!(out.stdout, b"ran\n", "{body}");
+        }
     }
 
     /// Whether a skip of a test that needs tmux and a user systemd is a

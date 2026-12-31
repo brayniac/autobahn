@@ -4322,3 +4322,93 @@ async fn a_dead_pane_is_saved_before_the_oom_journal_read_returns() {
     assert_eq!(ended.status, Some(1));
     assert_eq!(ended.oom, None);
 }
+
+/// Stops the service while it reads the journal for a session that ended
+/// as `how` says, and returns the session's id.
+async fn stop_in_the_journal_read(
+    w: &World,
+    c: &Config,
+    suspend: bool,
+    how: impl FnOnce(&World),
+) -> String {
+    let mut lp = w.lp();
+    launched(w, &mut lp, c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    let s = w.pd("AB").current().unwrap().session;
+    if suspend {
+        w.lead_suspends("AB");
+    }
+    how(w);
+    *w.mux.oom_hangs.lock().unwrap() = true;
+    let r = tokio::time::timeout(std::time::Duration::from_millis(100), lp.round(c)).await;
+    assert!(r.is_err(), "the round waits for the journal");
+    drop(lp);
+    *w.mux.oom_hangs.lock().unwrap() = false;
+    s
+}
+
+/// A lead that handed off and then exited 1 is one death, not a clean end,
+/// also when the server is down for the next service's first round.
+#[tokio::test]
+async fn a_stop_during_the_journal_read_keeps_the_exit_status() {
+    let w = World::new();
+    let c = cfg(AB);
+    let s = stop_in_the_journal_read(&w, &c, true, |w| {
+        w.mux.with("AB", |p| p.dead = Some(Some(1)))
+    })
+    .await;
+    let mut lp = w.lp();
+    *w.server.down.lock().unwrap() = true;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().unwrap().ended.is_some());
+    *w.server.down.lock().unwrap() = false;
+    for _ in 0..5 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    let e = w.pd("AB").last_end().unwrap();
+    assert_eq!((e.session, e.clean), (s, false));
+    assert!(e.reason.unwrap().contains("exit status 1"));
+    assert_eq!(w.pd("AB").deaths().count, 1);
+    assert!(w.pd("AB").current().is_none());
+    assert_eq!(w.mux.launches().len(), 1);
+}
+
+/// The same for a session whose pane is gone.
+#[tokio::test]
+async fn a_stop_during_the_journal_read_keeps_a_missing_panes_end() {
+    let w = World::new();
+    let c = cfg(AB);
+    let s = stop_in_the_journal_read(&w, &c, false, |w| {
+        w.mux.panes.lock().unwrap().clear();
+    })
+    .await;
+    let saved = w.pd("AB").current().unwrap().ended;
+    assert!(saved.is_some(), "saved before the journal read");
+    w.lp().round(&c).await;
+    assert_eq!(w.pd("AB").deaths().count, 1);
+    assert!(w.server.called(&format!("release AB {s}")));
+    assert!(w.pd("AB").current().is_none());
+}
+
+/// The next service reads the journal again, so the OOM reason is kept.
+#[tokio::test]
+async fn a_stop_during_the_journal_read_keeps_the_oom_reason() {
+    let w = World::new();
+    let c = cfg(AB);
+    let s = stop_in_the_journal_read(&w, &c, false, |w| {
+        w.mux.with("AB", |p| {
+            p.dead = Some(None);
+            p.signal = Some(15);
+        })
+    })
+    .await;
+    let unit = tmux::scope_unit("AB", &s);
+    w.mux.oom.lock().unwrap().push((unit, tmux::Oom::Stopped));
+    w.lp().round(&c).await;
+    let reason = w.pd("AB").last_end().unwrap().reason.unwrap();
+    assert!(reason.contains("OOM kill in it, signal 15"), "{reason}");
+}
