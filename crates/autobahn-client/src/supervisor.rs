@@ -1344,21 +1344,31 @@ impl PushCheck {
 }
 
 /// Whether `<remote>/<remote_branch>` is at `commit`, retried after each of
-/// `delays` while `ls-remote` fails. With `bundle`, `ls-remote` runs in the
-/// supervisor's own repository, not in the worktree.
+/// `delays` while `ls-remote` fails. A `no_push` job pushed nothing, so no
+/// git runs and the answer is `NotMade`. `ls-remote` runs outside the
+/// job's sandbox ([`crate::git::NETWORK_COMMANDS`]), so it never runs in a
+/// job's own clone, whose config the worker may write: with `bundle` it
+/// runs in the supervisor's own repository, else, for a sandboxed job, in
+/// the shared repository, as gc's check does. For an unsandboxed job it
+/// runs in the checked tree ([`crate::git::open_job_tree_of`]), so it
+/// reads the remote of the job's tree and not of a repository its `.git`
+/// names (AB-4850).
 async fn check_pushed(
-    worktree: &Path,
-    hooks: &Path,
+    sup: &Sup,
     bundle: Option<&BundlePush>,
     target: &PushTarget,
     commit: &str,
-    delays: &[Duration],
 ) -> PushCheck {
+    if sup.spec.no_push {
+        return PushCheck::NotMade;
+    }
+    let delays = sup.spec.retry_delays();
     let opened = match bundle {
         Some(b) => b.repo().await,
-        None => Repo::open_job_tree(worktree)
+        None if sup.profile().is_some() => Repo::open(&sup.spec.repo_root).await,
+        None => crate::git::open_job_tree_of(sup.worktree(), &sup.spec.repo_root, None)
             .await
-            .map(|r| r.with_hooks_path(hooks.to_path_buf())),
+            .map(|r| r.with_hooks_path(sup.hooks_dir())),
     };
     let Ok(repo) = opened else {
         return PushCheck::Failed;
@@ -3386,6 +3396,7 @@ async fn worker_stage(
         sup.worktree().join(HANDOFF_FILE),
         pgid.map(|p| p as i32),
     );
+    probe.checked_tree(sup.spec.repo_root.clone(), sup.spec.sandbox.clone());
     if cfg!(debug_assertions) {
         probe.slow_head(
             sup.hooks.head_delay_ms.map(Duration::from_millis),
@@ -4402,7 +4413,7 @@ async fn stop(
             && blocked.is_none()
             && !sup.spec.no_push
         {
-            if let Some(w) = gc::cache_dirs_warning(sup.worktree(), sup.profile()).await {
+            if let Some(w) = gc::cache_dirs_warning(sup.worktree(), Some(&sup.spec)).await {
                 let _ = sup.save(|s| s.job.warnings.push(w));
             }
             let pushed = push_side_branch(sup, &target, &side).await;
@@ -4476,6 +4487,7 @@ async fn stop(
         } else {
             dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &job.base_commit,
                 sup.profile(),
@@ -4550,14 +4562,20 @@ async fn push_side_branch(
     target: &PushTarget,
     side: &str,
 ) -> std::result::Result<String, (Option<String>, anyhow::Error)> {
-    let r: Result<Repo> = async {
-        let repo = Repo::open_job_tree(sup.worktree())
-            .await?
-            .with_hooks_path(sup.hooks_dir());
-        Ok(repo.for_job(sup.profile()))
-    }
-    .await;
-    let repo = r.map_err(|e| (None, e))?;
+    // Checked as at finish (`git::open_job_tree_of`, AB-4850): a tree whose
+    // `.git` names another clone gets no commit there; the refusal is the
+    // job's "side branch push refused" warning, and the worktree, with the
+    // worker's files, is kept with the job's error.
+    let repo = crate::git::open_job_tree_of(sup.worktree(), &sup.spec.repo_root, sup.profile())
+        .await
+        .map(|r| r.with_hooks_path(sup.hooks_dir()))
+        .map_err(|e| {
+            let e = e.context(format!(
+                "nothing was committed or pushed; the worker's files are kept in {}",
+                sup.worktree().display()
+            ));
+            (None, e)
+        })?;
     let branch = repo.branch().await.map_err(|e| (None, e))?;
     let mut message = format!("wip({}): worker output", sup.spec.task);
     if let Some(a) = sup.spec.worker_config.attribution_line() {
@@ -4689,7 +4707,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     let mut shared_notes = Vec::new();
     let bad_watched = blocked_watched(sup).await;
     if bad_watched.is_none() {
-        shared_notes.extend(gc::cache_dirs_warning(sup.worktree(), sup.profile()).await);
+        shared_notes.extend(gc::cache_dirs_warning(sup.worktree(), Some(&sup.spec)).await);
     }
     if bad_watched.is_none()
         && let (Ok(repo), Some(before)) = (
@@ -5146,6 +5164,7 @@ async fn finish_job(
         } else {
             dispatch::finish(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 sup.spec.worker_config.attribution_line().as_deref(),
                 &sup.spec.task,
@@ -5250,6 +5269,7 @@ async fn finish_job(
     } else {
         dispatch::worktree_diff(
             sup.worktree(),
+            &sup.spec.repo_root,
             &sup.hooks_dir(),
             &st.job.base_commit,
             sup.profile(),
@@ -5392,15 +5412,7 @@ async fn fallback(
             push_note = n.clone();
         }
         FinishFail::Push { tip, .. } => {
-            let c = check_pushed(
-                sup.worktree(),
-                &sup.hooks_dir(),
-                sup.bundle_push().as_ref(),
-                &target,
-                tip,
-                &sup.spec.retry_delays(),
-            )
-            .await;
+            let c = check_pushed(sup, sup.bundle_push().as_ref(), &target, tip).await;
             if c == PushCheck::Made {
                 pushed = Some(CodeRef {
                     repo: target.url.clone(),
@@ -5592,14 +5604,15 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .build_dirs
         .clone()
         .unwrap_or_else(|| crate::config::GcConfig::default().build_dirs());
+    let use_git = !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed);
     let items = gc::clean_scratch(
         &sup.id,
         &sup.spec.job_dir,
         &build_dirs,
         false,
-        !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed),
+        use_git,
         false,
-        sup.profile(),
+        Some(&sup.spec),
     )
     .await;
     let mut notes: Vec<String> = items
@@ -5607,6 +5620,9 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .filter(|i| i.action == gc::Action::Kept)
         .map(|i| format!("{}: {}", i.path.display(), i.reason))
         .collect();
+    if use_git {
+        notes.extend(gc::build_output_unsearched(sup.worktree(), Some(&sup.spec)).await);
+    }
     if let Some(sb) = &sup.spec.sandbox {
         notes.extend(crate::sandbox::refusals_warning(&sup.ctl));
         notes.extend(crate::sandbox::cleanup_job(sb));
@@ -6466,6 +6482,7 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
         sup.worktree().join(HANDOFF_FILE),
         Some(w.pid),
     );
+    probe.checked_tree(sup.spec.repo_root.clone(), sup.spec.sandbox.clone());
     probe.check().await;
     let progress_every = sup.hooks.progress_every();
     let renew_every = sup.hooks.renew_every();
@@ -6886,6 +6903,7 @@ async fn recover_stopping(
             } else {
                 dispatch::worktree_diff(
                     sup.worktree(),
+                    &sup.spec.repo_root,
                     &sup.hooks_dir(),
                     &st.job.base_commit,
                     sup.profile(),
@@ -6925,8 +6943,16 @@ fn after_worker_limit_note(ctl: &Path) -> Option<String> {
     ))
 }
 
-async fn worktree_head(worktree: &Path) -> Option<String> {
-    Repo::open_job_tree(worktree).await.ok()?.head().await.ok()
+/// The HEAD of the job's tree, checked and read under the job's sandbox
+/// ([`crate::git::open_job_tree_of`], AB-4850); `None` when the tree fails
+/// its check.
+async fn worktree_head(sup: &Sup) -> Option<String> {
+    crate::git::open_job_tree_of(sup.worktree(), &sup.spec.repo_root, sup.profile())
+        .await
+        .ok()?
+        .head()
+        .await
+        .ok()
 }
 
 /// Resume the pending attempt in the control directory.
@@ -6966,6 +6992,7 @@ fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &st.job.base_commit,
                 sup.profile(),
@@ -6989,6 +7016,7 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
         } else {
             dispatch::worktree_diff(
                 sup.worktree(),
+                &sup.spec.repo_root,
                 &sup.hooks_dir(),
                 &st.job.base_commit,
                 sup.profile(),
@@ -7019,7 +7047,7 @@ async fn recovery_handoff(
     let head = if blocked.is_some() {
         None
     } else {
-        worktree_head(sup.worktree()).await
+        worktree_head(sup).await
     };
     let moved = head
         .as_deref()
@@ -7040,26 +7068,9 @@ async fn recovery_handoff(
         };
         let mut t = task_target;
         let bundle = sup.bundle_push();
-        let mut c = check_pushed(
-            sup.worktree(),
-            &sup.hooks_dir(),
-            bundle.as_ref(),
-            t,
-            h,
-            &sup.spec.retry_delays(),
-        )
-        .await;
+        let mut c = check_pushed(sup, bundle.as_ref(), t, h).await;
         if c == PushCheck::NotMade
-            && check_pushed(
-                sup.worktree(),
-                &sup.hooks_dir(),
-                bundle.as_ref(),
-                &side,
-                h,
-                &sup.spec.retry_delays(),
-            )
-            .await
-                == PushCheck::Made
+            && check_pushed(sup, bundle.as_ref(), &side, h).await == PushCheck::Made
         {
             t = &side;
             c = PushCheck::Made;

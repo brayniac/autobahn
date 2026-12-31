@@ -135,6 +135,9 @@ pub struct Probe {
     handoff: PathBuf,
     pgid: Option<i32>,
     repo: Option<Repo>,
+    /// The shared repository and the job's sandbox, for the check of the
+    /// tree before `HEAD` is read ([`Probe::checked_tree`]).
+    tree: Option<(PathBuf, Option<crate::sandbox::SandboxSpec>)>,
     last: Option<Marks>,
     head_timeout: Duration,
     /// Test hook: how long each read of `HEAD` waits before it starts.
@@ -156,10 +159,24 @@ impl Probe {
             handoff,
             pgid,
             repo: None,
+            tree: None,
             last: None,
             head_timeout: CHECK_TIMEOUT,
             head_delay: None,
         }
+    }
+
+    /// Read `HEAD` in the job's tree only once it is checked against the
+    /// shared repository at `repo_root`, with git under the job's `sandbox`
+    /// ([`crate::git::open_job_tree_of`], AB-4850). A tree that fails the
+    /// check shows no commits; the other marks still count. Without this
+    /// (unit tests), the tree is opened as [`Repo::open_job_tree`] does.
+    pub fn checked_tree(
+        &mut self,
+        repo_root: PathBuf,
+        sandbox: Option<crate::sandbox::SandboxSpec>,
+    ) {
+        self.tree = Some((repo_root, sandbox));
     }
 
     /// Test hook: make each read of `HEAD` wait `delay` first, and, when
@@ -233,7 +250,12 @@ impl Probe {
             tokio::time::sleep(delay).await;
         }
         if self.repo.is_none() {
-            self.repo = Repo::open_job_tree(&self.worktree).await.ok();
+            self.repo = match &self.tree {
+                Some((root, sb)) => crate::git::open_job_tree_of(&self.worktree, root, sb.as_ref())
+                    .await
+                    .ok(),
+                None => Repo::open_job_tree(&self.worktree).await.ok(),
+            };
         }
         self.repo.as_ref()?.head().await.ok()
     }
@@ -561,6 +583,60 @@ mod tests {
         assert_eq!(probe.check().await, None);
         quick(&mut probe);
         assert_eq!(probe.check().await, Some(Kind::Commit));
+    }
+
+    /// A tree whose `.git` the worker pointed at another clone fails its
+    /// check, so a commit there is not the job's progress (AB-4850).
+    #[tokio::test]
+    async fn a_commit_in_a_clone_the_trees_git_names_is_not_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        let shared = tmp.path().join("shared");
+        let wt = tmp.path().join("wt");
+        let decoy = tmp.path().join("decoy");
+        std::fs::create_dir(&shared).unwrap();
+        git(&shared, &["init", "-q"]);
+        git(&shared, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(
+            &shared,
+            &["worktree", "add", "-q", "-b", "job", wt.to_str().unwrap()],
+        );
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                shared.to_str().unwrap(),
+                decoy.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", decoy.join(".git").display()),
+        )
+        .unwrap();
+        let mut probe = Probe::new(
+            tmp.path().join("worker.log"),
+            tmp.path().join("trajectory"),
+            wt.clone(),
+            tmp.path().join("handoff"),
+            None,
+        );
+        probe.checked_tree(shared.clone(), None);
+        assert_eq!(probe.check().await, None);
+        assert_eq!(probe.check().await, None);
+        git(&decoy, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        assert_eq!(probe.check().await, None, "a commit in the clone counted");
     }
 
     #[test]

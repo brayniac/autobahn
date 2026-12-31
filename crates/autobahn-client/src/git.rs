@@ -256,6 +256,16 @@ impl Repo {
         .for_job(sandbox))
     }
 
+    /// Fail unless every loose branch, tag and stash ref of this checked
+    /// job tree's repository can be read ([`check_loose_refs`]).
+    pub async fn check_loose_refs(&self) -> Result<()> {
+        let dirs = self.pinned.as_ref().context("not a checked job tree")?;
+        let dir = dirs.common_dir.as_ref().unwrap_or(&dirs.git_dir).clone();
+        tokio::task::spawn_blocking(move || check_loose_refs(&dir))
+            .await
+            .context("checking refs")?
+    }
+
     async fn open_with(dir: &Path, job_tree: bool) -> Result<Self> {
         let opts = RunOpts {
             job_tree,
@@ -352,6 +362,13 @@ impl Repo {
     /// AB-2362).
     pub fn with_submodule_changes(mut self) -> Self {
         self.hide_dirty_submodules = false;
+        self
+    }
+
+    /// The reverse of [`Repo::with_submodule_changes`]: `status` and `diff`
+    /// skip changes inside submodules, as [`Repo::open_job_tree`] starts.
+    pub(crate) fn without_submodule_changes(mut self) -> Self {
+        self.hide_dirty_submodules = true;
         self
     }
 
@@ -1374,6 +1391,13 @@ async fn run_output(
         // config, would otherwise start its upload-pack to fetch a missing
         // object.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
+        // No opportunistic index refresh, here or in the git a `status`
+        // starts in a submodule, which inherits this variable but not the
+        // pinned `GIT_DIR`: a submodule whose `.git` names another clone
+        // would otherwise have that clone's index rewritten (AB-4850).
+        // Commands that write the index (`add`, `commit`) still take its
+        // lock.
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
@@ -1516,6 +1540,44 @@ fn read_gitdir_file(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
+/// Fail unless every loose branch, tag and stash ref under the git
+/// directory `git_dir` can be read. `git for-each-ref` exits 0 without
+/// naming a ref it cannot read: it warns about a truncated ref file and
+/// says nothing about a directory it cannot open, so a caller that must
+/// not miss a ref checks the files first. A file in `packed-refs` needs no
+/// check: git fails on one it cannot read. git ignores a `.lock` file, and
+/// so does this. A repository with reftable refs is refused, as its
+/// `refs/heads` is a file with other text.
+fn check_loose_refs(git_dir: &Path) -> Result<()> {
+    let refs = git_dir.join("refs");
+    let mut todo = vec![refs.join("heads"), refs.join("tags"), refs.join("stash")];
+    while let Some(p) = todo.pop() {
+        let ctx = || format!("a ref of the clone cannot be read: {}", p.display());
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(ctx),
+        };
+        if meta.is_dir() {
+            for e in std::fs::read_dir(&p).with_context(ctx)? {
+                todo.push(e.with_context(ctx)?.path());
+            }
+            continue;
+        }
+        if p.extension().is_some_and(|x| x == "lock") {
+            continue;
+        }
+        let text = read_gitdir_file(&p).with_context(ctx)?;
+        let object = matches!(text.len(), 40 | 64)
+            && text.bytes().all(|b| b.is_ascii_hexdigit())
+            && text.bytes().any(|b| b != b'0');
+        if !object && !text.starts_with("ref: ") {
+            bail!("{}: it names no object", ctx());
+        }
+    }
+    Ok(())
+}
+
 /// `p` resolved against `base` when it is relative, then canonicalized.
 fn resolve_in(base: &Path, p: &str) -> Result<PathBuf> {
     let p = Path::new(p);
@@ -1649,6 +1711,57 @@ pub fn job_tree_git_dir(
         git_dir: gd,
         common_dir: Some(common),
     })
+}
+
+/// The job tree at `worktree` of the shared repository at `repo_root`,
+/// checked ([`job_tree_git_dir`]; an own clone only for a job with a
+/// `sandbox`) and opened with the checked directories set
+/// ([`Repo::open_checked_job_tree`]), under the job's `sandbox` when it has
+/// one. The supervisor opens a job's tree with this wherever it runs git
+/// there after the worker started, so a `.git` the worker rewrote to name
+/// another clone is refused rather than followed (AB-4850). gc
+/// (`gc::open_worktree`), `complete` (`registered_job_tree`) and the
+/// branch cleanup ([`detach_job_head`]) check the tree with
+/// [`job_tree_git_dir`] themselves. The error says the tree failed its
+/// check, and why.
+pub async fn open_job_tree_of(
+    worktree: &Path,
+    repo_root: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Result<Repo> {
+    let shared = Repo::open(repo_root).await?;
+    let common = crate::shared_state::common_dir(&shared).await?;
+    let dirs = job_tree_git_dir(worktree, Some(&common), sandbox.is_some())
+        .with_context(|| format!("the job's tree {} failed its check", worktree.display()))?;
+    Repo::open_checked_job_tree(dirs, sandbox).await
+}
+
+/// The common git directory a linked worktree at `worktree` names, read
+/// from its files: the `.git` file's `gitdir:` path must be a directory
+/// directly in a `worktrees` directory, whose parent is returned. Only for
+/// gc of a tree whose spec is gone, which does not know the shared
+/// repository: it refuses a directory inside the job's own directory, and
+/// [`job_tree_git_dir`] then checks that the repository registered the
+/// tree. A caller with the job's spec checks against its `repo_root`
+/// instead.
+pub fn linked_worktree_common_dir(worktree: &Path) -> Result<PathBuf> {
+    let dot = worktree.join(".git");
+    let line = read_gitdir_file(&dot)?;
+    let Some(target) = line.strip_prefix("gitdir: ") else {
+        bail!("{} has no gitdir line", dot.display());
+    };
+    let gd = resolve_in(worktree, target)?;
+    match gd.parent() {
+        Some(reg) if reg.file_name().is_some_and(|n| n == "worktrees") => reg
+            .parent()
+            .map(Path::to_path_buf)
+            .with_context(|| format!("{} has no parent", reg.display())),
+        _ => bail!(
+            "{} points at {}, which is not in a worktrees directory",
+            dot.display(),
+            gd.display()
+        ),
+    }
 }
 
 /// Remove the `index.lock` a dead git process left in the job tree at

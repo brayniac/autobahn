@@ -143,6 +143,34 @@ package when that version is new.
   must now be https or http on a loopback host; before, none was checked, so
   the client secret could be sent in clear to an http token endpoint on
   another host (AB-4566).
+- autobahn-client: the supervisor's git in a job's tree after its worker
+  started checks the tree's `.git` from its files first and runs with the
+  checked directories set, under the job's sandbox when it has one
+  (AB-4850): the finish commit, the side-branch commit, the attempt diff,
+  and the progress watcher's and recovery's `HEAD` reads. A tree that fails
+  the check gets no commit: the job fails with an error that says nothing
+  was committed or pushed and the worker's files are kept in the worktree
+  (for the side branch, the job's "side branch push refused" warning says
+  so), and the attempt has no diff. The push check's `ls-remote` never
+  runs in a sandboxed job's own clone: it runs in the supervisor's own
+  repository with a bundle push, else in the shared repository, and in
+  the checked tree for an unsandboxed job; for a `no_push` job it runs no
+  git. gc checks an unsandboxed job's linked worktree against the shared
+  repository of its spec, and, for a tree whose spec is gone, refuses a
+  repository inside the job's own directory. Job-tree git runs with
+  `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule rewrites
+  no index there, and `complete`'s status and `worktree remove` pass
+  `--no-optional-locks`. The job end warns when the build output of a
+  kept tree was not searched because git cannot run there.
+- autobahn-client: gc removes a sandboxed job's kept clone after its
+  retention when the remote holds its work (AB-4850). A push from the
+  supervisor's own repository does not move the clone's remote-tracking
+  refs, so gc counted the pushed commits as on no remote and kept the
+  clone past every retention; it now asks the remote, as it did for an
+  attempt group's job. The clone's branches and tags count with its
+  `HEAD`, except those the shared repository holds for the same object, and
+  a clone with a stash, or with a branch, tag or stash ref that cannot be
+  read, is kept: these go with the clone when it is removed.
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
