@@ -32,6 +32,7 @@ use axum::{Extension, Router};
 use serde::Deserialize;
 
 use crate::error::Error;
+use crate::event_summary::event_summary;
 use crate::model::{
     Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, TaskState, Workstream, ts,
 };
@@ -40,7 +41,6 @@ use crate::service::lead_demand::LeadDemandQuery;
 use crate::service::leads::{LEAD_LEASE_MINUTES, LEAD_RESERVATION_MINUTES, LeadLease};
 use crate::service::questions::KIND_ACTION;
 use crate::service::stage::{QuestionSignal, Stage, question_detail};
-use crate::event_summary::event_summary;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Every page links the theme

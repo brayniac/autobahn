@@ -688,8 +688,16 @@ mod tests {
                 json!({ "group": "g1", "request": "q", "workers": ["a"], "replaces": null, "slots": [2] }),
                 "1 job added to group g1",
             ),
-            ("lead_claimed", lease.clone(), "lead claimed by mac-studio-1"),
-            ("lead_released", lease.clone(), "lead released by mac-studio-1"),
+            (
+                "lead_claimed",
+                lease.clone(),
+                "lead claimed by mac-studio-1",
+            ),
+            (
+                "lead_released",
+                lease.clone(),
+                "lead released by mac-studio-1",
+            ),
             (
                 "lead_expired",
                 json!({ "holder": "dana", "session": "s1", "client": null, "reserved": false, "scope": "" }),
@@ -857,8 +865,14 @@ mod tests {
     #[test]
     fn missing_fields_never_print_json() {
         for kind in [
-            "task_created", "task_claimed", "task_updated", "project_updated",
-            "workstream_updated", "lead_forced", "owner_question_asked", "memory_created",
+            "task_created",
+            "task_claimed",
+            "task_updated",
+            "project_updated",
+            "workstream_updated",
+            "lead_forced",
+            "owner_question_asked",
+            "memory_created",
         ] {
             for data in [json!(null), json!({}), json!({ "state": [1, 2] })] {
                 let s = event_summary(kind, &data);
