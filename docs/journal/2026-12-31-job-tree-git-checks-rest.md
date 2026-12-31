@@ -150,6 +150,44 @@ On this Linux machine, git 2.47.3:
   rewrote it; the first version of the test asserted the opposite and
   failed.
 
+- The review follow-up, under a machine load of about 100 to 140. New
+  tests, each passing with the change and failing with its part undone
+  (each mutation alone in its test; several were built together where
+  they touch different tests):
+  - `gc_keeps_a_sandboxed_clone_with_an_unpushed_branch_or_a_stash`
+    (`tests/dispatch.rs`): with `has_stash` and `own_clone_tips` returning
+    nothing, "gc removed a clone with an unpushed branch".
+  - `gc_checks_a_linked_worktree_against_its_shared_repository`: with the
+    spec ignored in `gc::open_worktree`, the first assertion failed; with
+    the refusal of a repository inside the job's directory removed, the
+    second failed ("bad object HEAD" in place of the refusal).
+  - `recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone`
+    (Linux): with `check_pushed` back to `ls-remote` in the clone under
+    `open_job_tree_of`, "recovery ran git's upload-pack from the clone's
+    config". Its first version killed the supervisor while the worker
+    ran; that recovery path reads no `HEAD` and runs no push check, so it
+    passed with the mutation too, and the test now goes through a finish
+    error.
+  - `recovery_reads_no_head_through_a_clone_the_trees_git_names`
+    (`tests/supervisor.rs`): with `worktree_head` on
+    `Repo::open_job_tree`, the handoff named "The worker's last commit is"
+    the other clone's commit. The same first version and fix as above.
+  - `a_commit_in_a_clone_the_trees_git_names_is_not_progress`
+    (`progress.rs`): with the probe on `Repo::open_job_tree`, "a commit in
+    the clone counted".
+  - `a_tree_whose_git_names_another_clone_gets_no_finish_commit_there` now
+    asserts that the attempt has no diff and that the job's warnings say
+    the build output was not searched. With `worktree_diff` on
+    `Repo::open_job_tree`, the diff held `work.txt`, read through the
+    other clone; the old assertion (no `DECOY-ONLY` line) had passed so,
+    since the clone starts at the same commit. With the job end's
+    `build_output_unsearched` warning removed, the warnings assertion
+    failed.
+- `extend_job_while_recovery_watches_moves_the_deadline` and
+  `recovery_kills_a_dead_workers_leftover_group` failed once in a run of
+  the `sigterm_` and `recovery_` supervisor tests, on 2 s waits, and
+  passed alone.
+
 ## Ruled out
 
 - Reading `HEAD` for the progress check from files instead of git.
@@ -163,3 +201,12 @@ On this Linux machine, git 2.47.3:
   `Repo::open_job_tree` before the worker starts; not part of this.
 - macOS: the changed sites run there by construction and were not run
   there.
+- Two places start git in a job tree in a way the client does not pin:
+  `complete`'s `git worktree remove` without `--force` runs git's own
+  clean check in the tree, which looks into submodules (git sets the
+  tree's own directories for it; only `--no-optional-locks` applies in
+  the submodules), and `submodule_stat::may_hold_changes` runs
+  `git diff-index` outside the sandbox against a submodule's index found
+  from the tree's files, from a scratch repository with the `GIT_*`
+  environment cleared. Each should be checked against what its caller
+  must hold: no write outside the job, and no program the worker names.

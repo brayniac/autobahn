@@ -220,10 +220,7 @@ impl Report {
 /// A job warning naming the untracked cargo build directories in `worktree`
 /// (relative paths and sizes), which the finish commit leaves out and the
 /// job's end removes. None when there are none.
-pub async fn cache_dirs_warning(
-    worktree: &Path,
-    spec: Option<&jobfiles::Spec>,
-) -> Option<String> {
+pub async fn cache_dirs_warning(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Option<String> {
     let dirs = cargo_cache_dirs(worktree, spec).await;
     if dirs.is_empty() {
         return None;
@@ -745,7 +742,10 @@ pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Wo
         }
     }
     let unpushed = match repo
-        .git_stdin(&["rev-list", "--count", "--stdin", "--not", "--remotes"], &input)
+        .git_stdin(
+            &["rev-list", "--count", "--stdin", "--not", "--remotes"],
+            &input,
+        )
         .await
     {
         Ok(n) => match n.trim().parse::<usize>() {
@@ -881,9 +881,7 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
     let mut repo = shared.clone();
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
-        let w = open_worktree(wt, Some(spec))
-            .await
-            .map_err(unknown)?;
+        let w = open_worktree(wt, Some(spec)).await.map_err(unknown)?;
         tips.push(w.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
         // A sandboxed job's clone has commits the shared repository does
         // not, which `rev-list --ignore-missing` there would skip, so its

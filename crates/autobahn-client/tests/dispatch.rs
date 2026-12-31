@@ -9784,10 +9784,17 @@ exit 3
 /// `worktree`, as `git worktree add` leaves it, and point `wt/.git` at it.
 fn register_in_decoy(wt: &Path, common: &Path) {
     let head = git(wt, &["rev-parse", "HEAD"]);
-    git(common.parent().unwrap(), &["init", "-q", common.to_str().unwrap()]);
+    git(
+        common.parent().unwrap(),
+        &["init", "-q", common.to_str().unwrap()],
+    );
     let reg = common.join(".git/worktrees/worktree");
     std::fs::create_dir_all(&reg).unwrap();
-    std::fs::write(reg.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+    std::fs::write(
+        reg.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
     std::fs::write(reg.join("commondir"), "../..\n").unwrap();
     std::fs::write(reg.join("HEAD"), format!("{head}\n")).unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", reg.display())).unwrap();
@@ -9812,8 +9819,8 @@ async fn gc_checks_a_linked_worktree_against_its_shared_repository() {
     let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{job:?}");
     let state = s.tmp.path().join("state");
-    let spec = autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id))
-        .unwrap();
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
     assert!(spec.sandbox.is_none());
     let wt = job.worktree.clone();
     // The tree as dispatch made it passes.
@@ -9920,7 +9927,10 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
     let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
     let body = &hs[0].body;
     assert!(body.contains("had not pushed the work"), "{body}");
-    assert!(!mark.exists(), "recovery ran git's upload-pack from the clone's config");
+    assert!(
+        !mark.exists(),
+        "recovery ran git's upload-pack from the clone's config"
+    );
     // The setup reaches the marker: `ls-remote` in the clone runs it.
     git(&wt, &["ls-remote", "origin"]);
     assert!(mark.exists(), "the clone's uploadpack was not set");

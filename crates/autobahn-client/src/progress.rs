@@ -607,10 +607,18 @@ mod tests {
         std::fs::create_dir(&shared).unwrap();
         git(&shared, &["init", "-q"]);
         git(&shared, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        git(&shared, &["worktree", "add", "-q", "-b", "job", wt.to_str().unwrap()]);
+        git(
+            &shared,
+            &["worktree", "add", "-q", "-b", "job", wt.to_str().unwrap()],
+        );
         git(
             tmp.path(),
-            &["clone", "-q", shared.to_str().unwrap(), decoy.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                shared.to_str().unwrap(),
+                decoy.to_str().unwrap(),
+            ],
         );
         std::fs::write(
             wt.join(".git"),
