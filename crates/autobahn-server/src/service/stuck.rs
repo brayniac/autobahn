@@ -183,7 +183,7 @@ pub struct StuckFinding {
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub cleared_at: Option<i64>,
-    /// resolved, silenced or project_inactive.
+    /// resolved, silenced, lead_disabled or project_inactive.
     pub cleared_reason: Option<String>,
 }
 
@@ -399,8 +399,10 @@ impl Service {
             if seen.contains(key) {
                 continue;
             }
-            let reason = if silenced.contains(&key.0) || (!lead_enabled && is_lead(&key.0)) {
+            let reason = if silenced.contains(&key.0) {
                 "silenced"
+            } else if !lead_enabled && is_lead(&key.0) {
+                "lead_disabled"
             } else {
                 "resolved"
             };

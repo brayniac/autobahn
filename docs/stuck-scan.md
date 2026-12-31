@@ -90,8 +90,8 @@ Notes on each:
    queues one `lead_alert` notification per project per scan for the
    findings it raised (`queue_lead_alert`), so a flood from one project is
    one push. The finding clears itself with `stuck_cleared` and a reason
-   (`resolved`, `silenced`, `project_inactive`) when its shape goes away.
-   A wedge that keeps coming back therefore leaves a trail of events. That
+   (`resolved`, `silenced`, `lead_disabled`, `project_inactive`) when its
+   shape goes away. A wedge that keeps coming back therefore leaves a trail of events. That
    trail is the evidence for filing it as a bug.
 3. **`ask_owner`**, only when a person must decide. The scan never asks: a
    filed finding is something to look at, not yet a question with options.
