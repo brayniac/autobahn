@@ -1106,9 +1106,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // its skills plugin for this project drops out of the routing
             // (AB-4113): a lead launched there could not claim its lease.
             // Refresh the notice even while a lead runs or there is no
-            // demand, so fixing a profile clears it at once (AB-4148).
+            // demand, so fixing a profile clears it at once (AB-4148). A
+            // project the owner disabled launches nothing, so it has no
+            // such notice (AB-5290).
             let unfit = logins
                 .as_deref()
+                .filter(|_| pd.disabled().is_none())
                 .map(|l| unfit_logins(p, l))
                 .unwrap_or_default();
             set_notice(

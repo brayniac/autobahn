@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.31): a task that comes from research starts from the
+  research (AB-5855). The `autobahn` skill's "A task that comes from
+  research": when the body or a linked doc cites a `research/<ref>-<slug>`
+  doc or an arXiv id, `read_doc` it before designing and start from its
+  "What to try" section, and `search_knowledge` with the paper's mechanism
+  terms, not the task title; a design that departs from the doc says why in
+  the handoff. `delegate` step 2: a dispatched research-derived task names
+  its doc and arXiv id in the body, since a worker may run with
+  `--no-skills`, and for a worker without the autobahn MCP tools (pi,
+  `--no-mcp`) pastes the doc's "What to try" section. The `research`
+  skill and its reading-task template: each filed task's body has a
+  `## Research` section with the doc path and the arXiv id.
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
@@ -78,6 +90,18 @@ package when that version is new.
   pipeline now open the pipeline filtered to that workstream, not the
   board; the legend under `?view=board` and the board's cards keep to the
   board.
+- autobahn-client: the leads' `lead tools` preflight reads the
+  `projects` entry Claude Code uses (AB-5290): for a linked git worktree
+  the main checkout's only, for a worktree of a bare repository the bare
+  directory's, for a subdirectory of a checkout the root's. The key's
+  `.claude/settings.local.json` is read after the repo's own, except for a
+  bare repository or the home folder, as in the CLI. A server in
+  `deniedMcpServers`, or a `.mcp.json` server in `disabledMcpjsonServers`,
+  counts as off. A disabled or denied server and a plugin set to `false`
+  are reported as such, with the file and the project key, instead of as
+  missing. An unrelated project entry such as `"mcpServers": []` no longer
+  fails the global config, and a disabled project gets no `lead-tools`
+  notice.
 - autobahn-client: a dispatch refused because no remote of the checkout
   fetches from the repository of the task's latest handoff names the
   handoff (id, author, time), its repository and the project's, and says
@@ -170,6 +194,34 @@ package when that version is new.
   must now be https or http on a loopback host; before, none was checked, so
   the client secret could be sent in clear to an http token endpoint on
   another host (AB-4566).
+- autobahn-client: the supervisor's git in a job's tree after its worker
+  started checks the tree's `.git` from its files first and runs with the
+  checked directories set, under the job's sandbox when it has one
+  (AB-4850): the finish commit, the side-branch commit, the attempt diff,
+  and the progress watcher's and recovery's `HEAD` reads. A tree that fails
+  the check gets no commit: the job fails with an error that says nothing
+  was committed or pushed and the worker's files are kept in the worktree
+  (for the side branch, the job's "side branch push refused" warning says
+  so), and the attempt has no diff. The push check's `ls-remote` never
+  runs in a sandboxed job's own clone: it runs in the supervisor's own
+  repository with a bundle push, else in the shared repository, and in
+  the checked tree for an unsandboxed job; for a `no_push` job it runs no
+  git. gc checks an unsandboxed job's linked worktree against the shared
+  repository of its spec, and, for a tree whose spec is gone, refuses a
+  repository inside the job's own directory. Job-tree git runs with
+  `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule rewrites
+  no index there, and `complete`'s status and `worktree remove` pass
+  `--no-optional-locks`. The job end warns when the build output of a
+  kept tree was not searched because git cannot run there.
+- autobahn-client: gc removes a sandboxed job's kept clone after its
+  retention when the remote holds its work (AB-4850). A push from the
+  supervisor's own repository does not move the clone's remote-tracking
+  refs, so gc counted the pushed commits as on no remote and kept the
+  clone past every retention; it now asks the remote, as it did for an
+  attempt group's job. The clone's branches and tags count with its
+  `HEAD`, except those the shared repository holds for the same object, and
+  a clone with a stash, or with a branch, tag or stash ref that cannot be
+  read, is kept: these go with the clone when it is removed.
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not

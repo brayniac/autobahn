@@ -220,11 +220,8 @@ impl Report {
 /// A job warning naming the untracked cargo build directories in `worktree`
 /// (relative paths and sizes), which the finish commit leaves out and the
 /// job's end removes. None when there are none.
-pub async fn cache_dirs_warning(
-    worktree: &Path,
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
-) -> Option<String> {
-    let dirs = cargo_cache_dirs(worktree, sandbox).await;
+pub async fn cache_dirs_warning(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Option<String> {
+    let dirs = cargo_cache_dirs(worktree, spec).await;
     if dirs.is_empty() {
         return None;
     }
@@ -318,7 +315,7 @@ fn build_path(worktree: &Path, rel: &str) -> Option<PathBuf> {
 pub async fn ignored_build_dirs(
     worktree: &Path,
     build_dirs: &[String],
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
+    spec: Option<&jobfiles::Spec>,
 ) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let present: Vec<(PathBuf, &String)> = build_dirs
@@ -329,7 +326,7 @@ pub async fn ignored_build_dirs(
     if present.is_empty() {
         return out;
     }
-    let Ok(repo) = open_worktree(worktree, sandbox).await else {
+    let Ok(repo) = open_worktree(worktree, spec).await else {
         return out;
     };
     for (p, rel) in present {
@@ -339,6 +336,31 @@ pub async fn ignored_build_dirs(
         }
     }
     out
+}
+
+/// Why git cannot run in `worktree` as [`open_worktree`] says (the tree
+/// fails its check, or the job's sandbox cannot start), so that its build
+/// output is neither searched nor removed; `None` when it can, or when
+/// there is no worktree. For the job end, which names it in the job's
+/// warnings: gc then keeps the tree until its retention ends and says
+/// nothing more before that (AB-4850).
+pub async fn build_output_unsearched(
+    worktree: &Path,
+    spec: Option<&jobfiles::Spec>,
+) -> Option<String> {
+    if !worktree.is_dir() {
+        return None;
+    }
+    let r = match open_worktree(worktree, spec).await {
+        Ok(repo) => repo.git(&["rev-parse", "--git-dir"]).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    r.err().map(|e| {
+        format!(
+            "the build output in {} was not searched or removed, because git cannot run there: {e:#}",
+            worktree.display()
+        )
+    })
 }
 
 /// What [`worktree_common_dir`] found.
@@ -400,7 +422,8 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
     }
 }
 
-/// Open `worktree`, a job's tree, as a repository.
+/// Open `worktree`, a job's tree, as a repository; `spec` is the job's,
+/// when it is still there.
 ///
 /// For a job whose spec has a `sandbox`, the tree must be its own clone
 /// ([`crate::git::job_tree_git_dir`]), and every git command in it runs
@@ -410,18 +433,19 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
 /// `status`). When the sandbox cannot be started, because its directory or
 /// ruleset is gone, each command fails, and gc keeps the tree and skips
 /// its build output; no git runs in it outside the sandbox. A job's own
-/// clone with no sandbox given (its spec is gone) is refused for the same
-/// reason (AB-2546).
+/// clone with no spec is refused for the same reason (AB-2546).
 ///
-/// Otherwise (a linked worktree of a job with no sandbox, whose worker
-/// could run any program anyway), it is opened as [`Repo::open_job_tree`]
-/// does, refusing a directory that is not the top of a worktree (git
-/// would otherwise find an enclosing repository).
-async fn open_worktree(
-    worktree: &Path,
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
-) -> Result<Repo> {
-    if let Some(sb) = sandbox {
+/// Otherwise it must be a linked worktree that the shared repository
+/// registered, and git runs with the checked directories set, so a `.git`
+/// pointed at another clone, or rewritten after the check, does not send
+/// gc's git there (AB-4850). With a spec, the shared repository is the
+/// spec's `repo_root`. With none, it is the one the tree's `.git` names
+/// ([`crate::git::linked_worktree_common_dir`]), which must lie outside the
+/// job's own directory, the worktree's parent. As with
+/// [`Repo::open_job_tree`], `status` skips changes inside submodules
+/// unless the caller asks for them ([`Repo::with_submodule_changes`]).
+async fn open_worktree(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Result<Repo> {
+    if let Some(sb) = spec.and_then(|s| s.sandbox.as_ref()) {
         let dirs = crate::git::job_tree_git_dir(worktree, None, true)?;
         return Repo::open_checked_job_tree(dirs, Some(sb)).await;
     }
@@ -432,17 +456,32 @@ async fn open_worktree(
             worktree.display()
         );
     }
-    let repo = Repo::open_job_tree(worktree).await?;
-    let top = repo.root.canonicalize().ok();
-    let want = worktree.canonicalize().ok();
-    if top.is_none() || top != want {
-        bail!(
-            "{} is not the top of a git worktree (git found {})",
-            worktree.display(),
-            repo.root.display()
-        );
-    }
-    Ok(repo)
+    let common = match spec {
+        Some(s) => {
+            let shared = Repo::open(&s.repo_root).await?;
+            crate::shared_state::common_dir(&shared).await?
+        }
+        None => {
+            let common = crate::git::linked_worktree_common_dir(worktree)?;
+            let job_dir = worktree
+                .parent()
+                .with_context(|| format!("{} has no parent", worktree.display()))?
+                .canonicalize()
+                .with_context(|| format!("resolving the parent of {}", worktree.display()))?;
+            if common.starts_with(&job_dir) {
+                bail!(
+                    "the repository {} that {} names is inside the job's own directory",
+                    common.display(),
+                    worktree.join(".git").display()
+                );
+            }
+            common
+        }
+    };
+    let dirs = crate::git::job_tree_git_dir(worktree, Some(&common), false)?;
+    Ok(Repo::open_checked_job_tree(dirs, None)
+        .await?
+        .without_submodule_changes())
 }
 
 /// What rule 5 found in a worktree.
@@ -582,9 +621,9 @@ pub(crate) async fn cache_dirs_in(repo: &Repo) -> Vec<String> {
 /// the check fails.
 pub async fn cargo_cache_dirs(
     worktree: &Path,
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
+    spec: Option<&jobfiles::Spec>,
 ) -> Vec<(PathBuf, String)> {
-    let Ok(repo) = open_worktree(worktree, sandbox).await else {
+    let Ok(repo) = open_worktree(worktree, spec).await else {
         return Vec::new();
     };
     match worktree_status(&repo).await {
@@ -605,9 +644,9 @@ pub async fn cargo_cache_dirs(
 /// as [`open_worktree`] says. None when the check fails.
 pub async fn ignored_cache_dirs(
     worktree: &Path,
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
+    spec: Option<&jobfiles::Spec>,
 ) -> Vec<(PathBuf, String)> {
-    let Ok(repo) = open_worktree(worktree, sandbox).await else {
+    let Ok(repo) = open_worktree(worktree, spec).await else {
         return Vec::new();
     };
     let Ok(out) = repo
@@ -669,9 +708,9 @@ pub async fn ignored_cache_dirs(
 /// gets plain status, unless it is a sandboxed job's own clone: no git runs
 /// in that, and its work is unknown, so it is kept ([`open_worktree`]).
 pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
-    let sandbox = spec.and_then(|s| s.sandbox.as_ref());
-    let (repo, sandboxed) = match open_worktree(worktree, sandbox).await {
-        Ok(r) if sandbox.is_some() => (r, true),
+    let sandboxed = spec.is_some_and(|s| s.sandbox.is_some());
+    let (repo, sandboxed) = match open_worktree(worktree, spec).await {
+        Ok(r) if sandboxed => (r, true),
         Ok(r) => (r.with_submodule_changes(), false),
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
@@ -685,8 +724,29 @@ pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Wo
             Err(e) => return Work::Unknown(format!("{e:#}")),
         }
     }
+    // An own clone's branches, tags and stash go with it, so they count
+    // with HEAD; a linked worktree's stay in the shared repository.
+    let mut input = String::from("HEAD\n");
+    if let (true, Some(s)) = (sandboxed, spec) {
+        let tips = async {
+            repo.check_loose_refs().await?;
+            if has_stash(&repo).await? {
+                return Ok(None);
+            }
+            let shared = Repo::open(&s.repo_root).await?;
+            own_clone_tips(&repo, &shared).await.map(Some)
+        };
+        match tips.await {
+            Ok(Some(tips)) => tips.iter().for_each(|t| input.push_str(&format!("{t}\n"))),
+            Ok(None) => return Work::NotOnRemote(STASH_KEPT.into()),
+            Err(e) => return Work::Unknown(format!("{e:#}")),
+        }
+    }
     let unpushed = match repo
-        .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        .git_stdin(
+            &["rev-list", "--count", "--stdin", "--not", "--remotes"],
+            &input,
+        )
         .await
     {
         Ok(n) => match n.trim().parse::<usize>() {
@@ -703,6 +763,40 @@ pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Wo
             unpushed,
         }
     }
+}
+
+/// Why a job's own clone that holds a stash is kept: its entries are on
+/// no remote, and the older ones are only in the stash's reflog.
+const STASH_KEPT: &str = "the clone has a stash (refs/stash), which no push carries";
+
+/// Whether `repo` has a `refs/stash`.
+async fn has_stash(repo: &Repo) -> Result<bool> {
+    let out = repo
+        .git(&["for-each-ref", "--format=%(refname)", "refs/stash"])
+        .await?;
+    Ok(!out.trim().is_empty())
+}
+
+/// The tips of the branches and tags of `clone`, a job's own clone, whose
+/// refs go with it when it is removed. A ref the shared repository
+/// `shared` holds under the same name at the same object is left out: it
+/// stays there, as the tags copied in when the clone was made do.
+async fn own_clone_tips(clone: &Repo, shared: &Repo) -> Result<Vec<String>> {
+    const ARGS: [&str; 4] = [
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/heads",
+        "refs/tags",
+    ];
+    let kept = shared.git(&ARGS).await?;
+    let kept: std::collections::HashSet<&str> = kept.lines().collect();
+    let out = clone.git(&ARGS).await?;
+    Ok(out
+        .lines()
+        .filter(|l| !kept.contains(l))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect())
 }
 
 /// The number of submodules in `repo`'s index that are checked out and
@@ -788,14 +882,19 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
     let mut repo = shared.clone();
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
-        let w = open_worktree(wt, spec.sandbox.as_ref())
-            .await
-            .map_err(unknown)?;
+        let w = open_worktree(wt, Some(spec)).await.map_err(unknown)?;
         tips.push(w.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
         // A sandboxed job's clone has commits the shared repository does
         // not, which `rev-list --ignore-missing` there would skip, so its
         // check runs in the clone (AB-87).
+        // Its branches, tags and stash go with it as well, so each tip
+        // must be on the remote, and a stash keeps it.
         if crate::dispatch::is_own_clone(wt) {
+            w.check_loose_refs().await.map_err(unknown)?;
+            if has_stash(&w).await.map_err(unknown)? {
+                return Err(Work::NotOnRemote(STASH_KEPT.into()));
+            }
+            tips.extend(own_clone_tips(&w, &shared).await.map_err(unknown)?);
             repo = w;
         }
     }
@@ -834,14 +933,19 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
 /// the local check, which reads remote-tracking refs and does not fetch.
 /// `refs_deleted` is for an attempt group's job, whose end-of-job cleanup
 /// deletes the pushed branch's remote-tracking ref: the local check then
-/// reports its commits as unpushed, and only the remote is asked.
+/// reports its commits as unpushed, and only the remote is asked. The same
+/// holds for a job whose spec has a sandbox: its clone's remote-tracking
+/// refs are not moved by a push made from the supervisor's own repository
+/// ([`crate::push_repo`]), so its pushed commits look unpushed locally, and
+/// such a clone was kept for ever (AB-4850).
 pub async fn check_work(
     worktree: &Path,
     spec: Option<&jobfiles::Spec>,
     refs_deleted: bool,
 ) -> Work {
     let w = unpushed_work(worktree, spec).await;
-    let only_refs = refs_deleted && matches!(w, Work::Unpushed { uncommitted: 0, .. });
+    let refs_stale = refs_deleted || spec.is_some_and(|s| s.sandbox.is_some());
+    let only_refs = refs_stale && matches!(w, Work::Unpushed { uncommitted: 0, .. });
     if w != Work::None && !only_refs {
         return w;
     }
@@ -859,8 +963,8 @@ pub async fn check_work(
 /// files the uploaded attempt was built from ([`UPLOADED`]). Returns what
 /// was removed (or, with `dry_run`, would be) and what could not be. With
 /// `use_git` false the worktree is not searched for build output, because
-/// that runs git. git runs under `sandbox`, the job's spec's, when it has
-/// one ([`open_worktree`]).
+/// that runs git. git runs as [`open_worktree`] says for `spec`, the
+/// job's spec.
 pub async fn clean_scratch(
     job: &str,
     job_dir: &Path,
@@ -868,7 +972,7 @@ pub async fn clean_scratch(
     dry_run: bool,
     use_git: bool,
     uploaded: bool,
-    sandbox: Option<&crate::sandbox::SandboxSpec>,
+    spec: Option<&jobfiles::Spec>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
     let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir, uploaded)
@@ -889,19 +993,19 @@ pub async fn clean_scratch(
         .collect();
     let worktree = job_dir.join("worktree");
     if use_git && worktree.is_dir() {
-        for (p, rel) in ignored_build_dirs(&worktree, build_dirs, sandbox).await {
+        for (p, rel) in ignored_build_dirs(&worktree, build_dirs, spec).await {
             targets.push((
                 p,
                 format!("build output ({rel}, ignored by git) in the worktree"),
             ));
         }
-        for (p, rel) in cargo_cache_dirs(&worktree, sandbox).await {
+        for (p, rel) in cargo_cache_dirs(&worktree, spec).await {
             targets.push((
                 p,
                 format!("cargo build output ({rel}, untracked, has CACHEDIR.TAG) in the worktree"),
             ));
         }
-        for (p, rel) in ignored_cache_dirs(&worktree, sandbox).await {
+        for (p, rel) in ignored_cache_dirs(&worktree, spec).await {
             if targets.iter().any(|(t, _)| *t == p) {
                 continue;
             }
@@ -1573,7 +1677,7 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             opts.dry_run,
             blocked.is_none(),
             uploaded_due,
-            spec.as_ref().and_then(|s| s.sandbox.as_ref()),
+            spec.as_ref(),
         )
         .await,
     );

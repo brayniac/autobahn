@@ -372,8 +372,18 @@ async fn registered_job_tree(repo: &Repo, path: &Path) -> Result<Repo> {
 
 async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c: &mut Cleanup) {
     let dirty = match registered_job_tree(repo, path).await {
+        // `--no-optional-locks`: this status looks into submodules, where
+        // git starts without the pinned directories; a submodule whose
+        // `.git` names another clone would otherwise have that clone's
+        // index rewritten (AB-4850). Job-tree git sets it for every
+        // command (`GIT_OPTIONAL_LOCKS`); it is named here too.
         Ok(wt) => wt
-            .git(&["status", "--porcelain", "--untracked-files=normal"])
+            .git(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ])
             .await
             .map(|s| !s.is_empty()),
         Err(e) => Err(e),
@@ -385,7 +395,12 @@ async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c
     match dirty {
         Ok(false) => {
             let p = path.to_string_lossy().to_string();
-            match repo.git(&["worktree", "remove", &p]).await {
+            // `worktree remove` runs its own status in the tree, which
+            // looks into submodules too; with no optional locks, as above.
+            match repo
+                .git(&["--no-optional-locks", "worktree", "remove", &p])
+                .await
+            {
                 Ok(_) => c.removed_worktrees.push(path.to_path_buf()),
                 Err(e) => c
                     .warnings
