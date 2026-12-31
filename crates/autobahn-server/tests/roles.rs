@@ -1581,7 +1581,11 @@ async fn a_handoff_without_a_job_token_stores_no_role() {
     assert!(lead.job.is_none());
     let t = w.task().await;
     w.claim(&lead, &t, None).await.unwrap();
-    let written = w.svc.write_handoff(&lead, &t, &handoff(None)).await.unwrap();
+    let written = w
+        .svc
+        .write_handoff(&lead, &t, &handoff(None))
+        .await
+        .unwrap();
     w.release(&lead, &t, None, Some(&handoff(None)), false)
         .await
         .unwrap();

@@ -61,10 +61,10 @@ pub const LABEL: &str = "experiment";
 
 // The park-line format is shared with the server, whose `lead_demand`
 // reads parked handoffs too.
+use autobahn_types::Handoff;
 pub use autobahn_types::experiment::{
     DROP_ROLE_LINE, PARK_PREFIX, has_drop_role_line, is_experiment_id, parked_experiments,
 };
-use autobahn_types::Handoff;
 
 /// Dispatches per parked handoff before [`resume`] leaves the task to the
 /// lead.
@@ -1238,7 +1238,9 @@ mod tests {
 
     #[test]
     fn the_drop_role_line_is_a_line_of_its_own_outside_a_fence() {
-        assert!(has_drop_role_line(&format!("## Done\n  {DROP_ROLE_LINE}  \n")));
+        assert!(has_drop_role_line(&format!(
+            "## Done\n  {DROP_ROLE_LINE}  \n"
+        )));
         for body in [
             format!("```\n{DROP_ROLE_LINE}\n```\n"),
             format!("say `{DROP_ROLE_LINE}`\n"),
@@ -1651,7 +1653,10 @@ mod tests {
         assert_eq!(*b.notes.lock().unwrap(), vec!["AB-1".to_string()]);
         let notes = b.note_texts.lock().unwrap().clone();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("h1") && notes[0].contains("h2"), "{notes:?}");
+        assert!(
+            notes[0].contains("h1") && notes[0].contains("h2"),
+            "{notes:?}"
+        );
         assert!(notes[0].contains(DROP_ROLE_LINE), "{notes:?}");
         // No try was counted: once the role is no longer missing, the task
         // is dispatched.
