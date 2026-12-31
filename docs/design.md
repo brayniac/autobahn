@@ -3929,9 +3929,11 @@ billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
 
-Every git command the client runs in a job's tree after its worker started
+A git command the client runs in a job's tree after its worker started
 first checks the tree's `.git` from the files (`git::job_tree_git_dir`),
-because a worker can rewrite it to name another repository. The worktree
+because a worker can rewrite it to name another repository; the few that
+do not run in the tree, or run under the job's sandbox, are named below.
+The worktree
 path must not be a symlink. `.git` must be either a sandboxed job's own
 clone (a directory with no `commondir`, accepted only when the job's spec
 has a sandbox) or a linked worktree of the shared repository whose `gitdir:`
@@ -3943,10 +3945,22 @@ read `.git` or `core.worktree` again, and, for a sandboxed job, every
 local command (the open's own `core.sshCommand` read too) runs under the
 job's sandbox. The supervisor's sites go through `git::open_job_tree_of`,
 which takes the shared repository's common directory from `repo_root` in
-the spec: the finish commit, the side-branch commit, the attempt diff, the
-progress watcher's and recovery's `HEAD` reads, and the push check's
-`ls-remote` when there is no bundle (AB-4850). S9 removes `index.lock` from
-the checked directory with no git (AB-2546).
+the spec: the finish commit, the side-branch commit, the attempt diff, and
+the progress watcher's and recovery's `HEAD` reads (AB-4850). gc
+(`gc::open_worktree`), `complete` (`registered_job_tree`) and branch
+cleanup (`git::detach_job_head`) make the same check through their own
+entry points. S9 removes `index.lock` from the checked directory with no
+git (AB-2546).
+
+The push check after a push error, and recovery's, run `ls-remote`, which
+runs outside the sandbox (`git::NETWORK_COMMANDS`), so it never runs in a
+sandboxed job's own clone: with a bundle push it runs in the supervisor's
+own repository, else, for a sandboxed job, in the shared repository, as
+gc's remote check does; for an unsandboxed job it runs in the checked
+tree. A `no_push` job pushed nothing, and its check runs no git. The
+finish push itself runs from a sandboxed job's clone only on macOS, whose
+profile denies the worker writes to the clone's config and hooks; on
+Linux it goes through a bundle.
 
 When the check refuses, that step is skipped, and nothing is lost
 silently. The finish commit fails the job before anything is committed or
@@ -3957,18 +3971,27 @@ warning, with the same words. The attempt has no diff. The watcher sees
 no commits, only the other marks. S9 leaves the lock, branch cleanup keeps
 the local branch and `complete` keeps the tree, each with a warning.
 
-gc checks a linked worktree against the repository its `.git` names
-(`git::linked_worktree_common_dir`), since it may have no spec: that
-repository must have registered the tree, which only its writers can do,
-and a worker that can write it is unsandboxed. The worker can write its own
-clone's config, so gc's git there runs under the job's sandbox. When the
-sandbox is not known or cannot start, gc runs no git there, keeps the tree
-and skips its build output (AB-2546); the job end names that in the job's
-warnings ("was not searched or removed"), and nothing more is said before
-the retention ends. A sandboxed job's clone whose only local work is
+gc checks a linked worktree against the shared repository of the job's
+spec (`repo_root`), for an unsandboxed job too. For a tree whose spec is
+gone it takes the repository from the tree's `.git`
+(`git::linked_worktree_common_dir`) and refuses one inside the job's own
+directory; that repository must have registered the tree. The worker can
+write its own clone's config, so gc's git there runs under the job's
+sandbox. When the sandbox is not known or cannot start, gc runs no git
+there, keeps the tree and skips its build output (AB-2546); the job end
+names that in the job's warnings ("was not searched or removed"), and
+nothing more is said before the retention ends. A sandboxed job's clone
+whose only local work is
 commits is checked against the remote itself (`gc::check_work`), as an
 attempt group's job is: a push from the supervisor's own repository does
-not move the clone's remote-tracking refs (AB-4850).
+not move the clone's remote-tracking refs (AB-4850). The clone's own
+refs go with it, so its branches and tags count as well as `HEAD`, except
+one the shared repository holds under the same name at the same commit
+(the tags copied in when the clone was made), and a clone with a
+`refs/stash` is kept, since older stash entries are only in its reflog. A
+commit that only a reflog reaches (a detached `HEAD` the worker left) is
+not counted, as for a linked worktree, whose `HEAD` reflog goes with
+`git worktree remove`.
 
 Every git command in a job tree runs with `GIT_NO_LAZY_FETCH=1`, so a
 promisor remote the tree's config names is not asked for a missing object.
@@ -8892,14 +8915,23 @@ shortest retention wins. For each `jobs/<id>/`:
      untracked cargo build directories;
    - `git rev-list HEAD --not --remotes` lists nothing, and the job's local
      branch has no commit on no remote-tracking ref either (a worker may
-     have switched branches, leaving it ahead of `HEAD`);
+     have switched branches, leaving it ahead of `HEAD`). In a sandboxed
+     job's own clone, whose refs go with it, the clone's branches and tags
+     count with `HEAD` (except those the shared repository holds under
+     the same name at the same commit), and a `refs/stash` keeps the
+     clone. Such a clone's remote-tracking refs are not moved by the
+     push, which goes from the supervisor's own repository, so when it
+     has no uncommitted change only the next check decides, as for an
+     attempt group's job;
    - for a job whose spec names a remote, `git ls-remote --heads <remote>`
-     returns branch tips that contain the worktree's `HEAD` and the job
-     branch's tip (`git rev-list --count <tips> --not <remote tips>` is 0).
-     A remote-tracking ref can outlive the branch it tracked, so the
-     remote is read, not the local refs. A remote that cannot be read
-     within 30 s keeps the worktree. A directory with no control directory
-     has no spec; it gets only the local-ref checks, which do not fetch.
+     returns branch tips that contain the worktree's `HEAD`, the job
+     branch's tip and, for an own clone, the tips above (`git rev-list
+     --count <tips> --not <remote tips>` is 0). `ls-remote` runs in the
+     shared repository for an own clone, never in the clone. A
+     remote-tracking ref can outlive the branch it tracked, so the remote
+     is read, not the local refs. A remote that cannot be read within
+     30 s keeps the worktree. A directory with no control directory has
+     no spec; it gets only the local-ref checks, which do not fetch.
 
    The removal is the success path's: `git worktree remove --force`, `git
    worktree prune`, `git branch -D` of the job's branch (which removes its

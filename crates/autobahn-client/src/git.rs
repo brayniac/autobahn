@@ -1669,10 +1669,13 @@ pub fn job_tree_git_dir(
 /// checked ([`job_tree_git_dir`]; an own clone only for a job with a
 /// `sandbox`) and opened with the checked directories set
 /// ([`Repo::open_checked_job_tree`]), under the job's `sandbox` when it has
-/// one. Every git command the supervisor runs in a job's tree after its
-/// worker started goes through this, so a `.git` the worker rewrote to
-/// name another clone is refused rather than followed (AB-4850). The error
-/// says the tree failed its check, and why.
+/// one. The supervisor opens a job's tree with this wherever it runs git
+/// there after the worker started, so a `.git` the worker rewrote to name
+/// another clone is refused rather than followed (AB-4850). gc
+/// (`gc::open_worktree`), `complete` (`registered_job_tree`) and the
+/// branch cleanup ([`detach_job_head`]) check the tree with
+/// [`job_tree_git_dir`] themselves. The error says the tree failed its
+/// check, and why.
 pub async fn open_job_tree_of(
     worktree: &Path,
     repo_root: &Path,
@@ -1687,12 +1690,12 @@ pub async fn open_job_tree_of(
 
 /// The common git directory a linked worktree at `worktree` names, read
 /// from its files: the `.git` file's `gitdir:` path must be a directory
-/// directly in a `worktrees` directory, whose parent is returned. For a
-/// caller that does not know the shared repository (gc of a tree whose
-/// spec is gone); [`job_tree_git_dir`] then checks that this repository
-/// registered the tree. That registration is written only by the
-/// repository's writers, and a worker that can write the repository is
-/// unsandboxed and could run git there itself.
+/// directly in a `worktrees` directory, whose parent is returned. Only for
+/// gc of a tree whose spec is gone, which does not know the shared
+/// repository: it refuses a directory inside the job's own directory, and
+/// [`job_tree_git_dir`] then checks that the repository registered the
+/// tree. A caller with the job's spec checks against its `repo_root`
+/// instead.
 pub fn linked_worktree_common_dir(worktree: &Path) -> Result<PathBuf> {
     let dot = worktree.join(".git");
     let line = read_gitdir_file(&dot)?;

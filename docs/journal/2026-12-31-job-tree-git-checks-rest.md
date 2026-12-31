@@ -33,20 +33,41 @@ refusal.
 - Callers: `dispatch::finish` (the finish commit, and the `no_push`
   status), `supervisor::push_side_branch`, `dispatch::worktree_diff`,
   `supervisor::worktree_head` (recovery), `progress::Probe` through
-  `checked_tree`, and `supervisor::check_pushed` without a bundle (its
-  `ls-remote` is a network command and runs outside the sandbox, in the
-  checked tree). `finish`, `worktree_diff` and `check_pushed` take
-  `repo_root`.
+  `checked_tree`, and `supervisor::check_pushed` for an unsandboxed job.
+  `finish` and `worktree_diff` take `repo_root`.
+- `supervisor::check_pushed` takes the `Sup`. Its `ls-remote` is a network
+  command, which runs outside the sandbox, so it never runs in a sandboxed
+  job's own clone: with a bundle push in the supervisor's own repository,
+  else in the shared repository (as gc's `lister`), and in the checked
+  tree only for an unsandboxed job. A `no_push` job pushed nothing, so the
+  check returns `NotMade` and runs no git. The other network commands
+  were looked for with grep: the finish push runs from a sandboxed clone
+  only on macOS, whose profile write-denies the clone's config and hooks
+  (`Sup::bundle_push`); the clone setup's `fetch` runs before the worker
+  starts.
 - A refusal at finish is a `FinishFail::BeforePush` error with the context
   "nothing was committed or pushed; the worker's files are kept in
   <worktree>". The job fails, so step 6 of the finish keeps the worktree,
   and the fallback handoff ("The worker's output could not be pushed: ...")
   carries the error. At the side branch, the same words are in the job's
   "side branch push refused" warning. `worktree_diff` returns no diff.
-- gc's `open_worktree` for a job with no sandbox: the common directory from
-  the tree's `.git` (`git::linked_worktree_common_dir`, the `gitdir:`
-  target's `worktrees/` parent), then the same check and pinned open, with
-  submodule changes hidden as before (`Repo::without_submodule_changes`).
+- gc's `open_worktree` takes the job's spec. For a job with no sandbox the
+  common directory comes from the spec's `repo_root`; for a tree with no
+  spec, from the tree's `.git` (`git::linked_worktree_common_dir`, the
+  `gitdir:` target's `worktrees/` parent), refused when it lies inside the
+  job's own directory (the worktree's parent). Then the same check and
+  pinned open, with submodule changes hidden as before
+  (`Repo::without_submodule_changes`). The gc functions the supervisor
+  calls (`clean_scratch`, `cache_dirs_warning`, `build_output_unsearched`
+  and the three build-output searches) take the spec in place of the
+  sandbox.
+- gc's check of a sandboxed job's own clone (`unpushed_work`,
+  `confirm_on_remote`): the clone's branches and tags count with `HEAD`,
+  less those the shared repository holds under the same name at the same
+  object (`own_clone_tips`; the clone setup copies the shared repository's
+  tags in), and a `refs/stash` keeps the clone (`has_stash`). A linked
+  worktree's branches and stash stay in the shared repository, so they
+  are not counted there.
 - `GIT_OPTIONAL_LOCKS=0` for every job-tree git command (`run_output` in
   `git.rs`), and `--no-optional-locks` named in `complete`'s status and
   `worktree remove` (`complete.rs`).
@@ -68,11 +89,21 @@ refusal.
   and the machine, and the error says nothing was committed. Reopen if
   kept worktrees stop being kept for failed jobs.
 - The shared repository comes from `spec.repo_root`, which the worker
-  cannot write, for every supervisor site. gc derives it from the tree's
-  `.git` because a job directory can have no spec; the registration check
-  still applies. Reason in `docs/design.md` ("Git outside the sandbox"):
-  only the repository's writers make a registration, and a worker that can
-  write it is unsandboxed.
+  cannot write, for every supervisor site and for gc when the job's spec
+  is there. Only gc of a directory whose spec is gone takes it from the
+  tree's `.git`, refusing one inside the job's own directory; the
+  registration check still applies. Reason: such a directory has nothing
+  else to name the shared repository. Reopen if a job directory can lose
+  its spec while its tree is still kept for an unsandboxed job.
+- gc keeps an own clone that holds a branch, a tag or a stash on no remote,
+  although the sandbox prompt says side branches and stashes go with the
+  job. Reason: rule 5 of the cleanup in `docs/design.md` never removes work
+  on no remote, and a worker that times out after `git stash` would
+  otherwise lose its work with no message.
+- A commit that only a reflog reaches is not counted as work in an own
+  clone. Reason: a linked worktree's `HEAD` reflog also goes with
+  `git worktree remove`, and git expires such entries itself. Written in
+  `docs/design.md`. Reopen if a worker's flow leaves work only there.
 - `GIT_NO_LAZY_FETCH=1` stays for every job, and its limit is documented
   in `docs/design.md`: a partial clone with a sparse checkout loses the
   attempt diff when the worker removed a file outside the cone. Reason: gc
