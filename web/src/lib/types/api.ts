@@ -672,7 +672,33 @@ reviewed_attempts: number, unreviewed_attempts: number,
  */
 min_tasks: number, note: string, };
 
-export type UsageData = { heatmaps: Heatmaps, scorecard: Scorecard, project_filter: string | null, project_note: string | null, project_clear_href: string, project_keys: Array<string>, period_links: Array<PeriodLink>, json_href: string, 
+export type UsageData = { heatmaps: Heatmaps, scorecard: Scorecard, 
+/**
+ * `?project=` as shown: the project's current key, or the value as given
+ * when no visible project has it. `None` without `?project=`.
+ */
+project_filter: string | null, 
+/**
+ * Set when `?project=` names no visible project; the page then lists no
+ * project.
+ */
+project_note: string | null, 
+/**
+ * The page without `?project=`, keeping the period.
+ */
+project_clear_href: string, 
+/**
+ * Every visible project's key, for the filter form's select.
+ */
+project_keys: Array<string>, 
+/**
+ * The offered periods, keeping a known `?project=`.
+ */
+period_links: Array<PeriodLink>, 
+/**
+ * This data as JSON, with the same query.
+ */
+json_href: string, 
 /**
  * Per project, most spend first; on a project page, the one project.
  */
@@ -798,7 +824,15 @@ spend_records: number, spend_with_cost: number, };
 
 export type PeriodLink = { days: number, href: string, current: boolean, };
 
-export type UsageLine = { days: number, total: Spend, attempts: number, reviews: number, lead_windows: number, href: string, };
+export type UsageLine = { days: number, total: Spend, 
+/**
+ * Worker attempts, reviews and lead windows recorded in the period.
+ */
+attempts: number, reviews: number, lead_windows: number, 
+/**
+ * `/usage?project=KEY&days=N`.
+ */
+href: string, };
 
 export type ProjectData = { key: string, name: string, 
 /**
@@ -883,6 +917,10 @@ columns: Array<BoardColumn>,
  * The workstream legend, in creation order.
  */
 workstreams: Array<WsRow>, 
+/**
+ * The usage line over the whole project, linking to
+ * `/usage?project=KEY`.
+ */
 usage: UsageLine, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
  * The project's lead status, as on the inbox.
