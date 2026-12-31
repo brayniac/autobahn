@@ -209,7 +209,10 @@ A worker dispatched on a `research-read` task follows the task body
    limits and reasons it might not transfer; what the project already
    knows; links.
 5. File the tasks the doc calls for with `create_task`: each self-contained,
-   with acceptance criteria, citing the doc. An experiment uses the
+   with acceptance criteria. Each body names the doc's path
+   (`research/<ref>-<slug>`) and the paper's arXiv id, so the worker who
+   takes it reads the doc before designing (the `autobahn` skill, "A task
+   that comes from research"). An experiment uses the
    `experiment` skill's template and the label `experiment`. File them in
    `backlog`; the lead decides what goes ahead.
 6. Do not touch the flag: no note, no label, no accept or decline. The
