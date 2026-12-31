@@ -104,6 +104,10 @@ pub struct LeadWindows {
     /// The time of the latest main-thread assistant message with a model
     /// call behind it, whether or not it is after the mark.
     last: Option<i64>,
+    /// With [`LeadWindows::until`], the latest such message at or before
+    /// that time.
+    until: Option<i64>,
+    last_until: Option<i64>,
     kind: Kind,
 }
 
@@ -116,6 +120,8 @@ impl LeadWindows {
             kept: HashMap::new(),
             skipped: HashSet::new(),
             last: None,
+            until: None,
+            last_until: None,
             kind: Kind::Claude,
         }
     }
@@ -189,6 +195,9 @@ impl LeadWindows {
                 let synthetic = model.as_deref().is_some_and(|m| m.starts_with('<'));
                 if !synthetic {
                     self.last = self.last.max(Some(at));
+                    if self.until.is_none_or(|u| at <= u) {
+                        self.last_until = self.last_until.max(Some(at));
+                    }
                 }
                 if self.after.is_some_and(|a| at <= a) || synthetic {
                     self.skipped.insert(id.to_string());
@@ -245,6 +254,20 @@ impl LeadWindows {
     /// message fed, before or after the mark; `None` if there was none.
     pub fn last_message(&self) -> Option<i64> {
         self.last
+    }
+
+    /// Also track the latest message at or before `t` (Unix ms), for
+    /// [`LeadWindows::last_message_until`].
+    pub fn until(mut self, t: i64) -> Self {
+        self.until = Some(t);
+        self
+    }
+
+    /// As [`LeadWindows::last_message`], leaving out messages after the time
+    /// given to [`LeadWindows::until`], if any: one stamped ahead of the
+    /// clock does not hide the recent ones.
+    pub fn last_message_until(&self) -> Option<i64> {
+        self.last_until
     }
 
     /// The windows, ordered by day, then model. Empty when no message is

@@ -13426,12 +13426,25 @@ recording; the timer records for the project of the session's latest
 `record_lead_usage` call. A held actor cannot record lead usage.
 
 After a process's first successful `record_lead_usage` for a session, the
-client records that session again every 30 minutes in a background task
-until it exits; no tool call waits on it. There is one timer per session,
-and it records for the project of the session's latest `record_lead_usage`
-call. A call whose send is refused because another recording (the timer,
-or a second call) moved the mark after the call read it reads the
-transcript again from the new mark and sends once more.
+client records that session again every 10 minutes in a background task
+until it exits; no tool call waits on it. Each recording renews the lead
+lease the session holds, also with no new message (it sends no window, and
+the server renews the lease), so a lead whose turn waits on a background
+agent keeps its 30-minute lease (AB-4294). A background recording with no
+new message renews only while the latest message of the session or of one
+of its subagents, by its timestamp, is at most 2 hours old
+(`LEAD_QUIET_LIMIT`); a message stamped after now does not count. So a
+session nobody uses gives the lease up, also when Claude Code refreshes its
+idle transcript's modification time. A lead's own call always renews. A
+call that switches away from the default session after `/clear` sends the
+default no empty call, but a default with a message not yet recorded is
+sent, which renews its lease once. The server refuses a renewal once
+the lease was released, expired or taken over by another session. There is
+one timer per session, and it records for the project of the session's
+latest `record_lead_usage` call. A call whose send is refused because
+another recording (the timer, or a second call) moved the mark after the
+call read it reads the transcript again from the new mark and sends once
+more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
@@ -13467,7 +13480,7 @@ case it was; under pi there is no default and the call fails. A transcript is
 never taken for being newer: two Claude Code sessions open in one directory are
 common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
-skill at the end, so a session's usage is in the tracker within 30 minutes
+skill at the end, so a session's usage is in the tracker within 10 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
 
@@ -13483,13 +13496,17 @@ windows were recorded as lead usage deletes the windows it covers (see
 Review usage). This counts watcher and search agents, and reviewers of
 reviews that have no attempt (a re-review after the lead's own fixes, the
 pre-merge review of a release PR), which no review records. A subagent that
-fails to record is reported in the result's `subagent_errors` and does not
-stop the others; against a server older than migration 0016, whose
-`lead_usage_mark` returns no `agent_id`, every subagent fails this way with
-an error saying to upgrade the server first. A subagent's recording that
-races another is read again once, as the session's is: the server's refusal
-of a straddling window ends with `autobahn_types::lead::MARK_STRADDLE` for
-both kinds of stream, and the client matches on it. Subagent windows are
+fails to record is reported in the result's `subagent_errors`. A refusal or
+an unreadable file does not stop the others; against a server older than
+migration 0016, whose `lead_usage_mark` returns no `agent_id`, every
+subagent fails this way with an error saying to upgrade the server first. A
+call the server does not answer stops the later subagents, named there as
+not tried, but not the session's own stream, so a dead server costs two
+retry budgets at most; the next call records what was left. A subagent's
+recording that races another is read again once, as the session's is: the
+server's refusal of a straddling window ends with
+`autobahn_types::lead::MARK_STRADDLE` for both kinds of stream, and the
+client matches on it. Subagent windows are
 attributed to tasks by the same lease-interval rule as the session's own
 windows.
 
