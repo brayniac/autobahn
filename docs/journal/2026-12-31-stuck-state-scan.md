@@ -75,9 +75,7 @@ The filing test also checks the `stuck_found` event: its detector, its
 test checks that the event clearing a finding is not written to a task a
 job has just claimed.
 
-Verification: `cargo test --locked -p autobahn-server --test stuck`
-passed all 15 tests. The full-workspace run is recorded under
-Verification below.
+Verification is recorded under Verification below.
 
 ## Decisions
 
@@ -142,9 +140,27 @@ Verification below.
 
 ## Verification
 
-`cargo test --locked -p autobahn-server --test stuck`: 15 passed.
-`cargo test --locked --workspace`: see the final commit message of the
-branch for the run's result.
+`cargo test --locked -p autobahn-server --lib --test memory_schema --test
+stuck`: 140, 14 and 15 passed.
+
+`cargo test --locked --workspace --no-fail-fast` ran at a load average of
+100 to 165. It found two failures of this branch's own: the count in
+`event_summary::tests::every_recorded_kind_has_its_summary`, and the
+rollback list in `memory_schema.rs`, which lacked migration 35. Both are
+fixed, and the run above passed after the fixes. Every other autobahn-server
+test passed.
+
+The run also failed tests in crates this branch does not change, and those
+failures were not compared with main:
+
+- autobahn-client `tests/dispatch.rs`: three sandboxed `gc_*` tests. A
+  different pair failed in an earlier run.
+- autobahn-client `tests/supervisor.rs`: 2 of 319.
+- autobahn-client `tests/sandbox_run.rs`:
+  `exit_status_and_signals_pass_through`, which passed when run alone.
+- researcher `tests/write.rs`:
+  `a_serve_that_never_answers_fails_the_write_after_retry_for`, a wall-clock
+  budget ("took 2.68s"), which failed when run alone as well.
 
 ## Left to do
 
