@@ -92,5 +92,7 @@ L7). The heatmaps stay on `/` until W2 removes them.
 
 ## Verification
 
-`cargo test --locked -p autobahn-server` and `bash scripts/ci-web.sh`;
-results in the commit that closes this entry.
+On 2026-12-31: `cargo test --locked -p autobahn-server` passes (every
+binary; `--test web` 96 passed, 1 ignored after the last fix), and
+`bash scripts/ci-web.sh` exits 0 (eslint, prettier, svelte-check, 277
+vitest tests, "web-dist matches the source").

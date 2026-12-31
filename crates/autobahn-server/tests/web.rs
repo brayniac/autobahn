@@ -3905,8 +3905,10 @@ async fn project_page_has_a_usage_line_over_the_whole_project() {
     let usage = &data["usage"];
     assert_eq!(usage["days"], 30, "{usage}");
     assert!(cents(&usage["total"]["cost_usd"], 1.75), "{usage}");
-    assert_eq!(usage["attempts"], 1, "{usage}");
-    assert_eq!(usage["reviews"], 0, "{usage}");
+    // The base world's rejected attempt and its review, and usage_world's
+    // attempt.
+    assert_eq!(usage["attempts"], 2, "{usage}");
+    assert_eq!(usage["reviews"], 1, "{usage}");
     assert_eq!(usage["lead_windows"], 1, "{usage}");
     assert_eq!(usage["href"], "/usage?project=WEB&days=30", "{usage}");
     for k in ["note", "not_covered", "by_model", "top_tasks", "daily"] {
