@@ -2061,7 +2061,11 @@ async fn an_unanswered_subagents_messages_renew_the_lease() {
     // recording sends a window, which gets the 502.
     let sub = dir.join("lead-1/subagents");
     std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(sub.join("agent-r1.jsonl"), sub_msg("r1", &stamp(LEASE_T0), 1)).unwrap();
+    std::fs::write(
+        sub.join("agent-r1.jsonl"),
+        sub_msg("r1", &stamp(LEASE_T0), 1),
+    )
+    .unwrap();
     let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
     advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
     assert!(failed.load(Ordering::SeqCst) > 0, "r1 got its 502");
