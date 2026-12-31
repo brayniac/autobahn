@@ -853,6 +853,20 @@ async fn task_history_shows_summaries_and_keeps_json_in_details() {
     assert!(history.contains("<details"), "{history}");
 }
 
+/// A summary quotes text that a worker wrote, so History escapes it.
+#[tokio::test]
+async fn task_history_escapes_the_summary() {
+    let w = world(&["SECRET"]).await;
+    let worker = w.svc.authenticate(&w.token).await.unwrap();
+    let note = "<script>alert('note')</script>";
+    w.svc.log_progress(&worker, "WEB-1", note).await.unwrap();
+    let body = page(&w, "/t/WEB-1").await;
+    assert!(!body.contains("<script>alert('note')"), "{body}");
+    // The summary's own cell, apart from the JSON in the <details>.
+    let cell = "<span title=\"progress\">progress: &#60;script&#62;alert(";
+    assert!(body.contains(cell), "{body}");
+}
+
 /// `/activity.json` items and the project page's events carry `summary`.
 #[tokio::test]
 async fn activity_and_project_events_carry_the_summary() {

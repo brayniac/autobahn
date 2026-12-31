@@ -46,7 +46,8 @@ on this task, renders it on `/activity` and `/p/{key}`; this task exposes it.
 
 - Free text an actor wrote (a progress note, a reason, a doc message, an
   alert text) is quoted, cut to its first line and 80 characters
-  (`TEXT_CHARS`), so a line stays one line. The full text stays in the JSON.
+  (`TEXT_CHARS`), so a line stays one line. The stored event keeps the full
+  text; the pages show its JSON cut at 200 characters.
 - A field that is missing or of an unexpected type is left out of the line
   rather than printed; an object or array is never rendered. So an older
   event with fewer fields still reads.

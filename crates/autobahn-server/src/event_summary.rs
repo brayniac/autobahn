@@ -1,6 +1,7 @@
-//! One readable line per recorded event (docs/web-ui-redesign.md, L6): the
-//! task page's History, the `/activity` feed and the project page's recent
-//! events all read [`event_summary`], so they cannot drift.
+//! One readable line per recorded event (docs/web-ui-redesign.md, L6), from
+//! one function, [`event_summary`], so the pages cannot drift. The task
+//! page's History renders it; the data of `/activity` and of the project
+//! page's recent events carries it as `summary`.
 //!
 //! A summary is built from the event's kind and the fields its recorder puts
 //! in `data` (`Service::record` and `record_by` callers, and the memory
@@ -86,6 +87,8 @@ pub fn event_summary(kind: &str, data: &Value) -> String {
         "attempt_selected" => {
             let mut s = match d.str("chosen") {
                 Some(c) => format!("attempt {c} selected"),
+                // A selection may choose none, recorded as null.
+                None if d.is_null("chosen") => "no attempt selected".into(),
                 None => "attempt selected".into(),
             };
             if let Some(g) = d.str("group") {
@@ -303,7 +306,7 @@ pub fn event_summary(kind: &str, data: &Value) -> String {
             }
             s
         }
-        "training_changed" => match (d.str("from"), d.str("to")) {
+        "training_changed" => match (d.setting("from"), d.setting("to")) {
             (Some(f), Some(t)) => format!("training changed from {f} to {t}"),
             (None, Some(t)) => format!("training changed to {t}"),
             _ => "training changed".into(),
@@ -334,11 +337,12 @@ fn count(n: usize, noun: &str) -> String {
     }
 }
 
-/// The first line of `s`, clipped to [`TEXT_CHARS`].
+/// The first line of `s` with text on it, clipped to [`TEXT_CHARS`].
 fn clip(s: &str) -> String {
+    let s = s.trim();
     let line = s.lines().next().unwrap_or("").trim();
     let mut out: String = line.chars().take(TEXT_CHARS).collect();
-    if line.chars().nth(TEXT_CHARS).is_some() || s.trim().lines().nth(1).is_some() {
+    if line.chars().nth(TEXT_CHARS).is_some() || s.lines().nth(1).is_some() {
         out.push('…');
     }
     out
@@ -388,6 +392,20 @@ impl<'a> D<'a> {
     }
     fn num(self, k: &str) -> Option<i64> {
         self.get(k).and_then(Value::as_i64)
+    }
+    /// Whether the field is present and null, unlike a missing one.
+    fn is_null(self, k: &str) -> bool {
+        self.0.get(k).is_some_and(Value::is_null)
+    }
+    /// An on/off setting that may be inherited, which is stored as null.
+    fn setting(self, k: &str) -> Option<&'static str> {
+        // `get` leaves null out.
+        match self.0.get(k)? {
+            Value::Bool(true) => Some("on"),
+            Value::Bool(false) => Some("off"),
+            Value::Null => Some("inherit"),
+            _ => None,
+        }
     }
     fn bool(self, k: &str) -> bool {
         self.get(k).and_then(Value::as_bool).unwrap_or(false)
@@ -645,13 +663,13 @@ mod tests {
             ),
             (
                 "attempt_recorded",
-                json!({ "attempt_id": "a1", "outcome": "success", "agent": agent, "content_stored": false }),
-                "attempt recorded: success",
+                json!({ "attempt_id": "a1", "outcome": "succeeded", "agent": agent, "content_stored": false }),
+                "attempt recorded: succeeded",
             ),
             (
                 "attempt_reviewed",
-                json!({ "attempt_id": "a1", "review_id": "r1", "verdict": "rejected", "findings": 2, "claims": 5, "unsupported_claims": 1 }),
-                "attempt reviewed: rejected, 2 findings, 1 of 5 claims unsupported",
+                json!({ "attempt_id": "a1", "review_id": "r1", "verdict": "reject", "findings": 2, "claims": 5, "unsupported_claims": 1 }),
+                "attempt reviewed: reject, 2 findings, 1 of 5 claims unsupported",
             ),
             (
                 "attempt_selected",
@@ -829,7 +847,7 @@ mod tests {
             ),
             (
                 "training_changed",
-                json!({ "from": "inherit", "to": "off" }),
+                json!({ "from": null, "to": false }),
                 "training changed from inherit to off",
             ),
             (
@@ -859,6 +877,46 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // 47 recorded kinds and the fallback.
         assert_eq!(cases.len(), 48);
+    }
+
+    /// A selection of none does not read as a selection.
+    #[test]
+    fn a_selection_of_none_says_so() {
+        let none = json!({ "group": "g1", "chosen": null, "ranking": [], "reason": "r", "state": "ready" });
+        assert_eq!(
+            event_summary("attempt_selected", &none),
+            "no attempt selected in group g1, task to ready"
+        );
+        assert_eq!(
+            event_summary("attempt_selected", &json!({ "group": "g1" })),
+            "attempt selected in group g1"
+        );
+    }
+
+    /// A project's training setting is true, false or null (it inherits).
+    #[test]
+    fn a_training_setting_reads_in_words() {
+        for (from, to, want) in [
+            (json!(true), json!(null), "from on to inherit"),
+            (json!(false), json!(true), "from off to on"),
+        ] {
+            assert_eq!(
+                event_summary("training_changed", &json!({ "from": from, "to": to })),
+                format!("training changed {want}")
+            );
+        }
+    }
+
+    /// A note is stored as it was sent, so it may start with blank lines.
+    #[test]
+    fn a_note_that_starts_with_a_blank_line_keeps_its_text() {
+        for (note, want) in [
+            ("\nReal text", "progress: Real text"),
+            ("\n\n  Real text\nmore", "progress: Real text…"),
+            ("Real text\n\n", "progress: Real text"),
+        ] {
+            assert_eq!(event_summary("progress", &json!({ "note": note })), want);
+        }
     }
 
     /// Data missing every field still gives a line, and never JSON.
