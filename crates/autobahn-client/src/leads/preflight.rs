@@ -2124,8 +2124,7 @@ mod key_tests {
             }
             std::fs::write(
                 self.home.join(".claude.json"),
-                serde_json::json!({"mcpServers": servers(user), "projects": projects})
-                    .to_string(),
+                serde_json::json!({"mcpServers": servers(user), "projects": projects}).to_string(),
             )
             .unwrap();
         }
@@ -2413,7 +2412,10 @@ mod key_tests {
         let w = W::new();
         let main = w.checkout("main");
         let old = w.root.join("old");
-        git(&main, &["worktree", "add", "-q", "-b", "wt", old.to_str().unwrap()]);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "wt", old.to_str().unwrap()],
+        );
         let moved = w.root.join("moved");
         std::fs::rename(&old, &moved).unwrap();
         assert_eq!(project_key(&moved), moved);
