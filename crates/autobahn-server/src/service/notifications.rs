@@ -316,6 +316,19 @@ impl Service {
         task: Option<&str>,
         alert: &str,
     ) -> Result<String> {
+        self.queue_lead_alert_linked(project, task, alert, "/inbox")
+            .await
+    }
+
+    /// [`Service::queue_lead_alert`] linking to `url`, a path of the web
+    /// UI, instead of the inbox.
+    pub async fn queue_lead_alert_linked(
+        &self,
+        project: &str,
+        task: Option<&str>,
+        alert: &str,
+        url: &str,
+    ) -> Result<String> {
         let mut tx = self.write_tx().await?;
         let (project_id, key): (String, String) = sqlx::query_as(
             "SELECT id, key FROM projects WHERE key = ? COLLATE NOCASE AND merged_into IS NULL",
@@ -357,7 +370,7 @@ impl Service {
             title: task_row.as_ref().map(|t| t.2.clone()),
             questions: Vec::new(),
             alert: Some(alert.trim().to_string()),
-            url: "/inbox".into(),
+            url: url.into(),
         };
         let id = new_id();
         sqlx::query(

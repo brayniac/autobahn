@@ -396,7 +396,7 @@ pub(crate) fn system_actor() -> Actor {
     }
 }
 
-fn check_text(what: &str, s: &str, max: usize) -> Result<String> {
+pub(crate) fn check_text(what: &str, s: &str, max: usize) -> Result<String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > max || s.chars().any(char::is_control) {
         return Err(Error::Invalid(format!(

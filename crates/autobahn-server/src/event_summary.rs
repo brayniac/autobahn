@@ -177,20 +177,14 @@ pub fn event_summary(kind: &str, data: &Value) -> String {
             Some(r) => format!("lead alert cleared: {r}"),
             None => "lead alert cleared".into(),
         },
-        "stuck_found" => {
-            let det = d.str("detector").unwrap_or_else(|| "a detector".into());
-            match d.text("text") {
-                Some(t) => format!("stuck: {det} filed: {t}"),
-                None => format!("stuck: {det} filed"),
-            }
-        }
-        "stuck_cleared" => {
-            let det = d.str("detector").unwrap_or_else(|| "a detector".into());
-            match d.str("reason") {
-                Some(r) => format!("stuck: {det} cleared: {r}"),
-                None => format!("stuck: {det} cleared"),
-            }
-        }
+        "stuck_found" => match d.text("text") {
+            Some(t) => format!("stuck: filed {t}"),
+            None => "stuck: filed".into(),
+        },
+        "stuck_cleared" => match d.text("text") {
+            Some(t) => format!("stuck: cleared {t}"),
+            None => "stuck: cleared".into(),
+        },
         "stuck_silenced" => match (d.str("detector"), d.text("reason")) {
             (Some(det), Some(r)) => format!("stuck detector {det} silenced: {r}"),
             (Some(det), None) => format!("stuck detector {det} silenced"),
@@ -765,13 +759,13 @@ mod tests {
             ),
             (
                 "stuck_found",
-                json!({ "finding": "f", "detector": "group_idle", "action": "filed", "text": "idle", "since": "t" }),
-                "stuck: group_idle filed: idle",
+                json!({ "action": "filed", "count": 1, "text": "group_idle: idle", "findings": [] }),
+                "stuck: filed group_idle: idle",
             ),
             (
                 "stuck_cleared",
-                json!({ "finding": "f", "detector": "group_idle", "action": "cleared", "reason": "resolved" }),
-                "stuck: group_idle cleared: resolved",
+                json!({ "action": "cleared", "count": 2, "text": "2 (2 group_idle), resolved: g1, g2", "findings": [] }),
+                "stuck: cleared 2 (2 group_idle), resolved: g1, g2",
             ),
             (
                 "stuck_silenced",
