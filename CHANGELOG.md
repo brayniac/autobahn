@@ -16,9 +16,9 @@ package when that version is new.
   the handoff. `delegate` step 2: a dispatched research-derived task names
   its doc and arXiv id in the body, since a worker may run with
   `--no-skills`, and for a worker without the autobahn MCP tools (pi,
-  `--no-mcp`) pastes the doc's "What to try" section. The `research` skill and its reading-task template: each
-  filed task's body has a `## Research` section with the doc path and the
-  arXiv id.
+  `--no-mcp`) pastes the doc's "What to try" section. The `research`
+  skill and its reading-task template: each filed task's body has a
+  `## Research` section with the doc path and the arXiv id.
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
