@@ -36,10 +36,13 @@ are a separate task that depends on this API.
   way autobahn-server's `knowledge_fts_query` does
   (`crates/autobahn-server/src/service/docs.rs`): it splits on punctuation,
   drops contraction remainders and stopwords (the same list), deduplicates
-  and quotes every term. It differs in three ways. It adds no prefix `*`.
+  and quotes every term. It differs in four ways. It adds no prefix `*`.
   It caps a query at 32 terms rather than 64. It returns an AND form and an
   OR form, and `search` uses the OR form only when the AND form finds
-  nothing. Hits are ranked by `bm25(papers_fts, 2.0, 1.0)`, and deleted
+  nothing. It does not drop the base of a negative contraction
+  (`knowledge_words` drops those in `STOPWORD_NT_BASES`,
+  `crates/autobahn-server/src/service/docs.rs`), so "don't" searches the
+  term `don`. Hits are ranked by `bm25(papers_fts, 2.0, 1.0)`, and deleted
   papers are left out. A request can set `k`, `category` (case is ignored,
   and a cross-list category matches), `since` and `until`.
 - `crates/researcher/src/fulltext.rs`: the text route. It reads
@@ -49,7 +52,10 @@ are a separate task that depends on this API.
   downloads the PDF with `mirror::Bucket::download`. It then runs
   `extract::extract_one` and records the results with `mirror::record_pdf`
   and `extract::record_text`, which are factored out of `run_extract`. A
-  `Mutex` allows one fetch at a time.
+  `Mutex` allows one fetch at a time. A poisoned lock is still taken: it
+  guards no data, and serve outlives a panic, so refusing it would answer
+  `503 busy` to every later fetch until a restart (test
+  `a_poisoned_fetch_lock_is_still_taken` in `fulltext.rs`).
 - `serve --mirror <root>` (`RESEARCHER_MIRROR`), `--pdftotext` and
   `--text-max-size-mb` (default 50) in `crates/researcher/src/main.rs`.
   `researcher-serve.service` now reads `/etc/researcher/mirror.env` and may
@@ -144,8 +150,9 @@ upper bound. That has not been measured.
 ## Left to do
 
 - On the VM: back up, upgrade, and migrate with the timers stopped (the
-  crate README, the version 13 note under "PDF mirror"). Record the real build time, the index size
-  (`dbstat` or the file growth) and the WAL size, and check the result with
+  crate README, the version 13 note under "PDF mirror"). Record the real
+  build time, the index size (`dbstat` or the file growth) and the WAL size,
+  and check the result with
   `INSERT INTO papers_fts (papers_fts, rank) VALUES ('integrity-check', 1)`.
 - Put `RESEARCHER_MIRROR` in `/etc/researcher/mirror.env`, if it is not
   there already, so that `serve` gets it.

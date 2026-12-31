@@ -15,7 +15,7 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -241,10 +241,17 @@ fn answer(db: &Db, text: Option<&FullText>, id: &str) -> Result<TextResponse, Re
             ),
         ));
     }
-    let Ok(_held) = cfg.busy.try_lock() else {
-        return Err(Refused(api::busy(
-            "another paper's text is being fetched; retry shortly",
-        )));
+    // A panic while the guard is held poisons the mutex, and serve survives
+    // the panic, so a poisoned lock must still be taken: it guards no data,
+    // and refusing it would answer 503 busy to every demand until a restart.
+    let _held = match cfg.busy.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err(Refused(api::busy(
+                "another paper's text is being fetched; retry shortly",
+            )));
+        }
     };
     mirror::check_marker(root).map_err(|e| refuse(503, "no_mirror", format!("{e:#}")))?;
     let mut wdb = Db::open(&cfg.db_path)
@@ -435,5 +442,37 @@ mod tests {
         assert_eq!(pages("one\u{c}two"), ["one", "two"]);
         assert_eq!(pages(""), [""]);
         assert_eq!(pages("a\u{c}\u{c}b\u{c}"), ["a", "", "b"]);
+    }
+
+    /// A panic that poisoned the fetch lock does not leave every later
+    /// demand answered `503 busy`: this one gets past the lock to the
+    /// marker check, which refuses it with `no_mirror`.
+    #[test]
+    fn a_poisoned_fetch_lock_is_still_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("researcher.db");
+        let db = Db::open(&db_path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO papers (id, datestamp, submitted, title, abstract, deleted, \
+                 harvested_at) VALUES ('2612.00001', '2026-12-05', \
+                 '2026-12-01T00:00:00Z', 'T', 'A', 0, 'x')",
+                [],
+            )
+            .unwrap();
+        let bucket = Bucket::new("http://127.0.0.1:9/o", "http://127.0.0.1:9/d/").unwrap();
+        let root = dir.path().join("mirror");
+        std::fs::create_dir(&root).unwrap();
+        let cfg = FullText::new(db_path, Some(root), bucket);
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cfg.busy.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert!(poison.is_err());
+        assert!(cfg.busy.is_poisoned());
+        let resp = handle(&db, Some(&cfg), "2612.00001");
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp.status, 503);
+        assert_eq!(body["error"]["code"], "no_mirror", "{body}");
     }
 }

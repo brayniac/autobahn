@@ -1274,8 +1274,8 @@ the hosts that need it reach the listen address.
 - `GET /api/v1/health`: always `200 OK` (reporting `version`, `schema_version`,
   `model`, `profiles_count`, `profiles_error`, `posting_enabled`, `post_from`,
   and `capabilities: ["overview", "day", "papers", "runs", "paper_detail",
-  "digest", "feedback", "paper_search", "paper_text"]`), even when no model is set or the profiles directory
-  has an error.
+  "digest", "feedback", "paper_search", "paper_text"]`), even when no model
+  is set or the profiles directory has an error.
 - `GET /api/v1/overview`: structured progress data (profiles with nullable
   `project`, posting state, recent judge activity, 7d/30d/all-time totals,
   per-day heatmap rows, and sortable/filterable/paginated flags with latest
