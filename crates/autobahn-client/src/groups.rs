@@ -698,12 +698,16 @@ impl Dispatcher {
         }
         // 2. The repository, the base, the handoff and the prompt.
         let repo = Repo::open(repo_dir).await?;
+        let project = match &args.repo_url {
+            Some(_) => None,
+            None => {
+                let key = task_json["project"].as_str().unwrap_or_default();
+                Some(crate::project_repos(lead, key).await?)
+            }
+        };
         let project_repo = match &args.repo_url {
             Some(u) => Some(u.clone()),
-            None => {
-                let project = task_json["project"].as_str().unwrap_or_default();
-                crate::project_repo(lead, project).await?
-            }
+            None => project.as_ref().and_then(|p| p.repo.clone()),
         };
         let chosen = self
             .choose_base(
@@ -712,6 +716,7 @@ impl Dispatcher {
                 handoff.as_ref(),
                 project_repo.as_deref(),
                 args.repo_url.is_some(),
+                project.as_ref(),
             )
             .await?;
         let Some(url) = chosen.remote_url.clone() else {
@@ -872,6 +877,15 @@ impl Dispatcher {
                 longest.len(),
                 crate::shared_state::MAX_JOB_BRANCH_LEN
             );
+        }
+        if let Some(f) = &chosen.foreign {
+            // The server refuses the claim while the group is open, so the
+            // correction comes after it is abandoned (AB-188).
+            warnings.push(format!(
+                "{f}. If the handoff names the wrong repository, abandon the group with \
+                 cancel_job {id}, then {}, and make a new group",
+                crate::dispatch::handoff_fix(&task)
+            ));
         }
         let file = GroupFile {
             id: id.clone(),

@@ -362,13 +362,51 @@ struct ServerNames {
     servers: Option<BTreeMap<String, IgnoredAny>>,
 }
 
+/// A project's entry in the global config's `projects`: its local-scope
+/// MCP servers and the servers disabled for it. Every other key is skipped.
+#[derive(Deserialize, Default)]
+struct ProjectEntry {
+    #[serde(rename = "mcpServers")]
+    servers: Option<BTreeMap<String, IgnoredAny>>,
+    #[serde(rename = "disabledMcpServers")]
+    disabled: Option<Vec<String>>,
+}
+
 /// The global config's MCP server names: user scope, and local scope per
-/// project folder. Every other key is skipped unread.
+/// project folder. Every other key is skipped unread. A `null` project
+/// entry is ignored.
 #[derive(Deserialize)]
 struct GlobalNames {
     #[serde(rename = "mcpServers")]
     servers: Option<BTreeMap<String, IgnoredAny>>,
-    projects: Option<BTreeMap<String, ServerNames>>,
+    projects: Option<BTreeMap<String, Option<ProjectEntry>>>,
+}
+
+/// The main checkout folder of a git worktree `repo`, if `repo/.git` is a
+/// gitfile pointing at a worktree gitdir with a `commondir`.
+fn main_checkout(repo: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(repo.join(".git")).ok()?;
+    let raw = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let gitdir = Path::new(raw);
+    let gitdir = if gitdir.is_relative() {
+        repo.join(gitdir)
+    } else {
+        gitdir.to_path_buf()
+    };
+    let gitdir = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+    let common_text = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common_raw = common_text.trim();
+    if common_raw.is_empty() {
+        return None;
+    }
+    let common = Path::new(common_raw);
+    let common = if common.is_relative() {
+        gitdir.join(common)
+    } else {
+        common.to_path_buf()
+    };
+    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    common.parent().map(Path::to_path_buf)
 }
 
 /// A settings file's `enabledPlugins`, `<name>@<marketplace>` to whether it
@@ -401,14 +439,20 @@ fn read_names<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, 
 
 /// Whether the lead `p` will have its tools in the profile of `env`
 /// (AB-4113): each of [`LEAD_MCP_SERVERS`] at user scope in the global
-/// config, for the repo (its entry under `projects`, local scope) or in
-/// the repo's `.mcp.json` (project scope), and the skills plugin enabled
-/// in the user settings or the repo's `.claude/settings.json` or
-/// `.claude/settings.local.json`. Only names are read. A lead command that
-/// brings its own servers (`--mcp-config`) or plugins (`--plugin-dir`) is
-/// not checked for them. A failure names the login, the file and what is
-/// missing, and blocks the launch: such a lead would start without the
-/// tools it claims its lease with.
+/// config, for the repo (its entry under `projects`, local scope, or the
+/// main checkout's entry for a git worktree) or in `.mcp.json` on `repo`
+/// or a folder above it (project scope), and not listed in
+/// `disabledMcpServers`; and the skills plugin enabled in the user
+/// settings, the repo's `.claude/settings.json` or
+/// `.claude/settings.local.json` (later files override earlier ones by
+/// key). Only names are read. A read or parse error is reported only if a
+/// server or the plugin is still missing after every file was read
+/// (AB-4148). Managed settings, servers a plugin brings, and plugins
+/// enabled via `--settings` are not seen by this check; a lead command
+/// that brings its own servers (`--mcp-config`) or plugins
+/// (`--plugin-dir`) is not checked for them. A failure names the login,
+/// the file and what is missing, and blocks the launch: such a lead would
+/// start without the tools it claims its lease with.
 pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
     let has_flag = |f: &str| {
         p.command
@@ -427,33 +471,52 @@ pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
     if has_flag("--mcp-config") {
         found.push("the MCP servers come from the command's --mcp-config".to_string());
     } else {
-        let mut names: Vec<String> = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        let mut disabled = std::collections::BTreeSet::new();
+        let mut server_errors = Vec::new();
         match read_names::<GlobalNames>(&global) {
             Ok(None) => {}
             Ok(Some(g)) => {
                 names.extend(g.servers.unwrap_or_default().into_keys());
                 let projects = g.projects.unwrap_or_default();
-                for key in [repo.to_str(), p.repo.to_str()].into_iter().flatten() {
-                    if let Some(e) = projects.get(key) {
+                let mut project_paths = vec![repo.clone()];
+                if p.repo != repo {
+                    project_paths.push(p.repo.clone());
+                }
+                if let Some(main) = main_checkout(&repo)
+                    && !project_paths.contains(&main)
+                {
+                    project_paths.push(main);
+                }
+                for path in &project_paths {
+                    let Some(key) = path.to_str() else {
+                        continue;
+                    };
+                    if let Some(Some(e)) = projects.get(key) {
                         names.extend(e.servers.clone().unwrap_or_default().into_keys());
+                        disabled.extend(e.disabled.clone().unwrap_or_default());
                     }
                 }
             }
-            Err(e) => problems.push(e),
+            Err(e) => server_errors.push(e),
         }
         let mcp_json = repo.join(".mcp.json");
-        match read_names::<ServerNames>(&mcp_json) {
-            Ok(n) => names.extend(n.and_then(|n| n.servers).unwrap_or_default().into_keys()),
-            Err(e) => problems.push(e),
+        for dir in repo.ancestors() {
+            let candidate = dir.join(".mcp.json");
+            match read_names::<ServerNames>(&candidate) {
+                Ok(n) => names.extend(n.and_then(|n| n.servers).unwrap_or_default().into_keys()),
+                Err(e) => server_errors.push(e),
+            }
         }
         let missing: Vec<&str> = LEAD_MCP_SERVERS
             .iter()
             .copied()
-            .filter(|s| !names.iter().any(|n| n == s))
+            .filter(|s| !names.contains(*s) || disabled.contains(*s))
             .collect();
         if missing.is_empty() {
             found.push(format!("MCP servers {}", LEAD_MCP_SERVERS.join(", ")));
         } else {
+            problems.extend(server_errors);
             problems.push(format!(
                 "{} has no MCP server {} at user scope or for {}, and {} has none either; add \
                  {} in this profile (`{}claude mcp add --scope user ...`, as the README's \
@@ -478,25 +541,29 @@ pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
             repo.join(".claude/settings.json"),
             repo.join(".claude/settings.local.json"),
         ];
-        let mut on = false;
+        let mut enabled: BTreeMap<String, bool> = BTreeMap::new();
+        let mut plugin_errors = Vec::new();
         for f in &files {
             match read_names::<PluginSettings>(f) {
-                Ok(s) => {
-                    on |= s
-                        .and_then(|s| s.enabled)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|(k, v)| {
-                            let name = k.split('@').next().unwrap_or(k);
-                            LEAD_PLUGINS.contains(&name) && matches!(v, PluginFlag::On(true))
-                        })
+                Ok(Some(s)) => {
+                    for (k, v) in s.enabled.unwrap_or_default() {
+                        let name = k.split('@').next().unwrap_or(&k);
+                        if LEAD_PLUGINS.contains(&name)
+                            && let PluginFlag::On(val) = v
+                        {
+                            enabled.insert(k, val);
+                        }
+                    }
                 }
-                Err(e) => problems.push(e),
+                Ok(None) => {}
+                Err(e) => plugin_errors.push(e),
             }
         }
+        let on = enabled.values().any(|&v| v);
         if on {
             found.push(format!("plugin {}", LEAD_PLUGINS[0]));
         } else {
+            problems.extend(plugin_errors);
             problems.push(format!(
                 "{} enables no plugin {} (the au skills), and the repo's .claude settings do not \
                  either; install it in this profile (`{}claude plugin install \
@@ -1594,5 +1661,177 @@ mod tools_tests {
         // A home that does not exist compares by its path.
         let ghost = Path::new("/no/such/home");
         assert!(is_default_profile(&ghost.join(".claude"), Some(ghost)));
+    }
+
+    #[test]
+    fn truncated_repo_files_do_not_block_when_tools_are_elsewhere() {
+        let w = w();
+        let e = env(&w.home, None);
+        let global = w.home.join(".claude.json");
+        let settings = w.home.join(".claude/settings.json");
+        std::fs::write(
+            &global,
+            serde_json::json!({"mcpServers": {"autobahn": def(), "autobahn-client": def()}})
+                .to_string(),
+        )
+        .unwrap();
+        plugin(&settings, "autobahn-skills@autobahn", true);
+        let mcp_json = w.repo.join(".mcp.json");
+        let local_settings = w.repo.join(".claude/settings.local.json");
+        std::fs::create_dir_all(local_settings.parent().unwrap()).unwrap();
+        std::fs::write(&mcp_json, format!(r#"{{"{SECRET}""#)).unwrap();
+        std::fs::write(&local_settings, "").unwrap();
+        let p = project(&w.repo, &["claude"]);
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+
+        // Without user-scope servers, the bad .mcp.json error is reported.
+        std::fs::remove_file(&global).unwrap();
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(
+            c.detail.contains(&mcp_json.display().to_string())
+                && c.detail.contains("is not in the format expected"),
+            "{c:?}"
+        );
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+
+        // Restore servers and remove user settings: the bad local settings
+        // error is reported.
+        std::fs::write(
+            &global,
+            serde_json::json!({"mcpServers": {"autobahn": def(), "autobahn-client": def()}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::remove_file(&settings).unwrap();
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(
+            c.detail.contains(&local_settings.display().to_string())
+                && c.detail.contains("is not in the format expected"),
+            "{c:?}"
+        );
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+
+    #[test]
+    fn null_project_entry_does_not_fail_global_config() {
+        let w = w();
+        let e = env(&w.home, None);
+        let mut projects = Map::new();
+        projects.insert(w.repo.to_str().unwrap().into(), Value::Null);
+        projects.insert("/other".into(), Value::Null);
+        std::fs::write(
+            w.home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {"autobahn": def(), "autobahn-client": def()},
+                "projects": projects,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        let c = tools(&project(&w.repo, &["claude"]), &e);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+
+    #[test]
+    fn worktree_reads_main_checkout_servers_and_parent_mcp_json() {
+        let w = w();
+        let e = env(&w.home, None);
+        let main = w.home.join("main");
+        let gitdir = main.join(".git/worktrees/wt");
+        let parent = w.home.join("parent");
+        let wt = parent.join("wt");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let main_canon = std::fs::canonicalize(&main).unwrap();
+        let mut projects = Map::new();
+        projects.insert(
+            main_canon.to_str().unwrap().into(),
+            serde_json::json!({"mcpServers": {"autobahn": def()}}),
+        );
+        std::fs::write(
+            w.home.join(".claude.json"),
+            serde_json::json!({ "projects": projects }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            parent.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"autobahn-client": def()}}).to_string(),
+        )
+        .unwrap();
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        let c = tools(&project(&wt, &["claude"]), &e);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+
+    #[test]
+    fn disabled_servers_and_repo_plugin_false_fail() {
+        let w = w();
+        let e = env(&w.home, None);
+        let global = w.home.join(".claude.json");
+        let mut projects = Map::new();
+        projects.insert(
+            w.repo.to_str().unwrap().into(),
+            serde_json::json!({"disabledMcpServers": ["autobahn-client"]}),
+        );
+        std::fs::write(
+            &global,
+            serde_json::json!({
+                "mcpServers": {"autobahn": def(), "autobahn-client": def()},
+                "projects": projects,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        let p = project(&w.repo, &["claude"]);
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(c.detail.contains("no MCP server autobahn-client "), "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+
+        // Without disabledMcpServers, both tools are ok until repo settings
+        // turn the plugin off.
+        std::fs::write(
+            &global,
+            serde_json::json!({
+                "mcpServers": {"autobahn": def(), "autobahn-client": def()},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(tools(&p, &e).state, State::Ok);
+        plugin(
+            &w.repo.join(".claude/settings.local.json"),
+            "autobahn-skills@autobahn",
+            false,
+        );
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("enables no plugin autobahn-skills"),
+            "{c:?}"
+        );
+        assert!(!c.detail.contains(SECRET), "{c:?}");
     }
 }
