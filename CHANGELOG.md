@@ -7,28 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-<<<<<<< HEAD
-- autobahn-client: every git command the supervisor runs in a job's tree
-  after its worker started checks the tree's `.git` from its files first
-  and runs with the checked directories set, under the job's sandbox when
-  it has one (AB-4850): the finish commit, the side-branch commit, the
-  attempt diff, the progress watcher's and recovery's `HEAD` reads, the
-  push check's `ls-remote` when there is no bundle, and gc in a linked
-  worktree. A tree that fails the check gets no commit: the job fails with
-  an error that says nothing was committed or pushed and the worker's files
-  are kept in the worktree (for the side branch, the job's "side branch
-  push refused" warning says so), and the attempt has no diff. Job-tree git
-  runs with `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule
-  rewrites no index there, and `complete`'s status and `worktree remove`
-  pass `--no-optional-locks`. The job end warns when the build output of a
-  kept tree was not searched because git cannot run there.
-- autobahn-client: gc removes a sandboxed job's kept clone after its
-  retention when the remote holds its commits (AB-4850). A push from the
-  supervisor's own repository does not move the clone's remote-tracking
-  refs, so gc counted the pushed commits as on no remote and kept the
-  clone past every retention; it now asks the remote, as it did for an
-  attempt group's job.
-=======
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every
@@ -83,6 +61,26 @@ package when that version is new.
   must now be https or http on a loopback host; before, none was checked, so
   the client secret could be sent in clear to an http token endpoint on
   another host (AB-4566).
+- autobahn-client: every git command the supervisor runs in a job's tree
+  after its worker started checks the tree's `.git` from its files first
+  and runs with the checked directories set, under the job's sandbox when
+  it has one (AB-4850): the finish commit, the side-branch commit, the
+  attempt diff, the progress watcher's and recovery's `HEAD` reads, the
+  push check's `ls-remote` when there is no bundle, and gc in a linked
+  worktree. A tree that fails the check gets no commit: the job fails with
+  an error that says nothing was committed or pushed and the worker's files
+  are kept in the worktree (for the side branch, the job's "side branch
+  push refused" warning says so), and the attempt has no diff. Job-tree git
+  runs with `GIT_OPTIONAL_LOCKS=0`, so a status that looks into a submodule
+  rewrites no index there, and `complete`'s status and `worktree remove`
+  pass `--no-optional-locks`. The job end warns when the build output of a
+  kept tree was not searched because git cannot run there.
+- autobahn-client: gc removes a sandboxed job's kept clone after its
+  retention when the remote holds its commits (AB-4850). A push from the
+  supervisor's own repository does not move the clone's remote-tracking
+  refs, so gc counted the pushed commits as on no remote and kept the
+  clone past every retention; it now asks the remote, as it did for an
+  attempt group's job.
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
@@ -122,7 +120,6 @@ package when that version is new.
   "did not finish cleanly" line show it. It decides nothing: the API-credit
   guard reads the job error without it, so a job that only quotes the
   credit error does not exhaust the credit.
->>>>>>> origin/main
 
 ## 0.1.37 - 2026-12-30
 
