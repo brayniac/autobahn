@@ -1346,6 +1346,7 @@ impl PushCheck {
 /// Whether `<remote>/<remote_branch>` is at `commit`, retried after each of
 /// `delays` while `ls-remote` fails. With `bundle`, `ls-remote` runs in the
 /// supervisor's own repository, not in the worktree.
+#[allow(clippy::too_many_arguments)]
 async fn check_pushed(
     worktree: &Path,
     repo_root: &Path,
