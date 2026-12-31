@@ -362,59 +362,249 @@ struct ServerNames {
     servers: Option<BTreeMap<String, IgnoredAny>>,
 }
 
-/// A project's entry in the global config's `projects`: its local-scope
-/// MCP servers and the servers disabled for it. Every other key is skipped.
-#[derive(Deserialize, Default)]
-struct ProjectEntry {
-    #[serde(rename = "mcpServers")]
-    servers: Option<BTreeMap<String, IgnoredAny>>,
-    #[serde(rename = "disabledMcpServers")]
-    disabled: Option<Vec<String>>,
+/// A value read leniently (AB-5290): a JSON value of another shape than
+/// the one expected reads as the default instead of failing the file, as
+/// Claude Code [`CHECKED_CLI_VERSION`] accepts `"mcpServers": []` or
+/// `"disabledMcpServers": [null]` in a project's entry. Nothing is
+/// buffered: a value not wanted is skipped as [`IgnoredAny`].
+trait Lenient: Default {
+    fn map<'de, A: serde::de::MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
+        while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Self::default())
+    }
+    fn seq<'de, A: serde::de::SeqAccess<'de>>(mut s: A) -> Result<Self, A::Error> {
+        while s.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Self::default())
+    }
+    fn text(_: &str) -> Self {
+        Self::default()
+    }
 }
 
-/// The global config's MCP server names: user scope, and local scope per
-/// project folder. Every other key is skipped unread. A `null` project
-/// entry is ignored.
+struct LenientVisitor<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Lenient> serde::de::Visitor<'de> for LenientVisitor<T> {
+    type Value = T;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<T, A::Error> {
+        T::map(m)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, s: A) -> Result<T, A::Error> {
+        T::seq(s)
+    }
+    fn visit_str<E>(self, v: &str) -> Result<T, E> {
+        Ok(T::text(v))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_unit<E>(self) -> Result<T, E> {
+        Ok(T::default())
+    }
+    fn visit_none<E>(self) -> Result<T, E> {
+        Ok(T::default())
+    }
+}
+
+macro_rules! lenient_deserialize {
+    ($($t:ty),*) => {$(
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_any(LenientVisitor(std::marker::PhantomData))
+            }
+        }
+    )*};
+}
+
+lenient_deserialize!(Name, Names, KeyNames, DeniedName, DeniedNames, ProjectEntry);
+
+/// A string, or nothing for a value of another shape.
+#[derive(Default)]
+struct Name(Option<String>);
+
+impl Lenient for Name {
+    fn text(v: &str) -> Self {
+        Name(Some(v.to_string()))
+    }
+}
+
+/// The strings of a list; other elements and other shapes are skipped.
+#[derive(Default)]
+struct Names(Vec<String>);
+
+impl Lenient for Names {
+    fn seq<'de, A: serde::de::SeqAccess<'de>>(mut s: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Name(n)) = s.next_element::<Name>()? {
+            out.extend(n);
+        }
+        Ok(Names(out))
+    }
+}
+
+/// The keys of an object, each value skipped unread (a server's
+/// definition); another shape has none.
+#[derive(Default)]
+struct KeyNames(Vec<String>);
+
+impl Lenient for KeyNames {
+    fn map<'de, A: serde::de::MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        while let Some(k) = m.next_key::<String>()? {
+            m.next_value::<IgnoredAny>()?;
+            out.push(k);
+        }
+        Ok(KeyNames(out))
+    }
+}
+
+/// An entry of `deniedMcpServers`: its `serverName`. An entry that denies
+/// by `serverUrl` or `serverCommand` is not matched: that would need the
+/// server's definition.
+#[derive(Default)]
+struct DeniedName(Option<String>);
+
+impl Lenient for DeniedName {
+    fn map<'de, A: serde::de::MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
+        let mut out = None;
+        while let Some(k) = m.next_key::<String>()? {
+            if k == "serverName" {
+                out = m.next_value::<Name>()?.0;
+            } else {
+                m.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(DeniedName(out))
+    }
+}
+
+#[derive(Default)]
+struct DeniedNames(Vec<String>);
+
+impl Lenient for DeniedNames {
+    fn seq<'de, A: serde::de::SeqAccess<'de>>(mut s: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        while let Some(DeniedName(n)) = s.next_element::<DeniedName>()? {
+            out.extend(n);
+        }
+        Ok(DeniedNames(out))
+    }
+}
+
+/// A project's entry in the global config's `projects`: its local-scope
+/// MCP servers, the servers disabled for it, and the `.mcp.json` servers
+/// disabled for it. Every other key is skipped, and an entry or a field
+/// of another shape (`null`, `"mcpServers": []`) reads as empty.
+#[derive(Default)]
+struct ProjectEntry {
+    servers: Vec<String>,
+    disabled: Vec<String>,
+    disabled_mcpjson: Vec<String>,
+}
+
+impl Lenient for ProjectEntry {
+    fn map<'de, A: serde::de::MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
+        let mut e = ProjectEntry::default();
+        while let Some(k) = m.next_key::<String>()? {
+            match k.as_str() {
+                "mcpServers" => e.servers = m.next_value::<KeyNames>()?.0,
+                "disabledMcpServers" => e.disabled = m.next_value::<Names>()?.0,
+                "disabledMcpjsonServers" => e.disabled_mcpjson = m.next_value::<Names>()?.0,
+                _ => {
+                    m.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(e)
+    }
+}
+
+/// The global config's MCP server names: user scope, and the entry of
+/// each project folder. Every other key is skipped unread.
 #[derive(Deserialize)]
 struct GlobalNames {
     #[serde(rename = "mcpServers")]
     servers: Option<BTreeMap<String, IgnoredAny>>,
-    projects: Option<BTreeMap<String, Option<ProjectEntry>>>,
+    projects: Option<BTreeMap<String, ProjectEntry>>,
 }
 
-/// The main checkout folder of a git worktree `repo`, if `repo/.git` is a
-/// gitfile pointing at a worktree gitdir with a `commondir`.
-fn main_checkout(repo: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(repo.join(".git")).ok()?;
-    let raw = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-    let gitdir = Path::new(raw);
-    let gitdir = if gitdir.is_relative() {
-        repo.join(gitdir)
+/// `p` made absolute against `base`, and canonical where it exists.
+fn resolve(base: &Path, p: &str) -> PathBuf {
+    let p = Path::new(p);
+    let p = if p.is_relative() {
+        base.join(p)
     } else {
-        gitdir.to_path_buf()
+        p.to_path_buf()
     };
-    let gitdir = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
-    let common_text = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let common_raw = common_text.trim();
-    if common_raw.is_empty() {
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+/// The folder Claude Code [`CHECKED_CLI_VERSION`] keys its entry for a
+/// session started in `repo` (canonical) under, in the global config's
+/// `projects`, and whose `.claude/settings.local.json` it reads last
+/// (AB-5290): for a linked worktree its main checkout, for a worktree of a
+/// bare repository the bare directory itself, else the root of the git
+/// checkout holding `repo`, else `repo`. A worktree whose gitdir does not
+/// point back at it (moved without `git worktree repair`) is keyed by its
+/// own folder, as the CLI did.
+fn project_key(repo: &Path) -> PathBuf {
+    let Some(root) = repo.ancestors().find(|d| d.join(".git").exists()) else {
+        return repo.to_path_buf();
+    };
+    shared_checkout(root).unwrap_or_else(|| root.to_path_buf())
+}
+
+/// The key of the worktree `root` when its `.git` is a gitfile: the
+/// folder holding the common git directory when that is named `.git`,
+/// else the common directory (a bare repository).
+fn shared_checkout(root: &Path) -> Option<PathBuf> {
+    let dotgit = root.join(".git");
+    if !dotgit.is_file() {
         return None;
     }
-    let common = Path::new(common_raw);
-    let common = if common.is_relative() {
-        gitdir.join(common)
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let raw = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let gitdir = resolve(root, raw);
+    let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    if resolve(&gitdir, back.trim()) != resolve(root, ".git") {
+        return None;
+    }
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = common.trim();
+    if common.is_empty() {
+        return None;
+    }
+    let common = resolve(&gitdir, common);
+    if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().map(Path::to_path_buf)
     } else {
-        common.to_path_buf()
-    };
-    let common = std::fs::canonicalize(&common).unwrap_or(common);
-    common.parent().map(Path::to_path_buf)
+        Some(common)
+    }
 }
 
-/// A settings file's `enabledPlugins`, `<name>@<marketplace>` to whether it
-/// is on. Every other key (`env`, `apiKeyHelper`, ...) is skipped unread.
+/// What a settings file says of the lead's tools: `enabledPlugins`
+/// (`<name>@<marketplace>` to whether it is on), `disabledMcpjsonServers`
+/// and the `serverName`s of `deniedMcpServers`. Every other key (`env`,
+/// `apiKeyHelper`, ...) is skipped unread.
 #[derive(Deserialize)]
 struct PluginSettings {
     #[serde(rename = "enabledPlugins")]
     enabled: Option<BTreeMap<String, PluginFlag>>,
+    #[serde(rename = "disabledMcpjsonServers", default)]
+    disabled_mcpjson: Names,
+    #[serde(rename = "deniedMcpServers", default)]
+    denied: DeniedNames,
 }
 
 #[derive(Deserialize)]
@@ -438,144 +628,200 @@ fn read_names<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, 
 }
 
 /// Whether the lead `p` will have its tools in the profile of `env`
-/// (AB-4113): each of [`LEAD_MCP_SERVERS`] at user scope in the global
-/// config, for the repo (its entry under `projects`, local scope, or the
-/// main checkout's entry for a git worktree) or in `.mcp.json` on `repo`
-/// or a folder above it (project scope), and not listed in
-/// `disabledMcpServers`; and the skills plugin enabled in the user
-/// settings, the repo's `.claude/settings.json` or
-/// `.claude/settings.local.json` (later files override earlier ones by
-/// key). Only names are read. A read or parse error is reported only if a
-/// server or the plugin is still missing after every file was read
-/// (AB-4148). Managed settings, servers a plugin brings, and plugins
-/// enabled via `--settings` are not seen by this check; a lead command
-/// that brings its own servers (`--mcp-config`) or plugins
-/// (`--plugin-dir`) is not checked for them. A failure names the login,
-/// the file and what is missing, and blocks the launch: such a lead would
-/// start without the tools it claims its lease with.
+/// (AB-4113, AB-4148, AB-5290), as Claude Code [`CHECKED_CLI_VERSION`]
+/// loads them for a session in `repo`, whose project key is
+/// [`project_key`].
+///
+/// Each of [`LEAD_MCP_SERVERS`] must be at user scope in the global
+/// config, under the key's entry in its `projects` (local scope), or in
+/// `.mcp.json` in `repo` or a folder above it (project scope); and not
+/// listed in the key's `disabledMcpServers`, nor, for a server from
+/// `.mcp.json` only, in `disabledMcpjsonServers` (the key's entry or a
+/// settings file), nor by `serverName` in `deniedMcpServers` of a
+/// settings file. The skills plugin must be on in `enabledPlugins` after
+/// the settings files are merged by key, each overriding the earlier: the
+/// user's `settings.json`, the repo's `.claude/settings.json` and
+/// `.claude/settings.local.json`, then the key's
+/// `.claude/settings.local.json` when the key is another folder.
+///
+/// Only names are read. A read or parse error is reported only if a
+/// server or the plugin is still unavailable after every file was read.
+/// Managed settings, servers a plugin brings, plugins enabled via
+/// `--settings`, and `deniedMcpServers` entries by URL or command are not
+/// seen; a lead command that brings its own servers (`--mcp-config`) or
+/// plugins (`--plugin-dir`) is not checked for them. A failure names the
+/// login and, for each server or the plugin, whether it is missing,
+/// disabled or denied, with the file and the key, and blocks the launch:
+/// such a lead would start without the tools it claims its lease with.
 pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
     let has_flag = |f: &str| {
         p.command
             .iter()
             .any(|a| a == f || a.starts_with(&format!("{f}=")))
     };
-    let (Some(global), Some(settings)) = (env.global_config(), env.user_settings()) else {
+    let (Some(global), Some(user_settings)) = (env.global_config(), env.user_settings()) else {
         return Check::new(
             State::Fail,
             "neither CLAUDE_CONFIG_DIR nor HOME is set, so the CLI's config is not found",
         );
     };
     let repo = std::fs::canonicalize(&p.repo).unwrap_or_else(|_| p.repo.clone());
+    let key = project_key(&repo);
+    let profile = env
+        .config_dir
+        .as_ref()
+        .map(|d| format!("CLAUDE_CONFIG_DIR={} ", d.display()))
+        .unwrap_or_default();
+
+    // The settings files in precedence order, lowest first.
+    let mut settings_files = vec![
+        user_settings.clone(),
+        repo.join(".claude/settings.json"),
+        repo.join(".claude/settings.local.json"),
+    ];
+    if key != repo {
+        settings_files.push(key.join(".claude/settings.local.json"));
+    }
+    // `<name>@<marketplace>` of a lead plugin to its value and the file
+    // that set it last.
+    let mut plugins: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
+    // Server name to the file that disables (from `.mcp.json`) or denies it.
+    let mut off_mcpjson: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut denied: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut settings_errors = Vec::new();
+    for f in &settings_files {
+        match read_names::<PluginSettings>(f) {
+            Ok(Some(s)) => {
+                for (k, v) in s.enabled.unwrap_or_default() {
+                    let name = k.split('@').next().unwrap_or(&k);
+                    if LEAD_PLUGINS.contains(&name)
+                        && let PluginFlag::On(val) = v
+                    {
+                        plugins.insert(k, (val, f.clone()));
+                    }
+                }
+                for n in s.disabled_mcpjson.0 {
+                    off_mcpjson.entry(n).or_insert_with(|| f.clone());
+                }
+                for n in s.denied.0 {
+                    denied.entry(n).or_insert_with(|| f.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => settings_errors.push(e),
+        }
+    }
+
     let mut problems = Vec::new();
     let mut found = Vec::new();
+    let mut settings_needed = false;
     if has_flag("--mcp-config") {
         found.push("the MCP servers come from the command's --mcp-config".to_string());
     } else {
-        let mut names = std::collections::BTreeSet::new();
+        let mut scoped = std::collections::BTreeSet::new();
+        let mut mcpjson = std::collections::BTreeSet::new();
         let mut disabled = std::collections::BTreeSet::new();
         let mut server_errors = Vec::new();
         match read_names::<GlobalNames>(&global) {
             Ok(None) => {}
             Ok(Some(g)) => {
-                names.extend(g.servers.unwrap_or_default().into_keys());
-                let projects = g.projects.unwrap_or_default();
-                let mut project_paths = vec![repo.clone()];
-                if p.repo != repo {
-                    project_paths.push(p.repo.clone());
-                }
-                if let Some(main) = main_checkout(&repo)
-                    && !project_paths.contains(&main)
-                {
-                    project_paths.push(main);
-                }
-                for path in &project_paths {
-                    let Some(key) = path.to_str() else {
-                        continue;
-                    };
-                    if let Some(Some(e)) = projects.get(key) {
-                        names.extend(e.servers.clone().unwrap_or_default().into_keys());
-                        disabled.extend(e.disabled.clone().unwrap_or_default());
-                    }
+                scoped.extend(g.servers.unwrap_or_default().into_keys());
+                let entry = key
+                    .to_str()
+                    .and_then(|k| g.projects.unwrap_or_default().remove(k))
+                    .unwrap_or_default();
+                scoped.extend(entry.servers);
+                disabled.extend(entry.disabled);
+                for n in entry.disabled_mcpjson {
+                    off_mcpjson.insert(n, global.clone());
                 }
             }
             Err(e) => server_errors.push(e),
         }
         let mcp_json = repo.join(".mcp.json");
         for dir in repo.ancestors() {
-            let candidate = dir.join(".mcp.json");
-            match read_names::<ServerNames>(&candidate) {
-                Ok(n) => names.extend(n.and_then(|n| n.servers).unwrap_or_default().into_keys()),
+            match read_names::<ServerNames>(&dir.join(".mcp.json")) {
+                Ok(n) => mcpjson.extend(n.and_then(|n| n.servers).unwrap_or_default().into_keys()),
                 Err(e) => server_errors.push(e),
             }
         }
-        let missing: Vec<&str> = LEAD_MCP_SERVERS
-            .iter()
-            .copied()
-            .filter(|s| !names.contains(*s) || disabled.contains(*s))
-            .collect();
-        if missing.is_empty() {
+        let mut missing = Vec::new();
+        let mut off = Vec::new();
+        for &s in LEAD_MCP_SERVERS {
+            if let Some(f) = denied.get(s) {
+                off.push(format!(
+                    "MCP server {s} is denied in {} (deniedMcpServers); remove it from that list",
+                    f.display()
+                ));
+            } else if disabled.contains(s) {
+                off.push(format!(
+                    "MCP server {s} is disabled for {} in {} (disabledMcpServers); enable it \
+                     with /mcp in a session in {} or remove it from that list",
+                    key.display(),
+                    global.display(),
+                    key.display(),
+                ));
+            } else if scoped.contains(s) {
+            } else if mcpjson.contains(s) {
+                if let Some(f) = off_mcpjson.get(s) {
+                    off.push(format!(
+                        "MCP server {s} is disabled for {} in {} (disabledMcpjsonServers, \
+                         which turns off servers from .mcp.json); remove it from that list",
+                        key.display(),
+                        f.display(),
+                    ));
+                }
+            } else {
+                missing.push(s);
+            }
+        }
+        if missing.is_empty() && off.is_empty() {
             found.push(format!("MCP servers {}", LEAD_MCP_SERVERS.join(", ")));
         } else {
+            settings_needed = true;
             problems.extend(server_errors);
-            problems.push(format!(
-                "{} has no MCP server {} at user scope or for {}, and {} has none either; add \
-                 {} in this profile (`{}claude mcp add --scope user ...`, as the README's \
-                 \"Connect Claude Code\" does)",
-                global.display(),
-                missing.join(" or "),
-                repo.display(),
-                mcp_json.display(),
-                if missing.len() == 1 { "it" } else { "them" },
-                env.config_dir
-                    .as_ref()
-                    .map(|d| format!("CLAUDE_CONFIG_DIR={} ", d.display()))
-                    .unwrap_or_default(),
-            ));
+            problems.extend(off);
+            if !missing.is_empty() {
+                problems.push(format!(
+                    "{} has no MCP server {} at user scope or for {}, and {} has none either; add \
+                     {} in this profile (`{profile}claude mcp add --scope user ...`, as the \
+                     README's \"Connect Claude Code\" does)",
+                    global.display(),
+                    missing.join(" or "),
+                    key.display(),
+                    mcp_json.display(),
+                    if missing.len() == 1 { "it" } else { "them" },
+                ));
+            }
         }
     }
     if has_flag("--plugin-dir") {
         found.push("the plugins come from the command's --plugin-dir".to_string());
+    } else if plugins.values().any(|(v, _)| *v) {
+        found.push(format!("plugin {}", LEAD_PLUGINS[0]));
     } else {
-        let files = [
-            settings.clone(),
-            repo.join(".claude/settings.json"),
-            repo.join(".claude/settings.local.json"),
-        ];
-        let mut enabled: BTreeMap<String, bool> = BTreeMap::new();
-        let mut plugin_errors = Vec::new();
-        for f in &files {
-            match read_names::<PluginSettings>(f) {
-                Ok(Some(s)) => {
-                    for (k, v) in s.enabled.unwrap_or_default() {
-                        let name = k.split('@').next().unwrap_or(&k);
-                        if LEAD_PLUGINS.contains(&name)
-                            && let PluginFlag::On(val) = v
-                        {
-                            enabled.insert(k, val);
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => plugin_errors.push(e),
-            }
-        }
-        let on = enabled.values().any(|&v| v);
-        if on {
-            found.push(format!("plugin {}", LEAD_PLUGINS[0]));
-        } else {
-            problems.extend(plugin_errors);
+        settings_needed = true;
+        if plugins.is_empty() {
             problems.push(format!(
                 "{} enables no plugin {} (the au skills), and the repo's .claude settings do not \
-                 either; install it in this profile (`{}claude plugin install \
+                 either; install it in this profile (`{profile}claude plugin install \
                  autobahn-skills@autobahn`)",
-                settings.display(),
+                user_settings.display(),
                 LEAD_PLUGINS[0],
-                env.config_dir
-                    .as_ref()
-                    .map(|d| format!("CLAUDE_CONFIG_DIR={} ", d.display()))
-                    .unwrap_or_default(),
             ));
+        } else {
+            for (k, (_, f)) in &plugins {
+                problems.push(format!(
+                    "plugin {k} (the au skills) is set to false in {}, the last settings file \
+                     read for {} that sets it; set it to true there",
+                    f.display(),
+                    repo.display(),
+                ));
+            }
         }
+    }
+    if settings_needed {
+        problems.splice(0..0, settings_errors);
     }
     if problems.is_empty() {
         Check::new(
@@ -1743,44 +1989,6 @@ mod tools_tests {
     }
 
     #[test]
-    fn worktree_reads_main_checkout_servers_and_parent_mcp_json() {
-        let w = w();
-        let e = env(&w.home, None);
-        let main = w.home.join("main");
-        let gitdir = main.join(".git/worktrees/wt");
-        let parent = w.home.join("parent");
-        let wt = parent.join("wt");
-        std::fs::create_dir_all(&gitdir).unwrap();
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
-        let main_canon = std::fs::canonicalize(&main).unwrap();
-        let mut projects = Map::new();
-        projects.insert(
-            main_canon.to_str().unwrap().into(),
-            serde_json::json!({"mcpServers": {"autobahn": def()}}),
-        );
-        std::fs::write(
-            w.home.join(".claude.json"),
-            serde_json::json!({ "projects": projects }).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            parent.join(".mcp.json"),
-            serde_json::json!({"mcpServers": {"autobahn-client": def()}}).to_string(),
-        )
-        .unwrap();
-        plugin(
-            &w.home.join(".claude/settings.json"),
-            "autobahn-skills@autobahn",
-            true,
-        );
-        let c = tools(&project(&wt, &["claude"]), &e);
-        assert_eq!(c.state, State::Ok, "{c:?}");
-        assert!(!c.detail.contains(SECRET), "{c:?}");
-    }
-
-    #[test]
     fn disabled_servers_and_repo_plugin_false_fail() {
         let w = w();
         let e = env(&w.home, None);
@@ -1807,7 +2015,7 @@ mod tools_tests {
         let p = project(&w.repo, &["claude"]);
         let c = tools(&p, &e);
         assert_eq!(c.state, State::Fail, "{c:?}");
-        assert!(c.detail.contains("no MCP server autobahn-client "), "{c:?}");
+        assert!(c.detail.contains("autobahn-client is disabled"), "{c:?}");
         assert!(!c.detail.contains(SECRET), "{c:?}");
 
         // Without disabledMcpServers, both tools are ok until repo settings
@@ -1829,9 +2037,569 @@ mod tools_tests {
         let c = tools(&p, &e);
         assert_eq!(c.state, State::Fail, "{c:?}");
         assert!(
-            c.detail.contains("enables no plugin autobahn-skills"),
+            c.detail
+                .contains("autobahn-skills@autobahn (the au skills) is set to false"),
             "{c:?}"
         );
         assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    //! AB-5290: the entry Claude Code 2.1.358 reads for a linked worktree,
+    //! a worktree of a bare repository and a subdirectory of a checkout,
+    //! on real git repositories. Each case has one config the old check
+    //! passed and the CLI does not load (a false pass) and one it failed
+    //! and the CLI loads (a false fail).
+    use super::*;
+
+    const SECRET: &str = "fake-secret-in-a-definition";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = crate::hygiene::git_command(dir, args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    struct W {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    impl W {
+        fn new() -> W {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            let home = root.join("home");
+            std::fs::create_dir_all(home.join(".claude")).unwrap();
+            W {
+                _tmp: tmp,
+                root,
+                home,
+            }
+        }
+
+        /// A checkout at `<root>/<name>` with one commit.
+        fn checkout(&self, name: &str) -> PathBuf {
+            let d = self.root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            git(&d, &["init", "-q", "-b", "main"]);
+            git(&d, &["config", "user.name", "t"]);
+            git(&d, &["config", "user.email", "t@example.com"]);
+            git(&d, &["commit", "-q", "--allow-empty", "-m", "i"]);
+            d
+        }
+
+        fn env(&self) -> LeadEnv {
+            LeadEnv {
+                config_dir: None,
+                home: Some(self.home.clone()),
+                oauth_token: false,
+                keychain: false,
+            }
+        }
+
+        fn check(&self, repo: &Path) -> Check {
+            let p = LeadProject {
+                repo: repo.to_path_buf(),
+                command: vec!["claude".into()],
+                ..toml::from_str("repo = \"/r\"").unwrap()
+            };
+            let c = tools(&p, &self.env());
+            assert!(!c.detail.contains(SECRET), "{c:?}");
+            c
+        }
+
+        /// The global config: `user` servers at user scope, and each
+        /// `(folder, entry)` under `projects`.
+        fn global(&self, user: &[&str], entries: &[(&Path, Value)]) {
+            let mut projects = Map::new();
+            for (k, v) in entries {
+                projects.insert(k.to_str().unwrap().into(), v.clone());
+            }
+            std::fs::write(
+                self.home.join(".claude.json"),
+                serde_json::json!({"mcpServers": servers(user), "projects": projects})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+
+        fn user_plugin(&self) {
+            plugin(&self.home.join(".claude/settings.json"), Some(true));
+        }
+    }
+
+    fn servers(names: &[&str]) -> Value {
+        let mut m = Map::new();
+        for n in names {
+            m.insert(
+                n.to_string(),
+                serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp",
+                    "headers": {"Authorization": format!("Bearer {SECRET}")}}),
+            );
+        }
+        Value::Object(m)
+    }
+
+    fn both() -> Value {
+        serde_json::json!({"mcpServers": servers(&["autobahn", "autobahn-client"])})
+    }
+
+    /// `enabledPlugins` in `file`: the plugin on, off, or absent.
+    fn plugin(file: &Path, on: Option<bool>) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let enabled = match on {
+            Some(v) => serde_json::json!({"autobahn-skills@autobahn": v}),
+            None => serde_json::json!({}),
+        };
+        std::fs::write(
+            file,
+            serde_json::json!({"enabledPlugins": enabled, "env": {"T": SECRET}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn local(dir: &Path) -> PathBuf {
+        dir.join(".claude/settings.local.json")
+    }
+
+    #[track_caller]
+    fn assert_state(c: &Check, s: State) {
+        assert_eq!(c.state, s, "{c:?}");
+    }
+
+    /// A linked worktree `<root>/wt` of the checkout `<root>/main`: the
+    /// world, the worktree and the key.
+    fn linked() -> (W, PathBuf, PathBuf) {
+        let w = W::new();
+        let main = w.checkout("main");
+        let wt = w.root.join("wt");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        (w, wt, main)
+    }
+
+    /// A worktree `<root>/wt` of the bare repository
+    /// `<root>/proj/repo.git`: the world, the worktree and the key.
+    fn bare() -> (W, PathBuf, PathBuf) {
+        let w = W::new();
+        let src = w.checkout("src");
+        let proj = w.root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let bare = proj.join("repo.git");
+        git(
+            &w.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let wt = w.root.join("wt");
+        git(
+            &bare,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        (w, wt, bare)
+    }
+
+    /// The folder `crates/x` of the checkout `<root>/root`: the world, the
+    /// folder and the key.
+    fn subdir() -> (W, PathBuf, PathBuf) {
+        let w = W::new();
+        let root = w.checkout("root");
+        let sub = root.join("crates/x");
+        std::fs::create_dir_all(&sub).unwrap();
+        (w, sub, root)
+    }
+
+    type Layout = fn() -> (W, PathBuf, PathBuf);
+
+    #[test]
+    fn the_key_is_the_one_the_cli_uses() {
+        for f in [linked as Layout, bare, subdir] {
+            let (_w, repo, key) = f();
+            assert_eq!(project_key(&repo), key);
+        }
+    }
+
+    /// False pass: the servers are under the repo's own entry (or, for a
+    /// bare repository, the folder holding it), which the CLI ignores.
+    fn servers_elsewhere_fail(f: Layout, other: fn(&Path, &Path) -> PathBuf) {
+        let (w, repo, key) = f();
+        w.user_plugin();
+        let other = other(&repo, &key);
+        w.global(&[], &[(&other, both()), (&key, serde_json::json!({}))]);
+        assert_state(&w.check(&repo), State::Fail);
+    }
+
+    /// False fail: the servers are under the key's entry, and the repo's
+    /// own entry, which the CLI ignores, disables one.
+    fn servers_under_the_key_pass(f: Layout) {
+        let (w, repo, key) = f();
+        w.user_plugin();
+        w.global(
+            &[],
+            &[
+                (&key, both()),
+                (
+                    &repo,
+                    serde_json::json!({"disabledMcpServers": ["autobahn"]}),
+                ),
+            ],
+        );
+        assert_state(&w.check(&repo), State::Ok);
+    }
+
+    /// False pass: the key's entry disables a user-scope server.
+    fn disabled_under_the_key_fails(f: Layout) {
+        let (w, repo, key) = f();
+        w.user_plugin();
+        w.global(
+            &["autobahn", "autobahn-client"],
+            &[(
+                &key,
+                serde_json::json!({"disabledMcpServers": ["autobahn-client"]}),
+            )],
+        );
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(
+            c.detail.contains("autobahn-client is disabled")
+                && c.detail.contains(key.to_str().unwrap()),
+            "{c:?}"
+        );
+    }
+
+    /// False fail: only the key's settings.local.json enables the plugin.
+    fn local_settings_of_the_key_pass(f: Layout) {
+        let (w, repo, key) = f();
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&local(&key), Some(true));
+        assert_state(&w.check(&repo), State::Ok);
+    }
+
+    /// False pass: the key's settings.local.json turns off the plugin the
+    /// repo's own enables; the key's copy is read last.
+    fn local_settings_of_the_key_override(f: Layout) {
+        let (w, repo, key) = f();
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&local(&repo), Some(true));
+        plugin(&local(&key), Some(false));
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(
+            c.detail.contains(&local(&key).display().to_string()),
+            "{c:?}"
+        );
+    }
+
+    fn own(repo: &Path, _key: &Path) -> PathBuf {
+        repo.to_path_buf()
+    }
+
+    #[test]
+    fn linked_worktree_servers_under_its_own_entry_fail() {
+        servers_elsewhere_fail(linked, own);
+    }
+    #[test]
+    fn linked_worktree_servers_under_the_main_checkout_pass() {
+        servers_under_the_key_pass(linked);
+    }
+    #[test]
+    fn linked_worktree_disabled_under_the_main_checkout_fails() {
+        disabled_under_the_key_fails(linked);
+    }
+    #[test]
+    fn linked_worktree_main_checkout_local_settings_pass() {
+        local_settings_of_the_key_pass(linked);
+    }
+    #[test]
+    fn linked_worktree_main_checkout_local_settings_override() {
+        local_settings_of_the_key_override(linked);
+    }
+
+    /// The main checkout's settings.json is not read for a worktree.
+    #[test]
+    fn linked_worktree_main_checkout_settings_json_is_not_read() {
+        let (w, repo, key) = linked();
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&key.join(".claude/settings.json"), Some(true));
+        assert_state(&w.check(&repo), State::Fail);
+    }
+
+    #[test]
+    fn bare_worktree_servers_under_the_bare_parent_fail() {
+        servers_elsewhere_fail(bare, |_, key| key.parent().unwrap().to_path_buf());
+    }
+    #[test]
+    fn bare_worktree_servers_under_its_own_entry_fail() {
+        servers_elsewhere_fail(bare, own);
+    }
+    #[test]
+    fn bare_worktree_servers_under_the_bare_directory_pass() {
+        servers_under_the_key_pass(bare);
+    }
+    #[test]
+    fn bare_worktree_disabled_under_the_bare_directory_fails() {
+        disabled_under_the_key_fails(bare);
+    }
+    #[test]
+    fn bare_worktree_bare_directory_local_settings_pass() {
+        local_settings_of_the_key_pass(bare);
+    }
+    #[test]
+    fn bare_worktree_bare_directory_local_settings_override() {
+        local_settings_of_the_key_override(bare);
+    }
+
+    #[test]
+    fn subdirectory_servers_under_its_own_entry_fail() {
+        servers_elsewhere_fail(subdir, own);
+    }
+    #[test]
+    fn subdirectory_servers_under_the_root_pass() {
+        servers_under_the_key_pass(subdir);
+    }
+    #[test]
+    fn subdirectory_disabled_under_the_root_fails() {
+        disabled_under_the_key_fails(subdir);
+    }
+    #[test]
+    fn subdirectory_root_local_settings_pass() {
+        local_settings_of_the_key_pass(subdir);
+    }
+    #[test]
+    fn subdirectory_root_local_settings_override() {
+        local_settings_of_the_key_override(subdir);
+    }
+
+    /// A `.mcp.json` in a folder above the worktree counts (AB-4148), with
+    /// the main checkout's entry for the other server.
+    #[test]
+    fn linked_worktree_reads_a_parent_mcp_json() {
+        let (w, wt, main) = linked();
+        w.user_plugin();
+        w.global(
+            &[],
+            &[(
+                &main,
+                serde_json::json!({"mcpServers": servers(&["autobahn"])}),
+            )],
+        );
+        assert_state(&w.check(&wt), State::Fail);
+        std::fs::write(
+            w.root.join(".mcp.json"),
+            serde_json::json!({"mcpServers": servers(&["autobahn-client"])}).to_string(),
+        )
+        .unwrap();
+        assert_state(&w.check(&wt), State::Ok);
+    }
+
+    /// A worktree moved without `git worktree repair`: its gitdir still
+    /// points at the old folder, and the CLI used the moved folder.
+    #[test]
+    fn a_moved_worktree_uses_its_own_folder() {
+        let w = W::new();
+        let main = w.checkout("main");
+        let old = w.root.join("old");
+        git(&main, &["worktree", "add", "-q", "-b", "wt", old.to_str().unwrap()]);
+        let moved = w.root.join("moved");
+        std::fs::rename(&old, &moved).unwrap();
+        assert_eq!(project_key(&moved), moved);
+        w.user_plugin();
+        w.global(&[], &[(&main, both())]);
+        assert_state(&w.check(&moved), State::Fail);
+        w.global(&[], &[(&moved, both())]);
+        assert_state(&w.check(&moved), State::Ok);
+    }
+
+    /// The project and local settings' precedence: the local file wins.
+    #[test]
+    fn local_settings_override_project_settings() {
+        let w = W::new();
+        let repo = w.checkout("repo");
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&repo.join(".claude/settings.json"), Some(true));
+        plugin(&local(&repo), Some(false));
+        assert_state(&w.check(&repo), State::Fail);
+        plugin(&repo.join(".claude/settings.json"), Some(false));
+        plugin(&local(&repo), Some(true));
+        assert_state(&w.check(&repo), State::Ok);
+        // And the project settings override the user's.
+        w.user_plugin();
+        plugin(&repo.join(".claude/settings.json"), Some(false));
+        std::fs::remove_file(local(&repo)).unwrap();
+        assert_state(&w.check(&repo), State::Fail);
+    }
+
+    /// Item 3: a server listed in `disabledMcpjsonServers` (the project's
+    /// entry or a local settings file) is off when it comes from
+    /// `.mcp.json`, and one named in `deniedMcpServers` is off at any
+    /// scope. Each failure says so and names the file.
+    #[test]
+    fn mcpjson_disabled_and_denied_servers_are_off() {
+        let w = W::new();
+        let repo = w.checkout("repo");
+        w.user_plugin();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": servers(&["autobahn", "autobahn-client"])})
+                .to_string(),
+        )
+        .unwrap();
+        w.global(&[], &[]);
+        assert_state(&w.check(&repo), State::Ok);
+        let global = w.home.join(".claude.json");
+        w.global(
+            &[],
+            &[(
+                &repo,
+                serde_json::json!({"disabledMcpjsonServers": ["autobahn"]}),
+            )],
+        );
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        for want in [
+            "autobahn is disabled",
+            "disabledMcpjsonServers",
+            &global.display().to_string(),
+            repo.to_str().unwrap(),
+        ] {
+            assert!(c.detail.contains(want), "{want}: {c:?}");
+        }
+        assert!(!c.detail.contains("claude mcp add"), "{c:?}");
+        // Not for a user-scope server of that name.
+        w.global(
+            &["autobahn"],
+            &[(
+                &repo,
+                serde_json::json!({"disabledMcpjsonServers": ["autobahn"]}),
+            )],
+        );
+        assert_state(&w.check(&repo), State::Ok);
+
+        // In settings.local.json.
+        w.global(&[], &[]);
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            local(&repo),
+            serde_json::json!({"disabledMcpjsonServers": ["autobahn-client"]}).to_string(),
+        )
+        .unwrap();
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(
+            c.detail.contains("autobahn-client is disabled")
+                && c.detail.contains(&local(&repo).display().to_string()),
+            "{c:?}"
+        );
+        std::fs::remove_file(local(&repo)).unwrap();
+
+        // deniedMcpServers in the repo's settings.json, for a user-scope
+        // server.
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        let project = repo.join(".claude/settings.json");
+        std::fs::write(
+            &project,
+            serde_json::json!({"deniedMcpServers": [{"serverName": "autobahn"},
+                {"serverUrl": "https://x.invalid/*"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(
+            c.detail.contains("autobahn is denied")
+                && c.detail.contains("deniedMcpServers")
+                && c.detail.contains(&project.display().to_string()),
+            "{c:?}"
+        );
+    }
+
+    /// Item 4: a server disabled for the project and a plugin set to
+    /// false are reported as such, with the key and the file, not as
+    /// missing with the advice to add or install them.
+    #[test]
+    fn a_disabled_server_or_plugin_is_named_as_disabled() {
+        let w = W::new();
+        let repo = w.checkout("repo");
+        w.user_plugin();
+        let global = w.home.join(".claude.json");
+        w.global(
+            &["autobahn", "autobahn-client"],
+            &[(
+                &repo,
+                serde_json::json!({"disabledMcpServers": ["autobahn-client"]}),
+            )],
+        );
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        for want in [
+            "autobahn-client is disabled",
+            "disabledMcpServers",
+            &global.display().to_string(),
+            repo.to_str().unwrap(),
+        ] {
+            assert!(c.detail.contains(want), "{want}: {c:?}");
+        }
+        assert!(!c.detail.contains("claude mcp add"), "{c:?}");
+
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        let project = repo.join(".claude/settings.json");
+        plugin(&project, Some(false));
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(
+            c.detail
+                .contains("autobahn-skills@autobahn (the au skills) is set to false")
+                && c.detail.contains(&project.display().to_string()),
+            "{c:?}"
+        );
+        assert!(!c.detail.contains("claude plugin install"), "{c:?}");
+    }
+
+    /// Item 5: an unrelated project's entry of an unusual shape does not
+    /// fail the global config, and the project's own entry is read as
+    /// far as it has the shape expected.
+    #[test]
+    fn unusual_project_entries_are_accepted() {
+        let w = W::new();
+        let repo = w.checkout("repo");
+        w.user_plugin();
+        let a = w.root.join("a");
+        let b = w.root.join("b");
+        let c_ = w.root.join("c");
+        let d = w.root.join("d");
+        w.global(
+            &["autobahn", "autobahn-client"],
+            &[
+                (&a, serde_json::json!({"mcpServers": []})),
+                (&b, serde_json::json!({"disabledMcpServers": [null]})),
+                (&c_, serde_json::json!("x")),
+                (&d, Value::Null),
+            ],
+        );
+        assert_state(&w.check(&repo), State::Ok);
+        w.global(
+            &["autobahn", "autobahn-client"],
+            &[(
+                &repo,
+                serde_json::json!({"mcpServers": [], "disabledMcpServers": [null, "autobahn", 3]}),
+            )],
+        );
+        let c = w.check(&repo);
+        assert_state(&c, State::Fail);
+        assert!(c.detail.contains("autobahn is disabled"), "{c:?}");
     }
 }
