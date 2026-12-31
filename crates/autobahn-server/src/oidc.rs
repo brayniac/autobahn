@@ -379,9 +379,10 @@ impl Provider {
     }
 }
 
-/// Refuses a discovery document that names another issuer, or, for an
-/// issuer that is not http, a token endpoint or JWKS that is not https.
-/// Schemes are compared parsed, so `HTTPS://` counts as https.
+/// Refuses a discovery document that names another issuer, or an endpoint
+/// that is neither https nor, for an http issuer, http on a loopback host.
+/// Schemes are compared parsed, so `HTTPS://` counts as https. The loopback
+/// rule is the config check's (`signin::is_loopback`).
 fn check_discovery(issuer: &str, d: &Discovery) -> Result<(), Error> {
     if d.issuer != issuer {
         return Err(Error::Provider(format!(
@@ -389,16 +390,27 @@ fn check_discovery(issuer: &str, d: &Discovery) -> Result<(), Error> {
             d.issuer, issuer
         )));
     }
-    if scheme(issuer) != Some("http".into()) {
-        for (key, url) in [
-            ("token_endpoint", &d.token_endpoint),
-            ("jwks_uri", &d.jwks_uri),
-        ] {
-            if scheme(url) != Some("https".into()) {
-                return Err(Error::Provider(format!(
-                    "discovery's {key} {url:?} is not https"
-                )));
-            }
+    let http_issuer = scheme(issuer) == Some("http".into());
+    for (key, url) in [
+        ("authorization_endpoint", &d.authorization_endpoint),
+        ("token_endpoint", &d.token_endpoint),
+        ("jwks_uri", &d.jwks_uri),
+    ] {
+        let parsed = reqwest::Url::parse(url).ok();
+        let ok = match parsed.as_ref().map(|u| u.scheme()) {
+            Some("https") => true,
+            Some("http") => http_issuer && parsed.as_ref().is_some_and(crate::signin::is_loopback),
+            _ => false,
+        };
+        if !ok {
+            let why = if http_issuer {
+                "neither https nor http on a loopback host"
+            } else {
+                "not https"
+            };
+            return Err(Error::Provider(format!(
+                "discovery's {key} {url:?} is {why}"
+            )));
         }
     }
     Ok(())
@@ -629,12 +641,13 @@ mod tests {
             "http://www.example/certs",
         );
         assert!(check_discovery(i, &d).is_err(), "http jwks_uri");
-        // An http issuer, as in the tests' fake provider, may use http.
+        // An http issuer, as in the tests' fake provider, may use http on a
+        // loopback host.
         let i = "http://127.0.0.1:9";
         let d = discovery(i, "http://127.0.0.1:9/token", "http://127.0.0.1:9/jwks");
         assert!(check_discovery(i, &d).is_ok());
         // And the issuer must be the configured one.
-        let d = discovery("http://127.0.0.1:8", "http://x/token", "http://x/jwks");
+        let d = discovery("http://127.0.0.1:8", "https://x/token", "https://x/jwks");
         assert!(check_discovery(i, &d).is_err());
     }
 
@@ -661,5 +674,83 @@ mod tests {
             "https://idp.example.test/jwks",
         );
         assert!(check_discovery(i, &d).is_ok());
+    }
+
+    /// A discovery document for `issuer` naming the three endpoints.
+    fn endpoints(issuer: &str, auth: &str, token: &str, jwks: &str) -> Discovery {
+        Discovery {
+            issuer: issuer.into(),
+            authorization_endpoint: auth.into(),
+            token_endpoint: token.into(),
+            jwks_uri: jwks.into(),
+        }
+    }
+
+    #[test]
+    fn https_issuer_needs_https_authorization_endpoint() {
+        // The browser would carry state, nonce and the PKCE challenge there.
+        let i = "https://idp.example.test";
+        let d = endpoints(
+            i,
+            "http://idp.example.test/auth",
+            "https://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        let e = check_discovery(i, &d).unwrap_err();
+        assert!(
+            matches!(&e, Error::Provider(m) if m.contains("authorization_endpoint")),
+            "{e}"
+        );
+        // Not even on loopback: only an http issuer may use http.
+        let d = endpoints(
+            i,
+            "http://127.0.0.1/auth",
+            "https://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_err());
+        let d = endpoints(
+            i,
+            "https://idp.example.test/auth",
+            "https://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_ok());
+    }
+
+    #[test]
+    fn loopback_issuer_endpoints_are_https_or_loopback_http() {
+        let i = "http://127.0.0.1:9";
+        let lo = [
+            "http://127.0.0.1:9/a",
+            "http://localhost:8/b",
+            "http://[::1]/c",
+        ];
+        let d = endpoints(i, lo[0], lo[1], lo[2]);
+        assert!(check_discovery(i, &d).is_ok(), "http on loopback");
+        let d = endpoints(
+            i,
+            "https://idp.example.test/auth",
+            "https://idp.example.test/token",
+            "https://idp.example.test/jwks",
+        );
+        assert!(check_discovery(i, &d).is_ok(), "https anywhere");
+        for (n, key) in ["authorization_endpoint", "token_endpoint", "jwks_uri"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut urls = lo;
+            urls[n] = "http://idp.example.test/x";
+            let d = endpoints(i, urls[0], urls[1], urls[2]);
+            let e = check_discovery(i, &d).unwrap_err();
+            assert!(
+                matches!(&e, Error::Provider(m) if m.contains(key)),
+                "{key}: {e}"
+            );
+            // A name that only starts like a loopback one is not loopback.
+            urls[n] = "http://localhost.example.test/x";
+            let d = endpoints(i, urls[0], urls[1], urls[2]);
+            assert!(check_discovery(i, &d).is_err(), "{key}");
+        }
     }
 }

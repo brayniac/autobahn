@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
+  view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
+  4): a Waiting band ("Needs you" — tasks waiting for a person and every
+  task with an open owner question, closed ones too — then "Blocked")
+  above a strip of inbox, backlog, research, ready, development,
+  measuring, review and merge, each with 20 rows and a "+N more" link to
+  `?stage=`, and a count of tasks done in the period. A task with only
+  the `needs-owner` label is not listed, only counted as needing
+  conversion. The board is at `?view=board`; a URL with `?state=` or
+  `?proposed=` and no `?view=` still opens the board, so existing links
+  keep working. An unknown `?view=` or `?stage=` shows a note. The
+  workstream label on a task page and the workstream legend on the
+  pipeline now open the pipeline filtered to that workstream, not the
+  board; the legend under `?view=board` and the board's cards keep to the
+  board.
 - autobahn-client: a dispatch refused because no remote of the checkout
   fetches from the repository of the task's latest handoff names the
   handoff (id, author, time), its repository and the project's, and says
@@ -50,13 +65,21 @@ package when that version is new.
   left open does not hold the lease for good. A message stamped after now
   does not count, nor hides the earlier ones. A subagent call the server
   does not answer stops the later subagents but not the session's own
-  stream, so a dead server costs two retry budgets at most, not one per
-  subagent, and the next call records what was left.
+  stream, so a dead server costs two retry budgets at most for each
+  session recorded, not one per subagent (a default call that switches
+  after `/clear` records two sessions, so four), and the next call records
+  what was left.
   `record_lead_usage`'s result gains
   `lease_renewed`. autobahn-skills goes to 0.4.29: lead-resume's "Keeping
   the lease" says what the client renews and its bound; `renew_lead`
   before a merge, `select_attempt` and `dispatch`, after a long wait and on
   `lease_renewed: false` once claimed stays.
+- autobahn-server: web sign-in refuses a discovery document whose
+  `authorization_endpoint` is not https, as it already did for the token
+  endpoint and JWKS. For a loopback http issuer, each of the three endpoints
+  must now be https or http on a loopback host; before, none was checked, so
+  the client secret could be sent in clear to an http token endpoint on
+  another host (AB-4566).
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
@@ -86,6 +109,16 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a worker that fails on its own, by exiting with a
+  failing status or by being stopped after a failing result, and whose
+  last Claude Code result event in its stream (`trajectory_stdout`)
+  reports an error, such as a reached model limit, has that text added to
+  its job error: `worker exited with exit status: 1: You've hit your limit
+  …` (AB-4295). The text is made one line, with control characters removed,
+  and cut to 300 characters. `job_status`, the notices and the handoff's
+  "did not finish cleanly" line show it. It decides nothing: the API-credit
+  guard reads the job error without it, so a job that only quotes the
+  credit error does not exhaust the credit.
 
 ## 0.1.37 - 2026-12-30
 

@@ -102,8 +102,9 @@ pub struct TaskBrief {
     /// see the same field on the full task. Without the detail, for size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
-    /// Whether the owner must act: an open owner question, or an open task
-    /// labelled needs-owner. Set with `stage`.
+    /// Whether the task is flagged for the owner: an open owner question,
+    /// or an open task labelled needs-owner (with no open question, the
+    /// lead's to convert). Set with `stage`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_owner: Option<bool>,
     /// The first 200 characters of the body.
