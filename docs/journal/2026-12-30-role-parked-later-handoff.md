@@ -82,4 +82,14 @@ job".
 
 ## Verification
 
-Outcome open: the tests have not been run yet.
+Outcome open. On 2026-12-31, at a load average of 130 to 470 on the build
+machine, `cargo test --locked -p autobahn-client` passed the new unit tests
+in `src/experiment.rs` once the fake backend kept each note's text (commit
+665f6524). The failures in `tests/dispatch.rs` (idle stop, `extend_job`,
+`gc`, supervisor handoffs), `tests/notices.rs` (broken pipe) and
+`tests/sandbox.rs` were timeouts and host faults in tests this change does
+not touch, and they have not been run again on an idle machine.
+`-p autobahn-server` passed every binary up to `tests/cli.rs`, where
+`roles_are_set_at_token_create_and_by_actor_role` failed on a token create,
+which this change does not touch. The binaries after it, `tests/roles.rs`
+among them, and the mutations have not been run yet.
