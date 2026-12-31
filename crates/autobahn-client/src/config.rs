@@ -2366,6 +2366,8 @@ mod tests {
             .subscriptions["a"];
         assert_eq!(s.pacing(), Pacing::Linear);
         assert_eq!(s.burn_window_hours(), 6.5);
+        let s = &parse("[subscriptions.a]\nautomatic_share = 0.25\n").subscriptions["a"];
+        assert_eq!(s.automatic_share(), 0.25);
     }
 
     #[test]
@@ -3038,6 +3040,14 @@ mod tests {
             "#,
         )
         .unwrap();
+        assert_eq!(cfg.server.as_deref(), Some("http://x"));
+        let w = &cfg.workers["pi-local"];
+        assert_eq!(
+            (w.agent.as_str(), w.model.as_deref()),
+            ("pi", Some("qwen3-coder"))
+        );
+        assert!(w.headless);
+        assert_eq!(w.command, ["pi", "-p", "--model", "{model}", "{prompt}"]);
         assert_eq!(cfg.dispatch_policy, None);
         assert!(cfg.check_dispatch("pi-local").is_ok());
         assert!(cfg.check_dispatch("nope").is_err());
@@ -3272,6 +3282,8 @@ mod tests {
         assert_eq!(cfg.sweep.engines, ["my-engine"]);
         let cfg: Config = toml::from_str("[sweep]\nkeep = []\n").unwrap();
         assert!(cfg.sweep.keep.is_empty());
+        let cfg: Config = toml::from_str("[sweep]\nkeep = [\"my-daemon\"]\n").unwrap();
+        assert_eq!(cfg.sweep.keep, ["my-daemon"]);
         assert!(toml::from_str::<Config>("[sweep]\nkept = []\n").is_err());
     }
 
