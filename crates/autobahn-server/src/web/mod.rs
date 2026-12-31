@@ -32,6 +32,7 @@ use axum::{Extension, Router};
 use serde::Deserialize;
 
 use crate::error::Error;
+use crate::event_summary::event_summary;
 use crate::model::{
     Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, TaskState, Workstream, ts,
 };
@@ -465,6 +466,8 @@ struct EventView {
     task: Option<String>,
     /// (project key, path) of the doc the event is about.
     doc: Option<(String, String)>,
+    /// The event in words, from [`event_summary`].
+    summary: String,
     data: String,
 }
 
@@ -473,6 +476,7 @@ impl From<Event> for EventView {
         EventView {
             at: ts::fmt(e.at),
             actor: e.actor.unwrap_or_else(|| "server".into()),
+            summary: event_summary(&e.kind, &e.data),
             kind: e.kind,
             task: e.task,
             doc: e.project.zip(e.doc),
@@ -1719,6 +1723,7 @@ async fn project_data(
                     kind: e.kind,
                     task: e.task,
                     doc: e.doc.map(|(project, path)| app::DocRef { project, path }),
+                    summary: e.summary,
                     data: e.data,
                 }
             })
@@ -2618,6 +2623,7 @@ fn feed_item(e: CatchUpEvent) -> app::ActivityItem {
     app::ActivityItem {
         at: ts::fmt(e.at),
         actor: e.actor.unwrap_or_else(|| "server".into()),
+        summary: event_summary(&e.kind, &e.data),
         kind: e.kind,
         project: e.project,
         task: e.task,
