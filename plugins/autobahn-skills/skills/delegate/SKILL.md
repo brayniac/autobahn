@@ -92,6 +92,12 @@ supply.
    A task that involves SystemsLab experiments also states who submits,
    the instance, the budget and what the handoff must name
    (`references/systemslab.md` in this skill's directory).
+   A task that comes from research names in its body each research doc
+   (`research/<ref>-<slug>`) and arXiv id it rests on, and says to read
+   the doc before designing. The worker may run with `--no-skills`, so
+   the body is the only place it learns that the research exists. A worker
+   without the autobahn MCP tools (pi runs with `--no-mcp`) has no
+   `read_doc`, so paste the doc's "What to try" section into the body.
 
    What the worker can reach depends on client.toml's `[isolation]`
    (`docs/design.md`, "Worker isolation"). Off, the default, the worker

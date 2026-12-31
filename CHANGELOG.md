@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.31): a task that comes from research starts from the
+  research (AB-5855). The `autobahn` skill's "A task that comes from
+  research": when the body or a linked doc cites a `research/<ref>-<slug>`
+  doc or an arXiv id, `read_doc` it before designing and start from its
+  "What to try" section, and `search_knowledge` with the paper's mechanism
+  terms, not the task title; a design that departs from the doc says why in
+  the handoff. `delegate` step 2: a dispatched research-derived task names
+  its doc and arXiv id in the body, since a worker may run with
+  `--no-skills`, and for a worker without the autobahn MCP tools (pi,
+  `--no-mcp`) pastes the doc's "What to try" section. The `research` skill and its reading-task template: each
+  filed task's body has a `## Research` section with the doc path and the
+  arXiv id.
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
