@@ -22,7 +22,7 @@ scan runs, the response ladder, and the threshold and silence settings.
 ## What shipped
 
 - Design note: [docs/stuck-scan.md](../stuck-scan.md).
-- `crates/autobahn-server/migrations/0035_stuck_scan.sql`: three tables.
+- `crates/autobahn-server/migrations/0036_stuck_scan.sql`: three tables.
   `stuck_findings` has at most one open row per (project, detector,
   subject). `stuck_silences` holds the per-project silences. `stuck_scans`
   keeps the newest 100 scans.
@@ -146,7 +146,7 @@ stuck`: 140, 14 and 15 passed.
 `cargo test --locked --workspace --no-fail-fast` ran at a load average of
 100 to 165. It found two failures of this branch's own: the count in
 `event_summary::tests::every_recorded_kind_has_its_summary`, and the
-rollback list in `memory_schema.rs`, which lacked migration 35. Both are
+rollback list in `memory_schema.rs`, which lacked its migration. Both are
 fixed, and the run above passed after the fixes. Every other autobahn-server
 test passed.
 

@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web usage page `/usage` is the spend page
+  (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
+  gains the three heatmaps (they stay on `/` until the overview is
+  slimmed) and `?project=KEY`, which narrows the page, its heatmaps and
+  its scorecard to that project, names the filter as `project: KEY ✕`
+  with a link that clears it, keeps it in the period and JSON links, and
+  offers a project select. An unknown or hidden key shows a note and
+  lists no project. Every note on how the figures are counted (cost,
+  what is not counted, unattributed lead, task spend, cost coverage, the
+  heatmap legend and the scorecard's method) is said once, in a closed
+  "How these numbers are counted" `<details>` under the heading; the
+  By-project and Top-tasks cells show the dollar value, with the share
+  of records with a recorded cost as the cell's title. The project page
+  `/p/{KEY}`'s usage section is one line, `Spend 30 d: $X · N attempts ·
+  N reviews · N lead windows`, linking to `/usage?project=KEY`; its
+  chart, tables, heatmaps and notes are gone, and the period links move
+  under the pipeline's done count, which they also set. Its data carries
+  `usage` as that line (`days`, `total`, the three counts and `href`) in
+  place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
+  unchanged. A repeated `?project=` answers 400. The task page's usage
+  section links the project's spend to `/usage?project=KEY` alone.
 - autobahn-server: a periodic stuck-state scan (AB-4879; `docs/stuck-scan.md`).
   `serve` runs it every `--stuck-scan-minutes` (default 5; 0 turns it off)
   over every active project, with four detectors that read tracker state
@@ -23,7 +44,7 @@ package when that version is new.
   tools `stuck_findings` (the last scan, open findings, silences) and
   `stuck_silence` (silence one detector for a project, with a reason), the
   route `GET /api/stuck`, and the command `autobahn-server stuck`.
-  Migration 0035 adds `stuck_findings`, `stuck_silences` and `stuck_scans`.
+  Migration 0036 adds `stuck_findings`, `stuck_silences` and `stuck_scans`.
   To roll it back without restoring a backup, stop the server and run:
 
   ```sql
@@ -32,9 +53,8 @@ package when that version is new.
   DROP INDEX stuck_findings_project;
   DROP INDEX stuck_findings_open;
   DROP TABLE stuck_findings;
-  DELETE FROM _sqlx_migrations WHERE version = 35;
+  DELETE FROM _sqlx_migrations WHERE version = 36;
   ```
-
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
@@ -71,6 +91,40 @@ package when that version is new.
   get the same refusal and a warning whose fix starts with abandoning the
   group; a group job that cannot look up the project's repositories starts
   without the check, with a note in its `warnings`.
+- A role-parked task is no longer resumed or dispatched with no role after a
+  later handoff (AB-4670). A handoff with no role that repeats or changes the
+  park lines, written by a lead or by a worker running under its own token, no
+  longer lets the resume pass start the task with no role: the pass looks back
+  over the task's handoffs (up to 100, `list_handoffs`' most) for the newest one
+  a role job parked, on any ids, and refuses as for a role that cannot be used,
+  with a note naming both handoffs (a new `RoleMissing` outcome; exit status 1;
+  no try counted). A full window of 100 with neither a role job's park nor a
+  drop is refused too. `dispatch` with no role refuses such a task before its
+  claim, naming the role; an `experiment` task with a full window is refused the
+  same way, and a new group dispatch is refused before `create_group`, so it
+  leaves no open group. The role lasts until it is dropped, also after the resumed job
+  has finished. To let the role go on purpose, a trusted actor that may accept
+  tasks writes a handoff, with no job token, with the line `autobahn-role:
+  none`; the server stores it as `drops_role` (`list_handoffs` returns it), and
+  for a held actor, a worker actor or a job the line is text, as it is in a
+  handoff the server composes from another one (`select_attempt`'s). For the
+  resume pass to dispatch the task with no role, keep the park lines in that
+  handoff. The refusals are the client's, so upgrade every client that resumes
+  or dispatches; a new client on a server without 0035 refuses every role-parked
+  task with no role, and the drop line has no effect until the server is
+  upgraded. `autobahn-client resume --dry-run` now prints the role refusal a
+  pass would give. The experiment skill tells the lead to pass `role` when
+  dispatching a parked task by hand; autobahn-skills goes to 0.4.30. Migration
+  0035 adds `handoffs.drops_role`, default 0, with no backfill. To go back, stop
+  the service, then run on the database as root with sqlite3 and install the
+  previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE handoffs DROP COLUMN drops_role;
+  DELETE FROM _sqlx_migrations WHERE version = 35;
+  COMMIT;
+  ```
 - autobahn-client: after a clean lead end, a task the suspend's own handoff
   doc lists under Next dispatches starts the next lead after
   `min_gap_minutes` when the ended session was not launched for it
@@ -130,6 +184,21 @@ package when that version is new.
   warning. gc runs no git in an own clone whose sandbox is not known or
   cannot start: it keeps the tree and skips its build output. git in a job
   tree runs with `GIT_NO_LAZY_FETCH=1`.
+- autobahn-client: tests only (AB-4316). An audit of every client.toml key,
+  switch and environment variable against a test that reaches it through
+  the parser (`docs/journal/2026-12-30-config-loader-audit.md`) found 23
+  keys that no test parsed with a value it then checked, two copies of the
+  config made after the parse with no test from client.toml text (the
+  sandboxed worker's copy and the job's spec.json), and environment
+  variables no test set: the worker's base allowlist, what `service
+  install` captures, and what the sandbox reads from a worker's
+  environment. Tests now cover each; five variables and the default
+  location of client.toml are left (the journal's "Left to do"). No setting
+  is dropped. The
+  worker's copy leaves out the `skip_serializing` worker fields
+  (`subscription`, `api_credit`, `idle_timeout_minutes`,
+  `result_grace_seconds`, `gateway`, `needs_lease`, `autobahn_mcp_servers`),
+  which nothing in a worker's client reads; the doc comment now says so.
 - autobahn-client: a job supervisor or recovery whose token the server
   refuses (HTTP 401) says so (AB-4042). Before the push, at a release, at
   the side-branch handoff and at recovery's `whoami`, the warning was "the
@@ -145,6 +214,12 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a lead session's exit status is kept when the service
+  stops while it reads the journal for an OOM kill; before, a lead that
+  handed off and then failed could be recorded as ended clean. When
+  `systemd-run` gives no answer or fails without a message, the lead's pane
+  says so, and the log line for a lead outside its own scope also covers
+  leads started by an older client (AB-4114).
 - autobahn-client: a worker that fails on its own, by exiting with a
   failing status or by being stopped after a failing result, and whose
   last Claude Code result event in its stream (`trajectory_stdout`)

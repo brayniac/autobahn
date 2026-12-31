@@ -16,14 +16,10 @@
   };
 </script>
 
-<details class="muted">
-  <summary>How these figures are counted</summary>
-  <p>{scorecard.note}</p>
-</details>
+<!-- How the scorecard is counted is said in /usage's method <details>. -->
 <p class="muted">
   {scorecard.reviewed_attempts} reviewed attempts; {scorecard.unreviewed_attempts}
-  unreviewed, left out of the rates and times. Rows marked "few" have under
-  {scorecard.min_tasks} tasks.
+  unreviewed.
 </p>
 
 {#if scorecard.rows.length === 0}

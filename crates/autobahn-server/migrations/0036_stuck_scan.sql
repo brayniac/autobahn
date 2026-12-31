@@ -52,5 +52,5 @@ CREATE TABLE stuck_scans (
 );
 
 -- Rollback without restoring a backup: stop autobahn-server, drop the three
--- tables, delete this migration's row from _sqlx_migrations (version 35),
+-- tables, delete this migration's row from _sqlx_migrations (version 36),
 -- then start the previous version. The statements are in CHANGELOG.md.

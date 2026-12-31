@@ -216,6 +216,17 @@ one is in a terminal state (`success`, `failure`, `error`, `cancelled`,
 `timeout`). A task that already has a job is refused by `dispatch`, so a
 hand dispatch and the client's check cannot both start one.
 
+Pass `role` to that `dispatch` when a job with a factory role parked the
+task: `list_handoffs` shows the role on the handoff it wrote. A dispatch
+with no role of such a task is refused, also after a later handoff with no
+role (yours, or a worker's), because it would run the task under the
+worker's own token. To let the role go on purpose, write a handoff on the
+task yourself, with your own token and not a worker's, with the line
+`autobahn-role: none`; a held actor's, a worker actor's or a job's line does
+not count. Keep the task's `autobahn-park:` lines in that handoff if the
+client's check is to dispatch the task; without them it skips the task, and
+you dispatch it yourself.
+
 ## Completing
 
 The lead reviews the attempt for method with

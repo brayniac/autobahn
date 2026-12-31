@@ -35,7 +35,11 @@
 //!    dispatch the role ([`Backend::role_refusal`]), the task is
 //!    [`Outcome::RoleRefused`]: no try is counted, nothing is claimed or
 //!    started, and it gets one progress note per parked handoff
-//!    (docs/design.md, "Resuming a parked role job").
+//!    (docs/design.md, "Resuming a parked role job"). A latest handoff with
+//!    no role does not end a role: when an earlier one was parked by a role
+//!    job, with no handoff that drops the role on purpose since
+//!    ([`parked_role`]), the task is [`Outcome::RoleMissing`], refused the
+//!    same way.
 //!
 //! A note is recorded as sent only after `log_progress` succeeds, so a
 //! failed note is sent again on the next pass. A failure on one task
@@ -57,7 +61,10 @@ pub const LABEL: &str = "experiment";
 
 // The park-line format is shared with the server, whose `lead_demand`
 // reads parked handoffs too.
-pub use autobahn_types::experiment::{PARK_PREFIX, is_experiment_id, parked_experiments};
+use autobahn_types::Handoff;
+pub use autobahn_types::experiment::{
+    DROP_ROLE_LINE, PARK_PREFIX, has_drop_role_line, is_experiment_id, parked_experiments,
+};
 
 /// Dispatches per parked handoff before [`resume`] leaves the task to the
 /// lead.
@@ -234,6 +241,67 @@ pub(crate) fn run_with_timeout(
     }
 }
 
+/// How many of a task's handoffs [`parked_role`] reads: the most
+/// `list_handoffs` returns in one call.
+pub const ROLE_LOOKBACK: usize = 100;
+
+/// The factory role a task's handoffs say a dispatch of it needs
+/// ([`parked_role`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParkedRole {
+    /// No role job parked the task since the last handoff that drops the
+    /// role, if any.
+    None,
+    /// `handoff`, written by a job with `role`, parks the task, and no later
+    /// handoff drops the role.
+    Role { role: String, handoff: String },
+    /// [`ROLE_LOOKBACK`] handoffs, the most one call returns, were read and
+    /// none either parks from a role job or drops the role, so an older one
+    /// might.
+    Unknown { read: usize },
+}
+
+/// The role a task's handoffs (newest first, as `list_handoffs` returns
+/// them) say its next dispatch needs (docs/design.md, "Resuming a parked
+/// role job"). The newest handoff that parks (has park lines, any ids) and
+/// was written by a job with a role names it, unless a handoff as new or
+/// newer drops the role (`drops_role`, which the server sets only for a
+/// trusted actor that may accept tasks, writing with no job token). The ids
+/// do not matter: a later handoff that parks on other ids, or that parks on
+/// none, does not end the role. A full window with neither is
+/// [`ParkedRole::Unknown`].
+pub fn parked_role(handoffs: &[Handoff]) -> ParkedRole {
+    for h in handoffs {
+        if h.drops_role {
+            return ParkedRole::None;
+        }
+        if let Some(role) = &h.role
+            && !parked_experiments(&h.body).is_empty()
+        {
+            return ParkedRole::Role {
+                role: role.clone(),
+                handoff: h.id.clone(),
+            };
+        }
+    }
+    if handoffs.len() >= ROLE_LOOKBACK {
+        ParkedRole::Unknown {
+            read: handoffs.len(),
+        }
+    } else {
+        ParkedRole::None
+    }
+}
+
+/// Why a parked task whose latest handoff has no role still needs one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingRole {
+    /// An earlier handoff, `handoff`, was parked by a job with `role`.
+    Earlier { role: String, handoff: String },
+    /// [`ParkedRole::Unknown`].
+    Unknown { read: usize },
+}
+
 /// A parked task as [`resume`] needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parked {
@@ -244,6 +312,9 @@ pub struct Parked {
     /// The factory role of the job that wrote the parked handoff; the task
     /// is dispatched again with it. None: a job with no role.
     pub role: Option<String>,
+    /// Set when `role` is None but an earlier handoff says the task needs a
+    /// role ([`parked_role`]); the task is then not dispatched.
+    pub missing_role: Option<MissingRole>,
 }
 
 /// [`resume`]'s calls to the server and the dispatcher. A trait so its
@@ -326,6 +397,80 @@ pub enum Outcome {
         role: String,
         why: String,
     },
+    /// The latest handoff, `handoff`, parks the task with no role, but an
+    /// earlier one says it needs one ([`Parked::missing_role`]). Not
+    /// dispatched; no try counted; one note per parked handoff naming both
+    /// handoffs; `resume` exits 1.
+    RoleMissing {
+        task: String,
+        handoff: String,
+        missing: MissingRole,
+    },
+}
+
+/// The refusal [`resume`] gives a parked task for its role, if any: an
+/// earlier role the latest handoff lacks ([`Outcome::RoleMissing`]), else a
+/// role this caller cannot dispatch ([`Outcome::RoleRefused`]). Also what
+/// [`dry_run`] reports.
+fn role_outcome<B: Backend>(backend: &B, p: &Parked) -> Option<Outcome> {
+    if let Some(m) = &p.missing_role {
+        return Some(Outcome::RoleMissing {
+            task: p.task.clone(),
+            handoff: p.handoff.clone(),
+            missing: m.clone(),
+        });
+    }
+    let role = p.role.as_ref()?;
+    let why = backend.role_refusal(role)?;
+    Some(Outcome::RoleRefused {
+        task: p.task.clone(),
+        role: role.clone(),
+        why,
+    })
+}
+
+/// The progress note for a role refusal of [`role_outcome`] on the parked
+/// handoff `handoff`, and the key [`TaskRecord::noted`] keeps for it.
+fn role_note(o: &Outcome, handoff: &str) -> (String, String) {
+    let note = match o {
+        Outcome::RoleRefused { role, why, .. } => format!(
+            "resume: every parked experiment finished, but the job that parked the task had role \
+             {role}, and this client cannot dispatch it with that role: {why}. Not dispatched; a \
+             parked role job is never resumed without its role. Set the role's token where the \
+             resume pass runs, or dispatch the task with role {role} yourself."
+        ),
+        Outcome::RoleMissing {
+            handoff,
+            missing: MissingRole::Earlier { role, handoff: by },
+            ..
+        } => format!(
+            "resume: every parked experiment finished, but the latest handoff {handoff} parks the \
+             task with no role, and the earlier handoff {by} parked it from a job with role \
+             {role}. Not dispatched; a later handoff does not end a parked job's role. Dispatch \
+             the task with role {role}, or, to let the role go on purpose, have a trusted actor \
+             that is not a worker write a handoff with the line `{DROP_ROLE_LINE}` without a \
+             job token. Keep the `autobahn-park:` lines in that handoff if this pass is to \
+             dispatch the task; without them it is not resumed."
+        ),
+        Outcome::RoleMissing {
+            handoff,
+            missing: MissingRole::Unknown { read },
+            ..
+        } => format!(
+            "resume: every parked experiment finished, but the latest handoff {handoff} parks the \
+             task with no role, and none of its latest {read} handoffs either parks from a role \
+             job or drops the role, so an older one may have had a role. Not dispatched. \
+             Dispatch the task with its role, or have a trusted actor that is not a worker \
+             write a handoff with the line `{DROP_ROLE_LINE}` without a job token; keep the \
+             `autobahn-park:` lines in it if this pass is to dispatch the task."
+        ),
+        _ => unreachable!("not a role outcome: {o:?}"),
+    };
+    let key = match o {
+        Outcome::RoleMissing { .. } => format!("role-missing:{handoff}"),
+        _ => format!("role:{handoff}"),
+    };
+    (note, key)
 }
 
 /// What [`resume`] keeps between runs, per task, in
@@ -345,7 +490,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub tries: BTreeMap<String, u32>,
     /// Notes the lead has been sent: a parked handoff id (stale or given
-    /// up), `unreadable:<handoff id>`, or `role:<handoff id>`.
+    /// up), `unreadable:<handoff id>`, `role:<handoff id>`, or
+    /// `role-missing:<handoff id>`.
     #[serde(default)]
     pub noted: BTreeSet<String>,
     /// Consecutive passes whose experiment states could not be read, per
@@ -521,19 +667,11 @@ pub async fn resume<B: Backend>(
             continue;
         }
         // Also before a try is counted: another client, or this one once
-        // its environment has the role's token, may dispatch it.
-        if let Some(role) = &p.role
-            && let Some(why) = backend.role_refusal(role)
-        {
-            let key = format!("role:{}", p.handoff);
+        // its environment has the role's token, may dispatch it; or the lead
+        // dispatches it with its role.
+        if let Some(o) = role_outcome(backend, &p) {
+            let (note, key) = role_note(&o, &p.handoff);
             if !tr.noted.contains(&key) {
-                let note = format!(
-                    "resume: every parked experiment finished, but the job that parked the task \
-                     had role {role}, and this client cannot dispatch it with that role: {why}. \
-                     Not dispatched; a parked role job is never resumed without its role. Set \
-                     the role's token where the resume pass runs, or dispatch the task with \
-                     role {role} yourself."
-                );
                 if let Err(e) = backend.note(&p.task, &note).await {
                     out.push(Outcome::Error {
                         task: p.task,
@@ -549,11 +687,7 @@ pub async fn resume<B: Backend>(
                     .insert(key);
                 write_record(&dir, &record)?;
             }
-            out.push(Outcome::RoleRefused {
-                task: p.task,
-                role: role.clone(),
-                why,
-            });
+            out.push(o);
             continue;
         }
         // Counted before dispatching, so a run that stops here still counts.
@@ -573,6 +707,39 @@ pub async fn resume<B: Backend>(
         }
     }
     Ok(Some(out))
+}
+
+/// `autobahn-client resume --dry-run`: each parked task's experiment states
+/// ([`Outcome::Waiting`] or [`Outcome::Unreadable`]) and, after it, the role
+/// refusal a pass would give it once they finish ([`Outcome::RoleMissing`]
+/// or [`Outcome::RoleRefused`]), whatever their states. Dispatches nothing,
+/// adds no note and keeps no record.
+pub async fn dry_run<B: Backend>(
+    lab: &dyn Lab,
+    backend: &B,
+    project: &str,
+) -> Result<Vec<Outcome>> {
+    let (parked, errors) = backend.parked(project).await?;
+    let mut out: Vec<Outcome> = errors
+        .into_iter()
+        .map(|(task, error)| Outcome::Error { task, error })
+        .collect();
+    for t in parked {
+        let c = check(lab, &t.experiments);
+        out.push(if c.unreadable.is_empty() {
+            Outcome::Waiting {
+                task: t.task.clone(),
+                pending: c.pending,
+            }
+        } else {
+            Outcome::Unreadable {
+                task: t.task.clone(),
+                errors: c.unreadable,
+            }
+        });
+        out.extend(role_outcome(backend, &t));
+    }
+    Ok(out)
 }
 
 /// [`Backend`] on the autobahn server and this machine's dispatcher.
@@ -609,7 +776,10 @@ impl Backend for Live {
             }
             let h: Value = match self
                 .tracker
-                .call("list_handoffs", json!({ "task": task, "limit": 1 }))
+                .call(
+                    "list_handoffs",
+                    json!({ "task": task, "limit": ROLE_LOOKBACK }),
+                )
                 .await
             {
                 Ok(h) => h,
@@ -618,18 +788,33 @@ impl Backend for Live {
                     continue;
                 }
             };
-            let Some(latest) = h["items"].as_array().and_then(|i| i.first()) else {
+            let items: Vec<Handoff> = match serde_json::from_value(h["items"].clone()) {
+                Ok(i) => i,
+                Err(e) => {
+                    errors.push((task.to_string(), format!("reading handoffs: {e:#}")));
+                    continue;
+                }
+            };
+            let Some(latest) = items.first() else {
                 continue;
             };
-            let experiments = parked_experiments(latest["body"].as_str().unwrap_or(""));
+            let experiments = parked_experiments(&latest.body);
             if experiments.is_empty() {
                 continue;
             }
+            let missing_role = match (&latest.role, parked_role(&items)) {
+                (Some(_), _) | (None, ParkedRole::None) => None,
+                (None, ParkedRole::Role { role, handoff }) => {
+                    Some(MissingRole::Earlier { role, handoff })
+                }
+                (None, ParkedRole::Unknown { read }) => Some(MissingRole::Unknown { read }),
+            };
             out.push(Parked {
                 task: task.to_string(),
-                handoff: latest["id"].as_str().unwrap_or("").to_string(),
+                handoff: latest.id.clone(),
                 experiments,
-                role: latest["role"].as_str().map(str::to_string),
+                role: latest.role.clone(),
+                missing_role,
             });
         }
         Ok((out, errors))
@@ -810,6 +995,22 @@ pub fn describe(project: &str, o: &Outcome) -> String {
         Outcome::RoleRefused { task, role, why } => {
             format!("resume {p}: {task}: not dispatched with role {role}: {why}")
         }
+        Outcome::RoleMissing {
+            task,
+            handoff,
+            missing: MissingRole::Earlier { role, handoff: by },
+        } => format!(
+            "resume {p}: {task}: not dispatched: the latest handoff {handoff} has no role, but \
+             {by} was parked by a job with role {role}"
+        ),
+        Outcome::RoleMissing {
+            task,
+            handoff,
+            missing: MissingRole::Unknown { read },
+        } => format!(
+            "resume {p}: {task}: not dispatched: the latest handoff {handoff} has no role, and \
+             none of the latest {read} handoffs says whether a role job parked the task"
+        ),
     }
 }
 
@@ -822,6 +1023,7 @@ pub fn exit_status(outcomes: &[Outcome]) -> i32 {
             o,
             Outcome::NotDispatched { .. }
                 | Outcome::RoleRefused { .. }
+                | Outcome::RoleMissing { .. }
                 | Outcome::Unreadable { .. }
                 | Outcome::Error { .. }
         )
@@ -856,7 +1058,8 @@ pub fn main(args: &[String]) -> i32 {
         /// directory.
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Print the parked tasks and their experiments' states; dispatch
+        /// Print the parked tasks, their experiments' states, and the role
+        /// refusal a pass would give a task once they finish; dispatch
         /// nothing and keep no record.
         #[arg(long)]
         dry_run: bool,
@@ -965,26 +1168,7 @@ pub fn main(args: &[String]) -> i32 {
             repo_dir,
         };
         if a.dry_run {
-            let (parked, errors) = live.parked(&a.project).await?;
-            let mut out: Vec<Outcome> = errors
-                .into_iter()
-                .map(|(task, error)| Outcome::Error { task, error })
-                .collect();
-            for t in parked {
-                let c = check(&lab, &t.experiments);
-                out.push(if c.unreadable.is_empty() {
-                    Outcome::Waiting {
-                        task: t.task,
-                        pending: c.pending,
-                    }
-                } else {
-                    Outcome::Unreadable {
-                        task: t.task,
-                        errors: c.unreadable,
-                    }
-                });
-            }
-            return Ok(Some(out));
+            return dry_run(&lab, &live, &a.project).await.map(Some);
         }
         resume(&lab, &live, &state_dir, &a.project).await
     };
@@ -1055,6 +1239,85 @@ mod tests {
     }
 
     #[test]
+    fn the_drop_role_line_is_a_line_of_its_own_outside_a_fence() {
+        assert!(has_drop_role_line(&format!(
+            "## Done\n  {DROP_ROLE_LINE}  \n"
+        )));
+        for body in [
+            format!("```\n{DROP_ROLE_LINE}\n```\n"),
+            format!("say `{DROP_ROLE_LINE}`\n"),
+            format!("{DROP_ROLE_LINE}, please\n"),
+            "autobahn-role: integrator\n".to_string(),
+        ] {
+            assert!(!has_drop_role_line(&body), "{body}");
+        }
+    }
+
+    /// A handoff with `id`, `body`, `role` and `drops_role`.
+    fn handoff(id: &str, body: &str, role: Option<&str>, drops_role: bool) -> Handoff {
+        Handoff {
+            id: id.into(),
+            task: "AB-1".into(),
+            author: "alice".into(),
+            body: body.into(),
+            code: None,
+            agent: None,
+            group: None,
+            role: role.map(str::to_string),
+            drops_role,
+            created_at: String::new(),
+        }
+    }
+
+    /// AB-4670: the newest role job's parked handoff names the role, past
+    /// later handoffs with no role, whatever ids they park on or none; a
+    /// handoff that drops the role ends the look; a full window with neither
+    /// is unknown.
+    #[test]
+    fn parked_role_looks_past_later_handoffs_to_a_drop() {
+        let park = |ids: &[&str]| -> String {
+            ids.iter().map(|i| format!("{PARK_PREFIX}{i}\n")).collect()
+        };
+        let role = |h: &str| ParkedRole::Role {
+            role: "experimenter".into(),
+            handoff: h.into(),
+        };
+        let by_job = handoff("h1", &park(&[A]), Some("experimenter"), false);
+        assert_eq!(parked_role(std::slice::from_ref(&by_job)), role("h1"));
+        for later in [park(&[A]), park(&[B]), park(&[A, B]), "## Done\n".into()] {
+            let hs = [handoff("h2", &later, None, false), by_job.clone()];
+            assert_eq!(parked_role(&hs), role("h1"), "{later}");
+        }
+        // A role job's handoff that does not park names no role.
+        let hs = [handoff("h2", "## Done\n", Some("integrator"), false)];
+        assert_eq!(parked_role(&hs), ParkedRole::None);
+        // A drop ends the look, also on the latest handoff itself.
+        for at in [0, 1] {
+            let mut hs = vec![handoff("h3", &park(&[A]), None, false)];
+            hs.insert(at, handoff("h2", &park(&[A]), None, true));
+            hs.push(by_job.clone());
+            assert_eq!(parked_role(&hs), ParkedRole::None, "{at}");
+        }
+        // A role job parking after the drop names its role again.
+        let hs = [
+            handoff("h3", &park(&[B]), Some("experimenter"), false),
+            handoff("h2", &park(&[A]), None, true),
+            by_job.clone(),
+        ];
+        assert_eq!(parked_role(&hs), role("h3"));
+        let full: Vec<Handoff> = (0..ROLE_LOOKBACK)
+            .map(|i| handoff(&format!("h{i}"), &park(&[A]), None, false))
+            .collect();
+        assert_eq!(
+            parked_role(&full),
+            ParkedRole::Unknown {
+                read: ROLE_LOOKBACK
+            }
+        );
+        assert_eq!(parked_role(&full[1..]), ParkedRole::None);
+    }
+
+    #[test]
     fn only_an_experiment_job_parks() {
         let body = format!("{PARK_PREFIX}{A}\n");
         assert_eq!(success_state(&body, true), "blocked");
@@ -1086,6 +1349,7 @@ mod tests {
         /// The role of each dispatch, in order.
         roles: std::sync::Mutex<Vec<Option<String>>>,
         notes: std::sync::Mutex<Vec<String>>,
+        note_texts: std::sync::Mutex<Vec<String>>,
         out_of_scope: std::sync::Mutex<Option<String>>,
         role_refusal: std::sync::Mutex<Option<String>>,
     }
@@ -1101,11 +1365,12 @@ mod tests {
             }
             Ok(format!("job-{task}"))
         }
-        async fn note(&self, task: &str, _: &str) -> Result<()> {
+        async fn note(&self, task: &str, note: &str) -> Result<()> {
             if self.fail_notes.load(std::sync::atomic::Ordering::SeqCst) {
                 bail!("server down");
             }
             self.notes.lock().unwrap().push(task.into());
+            self.note_texts.lock().unwrap().push(note.into());
             Ok(())
         }
         fn out_of_scope(&self) -> Option<String> {
@@ -1122,6 +1387,7 @@ mod tests {
             handoff: handoff.into(),
             experiments: ids.iter().map(|s| s.to_string()).collect(),
             role: None,
+            missing_role: None,
         }
     }
 
@@ -1352,6 +1618,118 @@ mod tests {
             *b.roles.lock().unwrap(),
             vec![Some("experimenter".to_string())]
         );
+    }
+
+    /// AB-4670: a task whose latest parked handoff has no role, but an
+    /// earlier one was parked by a role job, is refused: no dispatch, no try
+    /// counted, one note per latest handoff naming both handoffs.
+    #[tokio::test]
+    async fn a_role_an_earlier_handoff_had_is_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = MissingRole::Earlier {
+            role: "experimenter".into(),
+            handoff: "h1".into(),
+        };
+        let b = FakeBackend {
+            parked: vec![Parked {
+                missing_role: Some(missing.clone()),
+                ..parked("h2", &[A])
+            }],
+            ..Default::default()
+        };
+        let l = lab(&[(A, "success")]);
+        for _ in 0..MAX_TRIES + 1 {
+            let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+            assert_eq!(
+                out,
+                vec![Outcome::RoleMissing {
+                    task: "AB-1".into(),
+                    handoff: "h2".into(),
+                    missing: missing.clone(),
+                }]
+            );
+            assert_eq!(exit_status(&out), 1);
+            assert!(describe("AB", &out[0]).contains("h1"), "{out:?}");
+        }
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        assert_eq!(*b.notes.lock().unwrap(), vec!["AB-1".to_string()]);
+        let notes = b.note_texts.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("h1") && notes[0].contains("h2"),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains(DROP_ROLE_LINE), "{notes:?}");
+        // No try was counted: once the role is no longer missing, the task
+        // is dispatched.
+        let b = FakeBackend {
+            parked: vec![parked("h2", &[A])],
+            ..Default::default()
+        };
+        let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+        assert!(matches!(&out[..], [Outcome::Dispatched { .. }]), "{out:?}");
+    }
+
+    /// AB-4670: `--dry-run` says which role refusal a pass would give, with
+    /// the experiment states, also while one is pending, and dispatches and
+    /// notes nothing.
+    #[tokio::test]
+    async fn a_dry_run_says_a_role_would_be_refused() {
+        let missing = MissingRole::Earlier {
+            role: "experimenter".into(),
+            handoff: "h1".into(),
+        };
+        let b = FakeBackend {
+            parked: vec![
+                Parked {
+                    missing_role: Some(missing.clone()),
+                    ..parked("h2", &[A])
+                },
+                Parked {
+                    task: "AB-2".into(),
+                    role: Some("experimenter".into()),
+                    ..parked("h3", &[B])
+                },
+                Parked {
+                    task: "AB-3".into(),
+                    ..parked("h4", &[A])
+                },
+            ],
+            role_refusal: Some("EXPERIMENTER_TOKEN is not set".to_string()).into(),
+            ..Default::default()
+        };
+        let l = lab(&[(A, "success"), (B, "running")]);
+        let out = dry_run(&l, &b, "AB").await.unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Outcome::Waiting {
+                    task: "AB-1".into(),
+                    pending: vec![],
+                },
+                Outcome::RoleMissing {
+                    task: "AB-1".into(),
+                    handoff: "h2".into(),
+                    missing,
+                },
+                Outcome::Waiting {
+                    task: "AB-2".into(),
+                    pending: vec![(B.into(), "running".into())],
+                },
+                Outcome::RoleRefused {
+                    task: "AB-2".into(),
+                    role: "experimenter".into(),
+                    why: "EXPERIMENTER_TOKEN is not set".into(),
+                },
+                Outcome::Waiting {
+                    task: "AB-3".into(),
+                    pending: vec![],
+                },
+            ]
+        );
+        assert_eq!(exit_status(&out), 1);
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        assert!(b.notes.lock().unwrap().is_empty());
     }
 
     /// A task parked by a job with no role is dispatched with none, and the

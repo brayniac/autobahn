@@ -676,7 +676,33 @@ reviewed_attempts: number, unreviewed_attempts: number,
  */
 min_tasks: number, note: string, };
 
-export type UsageData = { scorecard: Scorecard, 
+export type UsageData = { heatmaps: Heatmaps, scorecard: Scorecard, 
+/**
+ * `?project=` as shown: the project's current key, or the value as given
+ * when no visible project has it. `None` without `?project=`.
+ */
+project_filter: string | null, 
+/**
+ * Set when `?project=` names no visible project; the page then lists no
+ * project.
+ */
+project_note: string | null, 
+/**
+ * The page without `?project=`, keeping the period.
+ */
+project_clear_href: string, 
+/**
+ * Every visible project's key, for the filter form's select.
+ */
+project_keys: Array<string>, 
+/**
+ * The offered periods, keeping a known `?project=`.
+ */
+period_links: Array<PeriodLink>, 
+/**
+ * This data as JSON, with the same query.
+ */
+json_href: string, 
 /**
  * Per project, most spend first; on a project page, the one project.
  */
@@ -802,6 +828,16 @@ spend_records: number, spend_with_cost: number, };
 
 export type PeriodLink = { days: number, href: string, current: boolean, };
 
+export type UsageLine = { days: number, total: Spend, 
+/**
+ * Worker attempts, reviews and lead windows recorded in the period.
+ */
+attempts: number, reviews: number, lead_windows: number, 
+/**
+ * `/usage?project=KEY&days=N`.
+ */
+href: string, };
+
 export type ProjectData = { key: string, name: string, 
 /**
  * The customer's slug.
@@ -886,14 +922,16 @@ columns: Array<BoardColumn>,
  */
 workstreams: Array<WsRow>, 
 /**
- * The usage section's report over the whole project.
+ * The usage line over the whole project, linking to
+ * `/usage?project=KEY`.
  */
-usage: Report, heatmaps: Heatmaps, 
+usage: UsageLine, 
 /**
- * The offered periods as links that keep the shown view and its known
- * filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
- * `?proposed=` on the board, with `view=board` when neither of the last
- * two is set.
+ * The offered periods of the usage line and the pipeline's done count,
+ * as links that keep the shown view and its known filters: `?ws=` and
+ * `?stage=` on the pipeline; `?ws=`, `?state=` and `?proposed=` on the
+ * board, with `view=board` when neither of the last two is set. The
+ * page shows them beside the done count.
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
 /**

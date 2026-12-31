@@ -22,6 +22,30 @@ export function costSummary(
     : usd(costUsd);
 }
 
+/** A notional USD total alone, or "-" when no record has a recorded cost;
+ * its coverage goes in a title (`coverage`). */
+export function costOnly(costUsd: number | null): string {
+  return costUsd === null ? "-" : usd(costUsd);
+}
+
+/** The coverage of a cost, as a cell's title: "1/2 records with a recorded
+ * cost" when only some records have one; `undefined` (no title) when all
+ * or none do. */
+export function coverage(s: {
+  cost_usd: number | null;
+  with_cost: number;
+  records: number;
+}): string | undefined {
+  return s.cost_usd !== null && s.with_cost < s.records
+    ? `${s.with_cost}/${s.records} records with a recorded cost`
+    : undefined;
+}
+
+/** "1 attempt", "3 attempts". */
+export function plural(n: number, noun: string): string {
+  return `${num(n)} ${noun}${n === 1 ? "" : "s"}`;
+}
+
 /** An integer with thousands separators, as the heatmaps show counts. */
 export function num(v: number): string {
   return v.toLocaleString("en-US");

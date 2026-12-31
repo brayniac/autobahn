@@ -1,9 +1,10 @@
 <script lang="ts">
   import { taskHref } from "./data";
-  import { costSummary } from "./format";
+  import { costOnly, costSummary, coverage } from "./format";
   import type { Report, Spend } from "./types/api";
 
-  // The three usage tables shared by /usage and the project page.
+  // The three breakdown tables of /usage. How they are counted is said once,
+  // in the page's method <details>.
   let { report: data }: { report: Report } = $props();
 
   const cost = (s: Spend) => costSummary(s.cost_usd, s.with_cost, s.records);
@@ -59,10 +60,6 @@
     </tbody>
   </table>
 </div>
-<p class="muted">
-  Unattributed lead: lead-session windows that overlap no task's lease, or the
-  leases of more than one task, so no single task is charged for them.
-</p>
 
 <h3>By model and worker</h3>
 {#if data.by_model.length === 0}
@@ -111,7 +108,7 @@
         <tr>
           <th>Task</th><th>Title</th><th class="n">Records</th><th class="n">
             Tokens
-          </th><th class="n">Cost (USD)</th>
+          </th><th class="n">Cost (USD)*</th>
         </tr>
       </thead>
       <tbody>
@@ -121,14 +118,10 @@
             <td>{t.title}</td>
             <td class="n">{t.records}</td>
             <td class="n">{t.tokens}</td>
-            <td class="n">{cost(t)}</td>
+            <td class="n" title={coverage(t)}>{costOnly(t.cost_usd)}</td>
           </tr>
         {/each}
       </tbody>
     </table>
   </div>
-  <p class="muted">
-    A task's spend is its attempts, the reviews of them and the lead-session
-    windows attributed to it.
-  </p>
 {/if}
