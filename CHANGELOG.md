@@ -11,7 +11,8 @@ package when that version is new.
   `projects` entry Claude Code uses (AB-5290): for a linked git worktree
   the main checkout's only, for a worktree of a bare repository the bare
   directory's, for a subdirectory of a checkout the root's. The key's
-  `.claude/settings.local.json` is read after the repo's own. A server in
+  `.claude/settings.local.json` is read after the repo's own, except for a
+  bare repository or the home folder, as in the CLI. A server in
   `deniedMcpServers`, or a `.mcp.json` server in `disabledMcpjsonServers`,
   counts as off. A disabled or denied server and a plugin set to `false`
   are reported as such, with the file and the project key, instead of as

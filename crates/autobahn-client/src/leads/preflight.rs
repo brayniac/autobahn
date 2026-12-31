@@ -471,21 +471,24 @@ impl Lenient for KeyNames {
 
 /// An entry of `deniedMcpServers`: its `serverName`. An entry that denies
 /// by `serverUrl` or `serverCommand` is not matched: that would need the
-/// server's definition.
+/// server's definition. The CLI ignores an entry that has a name and one
+/// of those two, so it gives no name here either.
 #[derive(Default)]
 struct DeniedName(Option<String>);
 
 impl Lenient for DeniedName {
     fn map<'de, A: serde::de::MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
         let mut out = None;
+        let mut other = false;
         while let Some(k) = m.next_key::<String>()? {
             if k == "serverName" {
                 out = m.next_value::<Name>()?.0;
             } else {
+                other |= k == "serverUrl" || k == "serverCommand";
                 m.next_value::<IgnoredAny>()?;
             }
         }
-        Ok(DeniedName(out))
+        Ok(DeniedName(out.filter(|_| !other)))
     }
 }
 
@@ -552,17 +555,27 @@ fn resolve(base: &Path, p: &str) -> PathBuf {
 
 /// The folder Claude Code [`CHECKED_CLI_VERSION`] keys its entry for a
 /// session started in `repo` (canonical) under, in the global config's
-/// `projects`, and whose `.claude/settings.local.json` it reads last
-/// (AB-5290): for a linked worktree its main checkout, for a worktree of a
-/// bare repository the bare directory itself, else the root of the git
-/// checkout holding `repo`, else `repo`. A worktree whose gitdir does not
-/// point back at it (moved without `git worktree repair`) is keyed by its
-/// own folder, as the CLI did.
+/// `projects` (AB-5290): for a linked worktree its main checkout, for a
+/// worktree of a bare repository the bare directory itself, else the root
+/// of the git checkout holding `repo`, else `repo`. A worktree whose
+/// gitdir does not point back at it (moved without `git worktree repair`)
+/// is keyed by its own folder, as the CLI did.
 fn project_key(repo: &Path) -> PathBuf {
     let Some(root) = repo.ancestors().find(|d| d.join(".git").exists()) else {
         return repo.to_path_buf();
     };
     shared_checkout(root).unwrap_or_else(|| root.to_path_buf())
+}
+
+/// Whether the CLI reads `.claude/settings.local.json` of the project key
+/// `key` for a session in `repo`, after the repo's own: only for another
+/// folder that holds a `.git`, so not for a bare repository, and not for
+/// the home folder.
+fn reads_key_settings(key: &Path, repo: &Path, home: Option<&Path>) -> bool {
+    let is_home = home
+        .and_then(|h| std::fs::canonicalize(h).ok())
+        .is_some_and(|h| h == key);
+    key != repo && key.join(".git").exists() && !is_home
 }
 
 /// The key of the worktree `root` when its `.git` is a gitfile: the
@@ -642,13 +655,14 @@ fn read_names<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, 
 /// the settings files are merged by key, each overriding the earlier: the
 /// user's `settings.json`, the repo's `.claude/settings.json` and
 /// `.claude/settings.local.json`, then the key's
-/// `.claude/settings.local.json` when the key is another folder.
+/// `.claude/settings.local.json` where the CLI reads it
+/// ([`reads_key_settings`]).
 ///
 /// Only names are read. A read or parse error is reported only if a
 /// server or the plugin is still unavailable after every file was read.
-/// Managed settings, servers a plugin brings, plugins enabled via
-/// `--settings`, and `deniedMcpServers` entries by URL or command are not
-/// seen; a lead command that brings its own servers (`--mcp-config`) or
+/// Managed settings, `allowedMcpServers`, servers a plugin brings, plugins
+/// enabled via `--settings`, and `deniedMcpServers` entries by URL or
+/// command are not seen; a lead command that brings its own servers (`--mcp-config`) or
 /// plugins (`--plugin-dir`) is not checked for them. A failure names the
 /// login and, for each server or the plugin, whether it is missing,
 /// disabled or denied, with the file and the key, and blocks the launch:
@@ -679,7 +693,7 @@ pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
         repo.join(".claude/settings.json"),
         repo.join(".claude/settings.local.json"),
     ];
-    if key != repo {
+    if reads_key_settings(&key, &repo, env.home.as_deref()) {
         settings_files.push(key.join(".claude/settings.local.json"));
     }
     // `<name>@<marketplace>` of a lead plugin to its value and the file
@@ -2303,6 +2317,24 @@ mod key_tests {
         );
     }
 
+    /// The key's settings.local.json is not read: a plugin only it enables
+    /// is missing (a false pass otherwise), and one it turns off, or a
+    /// server it denies, is still there (a false fail otherwise).
+    fn local_settings_of_the_key_not_read(w: &W, repo: &Path, key: &Path) {
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&local(key), Some(true));
+        assert_state(&w.check(repo), State::Fail);
+        plugin(&local(repo), Some(true));
+        plugin(&local(key), Some(false));
+        assert_state(&w.check(repo), State::Ok);
+        std::fs::write(
+            local(key),
+            serde_json::json!({"deniedMcpServers": [{"serverName": "autobahn"}]}).to_string(),
+        )
+        .unwrap();
+        assert_state(&w.check(repo), State::Ok);
+    }
+
     fn own(repo: &Path, _key: &Path) -> PathBuf {
         repo.to_path_buf()
     }
@@ -2354,12 +2386,41 @@ mod key_tests {
         disabled_under_the_key_fails(bare);
     }
     #[test]
-    fn bare_worktree_bare_directory_local_settings_pass() {
-        local_settings_of_the_key_pass(bare);
+    fn bare_worktree_bare_directory_local_settings_are_not_read() {
+        let (w, repo, key) = bare();
+        local_settings_of_the_key_not_read(&w, &repo, &key);
     }
+
+    /// A bare clone in a folder named `.git` is keyed by that folder's
+    /// parent, whose local settings are read.
     #[test]
-    fn bare_worktree_bare_directory_local_settings_override() {
-        local_settings_of_the_key_override(bare);
+    fn worktree_of_a_bare_clone_named_dot_git_reads_the_parent() {
+        let w = W::new();
+        let src = w.checkout("src");
+        let proj = w.root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(
+            &w.root,
+            &["clone", "-q", "--bare", src.to_str().unwrap(), "proj/.git"],
+        );
+        git(&proj, &["worktree", "add", "-q", "-b", "wt", "wt"]);
+        let repo = proj.join("wt");
+        assert_eq!(project_key(&repo), proj);
+        w.global(&["autobahn", "autobahn-client"], &[]);
+        plugin(&local(&proj), Some(true));
+        assert_state(&w.check(&repo), State::Ok);
+    }
+
+    /// The home folder is a git repository and holds the lead's repo,
+    /// which has no `.git` of its own.
+    #[test]
+    fn home_folder_local_settings_are_not_read() {
+        let w = W::new();
+        git(&w.home, &["init", "-q", "-b", "main"]);
+        let repo = w.home.join("work");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(project_key(&repo), w.home);
+        local_settings_of_the_key_not_read(&w, &repo, &w.home);
     }
 
     #[test]
@@ -2527,6 +2588,18 @@ mod key_tests {
                 && c.detail.contains(&project.display().to_string()),
             "{c:?}"
         );
+
+        // The CLI ignores an entry with a name and a URL or a command.
+        for other in ["serverUrl", "serverCommand"] {
+            let mut entry = serde_json::json!({"serverName": "autobahn"});
+            entry[other] = serde_json::json!("x");
+            std::fs::write(
+                &project,
+                serde_json::json!({"deniedMcpServers": [entry]}).to_string(),
+            )
+            .unwrap();
+            assert_state(&w.check(&repo), State::Ok);
+        }
     }
 
     /// Item 4: a server disabled for the project and a plugin set to

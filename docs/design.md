@@ -9684,13 +9684,16 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
     and the key's entry or a settings file below lists it in
     `disabledMcpjsonServers`; or when a settings file below names it in
     `deniedMcpServers` (`serverName`; an entry by `serverUrl` or
-    `serverCommand` is not matched, as that needs the definition).
+    `serverCommand` is not matched, as that needs the definition, and the
+    CLI ignores one that also has a `serverName`).
   - Plugin: `autobahn-skills@<marketplace>` or `au@<marketplace>` on in
     `enabledPlugins` after merging by key, each file overriding the ones
     before: the profile's `settings.json`, the repo's
     `.claude/settings.json`, the repo's `.claude/settings.local.json`,
     then the key's `.claude/settings.local.json` when the key is another
-    folder. The main checkout's `settings.json` is not read.
+    folder that holds a `.git` and is not the home folder: the CLI does
+    not read that file of a bare repository. The main checkout's
+    `settings.json` is not read.
   Only names are read: each server definition and every other settings
   key is skipped unparsed (`serde::de::IgnoredAny`), since they hold
   tokens. A file that is not JSON, or whose top-level `mcpServers`,
@@ -9703,8 +9706,9 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   the command that adds it), disabled or denied (with the list, the key
   and the file), and blocks a launch under that login. A lead command
   with `--mcp-config` or `--plugin-dir` brings its own and is not checked
-  for them. Managed settings, servers a plugin brings and plugins enabled
-  via `--settings` are not seen. A project server in `.mcp.json` that the
+  for them. Managed settings, `allowedMcpServers` (an allow list without
+  the lead's servers removes them), servers a plugin brings and plugins
+  enabled via `--settings` are not seen. A project server in `.mcp.json` that the
   owner has not approved still asks at launch, which the screen check
   below catches. A project the owner disabled gets no `lead-tools`
   notice, since nothing launches there.

@@ -24,9 +24,11 @@ the claim timeout.
 
 ## Capture
 
-The CLI behaviour below is from the task (AB-5290), compared there with
-Claude Code 2.1.358 in `-p` mode under a scratch HOME, its `init` event
-listing the servers and plugins it loaded. It was not re-run here.
+The CLI behaviour below was compared with Claude Code 2.1.358 in `-p` mode
+under a scratch HOME with no credentials, its `init` event listing the
+servers and plugins it loaded: first for the task (AB-5290), then again by
+the review of PR #358, over 28 repository layouts. The interactive mode,
+which a lead uses, was not compared.
 
 - The `projects` key is one folder: the main checkout for a linked
   worktree, the bare directory itself for a worktree of a bare repository,
@@ -36,9 +38,17 @@ listing the servers and plugins it loaded. It was not re-run here.
   `.claude/settings.local.json` after the worktree's own, and not the main
   checkout's `settings.json`. For a subdirectory it honours the root's
   `settings.local.json`.
-- `disabledMcpjsonServers` (in the project's entry or in
-  `settings.local.json`) and `deniedMcpServers` in the repo's
-  `settings.json` remove a server.
+  It does not read the root's `settings.json`.
+- It reads the key's `settings.local.json` only when the key folder holds a
+  `.git`, and not when that folder is the home folder. So it does not read
+  one in a bare repository. For a bare clone in a folder named `.git` the
+  key is the parent, and the parent's file is read.
+- `disabledMcpjsonServers` and `deniedMcpServers` remove a server from
+  every settings file that the CLI reads; the former also from the
+  project's entry. A `deniedMcpServers` entry with both a `serverName` and
+  a `serverUrl` is ignored.
+- An `allowedMcpServers` list in the repo's `settings.json` without the
+  lead's servers removes them. The check does not read it.
 - A project entry of `"mcpServers": []` or `"disabledMcpServers": [null]`
   is accepted.
 
@@ -55,7 +65,8 @@ listing the servers and plugins it loaded. It was not re-run here.
 - `tools`: one entry, the key's, is read. Settings files in order: user
   `settings.json`, the repo's `.claude/settings.json` and
   `.claude/settings.local.json`, then the key's
-  `.claude/settings.local.json` when the key is another folder. Each lead
+  `.claude/settings.local.json` when the key is another folder with a
+  `.git` that is not the home folder (`reads_key_settings`). Each lead
   plugin key keeps its value and the file that set it last.
 - A server is off when denied by `serverName` in `deniedMcpServers` of a
   settings file, when the key's `disabledMcpServers` lists it, or, for a
@@ -90,13 +101,10 @@ Docs: `docs/design.md` ("Lead tools"), `CHANGELOG.md`; the AB-4113 entry's
 - **Bare is told by the common directory's name.** A common directory
   named `.git` gives its parent; any other is the bare directory itself.
   A bare repository cloned into a folder named `.git` (the
-  `proj/.git` + worktrees layout) is therefore keyed by `proj`. Not
-  compared with the CLI; see "Left to do".
+  `proj/.git` + worktrees layout) is therefore keyed by `proj`, as in the
+  CLI.
 - **`disabledMcpjsonServers` and `deniedMcpServers` are read from every
-  settings file the check reads**, not only the files the capture names.
-  Both are settings keys; a deny list in the user's settings is policy
-  the CLI is expected to honour as well. A false fail here names the file
-  and the list, so the owner sees why.
+  settings file the check reads**, as the CLI does.
 - **Denied by URL or command is not matched.** That needs the server's
   definition, which the check never parses.
 - **Unrelated and own entries are lenient; the top level stays strict.**
@@ -110,22 +118,34 @@ Docs: `docs/design.md` ("Lead tools"), `CHANGELOG.md`; the AB-4113 entry's
   CLI version reads per-worktree entries.
 - Reading the main checkout's `settings.json` for a worktree: the CLI does
   not (capture). Reopen with a CLI version that does.
+- Reading the key's `settings.local.json` for every key, as the first
+  version of PR #358 did: for a bare repository the CLI does not read it,
+  so a server denied there was a false fail that main did not have. Reopen
+  with a CLI version that reads it.
 
 ## Verification
 
-- `cargo test --locked -p autobahn-client --lib -- leads`: 191 passed
+- `cargo test --locked -p autobahn-client --lib -- leads`: 192 passed
   (2026-12-31).
-- Against the old `tools` (with a stub `project_key` returning the repo
-  and the key assertions commented out), 20 of the 23 new `key_tests`
-  failed, among them for each layout one false pass
+- The first version had 24 `key_tests`. Against the old `tools` (with a
+  stub `project_key` returning the repo and the key assertions commented
+  out), 20 of them failed, among them for each layout one false pass
   (`*_servers_under_its_own_entry_fail`,
   `bare_worktree_servers_under_the_bare_parent_fail`,
   `*_local_settings_override`) and one false fail
-  (`*_servers_under_the_key_pass`, `*_local_settings_pass`). The three
+  (`*_servers_under_the_key_pass`, `*_local_settings_pass`). The four
   that passed check behaviour that did not change:
   `local_settings_override_project_settings`,
+  `linked_worktree_reads_a_parent_mcp_json`,
   `linked_worktree_main_checkout_settings_json_is_not_read` and
   `the_key_is_the_one_the_cli_uses` (key assertions commented out).
+- The review then replaced the two `*_local_settings_*` tests of a bare
+  repository, which stated the wrong rule, with
+  `bare_worktree_bare_directory_local_settings_are_not_read`, and two more
+  tests were added: `home_folder_local_settings_are_not_read` and
+  `worktree_of_a_bare_clone_named_dot_git_reads_the_parent`. The `.git` and
+  the home condition in `reads_key_settings`, and each of the two in
+  `DeniedName`, were removed in turn, and a test failed each time.
 - `local_settings_override_project_settings` fails if the repo's
   `settings.json` and `settings.local.json` swap places in the order.
 - `leads::tests::fixing_a_login_clears_the_lead_tools_notice_while_a_lead_runs`
@@ -135,9 +155,6 @@ Docs: `docs/design.md` ("Lead tools"), `CHANGELOG.md`; the AB-4113 entry's
 
 ## Left to do
 
-- The bare-in-`.git` layout and a subdirectory's root `settings.json` (is
-  it read, as the root's `settings.local.json` is?) were not compared with
-  the CLI.
 - A `preflight` notice set by a launch attempt before the owner disabled
   the project is not cleared by this change; only `lead-tools` is.
 - `.mcp.json` approval (`enabledMcpjsonServers`,
