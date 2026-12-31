@@ -1643,7 +1643,14 @@ async fn a_full_window_of_handoffs_without_a_role_is_refused() {
     }
     let park = format!("## Done\nparked\n\nautobahn-park: systemslab {PARK_ID}\n");
     s.svc
-        .release_task(&lead, &t, Some(TaskState::Blocked), None, Some(&h(&park)), false)
+        .release_task(
+            &lead,
+            &t,
+            Some(TaskState::Blocked),
+            None,
+            Some(&h(&park)),
+            false,
+        )
         .await
         .unwrap();
     let all = s.svc.list_handoffs(&s.admin, &t, 200).await.unwrap();

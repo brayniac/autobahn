@@ -388,7 +388,16 @@ impl Service {
         // it is stored as that job's group handoff, so it does not become
         // the task's current handoff.
         let job = newest_claim_session(&mut tx, &id, &actor.id).await?;
-        let h = insert_handoff(self, &mut tx, actor, &task, handoff, job.as_deref(), Body::Actor).await?;
+        let h = insert_handoff(
+            self,
+            &mut tx,
+            actor,
+            &task,
+            handoff,
+            job.as_deref(),
+            Body::Actor,
+        )
+        .await?;
         // A handoff naming a group's job ends the job's slot. One that only
         // the claim ties to the job does not: it may be a stray checkpoint
         // made while the job runs.

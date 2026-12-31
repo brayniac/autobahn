@@ -9,7 +9,9 @@ use super::groups::{
     SlotClaim, after_lease_cleared, check_slot_claim, fill_slot, group_claim_conflict, live_group,
     refuse_done, release_slot,
 };
-use super::handoffs::{Body, agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
+use super::handoffs::{
+    Body, agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent,
+};
 use super::memories;
 use super::projects::{ProjectRef, push_key_match, refuse_merged};
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
@@ -1409,9 +1411,17 @@ impl Service {
             .map(|(j, _)| j);
         let handoff_id = match handoff {
             Some(h) => Some(
-                insert_handoff(self, &mut tx, actor, &before, h, job_id.as_deref(), Body::Actor)
-                    .await?
-                    .id,
+                insert_handoff(
+                    self,
+                    &mut tx,
+                    actor,
+                    &before,
+                    h,
+                    job_id.as_deref(),
+                    Body::Actor,
+                )
+                .await?
+                .id,
             ),
             None => None,
         };
