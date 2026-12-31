@@ -57,6 +57,8 @@
     <p class="muted">
       * Where only some records have a recorded cost, the cost counts those
       records alone, and its hover text gives records with a recorded cost / all
+      records. In By kind and By model and worker, such a cost is followed by
+      the same two counts in brackets: 4.00 (1/2) is 4.00 USD from 1 of 2
       records.
     </p>
     <p class="muted">
@@ -67,8 +69,7 @@
       were recorded (a lead window on the day of its last message).
     </p>
     <p class="muted">
-      Scorecard: unreviewed attempts are left out of the rates and times. Rows
-      marked "few" have under {data.scorecard.min_tasks} tasks.
+      Scorecard: a row marked "few" has under {data.scorecard.min_tasks} tasks.
       {data.scorecard.note}
     </p>
   </details>

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Usage from "../src/pages/Usage.svelte";
+import { coverage } from "../src/lib/format";
 import {
   dailyConfig,
   dayRange,
@@ -13,6 +14,32 @@ import type {
   Spend,
   UsageData,
 } from "../src/lib/types/api";
+
+// The real COST_NOTE (service/accounting.rs).
+const COST_NOTE =
+  "cost_usd is notional (the agent's figure at list prices), not a " +
+  "charge for subscription use. Lead-session usage counts only windows " +
+  "recorded with record_lead_usage; a task's lead usage counts only " +
+  "windows during which no other task's lease interval overlaps.";
+
+const SCORECARD_NOTE =
+  "Kind: the first, in the order design, experiment, feature, bug, " +
+  "docs, of the kind labels the task has (kind_source label); else " +
+  "its workstream (kind_source workstream); else other. Labels and " +
+  "workstream are the task's current ones. Attempts with no review " +
+  "are left out of the rates and times and counted as unreviewed; an " +
+  "attempt's verdict is its latest review's. Failed attempts are " +
+  "counted and shown as failed, reviewed or not, and are not treated " +
+  "as rejections. First attempt: the first reviewed attempt by that " +
+  "worker and model on the task. Times are nearest-rank percentiles " +
+  "over reviewed attempts with a duration. Tokens and cost per " +
+  "accepted task sum all attempts by the worker and model on the " +
+  "row's tasks (reviewed, unreviewed and failed, including tasks with " +
+  "no reviewed attempt) and divide by the tasks ever accepted; review " +
+  "and lead-session usage are not counted. Cost is notional. With " +
+  "from, a worker and model's task is counted, with all its attempts, " +
+  "when its first attempt on the task was recorded on or after that " +
+  "day.";
 
 const spend = (
   cost: number | null,
@@ -101,7 +128,7 @@ const REPORT: Report = {
       tokens: 1700,
     },
   ],
-  note: "Cost is notional.",
+  note: COST_NOTE,
   not_covered: "Not counted: nothing.",
 };
 
@@ -134,7 +161,7 @@ const DATA: UsageData = {
         tokens: 1700,
       },
     ],
-    note: "Cost is notional.",
+    note: COST_NOTE,
     not_covered: "Not counted: nothing.",
   },
   project_filter: null,
@@ -171,7 +198,9 @@ const DATA: UsageData = {
     reviewed_attempts: 14,
     unreviewed_attempts: 2,
     min_tasks: 10,
-    note: "How it is counted.",
+    // The real SCORECARD_NOTE (service/scorecard.rs), so a fixed sentence
+    // of the page that repeats it fails the test below.
+    note: SCORECARD_NOTE,
   },
 };
 
@@ -276,14 +305,15 @@ describe("Usage page layout", () => {
     const flat = (t: string | null) => t!.replace(/\s+/g, " ");
     const all = flat(container.textContent);
     for (const text of [
-      "Cost is notional.",
+      "cost_usd is notional (the agent's figure at list prices)",
       "Not counted: nothing.",
       "Unattributed lead is part of lead sessions",
       "A task's spend is its attempts",
       "records with a recorded cost / all records",
       "each square is one UTC day",
-      "How it is counted.",
-      'Rows marked "few" have under 10 tasks.',
+      "Attempts with no review are left out of the rates and times",
+      "left out of the rates",
+      'a row marked "few" has under 10 tasks.',
     ]) {
       const n = all.split(text).length - 1;
       expect(n, text).toBe(1);
@@ -327,6 +357,15 @@ describe("Usage page layout", () => {
     );
     expect(cells).toHaveLength(2);
     for (const td of cells) expect(td.textContent!.trim()).toBe("1.75");
+  });
+
+  it("gives a fully costed cell no coverage title", () => {
+    stubChart();
+    const { container } = render(Usage, { data: DATA });
+    const titled = [...container.querySelectorAll("td[title]")];
+    expect(titled).toHaveLength(0);
+    expect(coverage(spend(1.75, 1700, 4, 4))).toBeUndefined();
+    expect(coverage(spend(null, 0, 4))).toBeUndefined();
   });
 });
 
@@ -410,7 +449,7 @@ describe("Usage page", () => {
     HTMLCanvasElement.prototype.getContext = (() =>
       null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
     const { container } = render(Usage, { data: DATA });
-    expect(screen.getByText("Cost is notional.")).toBeTruthy();
+    expect(screen.getByText(COST_NOTE)).toBeTruthy();
     expect(screen.getByText("Not counted: nothing.")).toBeTruthy();
     expect(
       screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
@@ -460,7 +499,7 @@ describe("Usage page", () => {
     expect(rows[1]).toContain("web-ui (workstream)");
     expect(rows[1]).toContain("unknown");
     expect(rows[1]).toContain("few");
-    expect(container.textContent).toContain("How it is counted.");
+    expect(container.textContent).toContain(SCORECARD_NOTE);
     vi.unstubAllGlobals();
   });
 
