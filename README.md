@@ -1147,10 +1147,10 @@ as Host). Limit access with the listen address or a firewall.
 check; `/p/KEY/usage.json` is one project's figures and heatmaps, which
 `/usage?project=KEY` shows and the project page does not. Every page
 except the task page is drawn by JavaScript in the browser, so it needs
-JavaScript enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`, `/p/KEY/about` and
-`/d/KEY/path` are served by the Svelte app in `web/`; the task page is an
-askama template in `crates/autobahn-server/templates/web/` (see "Web UI
-development" below). Costs are notional (the agent's figure at list prices).
+JavaScript enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`,
+`/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in `web/`;
+the task page is an askama template in
+`crates/autobahn-server/templates/web/` (see "Web UI development" below). Costs are notional (the agent's figure at list prices).
 Lead-session usage counts only from server 0.1.20 on, and only sessions that
 called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
