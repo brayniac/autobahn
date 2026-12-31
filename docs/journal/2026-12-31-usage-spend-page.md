@@ -31,9 +31,10 @@ L7). The heatmaps stay on `/` until W2 removes them.
   `usage_in_period` call, where the page used to build the full report and
   a 365-day heatmap.
 - `crates/autobahn-server/src/web/app.rs`, `web/src/lib/types/api.ts`:
-  `ProjectData.usage` is a `UsageLine`; `heatmaps` and `period_links` are
-  gone from it. `crates/autobahn-server/src/web/mod.rs`: the project page
-  builds the line; its `?days=` still sets the pipeline's done window.
+  `ProjectData.usage` is a `UsageLine`; `heatmaps` is gone from it.
+  `crates/autobahn-server/src/web/mod.rs`: the project page builds the
+  line; its `?days=` sets the line and the pipeline's done window, and
+  `period_links` are as before.
 - `web/src/pages/Usage.svelte`: the method `<details>` under the H1 (cost
   note, not covered, unattributed lead, task spend, the coverage
   footnote, the heatmap legend, the scorecard's method); the project
@@ -47,7 +48,8 @@ L7). The heatmaps stay on `/` until W2 removes them.
   item 3 does not name.
 - `web/src/pages/Project.svelte`: the usage section is one `<p>` with one
   link (`Spend 30 d: $153.70 · 41 attempts · 3 reviews · 6 lead windows`,
-  the coverage as its title).
+  the coverage as its title). The period links moved from the usage
+  section to a line under the pipeline's done count.
 - Tests: `crates/autobahn-server/tests/web.rs`
   `usage_page_narrows_to_one_project`,
   `usage_page_notes_an_unknown_project` (unknown, hidden and malformed
@@ -70,16 +72,17 @@ L7). The heatmaps stay on `/` until W2 removes them.
 - `/p/{KEY}/usage.json` is kept, unchanged: it is a documented endpoint,
   and `docs/pipeline.md` task 6 (AB-4048) plans `by_stage` and `by_actor`
   on it.
-- The project page's period links went with the usage section. `?days=`
-  still works on `/p/{KEY}` (it sets the line and the pipeline's done
-  count); the period links live on `/usage`.
+- The project page's period links stay, under the pipeline's done count:
+  that count reads the same `?days=` (AB-4045;
+  `crates/autobahn-server/tests/web_pipeline.rs` pins the links), and in
+  the usage section they would make it more than one line. On the board
+  they are in the data and not shown, since the board has no done count.
 
 ## Ruled out
 
-- Keeping `period_links` on `ProjectData` for the pipeline's done count:
-  it was the usage section's selector, and keeping it would leave the
-  section more than one line. Reopen if W7 or the pipeline wants its own
-  period selector.
+- Dropping `period_links` from `/p/{KEY}`: the pipeline's done count
+  would lose its period selector. Reopen if the done count gets a
+  selector of its own.
 
 ## Left to do
 

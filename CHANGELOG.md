@@ -22,11 +22,11 @@ package when that version is new.
   of records with a recorded cost as the cell's title. The project page
   `/p/{KEY}`'s usage section is one line, `Spend 30 d: $X · N attempts ·
   N reviews · N lead windows`, linking to `/usage?project=KEY`; its
-  chart, tables, heatmaps, notes and period links are gone, and its data
-  carries `usage` as that line (`days`, `total`, the three counts and
-  `href`) in place of the report, `heatmaps` and `period_links`.
-  `/p/{KEY}/usage.json` is unchanged.
-
+  chart, tables, heatmaps and notes are gone, and the period links move
+  under the pipeline's done count, which they also set. Its data carries
+  `usage` as that line (`days`, `total`, the three counts and `href`) in
+  place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
+  unchanged.
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every

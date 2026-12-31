@@ -2630,6 +2630,10 @@ async fn a_board_column_shows_twenty_cards_and_links_to_the_rest() {
     assert_eq!(data["state_filter"], "Ready");
     assert_eq!(data["state_clear_href"], "/p/WEB?view=board");
     assert!(data["state_note"].is_null(), "{data}");
+    assert_eq!(
+        data["period_links"][0]["href"], "/p/WEB?state=ready&days=7",
+        "{data}"
+    );
 }
 
 #[tokio::test]
@@ -2681,6 +2685,10 @@ async fn a_state_board_combines_with_a_workstream_filter() {
     assert!(!board_has(&data, "other-ready-0"), "{data}");
     assert_eq!(data["ws_clear_href"], "/p/WEB?state=ready");
     assert_eq!(data["state_clear_href"], "/p/WEB?view=board&ws=login");
+    assert_eq!(
+        data["period_links"][0]["href"], "/p/WEB?ws=login&state=ready&days=7",
+        "{data}"
+    );
 
     let data = project_data(&w, "/p/WEB?ws=-&state=ready").await;
     assert!(board_has(&data, "other-ready-0"), "{data}");
@@ -2714,6 +2722,13 @@ async fn an_unknown_state_empties_the_board_with_a_note() {
             assert_eq!(column_count(&data, title), 0, "{data}");
             assert!(column(&data, title)["more"].is_null(), "{data}");
         }
+        assert!(
+            !data["period_links"][0]["href"]
+                .as_str()
+                .unwrap()
+                .contains("state="),
+            "{data}"
+        );
     }
 }
 
@@ -3886,9 +3901,7 @@ async fn project_page_has_a_usage_line_over_the_whole_project() {
         assert!(data.get(k).is_some(), "{k} missing: {data}");
     }
     // The figures behind the line are on /usage?project=WEB, not here.
-    for k in ["heatmaps", "period_links"] {
-        assert!(data.get(k).is_none(), "{k} still on the page: {data}");
-    }
+    assert!(data.get("heatmaps").is_none(), "{data}");
     let usage = &data["usage"];
     assert_eq!(usage["days"], 30, "{usage}");
     assert!(cents(&usage["total"]["cost_usd"], 1.75), "{usage}");
@@ -3909,6 +3922,37 @@ async fn project_page_has_a_usage_line_over_the_whole_project() {
         ws["usage"]["total"],
         project_data(&w, "/p/WEB?days=90").await["usage"]["total"]
     );
+    // The offered periods, each a link back to this page that keeps a known
+    // workstream filter and drops an unknown one.
+    let links: Vec<(i64, String, bool)> = data["period_links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["days"].as_i64().unwrap(),
+                l["href"].as_str().unwrap().to_string(),
+                l["current"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (7, "/p/WEB?days=7".to_string(), false),
+            (30, "/p/WEB?days=30".to_string(), true),
+            (90, "/p/WEB?days=90".to_string(), false),
+            (365, "/p/WEB?days=365".to_string(), false),
+        ]
+    );
+    assert!(
+        ws["period_links"]
+            .to_string()
+            .contains("/p/WEB?ws=login&days=7"),
+        "{ws}"
+    );
+    let bad = project_data(&w, "/p/WEB?ws=nope").await;
+    assert_eq!(bad["period_links"][0]["href"], "/p/WEB?days=7", "{bad}");
 }
 
 /// The `/usage` page under `?project=`: only that project's figures, the

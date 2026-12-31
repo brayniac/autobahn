@@ -921,7 +921,15 @@ workstreams: Array<WsRow>,
  * The usage line over the whole project, linking to
  * `/usage?project=KEY`.
  */
-usage: UsageLine, events: Array<EventRow>, docs: Array<DocRow>, 
+usage: UsageLine, 
+/**
+ * The offered periods of the usage line and the pipeline's done count,
+ * as links that keep the shown view and its known filters: `?ws=` and
+ * `?stage=` on the pipeline; `?ws=`, `?state=` and `?proposed=` on the
+ * board, with `view=board` when neither of the last two is set. The
+ * page shows them beside the done count.
+ */
+period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
  * The project's lead status, as on the inbox.
  */

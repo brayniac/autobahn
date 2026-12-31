@@ -20,7 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
-use super::usage::{Heatmaps, Period, UsageLine, safe_json};
+use super::usage::{Heatmaps, Period, PeriodLink, UsageLine, safe_json};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -661,6 +661,12 @@ pub(super) struct ProjectData {
     /// The usage line over the whole project, linking to
     /// `/usage?project=KEY`.
     pub usage: UsageLine,
+    /// The offered periods of the usage line and the pipeline's done count,
+    /// as links that keep the shown view and its known filters: `?ws=` and
+    /// `?stage=` on the pipeline; `?ws=`, `?state=` and `?proposed=` on the
+    /// board, with `view=board` when neither of the last two is set. The
+    /// page shows them beside the done count.
+    pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
     /// The project's lead status, as on the inbox.
@@ -1411,8 +1417,8 @@ mod tests {
     use crate::service::accounting::{SpendKind, UsageTotals};
     use crate::service::scorecard::{KindSource, Scorecard, ScorecardRow};
     use crate::web::usage::{
-        DaySpend, HeatDay, Kinds, ModelRow, Period, PeriodLink, ProjectSpend, Report, Spend,
-        TaskRow, UsageData, UsageLine,
+        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow, UsageData,
+        UsageLine,
     };
     use ts_rs::TS;
 

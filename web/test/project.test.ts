@@ -121,6 +121,10 @@ const DATA: ProjectData = {
     lead_windows: 1,
     href: "/usage?project=WEB&days=30",
   },
+  period_links: [
+    { days: 7, href: "/p/WEB?ws=log-in&days=7", current: false },
+    { days: 30, href: "/p/WEB?ws=log-in&days=30", current: true },
+  ],
   events: [
     {
       at: "2026-12-10 10:00",
@@ -407,7 +411,6 @@ describe("Project page", () => {
     // No chart, table, heatmap, period link or note is left on the page.
     expect(section.querySelector("table, canvas, svg, details")).toBeNull();
     expect(container.querySelectorAll(".heatmap")).toHaveLength(0);
-    expect(screen.queryByRole("link", { name: "7 days" })).toBeNull();
     expect(container.textContent).not.toContain("Each square");
     expect(container.textContent).not.toContain("usage.json");
   });
@@ -548,6 +551,11 @@ describe("Project pipeline", () => {
     const done = container.querySelector(".done-count")!;
     expect(done.textContent).toContain("Done in the last 30 days: 6");
     expect(done.querySelector("a")).toBeNull();
+    // The period links sit beside it and keep the page's filters.
+    expect(
+      screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
+    ).toBe("/p/WEB?ws=log-in&days=7");
+    expect(screen.queryByRole("link", { name: "30 days" })).toBeNull();
     expect(container.querySelector(".card")).toBeNull();
   });
 

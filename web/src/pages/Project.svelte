@@ -201,6 +201,16 @@
         <p class="muted done-count">
           Done in the last {pl.done_days} days: {pl.done}
         </p>
+        <p class="muted period">
+          Period:
+          {#each data.period_links as p (p.days)}
+            {#if p.current}
+              <strong>{p.days} days</strong>
+            {:else}
+              <a href={p.href}>{p.days} days</a>
+            {/if}
+          {/each}
+        </p>
       {/if}
     {/if}
     {#if data.view === "board"}
