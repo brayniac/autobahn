@@ -109,5 +109,17 @@ Tests in `crates/autobahn-client/tests/dispatch.rs`:
 - `a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit`.
 - `a_sandboxed_job_gets_the_handoff_commit_check`: ran here with
   `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
+- `groups::a_group_from_an_unpushed_handoff_commit`
+  (`tests/supervisor/groups.rs`, commit 6c30f9d): the refusal with no group
+  file and no job, and the warning with `cancel_job` and the group's id.
 
-Verification is in the handoff of AB-4705 and below.
+Mutations, each made alone, with the tests above run after it:
+
+- The check undone (every result accepted): the refusal, warning, squash,
+  sandbox and group tests fail.
+- The `no_push` arm dropped: the `no_push` test fails.
+- `--prune` for `--no-prune`: the squash and sandbox tests fail.
+- The reflog lookup skipped: the force-push test fails.
+- The branch fetch's error propagated, as before: the squash and sandbox
+  tests fail.
+- The group's warning dropped (`groups.rs`): the group test fails.
