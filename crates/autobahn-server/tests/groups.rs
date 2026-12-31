@@ -3009,7 +3009,7 @@ async fn a_selection_handoff_never_drops_a_role() {
         .unwrap();
     let mut a = attempt(&t, Some(&job(0)), AttemptOutcome::Succeeded);
     a.code = code;
-    let id = w.svc.record_attempt(&w.lead, &a).await.unwrap().id;
+    let id = w.svc.record_attempt(&held, &a).await.unwrap().id;
     w.svc
         .review_attempt(&w.lead, &t, &id, &review(Verdict::Accept))
         .await
