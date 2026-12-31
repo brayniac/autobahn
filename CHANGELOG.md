@@ -37,24 +37,31 @@ package when that version is new.
   without the check, with a note in its `warnings`.
 - A role-parked task is no longer resumed or dispatched with no role after a
   later handoff (AB-4670). A handoff with no role that repeats or changes the
-  park lines, written by a lead or by a worker running under its own token,
-  no longer lets the resume pass start the task with no role: the pass looks
-  back over the task's handoffs (up to 100, `list_handoffs`' most) for the
-  newest one a role job parked, on any ids, and refuses as for a role that
-  cannot be used, with a note naming both handoffs (a new `RoleMissing`
-  outcome; exit status 1; no try counted). A full window of 100 with neither
-  a role job's park nor a drop is refused too. `dispatch` with no role
-  refuses such a task before its claim, naming the role; an `experiment`
-  task with a full window is refused the same way. To let the role go on
-  purpose, a trusted actor that may accept tasks writes a handoff, with no
-  job token, with the line `autobahn-role: none`; the server stores it as
-  `drops_role` (`list_handoffs` returns it), and for a held actor, a worker
-  actor or a job the line is text. `autobahn-client resume --dry-run` now
-  prints the role refusal a pass would give. The experiment skill tells the
-  lead to pass `role` when dispatching a parked task by hand; autobahn-skills
-  goes to 0.4.30. Migration 0035 adds `handoffs.drops_role`, default 0, with
-  no backfill. To go back, stop the service, then run on the database as root
-  with sqlite3 and install the previous version:
+  park lines, written by a lead or by a worker running under its own token, no
+  longer lets the resume pass start the task with no role: the pass looks back
+  over the task's handoffs (up to 100, `list_handoffs`' most) for the newest one
+  a role job parked, on any ids, and refuses as for a role that cannot be used,
+  with a note naming both handoffs (a new `RoleMissing` outcome; exit status 1;
+  no try counted). A full window of 100 with neither a role job's park nor a
+  drop is refused too. `dispatch` with no role refuses such a task before its
+  claim, naming the role; an `experiment` task with a full window is refused the
+  same way, and a group dispatch is refused before `create_group`, so it leaves
+  no open group. The role lasts until it is dropped, also after the resumed job
+  has finished. To let the role go on purpose, a trusted actor that may accept
+  tasks writes a handoff, with no job token, with the line `autobahn-role:
+  none`; the server stores it as `drops_role` (`list_handoffs` returns it), and
+  for a held actor, a worker actor or a job the line is text, as it is in a
+  handoff the server composes from another one (`select_attempt`'s). For the
+  resume pass to dispatch the task with no role, keep the park lines in that
+  handoff. The refusals are the client's, so upgrade every client that resumes
+  or dispatches; a new client on a server without 0035 refuses every role-parked
+  task with no role, and the drop line has no effect until the server is
+  upgraded. `autobahn-client resume --dry-run` now prints the role refusal a
+  pass would give. The experiment skill tells the lead to pass `role` when
+  dispatching a parked task by hand; autobahn-skills goes to 0.4.30. Migration
+  0035 adds `handoffs.drops_role`, default 0, with no backfill. To go back, stop
+  the service, then run on the database as root with sqlite3 and install the
+  previous version:
 
   ```sql
   BEGIN;

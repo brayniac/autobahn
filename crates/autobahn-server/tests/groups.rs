@@ -2973,3 +2973,58 @@ async fn add_group_jobs_refusing_an_older_finished_group_says_what_to_do_next() 
         ),
     );
 }
+
+/// AB-4670: a selection handoff is composed by the server from the chosen
+/// attempt's handoff and written as the lead. A drop line in a held worker's
+/// handoff is carried into its body as text, and the handoff does not drop
+/// a role (docs/design.md, "Resuming a parked role job").
+#[tokio::test]
+async fn a_selection_handoff_never_drops_a_role() {
+    let w = world().await;
+    let held = w
+        .svc
+        .set_actor_intake("alice", Some("pi-local"), "held")
+        .await
+        .unwrap();
+    assert!(held.is_held());
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &held, &t, &gid(1), 0, &job(0)).await.unwrap();
+    let line = autobahn_types::experiment::DROP_ROLE_LINE;
+    let mut h = handoff(&job(0), &format!("## Done\nwork\n{line}\n"));
+    h.code.as_mut().unwrap().commit = commit(0);
+    let code = h.code.clone();
+    w.svc
+        .release_task_job(
+            &held,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&h),
+            false,
+            Some(&job(0)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut a = attempt(&t, Some(&job(0)), AttemptOutcome::Succeeded);
+    a.code = code;
+    let id = w.svc.record_attempt(&w.lead, &a).await.unwrap().id;
+    w.svc
+        .review_attempt(&w.lead, &t, &id, &review(Verdict::Accept))
+        .await
+        .unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&id), None))
+        .await
+        .unwrap();
+    let stored = w.svc.list_handoffs(&w.alice, &t, 1).await.unwrap();
+    assert!(stored[0].group.is_none(), "{:?}", stored[0]);
+    assert_eq!(stored[0].author, w.lead.display);
+    assert!(
+        autobahn_types::experiment::has_drop_role_line(&stored[0].body),
+        "{:?}",
+        stored[0].body
+    );
+    assert!(!stored[0].drops_role, "{:?}", stored[0]);
+}

@@ -449,7 +449,8 @@ fn role_note(o: &Outcome, handoff: &str) -> (String, String) {
              {role}. Not dispatched; a later handoff does not end a parked job's role. Dispatch \
              the task with role {role}, or, to let the role go on purpose, have a trusted actor \
              that is not a worker write a handoff with the line `{DROP_ROLE_LINE}` without a \
-             job token."
+             job token. Keep the `autobahn-park:` lines in that handoff if this pass is to \
+             dispatch the task; without them it is not resumed."
         ),
         Outcome::RoleMissing {
             handoff,
@@ -460,7 +461,8 @@ fn role_note(o: &Outcome, handoff: &str) -> (String, String) {
              task with no role, and none of its latest {read} handoffs either parks from a role \
              job or drops the role, so an older one may have had a role. Not dispatched. \
              Dispatch the task with its role, or have a trusted actor that is not a worker \
-             write a handoff with the line `{DROP_ROLE_LINE}` without a job token."
+             write a handoff with the line `{DROP_ROLE_LINE}` without a job token; keep the \
+             `autobahn-park:` lines in it if this pass is to dispatch the task."
         ),
         _ => unreachable!("not a role outcome: {o:?}"),
     };

@@ -180,7 +180,7 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 /// written with a job token is stored with the job's id as its session id,
 /// and with the job's role (the actor's) as its `role`. It is stored with
 /// `drops_role` set when it has the line `autobahn-role: none` and its actor
-/// may say so ([`may_drop_role`]).
+/// may say so ([`may_drop_role`]), and `body` is [`Body::Actor`].
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
 /// the task's attempt groups: the job is `agent.session_id`, or, when that
@@ -193,6 +193,7 @@ pub(crate) async fn insert_handoff(
     task: &Task,
     h: &NewHandoff,
     job: Option<&str>,
+    body: Body,
 ) -> Result<Handoff> {
     let mut h = validate(h)?;
     h.agent = actor.recorded_agent(h.agent.as_ref());
@@ -229,7 +230,11 @@ pub(crate) async fn insert_handoff(
             .and(actor.role)
             .map(|r| r.as_str()),
     )
-    .bind(may_drop_role(actor) && autobahn_types::experiment::has_drop_role_line(&h.body))
+    .bind(
+        body == Body::Actor
+            && may_drop_role(actor)
+            && autobahn_types::experiment::has_drop_role_line(&h.body),
+    )
     .execute(&mut *conn)
     .await?;
     // A group handoff is never a task's current handoff; only non-group
@@ -244,6 +249,18 @@ pub(crate) async fn insert_handoff(
     svc.record(conn, Some(actor), scope(task), "handoff_written", data)
         .await?;
     fetch_handoff(conn, &id).await
+}
+
+/// Who wrote a handoff's body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Body {
+    /// The actor that writes the handoff (`write_handoff`, `release_task`).
+    Actor,
+    /// The server, from another handoff's body, as a selection handoff is
+    /// composed from the chosen attempt's handoff or the group's base
+    /// handoff. A line in it may be another actor's, such as a held
+    /// worker's, so it never drops a role, whoever the actor is.
+    Server,
 }
 
 /// Whether `actor`'s handoff may say that a parked task's factory role
@@ -371,7 +388,7 @@ impl Service {
         // it is stored as that job's group handoff, so it does not become
         // the task's current handoff.
         let job = newest_claim_session(&mut tx, &id, &actor.id).await?;
-        let h = insert_handoff(self, &mut tx, actor, &task, handoff, job.as_deref()).await?;
+        let h = insert_handoff(self, &mut tx, actor, &task, handoff, job.as_deref(), Body::Actor).await?;
         // A handoff naming a group's job ends the job's slot. One that only
         // the claim ties to the job does not: it may be a stray checkpoint
         // made while the job runs.

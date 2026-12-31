@@ -457,7 +457,11 @@ pub struct GroupJob {
 /// token, which is not limited to the job. A full window of handoffs that
 /// says neither is refused for a task labelled `experiment`, the only kind a
 /// job parks.
-async fn refuse_without_parked_role(tracker: &Tracker, task: &str, t: &Value) -> Result<()> {
+pub(crate) async fn refuse_without_parked_role(
+    tracker: &Tracker,
+    task: &str,
+    t: &Value,
+) -> Result<()> {
     use crate::experiment::{DROP_ROLE_LINE, ParkedRole, ROLE_LOOKBACK, parked_role};
     let h: Value = tracker
         .call(
@@ -5449,7 +5453,9 @@ pub(crate) fn handoff_fix(task: &str) -> String {
         "record a corrected one: claim_task {task}, then write_handoff with code.repo set to \
          the URL of the task's repository, code.commit to a commit pushed there, no \
          code.branch, and the latest handoff's body copied over (the new handoff replaces it \
-         in the next worker's prompt), then release_task, which with no state puts the task \
+         in the next worker's prompt; leave out a line `autobahn-role: none` that you do not \
+         mean, as it lets the factory role of a task parked by a role job go), then \
+         release_task, which with no state puts the task \
          in ready, also from review or blocked"
     )
 }

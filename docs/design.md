@@ -11184,11 +11184,15 @@ limited to the job (AB-2258). The rule:
   (below), with a note naming both handoffs (`Outcome::RoleMissing`). The
   ids are not compared: a later handoff that adds an id, leaves one out or
   parks on others entirely would otherwise be a way around it, and a
-  handoff in between with no park lines does not end the look either. A
-  role job's handoff that does not park names no role, since only a parked
-  task is resumed. When all 100 handoffs read neither park from a role job
-  nor drop the role, an older one might, and the task is refused the same
-  way; reopen when `list_handoffs` pages.
+  handoff in between with no park lines does not end the look either. Only
+  a handoff that parks names its job's role here, since only a parked task
+  is resumed; but the look goes past handoffs that do not park, so once a
+  role job has parked the task, the role lasts until a handoff drops it,
+  also after the resumed job has finished with no park lines. That fails
+  safe: a later dispatch with no role is refused with a message that names
+  the way out. When all 100 handoffs read neither park from a role job nor
+  drop the role, an older one might, and the task is refused the same way;
+  reopen when `list_handoffs` pages.
 - A trusted actor lets the role go on purpose with a handoff that has the
   line `autobahn-role: none` (outside a fence, as park lines are read). The
   server stores it as `drops_role` (migration 0035; `list_handoffs` returns
@@ -11199,6 +11203,13 @@ limited to the job (AB-2258). The rule:
   `role` is, because `actor-intake` may change the actor later. The look
   back stops at the newest such handoff, so the handoff that drops the role
   may also park, and a role job that parks after it names its role again.
+  The pass dispatches only a task whose latest handoff parks, so for the
+  pass to resume the task with no role, the handoff that drops it keeps the
+  `autobahn-park:` lines; without them the pass skips the task, and the lead
+  dispatches it. A handoff the server composes from another one never drops
+  a role, whoever writes it: `select_attempt` writes, as the lead, a
+  handoff made from the chosen attempt's handoff or from the group's base
+  handoff, whose lines may be a held worker's (`handoffs::Body::Server`).
   Ruled out: a task label, whose setter the client cannot see when it reads
   the task; and reading the author's trust at resume time, which a later
   change of intake would rewrite.
@@ -11209,7 +11220,9 @@ limited to the job (AB-2258). The rule:
   which is the thing to prevent, and the dispatching session may be a
   worker's. The lead dispatches with `role`, or drops the role as above. An
   `experiment` task whose 100 latest handoffs say neither is refused too;
-  any other task is dispatched. A role job's worker cannot get around the
+  any other task is dispatched. A group dispatch runs the check before
+  `create_group`, so a refused one leaves no open group. A role job's
+  worker cannot get around the
   pass either way: the server refuses its job token `claim_task`,
   `release_task` and `write_handoff`, and its client refuses `dispatch`.
 - When that role cannot be used where the pass runs, the task is refused:
@@ -11233,7 +11246,15 @@ limited to the job (AB-2258). The rule:
   as no role. A client before this change ignores `role` and dispatches with
   none. Rolling back 0034 drops the stored roles. So before roles are
   deployed, upgrade the server and every client that resumes tasks, and
-  before a rollback let no task stay parked by a role job. No role job has
+  before a rollback let no task stay parked by a role job. The refusals of
+  AB-4670 (a later handoff, a dispatch with no role) are made by the
+  client, so every client that resumes or dispatches tasks needs the
+  upgrade; an older one dispatches with no role. A new client on a server
+  without migration 0035 reads no `drops_role` and refuses every
+  role-parked task with no role until it is dispatched with its role, and
+  the line `autobahn-role: none` has no effect until the server is
+  upgraded. Rolling back 0035 drops the stored drops, which fails safe the
+  same way. No role job has
   run outside tests: this change comes first, and the deploy of stage 1
   waits until the owner says so (2026-12-30, `AB-2258#q1`).
 

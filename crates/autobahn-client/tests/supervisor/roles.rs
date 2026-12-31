@@ -1612,3 +1612,129 @@ async fn a_dispatch_with_no_role_of_a_role_parked_task_is_refused() {
     r.assert_revoked(&job).await;
     wait_supervisor_exit(s, &job, 30).await;
 }
+
+/// AB-4670: a blocked experiment task with a full window of handoffs
+/// ([`ROLE_LOOKBACK`]), none written by a role job and none dropping a role,
+/// the latest parked: an older one may have had a role. The resume pass
+/// refuses it, starts no worker and notes it, and a dispatch with no role is
+/// refused before the claim.
+///
+/// [`ROLE_LOOKBACK`]: autobahn_client::experiment::ROLE_LOOKBACK
+#[tokio::test]
+async fn a_full_window_of_handoffs_without_a_role_is_refused() {
+    use autobahn_client::experiment::{MissingRole, Outcome, ROLE_LOOKBACK, exit_status};
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    let lead = s.svc.authenticate(&s.other_token).await.unwrap();
+    s.svc.claim_task(&lead, &t, None, None).await.unwrap();
+    let h = |body: &str| autobahn_server::model::NewHandoff {
+        body: body.into(),
+        code: None,
+        agent: None,
+    };
+    for n in 1..ROLE_LOOKBACK {
+        s.svc
+            .write_handoff(&lead, &t, &h(&format!("## Done\nstep {n}\n")))
+            .await
+            .unwrap();
+    }
+    let park = format!("## Done\nparked\n\nautobahn-park: systemslab {PARK_ID}\n");
+    s.svc
+        .release_task(&lead, &t, Some(TaskState::Blocked), None, Some(&h(&park)), false)
+        .await
+        .unwrap();
+    let all = s.svc.list_handoffs(&s.admin, &t, 200).await.unwrap();
+    assert_eq!(all.len(), ROLE_LOOKBACK);
+    assert!(all.iter().all(|h| h.role.is_none() && !h.drops_role));
+    let latest = all[0].id.clone();
+
+    let want = Outcome::RoleMissing {
+        task: t.clone(),
+        handoff: latest.clone(),
+        missing: MissingRole::Unknown {
+            read: ROLE_LOOKBACK,
+        },
+    };
+    let jobs = r.jobs();
+    let out = r.resume(&d).await;
+    assert_eq!(out, vec![want]);
+    assert_eq!(exit_status(&out), 1);
+    assert_eq!(r.jobs(), jobs, "a job was made");
+    let notes = r.notes(&t).await;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&latest) && n.contains("none of its latest 100 handoffs")),
+        "{notes:?}"
+    );
+
+    let e = d
+        .dispatch_opts(&t, "pi-local", &s.repo, JobOptions::default())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("none of the latest 100 handoffs"), "{msg}");
+    let v = task(s, &t).await;
+    assert_eq!(v["task"]["state"], "blocked", "{v}");
+    assert!(v["task"]["lease_holder"].is_null(), "{v}");
+    assert_eq!(r.jobs(), jobs, "a job was made");
+}
+
+/// AB-4670: an attempt group runs with no role, so a group dispatch of a
+/// task a role job parked is refused before the group is made, also once
+/// the task has no `experiment` label: no group on the server, no group
+/// file and no job.
+#[tokio::test]
+async fn a_group_dispatch_of_a_role_parked_task_makes_no_group() {
+    use autobahn_client::groups::GroupArgs;
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let t = r.experiment_task().await;
+    let d = r.d(r.parks_once()).build(s);
+    let first = r.park(&d, &t).await;
+    let by = s.svc.list_handoffs(&s.admin, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    s.svc
+        .update_task(
+            &s.admin,
+            &t,
+            autobahn_server::service::TaskPatch {
+                labels: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let args = GroupArgs {
+        workers: vec!["pi-local".into()],
+        repo_url: Some(s.remote.display().to_string()),
+        ..Default::default()
+    };
+    let e = d
+        .dispatch_group(&other_tracker(s), &t, &s.repo, args)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("parked by a job with role integrator") && msg.contains(&by),
+        "{msg}"
+    );
+    let groups = s
+        .svc
+        .list_groups(&s.admin, None, Some(&t), None)
+        .await
+        .unwrap();
+    assert!(groups.is_empty(), "{groups:?}");
+    let files = s.tmp.path().join("state/groups");
+    let made: Vec<_> = std::fs::read_dir(&files)
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(made.is_empty(), "{made:?}");
+    assert_eq!(r.jobs(), vec![first], "a job was made");
+    let v = task(s, &t).await;
+    assert_eq!(v["task"]["state"], "blocked", "{v}");
+    assert!(v["task"]["lease_holder"].is_null(), "{v}");
+}

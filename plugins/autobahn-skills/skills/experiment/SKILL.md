@@ -223,7 +223,9 @@ role (yours, or a worker's), because it would run the task under the
 worker's own token. To let the role go on purpose, write a handoff on the
 task yourself, with your own token and not a worker's, with the line
 `autobahn-role: none`; a held actor's, a worker actor's or a job's line does
-not count.
+not count. Keep the task's `autobahn-park:` lines in that handoff if the
+client's check is to dispatch the task; without them it skips the task, and
+you dispatch it yourself.
 
 ## Completing
 
