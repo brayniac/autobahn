@@ -169,6 +169,7 @@ mod tests {
                 agent: None,
                 group: None,
                 role: None,
+                drops_role: false,
                 created_at: "t".into(),
             }),
             base_commit: "def5678".into(),

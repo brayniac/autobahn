@@ -1567,3 +1567,100 @@ async fn the_migration_keeps_existing_actors_tokens_and_leases() {
         .unwrap();
     assert_eq!(c.lease_session_id, Some(job(1)));
 }
+
+// ---- the role and the drop line a handoff stores -----------------------------
+
+/// AB-4670: a handoff stores a role only when it is written with a job token.
+/// An actor that has a role but writes with its own long-lived token (a
+/// `lead`, whose token is not limited to mint and revoke) stores none.
+#[tokio::test]
+async fn a_handoff_without_a_job_token_stores_no_role() {
+    let w = world().await;
+    let lead = role_actor(&w.svc, Role::Lead).await;
+    assert_eq!(lead.role, Some(Role::Lead));
+    assert!(lead.job.is_none());
+    let t = w.task().await;
+    w.claim(&lead, &t, None).await.unwrap();
+    let written = w
+        .svc
+        .write_handoff(&lead, &t, &handoff(None))
+        .await
+        .unwrap();
+    w.release(&lead, &t, None, Some(&handoff(None)), false)
+        .await
+        .unwrap();
+    let stored = w.svc.list_handoffs(&w.alice, &t, 10).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].id, written.id);
+    for h in &stored {
+        assert_eq!(h.role, None, "{h:?}");
+    }
+    // A job of a role stores its role.
+    let t = w.task().await;
+    let p = w.started(&t, 1).await;
+    w.svc
+        .write_handoff(&p.supervisor, &t, &handoff(None))
+        .await
+        .unwrap();
+    let stored = w.svc.list_handoffs(&w.alice, &t, 1).await.unwrap();
+    assert_eq!(stored[0].role.as_deref(), Some("integrator"));
+}
+
+/// AB-4670: the line `autobahn-role: none` is stored as `drops_role` only in
+/// a handoff of a trusted actor that may accept tasks, written with no job
+/// token; for a held actor, a worker actor or a job it is text.
+#[tokio::test]
+async fn only_a_trusted_actor_that_may_accept_drops_a_role() {
+    let w = world().await;
+    let settings = |held, can_accept| ActorSettings {
+        held,
+        can_accept,
+        can_claim: true,
+    };
+    let actor = |name: &'static str, s: ActorSettings| {
+        let svc = &w.svc;
+        async move {
+            let (_, tok) = svc
+                .create_token_with("alice", Some(name), "", s)
+                .await
+                .unwrap();
+            svc.authenticate(&tok).await.unwrap()
+        }
+    };
+    let held = actor("held", settings(true, true)).await;
+    let held_worker = actor("held-pi", settings(true, false)).await;
+    let worker = actor("pi", settings(false, false)).await;
+    let lead_role = role_actor(&w.svc, Role::Lead).await;
+    let drop = |body: &str| NewHandoff {
+        body: body.into(),
+        ..handoff(None)
+    };
+    let line = autobahn_types::experiment::DROP_ROLE_LINE;
+    let cases: [(&Actor, String, bool); 7] = [
+        (&w.lead, format!("## Done\n{line}\n"), true),
+        (&lead_role, format!("## Done\n{line}\n"), true),
+        (&w.lead, format!("## Done\n```\n{line}\n```\n"), false),
+        (&w.lead, "## Done\nwork\n".into(), false),
+        (&held, format!("## Done\n{line}\n"), false),
+        (&held_worker, format!("## Done\n{line}\n"), false),
+        (&worker, format!("## Done\n{line}\n"), false),
+    ];
+    for (a, body, drops) in cases {
+        let t = w.task().await;
+        w.claim(a, &t, None).await.unwrap();
+        let h = w.svc.write_handoff(a, &t, &drop(&body)).await.unwrap();
+        let stored = w.svc.list_handoffs(&w.alice, &t, 1).await.unwrap();
+        assert_eq!(stored[0].id, h.id);
+        assert_eq!(stored[0].drops_role, drops, "{} {body:?}", a.display);
+    }
+    // A job's handoff never drops its role.
+    let t = w.task().await;
+    let p = w.started(&t, 1).await;
+    w.svc
+        .write_handoff(&p.supervisor, &t, &drop(&format!("{line}\n")))
+        .await
+        .unwrap();
+    let stored = w.svc.list_handoffs(&w.alice, &t, 1).await.unwrap();
+    assert!(!stored[0].drops_role);
+    assert_eq!(stored[0].role.as_deref(), Some("integrator"));
+}

@@ -450,6 +450,49 @@ pub struct GroupJob {
     pub slot: i64,
 }
 
+/// Refuse a dispatch with no role of `task` (`t`, as `get_task` returns it)
+/// when its handoffs say a role job parked it
+/// ([`crate::experiment::parked_role`]); docs/design.md, "Resuming a parked
+/// role job". Such a dispatch would run the task under the worker's own
+/// token, which is not limited to the job. A full window of handoffs that
+/// says neither is refused for a task labelled `experiment`, the only kind a
+/// job parks.
+pub(crate) async fn refuse_without_parked_role(
+    tracker: &Tracker,
+    task: &str,
+    t: &Value,
+) -> Result<()> {
+    use crate::experiment::{DROP_ROLE_LINE, ParkedRole, ROLE_LOOKBACK, parked_role};
+    let h: Value = tracker
+        .call(
+            "list_handoffs",
+            json!({ "task": task, "limit": ROLE_LOOKBACK }),
+        )
+        .await?;
+    let items: Vec<autobahn_types::Handoff> = serde_json::from_value(h["items"].clone())
+        .with_context(|| format!("reading the handoffs of {task}"))?;
+    let how = format!(
+        "dispatch it with that role, or, to let the role go on purpose, have a trusted actor \
+         that is not a worker write a handoff with the line `{DROP_ROLE_LINE}` without a job \
+         token"
+    );
+    match parked_role(&items) {
+        ParkedRole::None => Ok(()),
+        ParkedRole::Role { role, handoff } => Err(Refusal::of(anyhow!(
+            "{task} was parked by a job with role {role} (handoff {handoff}), and a dispatch \
+             with no role would run it under the worker's own token; {how}"
+        ))),
+        ParkedRole::Unknown { read } if crate::experiment::is_experiment(t) => {
+            Err(Refusal::of(anyhow!(
+                "none of the latest {read} handoffs of {task} says whether a job with a role \
+                 parked it, and a dispatch with no role would run it under the worker's own \
+                 token; {how}"
+            )))
+        }
+        ParkedRole::Unknown { .. } => Ok(()),
+    }
+}
+
 /// A refusal of a group job that repeats until someone changes something:
 /// the resume pass stops for the group ([`crate::groups`]). Any other error
 /// is tried again at the next interval.
@@ -1446,6 +1489,11 @@ impl Dispatcher {
                 }
             },
         };
+        // A dispatch with no role of a task a role job parked would run it
+        // under the worker's own token (AB-4670).
+        if role.is_none() {
+            refuse_without_parked_role(&tracker, task, &current["task"]).await?;
+        }
         if let Some(g) = &opts.group {
             let now = crate::groups::task_text_sha256(&current["task"]);
             if now != g.file.task_text_sha256 {
@@ -5405,7 +5453,9 @@ pub(crate) fn handoff_fix(task: &str) -> String {
         "record a corrected one: claim_task {task}, then write_handoff with code.repo set to \
          the URL of the task's repository, code.commit to a commit pushed there, no \
          code.branch, and the latest handoff's body copied over (the new handoff replaces it \
-         in the next worker's prompt), then release_task, which with no state puts the task \
+         in the next worker's prompt; leave out a line `autobahn-role: none` that you do not \
+         mean, as it lets the factory role of a task parked by a role job go), then \
+         release_task, which with no state puts the task \
          in ready, also from review or blocked"
     )
 }
@@ -5568,6 +5618,7 @@ pub fn prompt_template_version_of(name: &str) -> String {
         agent: None,
         group: None,
         role: None,
+        drops_role: false,
         created_at: String::new(),
     };
     // An optional field is absent (None), whitespace only, or a padded value.
