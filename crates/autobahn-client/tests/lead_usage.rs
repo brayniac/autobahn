@@ -1324,11 +1324,25 @@ async fn lease_world() -> (
     std::path::PathBuf,
     tempfile::TempDir,
 ) {
+    lease_world_with(|app| app).await
+}
+
+/// [`lease_world`], with `layer` in front of the server.
+async fn lease_world_with(
+    layer: impl FnOnce(axum::Router) -> axum::Router,
+) -> (
+    Service,
+    autobahn_server::clock::Clock,
+    autobahn_server::model::Actor,
+    std::sync::Arc<Client>,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
     let clock = autobahn_server::clock::Clock::manual(LEASE_T0);
     let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
         .await
         .unwrap();
-    let app = api::router(
+    let app = layer(api::router(
         svc.clone(),
         api::Config {
             allowed_hosts: vec![],
@@ -1337,7 +1351,7 @@ async fn lease_world() -> (
             researcher_url: None,
             web_auth: None,
         },
-    );
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1996,4 +2010,65 @@ async fn a_subagents_message_in_the_future_does_not_renew() {
     );
     // Once that time has come, the message counts.
     advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+}
+
+/// A subagent's recording the server does not answer (a 502 at
+/// `record_lead_usage`, after its transcript was read) still counts its
+/// messages as work: a session whose own last message is past the quiet
+/// bound, and whose subagent has a fresh one, has its lease renewed
+/// (AB-4851).
+#[tokio::test]
+async fn an_unanswered_subagents_messages_renew_the_lease() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use axum::response::IntoResponse;
+    use serde_json::Value;
+
+    let failed = Arc::new(AtomicUsize::new(0));
+    let failed2 = failed.clone();
+    let (svc, clock, alice, client, profile, _tmp) = lease_world_with(move |app| {
+        app.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let failed = failed2.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                        && v["params"]["name"] == "record_lead_usage"
+                        && v["params"]["arguments"]["agent_id"] == "r1"
+                    {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        ))
+    })
+    .await;
+    let dir = profile.join("projects/-Users-x-repo");
+    // The session's own message, 3 hours old, before its mark.
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m0", "2026-12-10T00:00:00Z", 1),
+    )
+    .unwrap();
+    // The subagent's message is fresh and not yet recorded, so its
+    // recording sends a window, which gets the 502.
+    let sub = dir.join("lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("agent-r1.jsonl"),
+        sub_msg("r1", &stamp(LEASE_T0), 1),
+    )
+    .unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+    assert!(failed.load(Ordering::SeqCst) > 0, "r1 got its 502");
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.records, 1, "only lease_world's m1");
 }
