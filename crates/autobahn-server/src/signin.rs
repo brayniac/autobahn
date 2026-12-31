@@ -249,7 +249,7 @@ impl Config {
 }
 
 /// Whether `url`'s host is `localhost` or a loopback address.
-fn is_loopback(url: &reqwest::Url) -> bool {
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };

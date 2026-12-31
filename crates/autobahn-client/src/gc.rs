@@ -220,8 +220,11 @@ impl Report {
 /// A job warning naming the untracked cargo build directories in `worktree`
 /// (relative paths and sizes), which the finish commit leaves out and the
 /// job's end removes. None when there are none.
-pub async fn cache_dirs_warning(worktree: &Path) -> Option<String> {
-    let dirs = cargo_cache_dirs(worktree).await;
+pub async fn cache_dirs_warning(
+    worktree: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Option<String> {
+    let dirs = cargo_cache_dirs(worktree, sandbox).await;
     if dirs.is_empty() {
         return None;
     }
@@ -311,8 +314,12 @@ fn build_path(worktree: &Path, rel: &str) -> Option<PathBuf> {
 
 /// The configured build directories that exist in `worktree` and that git
 /// ignores, as (path, relative name). One git does not ignore can hold
-/// work and is left out.
-pub async fn ignored_build_dirs(worktree: &Path, build_dirs: &[String]) -> Vec<(PathBuf, String)> {
+/// work and is left out. git runs as [`open_worktree`] says.
+pub async fn ignored_build_dirs(
+    worktree: &Path,
+    build_dirs: &[String],
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let present: Vec<(PathBuf, &String)> = build_dirs
         .iter()
@@ -322,7 +329,7 @@ pub async fn ignored_build_dirs(worktree: &Path, build_dirs: &[String]) -> Vec<(
     if present.is_empty() {
         return out;
     }
-    let Ok(repo) = open_worktree(worktree).await else {
+    let Ok(repo) = open_worktree(worktree, sandbox).await else {
         return out;
     };
     for (p, rel) in present {
@@ -393,9 +400,38 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
     }
 }
 
-/// Open `worktree` as a repository, refusing a directory that is not the
-/// top of a worktree (git would otherwise find an enclosing repository).
-async fn open_worktree(worktree: &Path) -> Result<Repo> {
+/// Open `worktree`, a job's tree, as a repository.
+///
+/// For a job whose spec has a `sandbox`, the tree must be its own clone
+/// ([`crate::git::job_tree_git_dir`]), and every git command in it runs
+/// under that sandbox with the checked directories set
+/// ([`Repo::open_checked_job_tree`]): the worker can write the clone's
+/// config, which can name a program git starts (a clean filter for
+/// `status`). When the sandbox cannot be started, because its directory or
+/// ruleset is gone, each command fails, and gc keeps the tree and skips
+/// its build output; no git runs in it outside the sandbox. A job's own
+/// clone with no sandbox given (its spec is gone) is refused for the same
+/// reason (AB-2546).
+///
+/// Otherwise (a linked worktree of a job with no sandbox, whose worker
+/// could run any program anyway), it is opened as [`Repo::open_job_tree`]
+/// does, refusing a directory that is not the top of a worktree (git
+/// would otherwise find an enclosing repository).
+async fn open_worktree(
+    worktree: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Result<Repo> {
+    if let Some(sb) = sandbox {
+        let dirs = crate::git::job_tree_git_dir(worktree, None, true)?;
+        return Repo::open_checked_job_tree(dirs, Some(sb)).await;
+    }
+    if crate::dispatch::is_own_clone(worktree) {
+        bail!(
+            "{} is a sandboxed job's own clone and its sandbox is not known, so no git \
+             runs in it",
+            worktree.display()
+        );
+    }
     let repo = Repo::open_job_tree(worktree).await?;
     let top = repo.root.canonicalize().ok();
     let want = worktree.canonicalize().ok();
@@ -542,9 +578,13 @@ pub(crate) async fn cache_dirs_in(repo: &Repo) -> Vec<String> {
 }
 
 /// The untracked cargo build directories in `worktree` (see [`Status`]), as
-/// (path, relative name). None when the check fails.
-pub async fn cargo_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
-    let Ok(repo) = open_worktree(worktree).await else {
+/// (path, relative name), with git run as [`open_worktree`] says. None when
+/// the check fails.
+pub async fn cargo_cache_dirs(
+    worktree: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Vec<(PathBuf, String)> {
+    let Ok(repo) = open_worktree(worktree, sandbox).await else {
         return Vec::new();
     };
     match worktree_status(&repo).await {
@@ -561,10 +601,13 @@ pub async fn cargo_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// --ignored=matching`) that hold a `CACHEDIR.TAG` with cargo's signature
 /// at their top and no tracked file, as (path, relative name): a cargo
 /// target directory under a name `build_dirs` does not list, such as
-/// `target-clippy/`. Ignored files are not work to rule 5 either. None
-/// when the check fails.
-pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
-    let Ok(repo) = open_worktree(worktree).await else {
+/// `target-clippy/`. Ignored files are not work to rule 5 either. git runs
+/// as [`open_worktree`] says. None when the check fails.
+pub async fn ignored_cache_dirs(
+    worktree: &Path,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
+) -> Vec<(PathBuf, String)> {
+    let Ok(repo) = open_worktree(worktree, sandbox).await else {
         return Vec::new();
     };
     let Ok(out) = repo
@@ -622,17 +665,14 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// git in the submodule with its config, where the worker can name a clean
 /// filter (AB-2362); each submodule that is checked out and may hold
 /// changes by [`crate::submodule_stat::may_hold_changes`], which runs no
-/// git in it, counts as one uncommitted change instead. A tree with no spec gets
-/// plain status, unless it is a sandboxed job's own clone: that gets the
-/// sandboxed check, run outside a profile, which it does not need, since
-/// it starts no git in a submodule.
+/// git in it, counts as one uncommitted change instead. A tree with no spec
+/// gets plain status, unless it is a sandboxed job's own clone: no git runs
+/// in that, and its work is unknown, so it is kept ([`open_worktree`]).
 pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
-    let (repo, sandboxed) = match open_worktree(worktree).await {
-        Ok(r) => match spec.and_then(|s| s.sandbox.as_ref()) {
-            Some(sb) => (r.with_sandbox(sb), true),
-            None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => (r, true),
-            None => (r.with_submodule_changes(), false),
-        },
+    let sandbox = spec.and_then(|s| s.sandbox.as_ref());
+    let (repo, sandboxed) = match open_worktree(worktree, sandbox).await {
+        Ok(r) if sandbox.is_some() => (r, true),
+        Ok(r) => (r.with_submodule_changes(), false),
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
     let mut uncommitted = match worktree_status(&repo).await {
@@ -748,7 +788,9 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
     let mut repo = shared.clone();
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
-        let w = open_worktree(wt).await.map_err(unknown)?;
+        let w = open_worktree(wt, spec.sandbox.as_ref())
+            .await
+            .map_err(unknown)?;
         tips.push(w.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
         // A sandboxed job's clone has commits the shared repository does
         // not, which `rev-list --ignore-missing` there would skip, so its
@@ -817,7 +859,8 @@ pub async fn check_work(
 /// files the uploaded attempt was built from ([`UPLOADED`]). Returns what
 /// was removed (or, with `dry_run`, would be) and what could not be. With
 /// `use_git` false the worktree is not searched for build output, because
-/// that runs git.
+/// that runs git. git runs under `sandbox`, the job's spec's, when it has
+/// one ([`open_worktree`]).
 pub async fn clean_scratch(
     job: &str,
     job_dir: &Path,
@@ -825,6 +868,7 @@ pub async fn clean_scratch(
     dry_run: bool,
     use_git: bool,
     uploaded: bool,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
     let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir, uploaded)
@@ -845,19 +889,19 @@ pub async fn clean_scratch(
         .collect();
     let worktree = job_dir.join("worktree");
     if use_git && worktree.is_dir() {
-        for (p, rel) in ignored_build_dirs(&worktree, build_dirs).await {
+        for (p, rel) in ignored_build_dirs(&worktree, build_dirs, sandbox).await {
             targets.push((
                 p,
                 format!("build output ({rel}, ignored by git) in the worktree"),
             ));
         }
-        for (p, rel) in cargo_cache_dirs(&worktree).await {
+        for (p, rel) in cargo_cache_dirs(&worktree, sandbox).await {
             targets.push((
                 p,
                 format!("cargo build output ({rel}, untracked, has CACHEDIR.TAG) in the worktree"),
             ));
         }
-        for (p, rel) in ignored_cache_dirs(&worktree).await {
+        for (p, rel) in ignored_cache_dirs(&worktree, sandbox).await {
             if targets.iter().any(|(t, _)| *t == p) {
                 continue;
             }
@@ -913,7 +957,7 @@ async fn worktree_owner(
     if let Some(s) = spec {
         return Ok((s.repo_root.clone(), s.branch.clone()));
     }
-    let repo = open_worktree(worktree).await?;
+    let repo = open_worktree(worktree, None).await?;
     let common = repo
         .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .await?;
@@ -1529,6 +1573,7 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             opts.dry_run,
             blocked.is_none(),
             uploaded_due,
+            spec.as_ref().and_then(|s| s.sandbox.as_ref()),
         )
         .await,
     );

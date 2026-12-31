@@ -3458,7 +3458,38 @@ worker left in the repository's config is what the next job's remote reads,
 so the remote is chosen by URL where dispatch has one (AB-192):
 
 - A task with a handoff uses the remote whose fetch URL is the handoff's
-  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+  `code.repo` (`find_remote`), and the dispatch is refused when none is. A
+  handoff can name another project's repository, written from the wrong
+  checkout, and the server allows it (AB-188). Dispatch does not fall back
+  to HEAD or to the project's repository, because work is pushed only to a
+  repository someone named. The refusal names the handoff (id, author,
+  time), its repository and the project's, and the two fixes: if the work is
+  in that repository, dispatch with `repo_path` set to a checkout of it; if
+  the handoff is wrong, `claim_task`, then `write_handoff` with the right
+  `code.repo`, a commit pushed there, no `code.branch` and the latest
+  handoff's body copied over (the new handoff replaces it in the next
+  worker's prompt), then `release_task`, which with no `state` puts the task
+  in `ready`, also from `review` or `blocked`, and dispatch again. When a
+  remote does fetch from the handoff's repository but it is none of the
+  project's (its `repo`, or a repository in its `repos`, compared after
+  `normalize_project_repo`, so an HTTPS and an SSH URL of one repository
+  match), the job starts and its `warnings` name the handoff and both
+  repositories. The job holds the task's lease, so the warning's fix starts
+  with stopping it (`cancel_job` with the job's id) or waiting until it
+  ends; the handoff the job writes then names the wrong repository again,
+  and the same steps correct it. A project with no repository gives no
+  warning, nor does a dispatch with `repo_url`, which names the repository
+  itself, nor a `no_push` job, which pushes nothing. An attempt group gets
+  the same refusal and warning when it is made; its fix starts with
+  abandoning the group (`cancel_job` with the group's id), because the
+  claim is refused while the group is open, also between its jobs, and ends
+  with making a new group. Each job of a group made without `repo_url`
+  gets a warning when the group's repository is none of the project's,
+  whether it came from the task's handoff or the project's `repo` has
+  changed since the group was made. A group job looks up the project's
+  repositories only for this warning: when the lookup fails, the job starts
+  and its `warnings` say the check was left out, and a group made with
+  `repo_url` makes no lookup.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
@@ -3696,7 +3727,9 @@ a longer one is not used and the fallback body is written instead, starting
 worker with `trajectory_stdout` the log holds only stderr, and its tail
 follows the `result` text of the last `result` line in `stdout.jsonl`,
 or that line's `subtype` if it has no `result`, or the tail of
-`stdout.jsonl` if there is no `result` line.
+`stdout.jsonl` if there is no `result` line. The same search gives the
+job's `error` the worker's own reason when it failed: see "The final
+result" below.
 
 The handoff file lives at the top of the job's worktree, and the worker
 must not commit it. When the supervisor creates the worktree it adds the
@@ -3887,13 +3920,35 @@ so a worktree of the shared repository would let a worker change what
 Every git command the client runs in a job's worktree (the supervisor's
 commit, status and branch reads, the handoff-history check, the attempt
 diff, the side-branch push, `complete`, gc and the progress watcher) opens
-it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+it with `Repo::open_job_tree` or, after the check described below,
+`Repo::open_checked_job_tree`. Both set `-c core.fsmonitor=false`,
 `submodule.recurse=false`, `push.recurseSubmodules=no`,
 `fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
 the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
 billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
 worker writes in its clone from changing which commits and trees the
 handoff-history check, gc's remote check and the attempt diff read.
+
+S9 recovery, branch cleanup, `complete`, and gc for a sandboxed job, first
+check the tree's `.git` from the files (`git::job_tree_git_dir`), because a
+worker can rewrite it to name another repository. The worktree path must
+not be a symlink. `.git` must be either a sandboxed job's own clone (a
+directory with no `commondir`, accepted only when the job's spec has a
+sandbox) or a linked worktree of the shared repository whose `gitdir:`
+line, read as git reads it, names a directory in `<common>/worktrees` that
+names it back.
+git then runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to
+the checked directories (`Repo::open_checked_job_tree`), so it does not
+read `.git` or `core.worktree` again. S9 removes `index.lock` from the
+checked directory with no git. When the check refuses, that step is
+skipped: S9 leaves the lock, branch cleanup keeps the local branch and
+`complete` keeps the tree, each with a warning. The worker can write its
+own clone's config, so gc's git there runs under the job's sandbox. When
+the sandbox is not known or cannot start, gc runs no git there, keeps the
+tree and skips its build output (AB-2546). The other git commands in a job
+tree do not have the check yet (AB-4850). Every git command in a job tree runs
+with `GIT_NO_LAZY_FETCH=1`, so a promisor remote the tree's config names is not
+asked for a missing object.
 
 For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
@@ -3957,9 +4012,9 @@ nanoseconds), a checked-out nested submodule, an untracked file git would
 ignore, a HEAD it cannot resolve, a reftable repository, an unborn HEAD with
 entries, and a `diff-index` that fails or runs past 60 s (a FIFO the worker
 left among the objects would block it; it is killed then). Such a submodule
-counts as one uncommitted change. A job directory with no spec gets the same
-check when its worktree is a sandboxed job's own clone; it needs no profile,
-because it starts no git in a submodule.
+counts as one uncommitted change. A job directory with no spec whose
+worktree is a sandboxed job's own clone gets no git at all: its work is
+unknown, so it is kept.
 
 A job with no sandbox gets neither the submodule setting nor the profile:
 its worker can already run any program, and gc and `complete` must see a
@@ -5611,6 +5666,9 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 `autobahn-client notices` (AB-78) is a reader that never recovers. It takes
 a free lock only to probe it, re-reads `state.json` under it, reports the
 job as `supervisor_gone` if it is still not `done`, and unlocks at once.
+The notice adds the job's error and, when the last owner stopped because
+the server refused its token, `token_refused` from `state.json`, which
+names the place in client.toml to correct it (AB-4042).
 While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
 owner as alive. `wait_job` and the queue's `find_if_dead` and `try_slots`
 try again on their next poll; a single `job_status` call returns the
@@ -6877,6 +6935,19 @@ deadline or the cap comes first, the supervisor stops it after its result
 instead, and the job is not `timed_out`. A worker that exits on its own
 within the grace period ends by its exit status.
 
+The worker's error text (AB-4295). A worker that fails on its own, by
+exiting with a failing status or by being stopped after a failing result,
+and whose last `result` line in the last MiB of `stdout.jsonl` reports an
+error (`is_error` true, or a `subtype` starting with `error`) has that
+line's error text appended to its `error` as ": <text>": its `result`,
+else its `errors` strings joined with "; ". For example "worker exited
+with exit status: 1: You've hit your <model> limit · resets <time>". The
+text is the worker's data: it is made one line, each run of whitespace or
+control characters one space, and cut to 300 characters with "…". It is
+not added for a timeout, a cancel, a signal or an Antigravity worker. The
+text decides nothing: `state.json` keeps it in `worker_error_text` too,
+and the credit guard reads the job's `error` without it.
+
 Background tasks. Claude Code writes a result at the end of a turn even
 while a background task runs. A capture of `claude -p` (Claude Code
 2.1.335, `tests/fixtures/claude-p-background-bash.jsonl`)
@@ -7803,7 +7874,18 @@ push to the task branch and again before each `release_task`:
    nothing, adds the warning "the server did not respond before <push |
    release>; the next recovery retries", and exits with the job at its
    resume point (`finishing` for a supervisor, `recovering` with its
-   `recovering_from` for a recovery). Its exit frees `supervisor.lock`, so
+   `recovering_from` for a recovery). A 401 for the owner's token is handled
+   the same way, since the token can be corrected in client.toml, but the
+   warning reads "the server refused the token before <push | release>
+   (HTTP 401); <where the token is corrected>; the next recovery retries",
+   and the same sentence, without the error, goes to `token_refused` in
+   `state.json` (AB-4042). Where the token is corrected names the worker and
+   `token`, or the variable that `token_env` names and a restart of the
+   client, or for a role job `[roles.<role>].token_env`; it never holds a
+   token. Recovery's first call, `whoami`, words a 401 the same way ("the
+   server refused the token for whoami (HTTP 401); ..."). Every recovery
+   clears `token_refused` when it starts, and an owner that exits here
+   sets it or clears it. Its exit frees `supervisor.lock`, so
    the next finder (`job_status`, `wait_job` or the client's startup scan)
    starts a recovery that runs S2 again. This replaces, for these two
    steps, stage 1's side-branch push and `release.pending.json` ("A
@@ -7897,19 +7979,19 @@ fallback after a failed `finish`, recovery, the stop path):
      the newest handoff over that session's own.
 
    A server that does not respond is not a refusal. `get_task` and
-   `write_handoff` are both repeated within the retry budget
-   (`repeat_for_tool`, `tracker.rs:217-226`, lists both as safe to send
-   twice). If the budget runs out on either, the owner applies S2 step 5:
-   it records no error about the handoff, adds the warning "the server did
-   not respond before the side-branch handoff; the next recovery retries",
-   and exits at its resume point. `side_branch` is already recorded, so the
-   next recovery's step 1 pushes a tip the remote has, and its step 2 runs
-   the three tests above again; the second test finds a `write_handoff`
-   that was applied but whose response was lost, so it is not written
-   twice. A `write_handoff` repeated within one budget after a lost
-   response can store a second handoff with the same body and code; stage
-   1 accepts that ("Retrying server calls"), since the newest handoff a
-   reader takes is the same.
+   `write_handoff` are both repeated within the retry budget (`repeat_for_tool`,
+   `tracker.rs:217-226`, lists both as safe to send twice). If the budget runs
+   out on either, the owner applies S2 step 5: it records no error about the
+   handoff, adds the warning "the server did not respond before the side-branch
+   handoff; the next recovery retries", or for a 401 for its token the warning
+   of S2 step 5 that names the refused token, and exits at its resume point.
+   `side_branch` is already recorded, so the next recovery's step 1 pushes a tip
+   the remote has, and its step 2 runs the three tests above again; the second
+   test finds a `write_handoff` that was applied but whose response was lost, so
+   it is not written twice. A `write_handoff` repeated within one budget after a
+   lost response can store a second handoff with the same body and code; stage 1
+   accepts that ("Retrying server calls"), since the newest handoff a reader
+   takes is the same.
 3. Keep the worktree.
 4. Upload the attempt with `outcome = failed`, an error naming the lost
    lease and the side branch, and `code` set to the side branch's commit,
@@ -8222,9 +8304,10 @@ by S2.
   the error. Stage 1 pushed nothing here, so a SIGTERM followed by SIGKILL
   lost the work; it still never pushes to the task branch from `stopping`.
 - `finishing` with `finish_returned` false: remove a leftover `index.lock`
-  from the worktree's git directory (`git rev-parse --git-path index.lock`
-  in the worktree; the dead owner's group and the worker's group are dead,
-  so no git process holds it, and a commit with it present fails). If
+  from the worktree's git directory, found from the files and checked with
+  no git (`git::remove_leftover_index_lock`, see "Git outside the
+  sandbox"; the dead owner's group and the worker's group are dead, so no
+  git process holds it, and a commit with it present fails). If
   `finish_input.body` is not recorded (the supervisor died in step 1 or 2
   of "After the worker"), read the handoff file and record the body as step
   2 does. Run `finish` with that body, the push target, and `succeeded`
@@ -9974,9 +10057,11 @@ admin key, is no reading. A job of the cycle whose agent ended on the
 API's "credit balance is too low" error (a stream-json `result` with
 `is_error`, or a message Claude Code wrote for an API error), or that
 failed with it, makes the credit exhausted until the cycle ends; text the
-job only read or quoted never counts. Those records live in a per-credit
-ledger in the state directory (`credit/<hex name>.json`: job id, end
-time, cost and the error flag, one entry per job, kept two cycles),
+job only read or quoted never counts, nor does the worker's error text
+added to the job's `error` ("The worker's error text"). Those records
+live in a per-credit ledger in the state directory
+(`credit/<hex name>.json`: job id, end time, cost and the error flag, one
+entry per job, kept two cycles),
 written when the job's supervisor ends and by gc before it removes
 anything of a job, so they outlive gc's removal of the job directory; a
 ledger that cannot be read refuses the dispatch. The request follows no
@@ -13432,12 +13517,25 @@ recording; the timer records for the project of the session's latest
 `record_lead_usage` call. A held actor cannot record lead usage.
 
 After a process's first successful `record_lead_usage` for a session, the
-client records that session again every 30 minutes in a background task
-until it exits; no tool call waits on it. There is one timer per session,
-and it records for the project of the session's latest `record_lead_usage`
-call. A call whose send is refused because another recording (the timer,
-or a second call) moved the mark after the call read it reads the
-transcript again from the new mark and sends once more.
+client records that session again every 10 minutes in a background task
+until it exits; no tool call waits on it. Each recording renews the lead
+lease the session holds, also with no new message (it sends no window, and
+the server renews the lease), so a lead whose turn waits on a background
+agent keeps its 30-minute lease (AB-4294). A background recording with no
+new message renews only while the latest message of the session or of one
+of its subagents, by its timestamp, is at most 2 hours old
+(`LEAD_QUIET_LIMIT`); a message stamped after now does not count. So a
+session nobody uses gives the lease up, also when Claude Code refreshes its
+idle transcript's modification time. A lead's own call always renews. A
+call that switches away from the default session after `/clear` sends the
+default no empty call, but a default with a message not yet recorded is
+sent, which renews its lease once. The server refuses a renewal once
+the lease was released, expired or taken over by another session. There is
+one timer per session, and it records for the project of the session's
+latest `record_lead_usage` call. A call whose send is refused because
+another recording (the timer, or a second call) moved the mark after the
+call read it reads the transcript again from the new mark and sends once
+more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
@@ -13473,7 +13571,7 @@ case it was; under pi there is no default and the call fails. A transcript is
 never taken for being newer: two Claude Code sessions open in one directory are
 common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
-skill at the end, so a session's usage is in the tracker within 30 minutes
+skill at the end, so a session's usage is in the tracker within 10 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
 
@@ -13489,13 +13587,20 @@ windows were recorded as lead usage deletes the windows it covers (see
 Review usage). This counts watcher and search agents, and reviewers of
 reviews that have no attempt (a re-review after the lead's own fixes, the
 pre-merge review of a release PR), which no review records. A subagent that
-fails to record is reported in the result's `subagent_errors` and does not
-stop the others; against a server older than migration 0016, whose
-`lead_usage_mark` returns no `agent_id`, every subagent fails this way with
-an error saying to upgrade the server first. A subagent's recording that
-races another is read again once, as the session's is: the server's refusal
-of a straddling window ends with `autobahn_types::lead::MARK_STRADDLE` for
-both kinds of stream, and the client matches on it. Subagent windows are
+fails to record is reported in the result's `subagent_errors`. A refusal or
+an unreadable file does not stop the others; against a server older than
+migration 0016, whose `lead_usage_mark` returns no `agent_id`, every
+subagent fails this way with an error saying to upgrade the server first. A
+call the server does not answer stops the later subagents, named there as
+not tried, but not the session's own stream, so a dead server costs two
+retry budgets at most for each session recorded (a default call that
+switches after `/clear` records two sessions, so four); the next call
+records what was left. A subagent that was not tried does not count for that
+call's renewal. A subagent's
+recording that races another is read again once, as the session's is: the
+server's refusal of a straddling window ends with
+`autobahn_types::lead::MARK_STRADDLE` for both kinds of stream, and the
+client matches on it. Subagent windows are
 attributed to tasks by the same lease-interval rule as the session's own
 windows.
 
@@ -16705,11 +16810,11 @@ The app:
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
+| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage section for the period (`?days=`, default 30; the period links keep the shown view and its known filters: `?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
 | `/inbox` | First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
-| `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
+| `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |

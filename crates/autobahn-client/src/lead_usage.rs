@@ -59,8 +59,35 @@ pub const MAX_LEAD_TRANSCRIPT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// (`MAX_LEAD_WINDOWS`). Later days wait for the next call.
 pub const MAX_WINDOWS_PER_CALL: usize = 732;
 /// How often the client records a session again, after a lead's first
-/// `record_lead_usage` call in this process.
-pub const LEAD_USAGE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// `record_lead_usage` call in this process. Each recording renews the
+/// session's lead lease, also with no new message, so this is well inside
+/// the server's 30-minute lease: a lead whose turn waits for a background
+/// agent makes no call itself (AB-4294).
+pub const LEAD_USAGE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How long the background recorder goes on renewing the lead lease of a
+/// session with no new message: until the latest message in its transcript
+/// or in any of its subagents' is this old. A lead waiting on a working
+/// reviewer keeps its lease, as the reviewer writes messages of its own; a
+/// terminal left open, or a lead that hangs, loses it within this and the
+/// lease's 30 minutes, so other leads of the project can claim it. The
+/// messages' own timestamps count, not the files' modification times: an
+/// idle Claude Code session refreshes its transcript's mtime without
+/// writing to it (AB-4294).
+pub const LEAD_QUIET_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Whether a recording with no new message renews the lead lease.
+#[derive(Debug, Clone, Copy)]
+enum Renew {
+    /// Never: the session is not the one in use.
+    No,
+    /// Always: a call made by the lead.
+    Yes,
+    /// The background recorder: only when the latest message of the
+    /// session or of one of its subagents is in `from..=to` (Unix ms), `to`
+    /// being now. A message stamped after now does not count, so a wrong
+    /// timestamp cannot hold the lease until its date.
+    IfMessageIn { from: i64, to: i64 },
+}
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LeadUsageResult {
@@ -104,6 +131,14 @@ pub struct LeadUsageResult {
     /// set with [`LeadUsageResult::switched_from`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_session: Option<DefaultSessionUsage>,
+    /// Whether this call renewed a lead lease the session holds in the
+    /// project. The session's own recording renews it, with or without new
+    /// messages. False when the session holds none there: it never claimed
+    /// one (as at lead-resume's first call, before `claim_lead`), or its
+    /// lease expired, was released or was forced over by another session.
+    /// A lead that sees false after its claim has lost its lease. Also
+    /// false for a background recording held back by [`LEAD_QUIET_LIMIT`].
+    pub lease_renewed: bool,
     /// What was recorded, in a sentence. With no new message it says so and
     /// names the latest message's time. For a call without a session id it
     /// also says why the session recorded was chosen when that was not the
@@ -149,6 +184,11 @@ struct Recorded {
     mark: Option<i64>,
     more: bool,
     last: Option<i64>,
+    /// The latest message at or before the time given, if one was.
+    recent: Option<i64>,
+    lease_renewed: bool,
+    /// Nothing was sent: no window, and no renewal asked for.
+    held: bool,
 }
 
 /// Input, output, cache-read and cache-write tokens of `u`, summed.
@@ -167,6 +207,42 @@ fn window_tokens(u: &autobahn_types::usage::Usage) -> i64 {
 /// The server's refusal of a window that straddles its stream's mark, the
 /// session's own or a subagent's.
 const STRADDLE: &str = autobahn_types::lead::MARK_STRADDLE;
+
+/// A subagent's recording the server did not answer. The session's later
+/// subagents would wait out the same retry budget, so they are not tried;
+/// the session's own stream still is, once.
+#[derive(Debug)]
+struct NoAnswer {
+    /// The subagent's latest message at or before the call's bound, if its
+    /// transcript was read before the call that was not answered.
+    recent: Option<i64>,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the server did not answer, so no later subagent transcript of the session \
+             was tried; the next call records what was left",
+        )
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// `e` with [`NoAnswer`] (carrying `recent`) as its context if the server
+/// did not answer the call: it ran out of its retry budget, or failed
+/// without an answer. A refusal, a result with no structured content and a
+/// result of the wrong shape are answers.
+fn tag_no_answer(e: anyhow::Error, recent: Option<i64>) -> anyhow::Error {
+    let shape = e
+        .chain()
+        .any(|c| c.is::<serde_json::Error>() || c.is::<crate::tracker::Unstructured>());
+    if crate::tracker::is_unreachable(&e) || !(shape || crate::tracker::is_answered(&e)) {
+        e.context(NoAnswer { recent })
+    } else {
+        e
+    }
+}
 
 /// The sessions this process records every [`LEAD_USAGE_INTERVAL`], each
 /// with the project it records for and the generation of its timer. One
@@ -234,6 +310,54 @@ impl LeadCadence {
         }
         self.set(recorded, project)
     }
+}
+
+/// The background recorder of `session`: every `interval`, record it for
+/// the project its timer of `generation` records for, until that timer is
+/// stopped ([`LeadCadence::project`] returns None). Each recording renews
+/// the session's lead lease, also when it has no new message as long as
+/// the latest message of the session or of one of its subagents is at
+/// most [`LEAD_QUIET_LIMIT`] before `now` (Unix ms, read at each tick).
+/// The server refuses a renewal once the lease was released, expired or
+/// taken over by another session, so this never revives a lease. The
+/// task runs in the client process and ends with it, so with the session
+/// that started it. `client` is read at each tick, as client.toml's server
+/// can change; `report` gets each recording's project and result, and a
+/// failed one does not end the loop.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_on_cadence(
+    cadence: &LeadCadence,
+    session: &str,
+    generation: u64,
+    interval: Duration,
+    now: impl Fn() -> i64,
+    profile: &Path,
+    client: impl Fn() -> std::sync::Arc<Client>,
+    mut report: impl FnMut(&str, Result<LeadUsageResult>),
+) {
+    let pi = PiSessions::from_env();
+    let quiet = LEAD_QUIET_LIMIT.as_millis() as i64;
+    loop {
+        tokio::time::sleep(interval).await;
+        let Some(project) = cadence.project(session, generation) else {
+            return;
+        };
+        let to = now();
+        let renew = Renew::IfMessageIn {
+            from: to - quiet,
+            to,
+        };
+        let r = client()
+            .record_one(profile, &project, session, pi.as_ref(), renew)
+            .await
+            .map(|r| r.1);
+        report(&project, r);
+    }
+}
+
+/// The time now, in Unix ms: the `now` of [`record_on_cadence`].
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 /// A session id: 1-64 of `[A-Za-z0-9_-]`, so it cannot leave the directory
@@ -483,7 +607,16 @@ pub fn read_subagent_windows(
     read_with(path, LeadWindows::subagent(after))
 }
 
-fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option<i64>)> {
+fn read_with(path: &Path, w: LeadWindows) -> Result<(Vec<LeadWindow>, Option<i64>)> {
+    let (windows, last, _) = read_until(path, w)?;
+    Ok((windows, last))
+}
+
+/// As [`read_with`], with [`LeadWindows::last_message_until`] as well.
+fn read_until(
+    path: &Path,
+    mut w: LeadWindows,
+) -> Result<(Vec<LeadWindow>, Option<i64>, Option<i64>)> {
     let len = std::fs::metadata(path)?.len();
     if len > MAX_LEAD_TRANSCRIPT_BYTES {
         bail!(
@@ -505,8 +638,8 @@ fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option
             w.feed(line.trim_end());
         }
     }
-    let last = w.last_message();
-    Ok((w.finish(), last))
+    let (last, recent) = (w.last_message(), w.last_message_until());
+    Ok((w.finish(), last, recent))
 }
 
 /// How much the search for the call being served reads from a transcript at
@@ -860,7 +993,10 @@ impl Client {
         session_id: &str,
         pi: Option<&PiSessions>,
     ) -> Result<LeadUsageResult> {
-        Ok(self.record_one(profile, project, session_id, pi).await?.1)
+        Ok(self
+            .record_one(profile, project, session_id, pi, Renew::Yes)
+            .await?
+            .1)
     }
 
     /// As [`Client::record_lead_usage`], for a call that named no session:
@@ -901,7 +1037,10 @@ impl Client {
         pi: Option<&PiSessions>,
     ) -> Result<LeadUsageResult> {
         let Some(tid) = tool_use_id else {
-            let mut r = self.record_one(profile, project, default, pi).await?.1;
+            let mut r = self
+                .record_one(profile, project, default, pi, Renew::Yes)
+                .await?
+                .1;
             if r.windows.is_empty() {
                 r.note.push_str(
                     "; this call carried no Claude Code tool-use id, so the session recorded is \
@@ -918,10 +1057,16 @@ impl Client {
         let (id, path) = match owners.as_slice() {
             [(id, p)] if id != default => (id.clone(), p.clone()),
             [_] => {
-                return Ok(self.record_one(profile, project, default, pi).await?.1);
+                return Ok(self
+                    .record_one(profile, project, default, pi, Renew::Yes)
+                    .await?
+                    .1);
             }
             others => {
-                let mut r = self.record_one(profile, project, default, pi).await?.1;
+                let mut r = self
+                    .record_one(profile, project, default, pi, Renew::Yes)
+                    .await?
+                    .1;
                 r.note.push_str(&if others.is_empty() {
                     format!(
                         "; no session transcript under {}/projects holds this call (tool use \
@@ -939,7 +1084,10 @@ impl Client {
                 return Ok(r);
             }
         };
-        let before = match self.record_one(profile, project, default, pi).await {
+        let before = match self
+            .record_one(profile, project, default, pi, Renew::No)
+            .await
+        {
             Ok((_, r)) => DefaultSessionUsage {
                 session_id: default.to_string(),
                 recorded: r.recorded,
@@ -955,7 +1103,10 @@ impl Client {
                 error: Some(format!("{e:#}")),
             },
         };
-        let mut r = self.record_one(profile, project, &id, pi).await?.1;
+        let mut r = self
+            .record_one(profile, project, &id, pi, Renew::Yes)
+            .await?
+            .1;
         let tail = match &before.error {
             Some(e) => format!("its own messages could not be recorded ({e})"),
             None if before.more => format!(
@@ -979,42 +1130,95 @@ impl Client {
         Ok(r)
     }
 
+    /// Record `session_id`'s own transcript and its subagents'. Per
+    /// `renew`, a session with no new message is still sent, with no
+    /// window, so the server renews its lead lease. The subagents are
+    /// recorded first, so that their latest message counts for
+    /// [`Renew::IfMessageIn`]. A subagent call the server did not answer
+    /// stops the later subagents, named in `subagent_errors`, but not the
+    /// session's own stream; the call fails only if that is not answered
+    /// either. A call that switches away from the default records the
+    /// default with [`Renew::No`], as that session is no longer the one in
+    /// use: that only stops the call with no window, so a default with a
+    /// message not yet recorded is sent, and that renews its lease once.
     async fn record_one(
         &self,
         profile: &Path,
         project: &str,
         session_id: &str,
         pi: Option<&PiSessions>,
+        renew: Renew,
     ) -> Result<(PathBuf, LeadUsageResult)> {
         let (path, is_pi) = find_session_transcript_any(profile, session_id, pi)?;
-        let main = self
-            .record_stream(&path, project, session_id, None, is_pi)
-            .await?;
-        let mut subagents = Vec::new();
-        let mut subagent_errors = Vec::new();
         let p = path.clone();
         let agents = tokio::task::spawn_blocking(move || subagent_transcripts(&p)).await??;
-        for (agent, apath) in agents {
+        let mut subagents = Vec::new();
+        let mut subagent_errors = Vec::new();
+        let mut seen = None;
+        let until = match renew {
+            Renew::IfMessageIn { to, .. } => Some(to),
+            _ => None,
+        };
+        let mut agents = agents.into_iter();
+        while let Some((agent, apath)) = agents.next() {
             // Subagent transcripts are Claude Code's layout: pi writes
             // none, and `subagent_transcripts` finds none under a pi
             // session file.
             match self
-                .record_stream(&apath, project, session_id, Some(&agent), false)
+                .record_stream(
+                    &apath,
+                    project,
+                    session_id,
+                    Some(&agent),
+                    false,
+                    Renew::No,
+                    None,
+                    until,
+                )
                 .await
             {
-                Ok(r) if r.windows.is_empty() => {}
-                Ok(r) => subagents.push(SubagentLeadUsage {
-                    tokens: r.windows.iter().map(|w| window_tokens(&w.usage)).sum(),
-                    agent_id: agent,
-                    since: r.since,
-                    recorded: r.recorded,
-                    skipped: r.skipped,
-                    more: r.more,
-                }),
-                Err(e) => subagent_errors.push(format!("agent {agent}: {e:#}")),
+                Ok(r) => {
+                    seen = seen.max(r.recent);
+                    if !r.windows.is_empty() {
+                        subagents.push(SubagentLeadUsage {
+                            tokens: r.windows.iter().map(|w| window_tokens(&w.usage)).sum(),
+                            agent_id: agent,
+                            since: r.since,
+                            recorded: r.recorded,
+                            skipped: r.skipped,
+                            more: r.more,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let no_answer = e.downcast_ref::<NoAnswer>().map(|n| n.recent);
+                    subagent_errors.push(format!("agent {agent}: {e:#}"));
+                    // Its messages were read from its file, so they count as
+                    // work even though the server did not answer.
+                    if let Some(recent) = no_answer {
+                        seen = seen.max(recent);
+                        subagent_errors.extend(agents.by_ref().map(|(a, _)| {
+                            format!(
+                                "agent {a}: not tried, as the server did not answer agent \
+                                 {agent}; the next call records it"
+                            )
+                        }));
+                    }
+                }
             }
         }
+        let main = self
+            .record_stream(&path, project, session_id, None, is_pi, renew, seen, until)
+            .await?;
         let transcript = path.display().to_string();
+        let mut note = note(main.recorded, main.skipped, main.more, main.last);
+        if matches!(renew, Renew::IfMessageIn { .. }) && main.held {
+            note.push_str(&format!(
+                "; the session and its subagents have no message in the last {} minutes, so \
+                 its lead lease was not renewed",
+                LEAD_QUIET_LIMIT.as_secs() / 60
+            ));
+        }
         Ok((
             path,
             LeadUsageResult {
@@ -1024,13 +1228,14 @@ impl Client {
                 switched_from: None,
                 default_session: None,
                 since: main.since,
-                note: note(main.recorded, main.skipped, main.more, main.last),
+                note,
                 windows: main.windows,
                 recorded: main.recorded,
                 skipped: main.skipped,
                 mark: main.mark,
                 more: main.more,
                 last_message_at: main.last,
+                lease_renewed: main.lease_renewed,
                 subagents,
                 subagent_errors,
             },
@@ -1038,7 +1243,12 @@ impl Client {
     }
 
     /// Record one transcript, the session's own or subagent `agent`'s,
-    /// after its mark, reading it as a pi transcript when `pi`.
+    /// after its mark, reading it as a pi transcript when `pi`. Per
+    /// `renew`, a transcript with nothing new is sent with no window; for
+    /// [`Renew::IfMessageIn`], `seen` is the latest message of the
+    /// session's other transcripts, and a message after `until`, if given,
+    /// is left out of it and of this transcript's.
+    #[allow(clippy::too_many_arguments)]
     async fn record_stream(
         &self,
         path: &Path,
@@ -1046,6 +1256,9 @@ impl Client {
         session_id: &str,
         agent: Option<&str>,
         pi: bool,
+        renew: Renew,
+        seen: Option<i64>,
+        until: Option<i64>,
     ) -> Result<Recorded> {
         // A recording that commits between this call's mark and its send (the
         // background timer, another call, or for a subagent a review) moves
@@ -1054,7 +1267,7 @@ impl Client {
         let mut retried = false;
         loop {
             let r = self
-                .record_from_mark(path, project, session_id, agent, pi)
+                .record_from_mark(path, project, session_id, agent, pi, renew, seen, until)
                 .await;
             match r {
                 Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
@@ -1063,6 +1276,7 @@ impl Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_from_mark(
         &self,
         path: &Path,
@@ -1070,12 +1284,28 @@ impl Client {
         session_id: &str,
         agent: Option<&str>,
         pi: bool,
+        renew: Renew,
+        seen: Option<i64>,
+        until: Option<i64>,
     ) -> Result<Recorded> {
         let mut args = json!({"project": project, "session_id": session_id});
         if let Some(a) = agent {
             args["agent_id"] = json!(a);
         }
-        let mark: LeadMark = self.tracker.call("lead_usage_mark", args).await?;
+        // For a subagent, a call the server did not answer stops the later
+        // subagents (see [`NoAnswer`]); its other errors are only collected.
+        let tag = |e: anyhow::Error, recent| {
+            if agent.is_some() {
+                tag_no_answer(e, recent)
+            } else {
+                e
+            }
+        };
+        let mark: LeadMark = self
+            .tracker
+            .call("lead_usage_mark", args)
+            .await
+            .map_err(|e| tag(e, None))?;
         if let Some(a) = agent {
             // An older server would store the agent's windows as the
             // session's own.
@@ -1084,19 +1314,34 @@ impl Client {
         let since = mark.mark;
         let p = path.to_path_buf();
         let sub = agent.is_some();
-        let (windows, last) = tokio::task::spawn_blocking(move || {
-            if sub {
-                read_subagent_windows(&p, since)
+        let (windows, last, recent) = tokio::task::spawn_blocking(move || {
+            let w = if sub {
+                LeadWindows::subagent(since)
             } else if pi {
-                read_pi_windows(&p, since)
+                LeadWindows::pi(since)
             } else {
-                read_windows(&p, since)
-            }
+                LeadWindows::new(since)
+            };
+            read_until(
+                &p,
+                match until {
+                    Some(t) => w.until(t),
+                    None => w,
+                },
+            )
         })
         .await??;
         let (windows, more) = first_call(windows);
-        let (recorded, skipped, mark) = if windows.is_empty() {
-            (0, 0, since)
+        let renew = match renew {
+            Renew::No => false,
+            Renew::Yes => true,
+            // `recent` is at or before `to`: a message stamped ahead of the
+            // clock does not hide the recent ones.
+            Renew::IfMessageIn { from, .. } => recent.max(seen).is_some_and(|t| from <= t),
+        };
+        let held = windows.is_empty() && !renew;
+        let (recorded, skipped, mark, lease_renewed) = if held {
+            (0, 0, since, false)
         } else {
             let usage = NewLeadUsage {
                 session_id: session_id.to_string(),
@@ -1105,8 +1350,14 @@ impl Client {
             };
             let mut args = serde_json::to_value(&usage)?;
             args["project"] = json!(project);
-            let r: RecordedLeadUsage = self.tracker.call("record_lead_usage", args).await?;
-            (r.recorded, r.skipped, r.mark)
+            // With no window the server stores nothing and returns the
+            // mark as it was; it still renews the session's lead lease.
+            let r: RecordedLeadUsage = self
+                .tracker
+                .call("record_lead_usage", args)
+                .await
+                .map_err(|e| tag(e, recent))?;
+            (r.recorded, r.skipped, r.mark, r.lease_renewed)
         };
         Ok(Recorded {
             since,
@@ -1116,6 +1367,9 @@ impl Client {
             mark,
             more,
             last,
+            recent,
+            lease_renewed,
+            held,
         })
     }
 }
@@ -1123,6 +1377,42 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 502 is no answer; a tool error, a result with no structured
+    /// content and a result of the wrong shape are answers.
+    #[test]
+    fn only_a_call_with_no_answer_is_tagged() {
+        use crate::tracker::{PostRejected, ToolError, Unstructured};
+        let failed = |e: anyhow::Error| e.context("autobahn lead_usage_mark call failed");
+        let tagged = |e: anyhow::Error| {
+            tag_no_answer(e, Some(7))
+                .downcast_ref::<NoAnswer>()
+                .map(|n| n.recent)
+        };
+        let shape = serde_json::from_str::<LeadMark>("1").unwrap_err();
+        let shape = anyhow::Error::new(shape).context("unexpected lead_usage_mark result shape");
+        let unstructured = anyhow::Error::new(Unstructured {
+            tool: "lead_usage_mark".into(),
+        });
+        for (name, e, want) in [
+            (
+                "502",
+                failed(PostRejected::for_test(502).into()),
+                Some(Some(7)),
+            ),
+            (
+                "504",
+                failed(PostRejected::for_test(504).into()),
+                Some(Some(7)),
+            ),
+            ("tool error", ToolError("refused".into()).into(), None),
+            ("404", failed(PostRejected::for_test(404).into()), None),
+            ("wrong shape", shape, None),
+            ("no structured content", unstructured, None),
+        ] {
+            assert_eq!(tagged(e), want, "{name}");
+        }
+    }
 
     fn msg(id: &str, ts: &str) -> String {
         format!(

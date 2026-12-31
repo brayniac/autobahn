@@ -567,6 +567,11 @@ async fn a_server_without_subagent_marks_is_refused_per_subagent() {
         sub_msg("w1", "2026-12-10T01:01:00Z", 100),
     )
     .unwrap();
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1/subagents/agent-xray.jsonl"),
+        sub_msg("x1", "2026-12-10T01:02:00Z", 100),
+    )
+    .unwrap();
 
     let r = client
         .record_lead_usage(&profile, "WEB", "lead-1")
@@ -574,13 +579,15 @@ async fn a_server_without_subagent_marks_is_refused_per_subagent() {
         .unwrap();
     assert_eq!(r.recorded, 1, "the session's own transcript is recorded");
     assert!(r.subagents.is_empty(), "{:?}", r.subagents);
-    assert_eq!(r.subagent_errors.len(), 1, "{:?}", r.subagent_errors);
-    assert!(
-        r.subagent_errors[0].contains("agent watch")
-            && r.subagent_errors[0].contains("Upgrade autobahn-server"),
-        "{:?}",
-        r.subagent_errors
-    );
+    // The server answered, so one subagent's refusal does not stop the next.
+    assert_eq!(r.subagent_errors.len(), 2, "{:?}", r.subagent_errors);
+    for (e, agent) in r.subagent_errors.iter().zip(["agent watch", "agent xray"]) {
+        assert!(
+            e.contains(agent) && e.contains("Upgrade autobahn-server"),
+            "{:?}",
+            r.subagent_errors
+        );
+    }
     let p = svc.project_usage(&alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 5, "no subagent window stored");
 }
@@ -1297,4 +1304,771 @@ fn mcp_stdio_calls_as(
     let _ = child.kill();
     let _ = child.wait();
     out
+}
+
+/// 2026-12-10T03:00:00Z, the server's manual clock at the start of the
+/// lease tests: after their transcript's messages, so none is in the
+/// future.
+const LEASE_T0: i64 = 1_796_871_600_000;
+const MINUTE: i64 = 60_000;
+
+/// A server on a manual clock, alice's client, and a profile whose session
+/// `lead-1` has one message, at 02:50, ten minutes before the clock's
+/// start, already recorded, so every later recording of it has nothing
+/// new.
+async fn lease_world() -> (
+    Service,
+    autobahn_server::clock::Clock,
+    autobahn_server::model::Actor,
+    std::sync::Arc<Client>,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    lease_world_with(|app| app).await
+}
+
+/// [`lease_world`], with `layer` in front of the server.
+async fn lease_world_with(
+    layer: impl FnOnce(axum::Router) -> axum::Router,
+) -> (
+    Service,
+    autobahn_server::clock::Clock,
+    autobahn_server::model::Actor,
+    std::sync::Arc<Client>,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let clock = autobahn_server::clock::Clock::manual(LEASE_T0);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let app = layer(api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+            researcher_url: None,
+            web_auth: None,
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let client = std::sync::Arc::new(Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "claude-code".into(),
+        default_dir: tmp.path().to_path_buf(),
+        machine: None,
+        state_dir: None,
+    });
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T02:50:00Z", 1),
+    )
+    .unwrap();
+    svc.claim_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadClaim {
+            session: "lead-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1);
+    assert!(r.lease_renewed);
+    (svc, clock, alice, client, profile, tmp)
+}
+
+/// One background recording: the number of windows sent and whether it
+/// renewed the lease.
+type Tick = (usize, bool);
+
+type Ticks = tokio::sync::mpsc::UnboundedReceiver<Result<Tick, String>>;
+
+/// Start the background recorder of `lead-1` on a short interval, with the
+/// server's clock as its own; each recording is sent on the returned
+/// channel.
+fn start_recorder(
+    client: &std::sync::Arc<Client>,
+    clock: &autobahn_server::clock::Clock,
+    profile: &std::path::Path,
+) -> (
+    std::sync::Arc<autobahn_client::lead_usage::LeadCadence>,
+    Ticks,
+    tokio::task::JoinHandle<()>,
+) {
+    let cadence = std::sync::Arc::new(autobahn_client::lead_usage::LeadCadence::default());
+    let generation = cadence.set("lead-1", "WEB").unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (c, client, profile) = (cadence.clone(), client.clone(), profile.to_path_buf());
+    let clock = clock.clone();
+    let task = tokio::spawn(async move {
+        autobahn_client::lead_usage::record_on_cadence(
+            &c,
+            "lead-1",
+            generation,
+            std::time::Duration::from_millis(20),
+            move || clock.now(),
+            &profile,
+            || client.clone(),
+            |_, r| {
+                let _ = tx.send(
+                    r.map(|r| (r.windows.len(), r.lease_renewed))
+                        .map_err(|e| format!("{e:#}")),
+                );
+            },
+        )
+        .await
+    });
+    (cadence, rx, task)
+}
+
+async fn next_result(rx: &mut Ticks) -> Result<Tick, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("the recorder records within 10 s")
+        .unwrap()
+}
+
+async fn next_tick(rx: &mut Ticks) -> Tick {
+    next_result(rx).await.unwrap()
+}
+
+async fn within_10s(f: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), f)
+        .await
+        .expect("within 10 s")
+}
+
+/// Append `line` to the file at `path`.
+fn append(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    std::fs::File::options()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(line.as_bytes())
+        .unwrap();
+}
+
+/// `ms` (Unix ms) as a transcript's timestamp.
+fn stamp(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Advance `clock` by `by` and wait for a recording that renews `lead-1`'s
+/// lease to 30 minutes after the new time. Recordings that read the clock
+/// before the advance may say anything.
+async fn advance_and_renew(
+    svc: &Service,
+    alice: &autobahn_server::model::Actor,
+    clock: &autobahn_server::clock::Clock,
+    rx: &mut Ticks,
+    by: i64,
+) {
+    clock.advance(by);
+    let want = Some(("lead-1".to_string(), clock.now() + 30 * MINUTE));
+    within_10s(async {
+        while lease(svc, alice).await != want {
+            next_tick(rx).await;
+        }
+    })
+    .await;
+}
+
+/// Wait for a recording that does not renew, then check that the next three
+/// do not either and that the lease does not move; returns its expiry. The
+/// recorder is one loop, so no renewal is in flight after the first.
+async fn stop_renewing(
+    svc: &Service,
+    alice: &autobahn_server::model::Actor,
+    rx: &mut Ticks,
+) -> Option<i64> {
+    within_10s(async { while next_tick(rx).await != (0, false) {} }).await;
+    let held = lease(svc, alice).await;
+    for _ in 0..3 {
+        assert_eq!(next_tick(rx).await, (0, false));
+    }
+    assert_eq!(lease(svc, alice).await, held);
+    held.map(|l| l.1)
+}
+
+async fn lease(svc: &Service, alice: &autobahn_server::model::Actor) -> Option<(String, i64)> {
+    svc.lead_lease(alice, "WEB", None)
+        .await
+        .unwrap()
+        .lease
+        .map(|l| (l.session, l.expires_at))
+}
+
+/// The recorder's interval is well inside the lease, so a renewal comes
+/// before the lease expires even when one recording fails (AB-4294).
+#[test]
+fn the_recorder_runs_well_inside_the_lease() {
+    let lease = autobahn_server::service::leads::LEAD_LEASE_MINUTES as u64 * 60;
+    let interval = autobahn_client::lead_usage::LEAD_USAGE_INTERVAL.as_secs();
+    assert!(
+        interval * 2 < lease,
+        "{interval} s is not well inside {lease} s"
+    );
+}
+
+/// A lead waiting for a background agent makes no call and writes no
+/// message; the background recorder still renews its lease, so the lease
+/// outlives its own 30 minutes (AB-4294).
+#[tokio::test]
+async fn the_recorder_renews_a_quiet_sessions_lease_before_it_expires() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    assert_eq!(
+        lease(&svc, &alice).await,
+        Some(("lead-1".into(), LEASE_T0 + 30 * MINUTE))
+    );
+    let (cadence, mut rx, task) = start_recorder(&client, &clock, &profile);
+    // One interval at a time, for an hour: twice the lease.
+    for _ in 0..6 {
+        advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+    }
+    assert_eq!(clock.now(), LEASE_T0 + 60 * MINUTE);
+    // Nothing was stored: every renewal sent no window.
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 1);
+    cadence.remove("lead-1");
+    tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("a stopped timer exits")
+        .unwrap();
+}
+
+/// Once another session takes the lease over, or the session releases it,
+/// the recorder renews nothing: the new holder's expiry does not move, and
+/// a released lease stays released.
+#[tokio::test]
+async fn the_recorder_renews_nothing_after_a_take_over_or_a_release() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    assert_eq!(next_tick(&mut rx).await, (0, true));
+
+    clock.advance(5 * MINUTE);
+    svc.claim_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadClaim {
+            session: "lead-2".into(),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let held = Some(("lead-2".to_string(), LEASE_T0 + 35 * MINUTE));
+    assert_eq!(lease(&svc, &alice).await, held);
+    // Drain a recording that may have started before the take-over.
+    next_tick(&mut rx).await;
+    clock.advance(10 * MINUTE);
+    for _ in 0..3 {
+        assert_eq!(next_tick(&mut rx).await, (0, false));
+    }
+    assert_eq!(lease(&svc, &alice).await, held);
+
+    // lead-1 takes the lease back, so the recorder renews it again, then
+    // releases it as lead-suspend does.
+    svc.claim_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadClaim {
+            session: "lead-1".into(),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    next_tick(&mut rx).await;
+    assert_eq!(next_tick(&mut rx).await, (0, true));
+    svc.release_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadRelease {
+            session: "lead-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    next_tick(&mut rx).await;
+    clock.advance(10 * MINUTE);
+    for _ in 0..3 {
+        assert_eq!(next_tick(&mut rx).await, (0, false));
+    }
+    assert_eq!(lease(&svc, &alice).await, None);
+}
+
+/// A lead waiting on a reviewer writes nothing to its own transcript, but
+/// the reviewer writes messages to its own. They keep the lease renewed
+/// past the quiet bound of the lead's own last message (AB-4294).
+#[tokio::test]
+async fn a_subagents_messages_keep_the_lease_past_the_quiet_bound() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let sub = profile.join("projects/-Users-x-repo/lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let agent = sub.join("agent-r1.jsonl");
+    std::fs::write(&agent, "").unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    // Two and a half hours, ten minutes at a time, with a reviewer message
+    // every other step. A recording with the reviewer's new message sends
+    // its window, which renews the lease by itself; the steps between
+    // renew only by the reviewer's latest message, already recorded.
+    for i in 0..15 {
+        if i % 2 == 0 {
+            append(&agent, &sub_msg(&format!("r{i}"), &stamp(clock.now()), 1));
+        }
+        advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+    }
+    assert_eq!(clock.now(), LEASE_T0 + 150 * MINUTE);
+}
+
+/// A session whose latest message, its own or a subagent's, is more than
+/// the quiet bound old (a terminal left open) is not renewed, even when its
+/// transcript's modification time is fresh, as an idle Claude Code session
+/// refreshes it; the bound is 2 hours. A new message starts the renewals
+/// again while the lease is held, and the loop does not end in between.
+#[tokio::test]
+async fn a_session_quiet_past_the_bound_is_not_renewed_until_a_new_message() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    // Renewed up to 2 hours after m1, at 02:50.
+    for _ in 0..11 {
+        advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+    }
+    assert_eq!(clock.now(), LEASE_T0 + 110 * MINUTE);
+
+    // A minute later, with the transcript's mtime just refreshed.
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    clock.advance(MINUTE);
+    // A recording that decided at 110 minutes may have renewed after the
+    // advance.
+    let held = stop_renewing(&svc, &alice, &mut rx).await.unwrap();
+    assert!(
+        (140..=141).contains(&((held - LEASE_T0) / MINUTE)),
+        "{held}"
+    );
+
+    append(&path, &msg("m2", &stamp(clock.now()), 1));
+    within_10s(async { while next_tick(&mut rx).await != (1, true) {} }).await;
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+
+    clock.advance(2 * 60 * MINUTE);
+    assert_eq!(
+        stop_renewing(&svc, &alice, &mut rx).await,
+        None,
+        "the lease expired"
+    );
+}
+
+/// A message stamped after now does not count as one from the last 2
+/// hours, so a wrong timestamp cannot hold the lease until its date.
+#[tokio::test]
+async fn a_message_in_the_future_does_not_renew() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    // Within the server's skew, so it is recorded. The earlier message is
+    // removed: it is recent, so it would renew.
+    std::fs::write(&path, msg("m2", &stamp(LEASE_T0 + 15 * MINUTE), 1)).unwrap();
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1);
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    clock.advance(10 * MINUTE);
+    assert_eq!(
+        stop_renewing(&svc, &alice, &mut rx).await,
+        Some(LEASE_T0 + 30 * MINUTE)
+    );
+    // Once that time has come, the message counts.
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+}
+
+/// A message stamped ahead of the clock does not hide the recent ones: the
+/// latest message at or before now is the one that counts.
+#[tokio::test]
+async fn a_message_ahead_of_the_clock_does_not_hide_a_recent_one() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    append(&path, &msg("m2", &stamp(LEASE_T0 + 50 * MINUTE), 1));
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1);
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    // The message of 02:50 is 20 minutes old.
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+}
+
+/// A lead's own call renews its lease with no new message, however old its
+/// latest message is, whether it names the session or not (AB-4294).
+#[tokio::test]
+async fn a_leads_own_call_renews_with_no_new_message() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    // Messages from 3 hours ago, before the mark, so none is new; one holds
+    // the call below.
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    std::fs::write(
+        &path,
+        msg("m0", "2026-12-10T00:00:00Z", 1) + &tool_use("toolu_L", "2026-12-10T00:01:00Z", 1),
+    )
+    .unwrap();
+    for call in 0..3 {
+        clock.advance(5 * MINUTE);
+        let r = match call {
+            0 => client.record_lead_usage(&profile, "WEB", "lead-1").await,
+            1 => {
+                client
+                    .record_lead_usage_default(&profile, "WEB", "lead-1", None)
+                    .await
+            }
+            _ => {
+                client
+                    .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_L"))
+                    .await
+            }
+        }
+        .unwrap();
+        assert_eq!((r.session_id.as_str(), r.recorded), ("lead-1", 0));
+        assert!(r.lease_renewed, "call {call}: {}", r.note);
+        assert_eq!(
+            lease(&svc, &alice).await,
+            Some(("lead-1".to_string(), clock.now() + 30 * MINUTE))
+        );
+    }
+}
+
+/// A call that switches from the default session to the one holding it
+/// (after `/clear`) records the default with nothing new without renewing
+/// its lease: that session is no longer in use. This holds only for the
+/// call with no window: a default with a message not yet recorded is sent,
+/// and that renews its lease once.
+#[tokio::test]
+async fn a_switching_call_does_not_renew_the_default_sessions_lease() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-2.jsonl"),
+        tool_use("toolu_A", "2026-12-10T02:00:00Z", 2),
+    )
+    .unwrap();
+    clock.advance(10 * MINUTE);
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_A"))
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert!(!r.lease_renewed, "lead-2 holds no lease");
+    assert_eq!(
+        lease(&svc, &alice).await,
+        Some(("lead-1".to_string(), LEASE_T0 + 30 * MINUTE))
+    );
+}
+
+/// A recording that fails does not end the background recorder: the next
+/// one renews the lease.
+#[tokio::test]
+async fn a_failed_recording_does_not_end_the_recorder() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let path = profile.join("projects/-Users-x-repo/lead-1.jsonl");
+    let moved = profile.join("lead-1.jsonl.away");
+    std::fs::rename(&path, &moved).unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    assert!(next_result(&mut rx).await.is_err(), "no transcript");
+    std::fs::rename(&moved, &path).unwrap();
+    clock.advance(10 * MINUTE);
+    let want = Some(("lead-1".to_string(), LEASE_T0 + 40 * MINUTE));
+    within_10s(async {
+        while next_result(&mut rx).await != Ok((0, true)) || lease(&svc, &alice).await != want {}
+    })
+    .await;
+}
+
+/// A recording with several subagents against a server that does not
+/// answer costs two retry budgets at most, not one per subagent: the first
+/// subagent's, which stops the others, and the session's own stream's.
+/// (A server that accepts and never answers ends it the same way, after
+/// the tracker's 30-second connect timeout.)
+#[tokio::test]
+async fn an_unanswering_server_costs_two_retry_budgets_for_all_subagents() {
+    use autobahn_client::tracker::RetryPolicy;
+    use std::time::{Duration, Instant};
+
+    let budget = Duration::from_secs(2);
+    let policy = RetryPolicy {
+        first_delay: Duration::from_millis(100),
+        max_delay: Duration::from_millis(500),
+        budget,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(dir.join("lead-1/subagents")).unwrap();
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 5),
+    )
+    .unwrap();
+    for a in 0..5 {
+        std::fs::write(
+            dir.join(format!("lead-1/subagents/agent-a{a}.jsonl")),
+            sub_msg(&format!("s{a}"), "2026-12-10T01:01:00Z", 1),
+        )
+        .unwrap();
+    }
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    {
+        let client = Client {
+            tracker: Tracker::with_policy(&format!("http://{addr}"), "tok", policy),
+            agent: "claude-code".into(),
+            default_dir: tmp.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        let started = Instant::now();
+        let e = client
+            .record_lead_usage_at(&profile, "WEB", "lead-1", None)
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(took < budget * 3, "{addr}: {took:?} for 5 subagents: {e:#}");
+        // The session's own stream was tried after the first subagent.
+        assert!(took > budget * 3 / 2, "{addr}: {took:?}: {e:#}");
+        assert!(format!("{e:#}").contains("lead_usage_mark"), "{e:#}");
+    }
+}
+
+/// A subagent call the server does not answer (a 502, not retried for
+/// `lead_usage_mark`) stops the later subagents but not the session's own
+/// stream, which is recorded and renews the lease. The next call records
+/// what was left, each window once (AB-4294).
+#[tokio::test]
+async fn a_subagent_with_no_answer_still_records_the_sessions_own_stream() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use axum::response::IntoResponse;
+    use serde_json::Value;
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed2 = failed.clone();
+    let (svc, alice, client, profile, _tmp) = serve_with(move |app, _, _| {
+        app.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let failed = failed2.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                        && v["params"]["name"] == "lead_usage_mark"
+                        && v["params"]["arguments"]["agent_id"] == "b"
+                        && !failed.swap(true, Ordering::SeqCst)
+                    {
+                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        ))
+    })
+    .await;
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 1000),
+    )
+    .unwrap();
+    for (a, input) in [("a", 1), ("b", 10), ("c", 100)] {
+        std::fs::write(
+            dir.join(format!("lead-1/subagents/agent-{a}.jsonl")),
+            sub_msg(&format!("{a}1"), "2026-12-10T01:01:00Z", input),
+        )
+        .unwrap();
+    }
+    svc.claim_lead(
+        &alice,
+        "WEB",
+        &autobahn_server::service::leads::NewLeadClaim {
+            session: "lead-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(failed.load(Ordering::SeqCst));
+    assert_eq!(r.recorded, 1, "the session's own row: {}", r.note);
+    assert!(r.lease_renewed, "{}", r.note);
+    let agents: Vec<_> = r.subagents.iter().map(|s| s.agent_id.as_str()).collect();
+    assert_eq!(agents, ["a"]);
+    assert_eq!(r.subagent_errors.len(), 2, "{:?}", r.subagent_errors);
+    assert!(
+        r.subagent_errors[0].starts_with("agent b:")
+            && r.subagent_errors[0].contains("did not answer"),
+        "{:?}",
+        r.subagent_errors
+    );
+    assert!(
+        r.subagent_errors[1].starts_with("agent c: not tried"),
+        "{:?}",
+        r.subagent_errors
+    );
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 1001, "m1 and a1");
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(r.subagent_errors.is_empty(), "{:?}", r.subagent_errors);
+    let agents: Vec<_> = r
+        .subagents
+        .iter()
+        .map(|s| (s.agent_id.as_str(), s.recorded))
+        .collect();
+    assert_eq!(agents, [("b", 1), ("c", 1)]);
+    assert_eq!(r.recorded, 0);
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 1111, "each window once");
+    assert_eq!(p.lead.totals.records, 4);
+}
+
+/// A subagent's message stamped ahead of now does not hold the lease of a
+/// session whose own messages are past the quiet bound, as the session's
+/// own does not (AB-4294).
+#[tokio::test]
+async fn a_subagents_message_in_the_future_does_not_renew() {
+    let (svc, clock, alice, client, profile, _tmp) = lease_world().await;
+    let dir = profile.join("projects/-Users-x-repo");
+    // The session's own message, 3 hours old, before its mark.
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m0", "2026-12-10T00:00:00Z", 1),
+    )
+    .unwrap();
+    let sub = dir.join("lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("agent-r1.jsonl"),
+        sub_msg("r1", &stamp(LEASE_T0 + 15 * MINUTE), 1),
+    )
+    .unwrap();
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.subagents.len(), 1, "{:?}", r.subagent_errors);
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    clock.advance(10 * MINUTE);
+    assert_eq!(
+        stop_renewing(&svc, &alice, &mut rx).await,
+        Some(LEASE_T0 + 30 * MINUTE)
+    );
+    // Once that time has come, the message counts.
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+}
+
+/// A subagent's recording the server does not answer (a 502 at
+/// `record_lead_usage`, after its transcript was read) still counts its
+/// messages as work: a session whose own last message is past the quiet
+/// bound, and whose subagent has a fresh one, has its lease renewed
+/// (AB-4851).
+#[tokio::test]
+async fn an_unanswered_subagents_messages_renew_the_lease() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use axum::response::IntoResponse;
+    use serde_json::Value;
+
+    let failed = Arc::new(AtomicUsize::new(0));
+    let failed2 = failed.clone();
+    let (svc, clock, alice, client, profile, _tmp) = lease_world_with(move |app| {
+        app.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let failed = failed2.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                        && v["params"]["name"] == "record_lead_usage"
+                        && v["params"]["arguments"]["agent_id"] == "r1"
+                    {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        ))
+    })
+    .await;
+    let dir = profile.join("projects/-Users-x-repo");
+    // The session's own message, 3 hours old, before its mark.
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m0", "2026-12-10T00:00:00Z", 1),
+    )
+    .unwrap();
+    // The subagent's message is fresh and not yet recorded, so its
+    // recording sends a window, which gets the 502.
+    let sub = dir.join("lead-1/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("agent-r1.jsonl"),
+        sub_msg("r1", &stamp(LEASE_T0), 1),
+    )
+    .unwrap();
+    let (_cadence, mut rx, _task) = start_recorder(&client, &clock, &profile);
+    advance_and_renew(&svc, &alice, &clock, &mut rx, 10 * MINUTE).await;
+    assert!(failed.load(Ordering::SeqCst) > 0, "r1 got its 502");
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.records, 1, "only lease_world's m1");
 }

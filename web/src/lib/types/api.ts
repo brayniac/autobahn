@@ -808,12 +808,36 @@ customer: string, status: string, repo: string | null,
  */
 has_summary: boolean, 
 /**
+ * `pipeline`, `board`, or an unknown `?view=` value as given (then
+ * neither is shown, and `view_note` says so).
+ */
+view: string, 
+/**
+ * The pipeline view, keeping a known `?ws=`.
+ */
+pipeline_href: string, 
+/**
+ * The board, keeping a known `?ws=`.
+ */
+board_href: string, 
+/**
+ * Set when `?view=` is unknown, or when the URL gives a parameter the
+ * shown view does not read (`?state=` or `?proposed=` on the pipeline,
+ * `?stage=` on the board).
+ */
+view_note: string | null, 
+/**
+ * The pipeline section; `None` unless the pipeline is shown.
+ */
+pipeline: Pipeline | null, 
+/**
  * The heading above the board when it is filtered: a workstream's name,
  * "(none)" or an unknown slug. `None` when the board is unfiltered.
  */
 ws_filter: string | null, 
 /**
- * The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
+ * The shown view without `?ws=`: the board keeps a known `?state=` and
+ * `?proposed=`, the pipeline a known `?stage=`.
  */
 ws_clear_href: string, 
 /**
@@ -848,7 +872,11 @@ proposed_clear_href: string,
  * Set when `?proposed=` is not `true` or `false` (the board is empty),
  * or the inbox has more tasks than the board lists.
  */
-proposed_note: string | null, columns: Array<BoardColumn>, 
+proposed_note: string | null, 
+/**
+ * The board's columns; empty unless the board is shown.
+ */
+columns: Array<BoardColumn>, 
 /**
  * The workstream legend, in creation order.
  */
@@ -858,8 +886,10 @@ workstreams: Array<WsRow>,
  */
 usage: Report, heatmaps: Heatmaps, 
 /**
- * The offered periods as links that keep a known `?ws=`, `?state=` and
- * `?proposed=`.
+ * The offered periods as links that keep the shown view and its known
+ * filters: `?ws=` and `?stage=` on the pipeline; `?ws=`, `?state=` and
+ * `?proposed=` on the board, with `view=board` when neither of the last
+ * two is set.
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
@@ -876,6 +906,104 @@ lead_enabled: boolean, lead_requires: Array<string>, lead_allow_merge: boolean,
  * display.
  */
 clients: Array<ClientRowView>, };
+
+export type Pipeline = { 
+/**
+ * The Waiting band: "Needs you" (tasks in `needs-you` and every task
+ * with an open owner question, closed ones too, beside their own
+ * stage), then "Blocked". Under `?stage=` only that stage's group, and
+ * empty for a strip stage.
+ */
+waiting: Array<StageColumn>, 
+/**
+ * Open tasks labelled `needs-owner` with no open question, counted as
+ * the inbox counts them ("needs conversion") and not listed: a lead
+ * converts each into a question or removes the label. 0 under
+ * `?stage=`.
+ */
+needs_conversion: number, 
+/**
+ * The strip: inbox, backlog, research, ready, development, measuring,
+ * review, merge. Under `?stage=` only that stage, and empty for a
+ * Waiting stage.
+ */
+strip: Array<StageColumn>, 
+/**
+ * Tasks done in the page's period (`?days=`, by their last change);
+ * text, not a link: no list shows exactly them. `None` under
+ * `?stage=`.
+ */
+done: number | null, 
+/**
+ * The period of `done`, in days.
+ */
+done_days: number, 
+/**
+ * The stage `?stage=` names, by title, or an unknown value as given.
+ * `None` without `?stage=`.
+ */
+stage_filter: string | null, 
+/**
+ * The pipeline without `?stage=`, keeping a known `?ws=`.
+ */
+stage_clear_href: string, 
+/**
+ * Set when `?stage=` names no stage the pipeline lists (the section is
+ * empty), or has more tasks than it lists.
+ */
+stage_note: string | null, };
+
+export type StageColumn = { 
+/**
+ * The stage, as `stage` on a task read: `needs-you`, `merge`, ...
+ */
+stage: string, title: string, 
+/**
+ * Tasks in the stage (for "Needs you", with the open-question tasks of
+ * other stages), which may exceed `rows.len()`.
+ */
+count: number, 
+/**
+ * `/p/KEY?stage=<stage>`, with `ws=` when the pipeline has one: the
+ * list of exactly what `count` counts.
+ */
+href: string, rows: Array<StageRow>, 
+/**
+ * The link to the tasks the stage leaves out. `None` when it shows them
+ * all, and under `?stage=`.
+ */
+more: MoreLink | null, };
+
+export type StageRow = { reference: string, title: string, 
+/**
+ * The task's own stage. In the "Needs you" group it may differ from
+ * the group's (a question on a task under development, or on a closed
+ * one).
+ */
+stage: string, 
+/**
+ * `stage_detail`, or for a task listed for its open question in
+ * another stage, the question ("question #q1 open 5 h: ...").
+ */
+detail: string, 
+/**
+ * The open owner question the row is listed for, if any.
+ */
+question: QuestionLink | null, ws: WsTag | null, };
+
+export type QuestionLink = { 
+/**
+ * "<task ref>#q<n>".
+ */
+id: string, 
+/**
+ * `/inbox#<ref>-q<n>`.
+ */
+href: string, 
+/**
+ * `decision` (a card to answer) or `action` (a to-do to tick off).
+ */
+kind: string, };
 
 export type BoardColumn = { 
 /**

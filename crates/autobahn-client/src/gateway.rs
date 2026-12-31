@@ -254,9 +254,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_failure_gives_its_cause() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
+        // On Linux a socket bound but not listening refuses a connection and
+        // keeps the port, so no other process can take it before the call
+        // (AB-4042). macOS drops the SYN instead, so there the port is freed
+        // and taken from a dropped listener, as before.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
+        if cfg!(not(target_os = "linux")) {
+            drop(held);
+        }
         let e = end_job(
             &format!("http://127.0.0.1:{port}"),
             "t",

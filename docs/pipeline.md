@@ -61,7 +61,7 @@ group. The merge gate is open when the newest attempt is outside a group,
 succeeded, and its newest review is `accept`; or is in a group whose newest
 selection chose an attempt. It is shut while the newest job claim has no
 attempt yet: a job's attempt is uploaded after the task enters review, so
-the accept of an earlier attempt would otherwise show as `merge`. Two
+the accept of an earlier attempt would otherwise show as `merge`. Four
 refinements:
 
 - A job claim released by its holder without a handoff never ran a
@@ -105,11 +105,13 @@ refinements:
 
 Reads also return `needs_owner`, true when the task has an open owner question,
 or is open and labelled `needs-owner` (the label with no open question is
-conversion debt, AB-3986). The Waiting band lists these tasks beside
-their own stage, so it shows a question on a task that is being worked on. It
-also reads open questions on closed tasks, with the query the inbox uses
-(`open_questions`). A job waiting behind `max_jobs` holds the lease and reads as
-`development`; phase 2 can have the client report the queue.
+conversion debt, AB-3986). The Waiting band lists the tasks with an open
+owner question beside their own stage, so it shows a question on a task that is
+being worked on; it only counts the tasks that carry the label with no open
+question (section 4). It also reads open questions on closed tasks, with the
+query the inbox uses (`open_questions`). A job waiting behind `max_jobs` holds
+the lease and reads as `development`; phase 2 can have the client report the
+queue.
 
 Notes on the rows:
 
@@ -238,8 +240,7 @@ Per page of tasks (the board reads at most 20 per column, `?state=` at most
 Up to five extra indexed queries per read (attempts, groups, questions, and
 the job claims and park lines when the page has a task that needs them),
 each `IN`-bounded by the page size (the last two by the matching subset),
-is in line with what the board and
-`attention` already do.
+is in line with what the board and `attention` already do.
 
 ### 3.1 Reading park lines
 
@@ -301,13 +302,25 @@ stays in MCP and the state machine.
   `needs-you` and `blocked`, sit as a separate "Waiting" band above
   the strip — they are interruptions of the flow, not steps of it, and
   `needs-you` is the one the owner must act on, so it comes first and is
-  highlighted like the inbox's "needs a lead" rows. It also lists every
-  task with `needs_owner` set, beside its own stage.
+  highlighted like the inbox's "needs a lead" rows. Its "Needs you" group
+  also lists every task with an open owner question (a decision or an
+  action), beside its own stage, closed tasks included. It does not list a
+  task whose only signal is the `needs-owner` label: `needs_owner` is true
+  on it, but by AB-3986 it is the lead's to convert, not the owner's to
+  read, so the band shows those only as the count the inbox shows ("needs
+  conversion").
 - **Per project**: the pipeline is a section of `/p/{KEY}`, and the default
   view (the owner's answer to Q2, 2026-12-29); the board stays reachable via
   `?view=board`, and `?view=pipeline` names the default, combining with the
   existing `?ws=` filter as the board does. The kanban board stays for
-  operators.
+  operators. A URL with `?state=` or `?proposed=` and no `?view=` opens the
+  board: those are the board's parameters, and the overview's counts
+  (`/p/{KEY}?state=...`, `/p/{KEY}?proposed=true`), the inbox's research
+  flags and the board's own "+N more" links name them without a view. The
+  board's links that would otherwise carry neither (its filter-clear links,
+  its workstream tags) add `view=board`. A parameter the shown view does
+  not read (`?stage=` on the board, `?state=` or `?proposed=` under
+  `?view=pipeline`) gets a note.
 - **Fleet-wide**: a new `/pipeline` page (and `/pipeline.json`): one row
   per project the UI shows, stage counts as the columns of the strip, and
   under each project the tasks of the attention-worthy stages (`needs-you`,
@@ -316,11 +329,18 @@ stays in MCP and the state machine.
   lists up to 500 like the board's `?state=`.
 - **A task row** shows ref (linked to `/t/{REF}`), title, and
   `stage_detail` — "waiting on experiment 7f2c…", "accepted 2 d ago; branch
-  task/ab-123 unmerged", "question #q2 open 5 h: …". Caps per stage as the
-  board's per-column caps, with "+N more" links.
-- **Counts** derive the stage of every open task from a query without
-  `body` and `acceptance`, with no 500-row limit; `/pipeline` runs it once
-  across the visible projects.
+  task/ab-123 unmerged", "question #q2 open 5 h: …". A row listed under
+  "Needs you" for a question while in another stage shows that stage as a
+  tag and the question's line as its detail. Caps per stage as the
+  board's per-column caps (20), with "+N more" links to `?stage=`; a stage
+  heading's count links there too (rule L4 of docs/web-ui-redesign.md).
+  `done` is the count of tasks done in the page's period (`?days=`, by
+  their last change), plain text: no list shows exactly those.
+- **Counts** derive the stage of every open task with no 500-row limit;
+  `/pipeline` runs the query once across the visible projects. The query
+  should leave out `body` and `acceptance`; the project page does not do
+  this yet: it pages through `search_tasks_page`, which loads them (AB-4045,
+  journal `2026-12-30-project-pipeline-view.md`).
 - Plumbing follows the existing pages: data structs in `web/app.rs`, ts-rs
   bindings regenerated, `web-dist/` rebuilt, CSP unchanged, router tests
   pin `?view=`, `?stage=` and unknown values (empty view with a note, as
@@ -336,7 +356,8 @@ stays in MCP and the state machine.
   - Work in hand wins over everything but terminal and proposed (rows 4-6
     before 7-14): a lead reviewing, a job running, a resumed experiment.
     An open question or `needs-owner` on such a task does not change its
-    stage; `needs_owner` carries it to the Waiting band. Reopen if the
+    stage; an open question lists it in the Waiting band beside its stage,
+    and the label alone is only counted there (section 4). Reopen if the
     owner misses questions this way: the alternative is to move row 7
     above row 4.
   - A question or a person on a task not being worked wins over parked,
@@ -501,8 +522,9 @@ the owner deferred it (Q3, 2026-12-29).
    test of section 5 belongs to task 6.
 3. **web: the project pipeline view.** `/p/{KEY}` gains the pipeline
    section per `docs/pipeline.md` section 4 (strip order, Waiting band
-   including `needs_owner` tasks, per-stage caps and `?stage=`, `?view=`
-   switch; default per the owner's answer to Q2); ts-rs bindings and
+   with the tasks that have an open question and a count of the label-only
+   ones, per-stage caps and `?stage=`, `?view=` switch; default per the
+   owner's answer to Q2); ts-rs bindings and
    `web-dist/` rebuilt; router tests pin the parameters and unknown values.
    Needs task 2 and the answer to Q2. Acceptance: a parked experiment task shows
    under Measuring with its experiment id; an accepted-unmerged task under Merge
