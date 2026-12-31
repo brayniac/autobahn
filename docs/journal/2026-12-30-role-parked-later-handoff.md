@@ -112,7 +112,8 @@ Each new test was checked against a mutation, each alone:
   test `parked_role_looks_past_later_handoffs_to_a_drop`.
 - No `refuse_without_parked_role` call in `dispatch_job`: fails
   `a_dispatch_with_no_role_of_a_role_parked_task_is_refused`.
-- `dry_run` without `role_outcome`: fails `a_dry_run_says_a_role_would_be_refused`.
+- `dry_run` without `role_outcome`: fails
+  `a_dry_run_says_a_role_would_be_refused`.
 - `actor.role` bound without the job check: fails
   `a_handoff_without_a_job_token_stores_no_role` (server `tests/roles.rs`).
 - `may_drop_role` without `!is_held()`, or without `can_accept`: fails
@@ -123,5 +124,10 @@ Each new test was checked against a mutation, each alone:
   and the `parked_role` unit test.
 - `select_attempt` passing `Body::Actor`: fails
   `a_selection_handoff_never_drops_a_role` (server `tests/groups.rs`).
+- `Live::parked` taking `ParkedRole::Unknown` as no role, or `dispatch`
+  letting an `experiment` task with a full window through: each fails
+  `a_full_window_of_handoffs_without_a_role_is_refused`.
+- No check in `dispatch_group` before `create_group`: fails
+  `a_group_dispatch_of_a_role_parked_task_makes_no_group`.
 - `may_drop_role` without the job check: no test fails; the check is
   redundant today, because every role that runs jobs is held.
