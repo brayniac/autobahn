@@ -1,6 +1,7 @@
 //! Token spend and daily activity in the web UI (AB-158): the `/usage`
-//! page (with the model scorecard, AB-543), the usage section of a project page, the heatmaps on the overview
-//! and project pages, and the JSON endpoints beside them.
+//! page (with the model scorecard, AB-543, the heatmaps and `?project=`,
+//! AB-4426), the usage line of a project page, the heatmaps on the overview,
+//! and the JSON endpoints beside them.
 //!
 //! Every figure comes from the service layer: `usage_in_period` (spend by
 //! kind, by worker and model, and by task over a period), `usage_by_day`
@@ -33,12 +34,14 @@ pub(super) const OFFERED_DAYS: [i64; 4] = [7, 30, 90, 365];
 const MAX_DAYS: i64 = 365;
 /// Days a heatmap covers, today included.
 const HEATMAP_DAYS: i64 = 365;
-/// Top tasks by spend on `/usage` and on a project page.
+/// Top tasks by spend on `/usage` (with or without `?project=`) and in
+/// `/p/KEY/usage.json`.
 const TOP_TASKS_ALL: usize = 20;
 const TOP_TASKS_PROJECT: usize = 10;
 
-/// What the usage figures do not count, stated on every page that shows
-/// them.
+/// What the usage figures do not count, stated in the method notes of
+/// `/usage` and of the overview's heatmaps. The project page's usage line
+/// links to `/usage`, which states it.
 pub(super) const NOT_COVERED: &str = "Not counted: lead sessions before server 0.1.20, and lead \
     sessions that never called record_lead_usage; tokens and cost of attempts and reviews \
     recorded without usage (they count as records only); work done outside autobahn attempts, \
@@ -438,31 +441,115 @@ pub(super) async fn heatmaps(
 
 // ---- /usage ---------------------------------------------------------------
 
-/// The `/usage` page's data and the JSON of `/usage.json`: the usage report
-/// and the model scorecard for the same projects and period.
+/// The query of `/usage` and `/usage.json`: the period, and `?project=` to
+/// narrow the page to one project.
+#[derive(Deserialize, Default)]
+pub(super) struct UsageQuery {
+    #[serde(default, deserialize_with = "lenient_days")]
+    pub days: Option<i64>,
+    pub project: Option<String>,
+}
+
+/// The `/usage` page's data and the JSON of `/usage.json`: the usage report,
+/// the heatmaps and the model scorecard for the same projects, the report and
+/// the scorecard over the period.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct UsageData {
     #[serde(flatten)]
     pub report: Report,
+    pub heatmaps: Heatmaps,
     pub scorecard: Scorecard,
+    /// `?project=` as shown: the project's current key, or the value as given
+    /// when no visible project has it. `None` without `?project=`.
+    pub project_filter: Option<String>,
+    /// Set when `?project=` names no visible project; the page then lists no
+    /// project.
+    pub project_note: Option<String>,
+    /// The page without `?project=`, keeping the period.
+    pub project_clear_href: String,
+    /// Every visible project's key, for the filter form's select.
+    pub project_keys: Vec<String>,
+    /// The offered periods, keeping a known `?project=`.
+    pub period_links: Vec<PeriodLink>,
+    /// This data as JSON, with the same query.
+    pub json_href: String,
+}
+
+/// What `?project=` selects: every visible project, the one it names, or
+/// none when it names no visible project.
+enum ProjectSel {
+    All,
+    One(Visible),
+    Unknown(String),
+}
+
+async fn project_sel(
+    svc: &Service,
+    v: &Actor,
+    hidden: &Hidden,
+    project: Option<&str>,
+) -> Result<ProjectSel, Error> {
+    let Some(given) = project.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ProjectSel::All);
+    };
+    // `Hidden::project` resolves a former key to the project's current one,
+    // and answers a hidden project as not found.
+    match hidden.project(svc, v, given).await {
+        Ok(p) => Ok(ProjectSel::One(Visible {
+            key: p.key,
+            name: p.name,
+        })),
+        Err(Error::NotFound(_) | Error::Invalid(_)) => Ok(ProjectSel::Unknown(given.to_string())),
+        Err(e) => Err(e),
+    }
 }
 
 async fn usage_data(
     svc: &Service,
     v: &Actor,
     hidden: &Hidden,
-    days: Option<i64>,
+    q: &UsageQuery,
 ) -> Result<UsageData, Error> {
-    let projects = visible_projects(svc, v, hidden).await?;
-    let period = Period::ending(svc.clock().now(), days);
+    let all = visible_projects(svc, v, hidden).await?;
+    let project_keys: Vec<String> = all.iter().map(|p| p.key.clone()).collect();
+    let (projects, project_filter, project_note, known) =
+        match project_sel(svc, v, hidden, q.project.as_deref()).await? {
+            ProjectSel::All => (all, None, None, None),
+            ProjectSel::One(p) => {
+                let key = p.key.clone();
+                (vec![p], Some(key.clone()), None, Some(key))
+            }
+            ProjectSel::Unknown(given) => (
+                Vec::new(),
+                Some(given.clone()),
+                Some(format!("no project with key {given:?}")),
+                None,
+            ),
+        };
+    let now = svc.clock().now();
+    let period = Period::ending(now, q.days);
+    let days = period.days;
     let keys: Vec<String> = projects.iter().map(|p| p.key.clone()).collect();
     let scorecard = svc
         .model_scorecard(v, Some(&keys), Some(&period.from))
         .await?;
+    // A key passes `validate_key` (letters and digits), so it needs no
+    // escaping in a query.
+    let extra = known
+        .as_ref()
+        .map(|k| format!("project={k}&"))
+        .unwrap_or_default();
     Ok(UsageData {
         report: report(svc, v, &projects, period, TOP_TASKS_ALL).await?,
+        heatmaps: heatmaps(svc, v, &projects, now).await?,
         scorecard,
+        project_filter,
+        project_note,
+        project_clear_href: format!("/usage?days={days}"),
+        project_keys,
+        period_links: period_links("/usage", &extra, days),
+        json_href: format!("/usage.json?{extra}days={days}"),
     })
 }
 
@@ -470,11 +557,11 @@ async fn usage_data(
 pub(super) async fn usage_page(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
-    Query(q): Query<DaysQuery>,
+    Query(q): Query<UsageQuery>,
 ) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
-    let data = usage_data(&svc, &v, &hidden, q.days)
+    let data = usage_data(&svc, &v, &hidden, &q)
         .await
         .map_err(|e| ui.fail(e))?;
     super::app::shell("usage.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
@@ -483,12 +570,12 @@ pub(super) async fn usage_page(
 pub(super) async fn usage_json(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
-    Query(q): Query<DaysQuery>,
+    Query(q): Query<UsageQuery>,
 ) -> Result<Response, WebError> {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
     Ok(json_response(
-        &usage_data(&svc, &v, &hidden, q.days)
+        &usage_data(&svc, &v, &hidden, &q)
             .await
             .map_err(|e| ui.fail(e))?,
     ))
@@ -511,15 +598,50 @@ pub(super) async fn heatmaps_json(
     ))
 }
 
-/// A project page's usage section: the report for the one project and its
-/// heatmaps.
+// ---- /p/KEY ---------------------------------------------------------------
+
+/// The project page's usage line: the project's spend over the period and
+/// its records by kind, linking to `/usage?project=KEY` for the rest.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct UsageLine {
+    pub days: i64,
+    pub total: Spend,
+    /// Worker attempts, reviews and lead windows recorded in the period.
+    pub attempts: usize,
+    pub reviews: usize,
+    pub lead_windows: usize,
+    /// `/usage?project=KEY&days=N`.
+    pub href: String,
+}
+
+pub(super) async fn usage_line(
+    svc: &Service,
+    v: &Actor,
+    key: &str,
+    days: Option<i64>,
+) -> Result<UsageLine, Error> {
+    let period = Period::ending(svc.clock().now(), days);
+    let u = svc.usage_in_period(v, key, Some(&period.from)).await?;
+    Ok(UsageLine {
+        days: period.days,
+        total: Spend::of(&u.total),
+        attempts: u.attempts.records,
+        reviews: u.reviews.records,
+        lead_windows: u.lead.totals.records,
+        href: format!("/usage?project={key}&days={}", period.days),
+    })
+}
+
+/// The usage figures of one project: the report and its heatmaps, the JSON of
+/// `/p/KEY/usage.json`.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ProjectUsageData {
     pub usage: Report,
     pub heatmaps: Heatmaps,
 }
 
-pub(super) async fn project_usage_data(
+async fn project_usage_data(
     svc: &Service,
     v: &Actor,
     key: &str,
@@ -537,7 +659,8 @@ pub(super) async fn project_usage_data(
     })
 }
 
-/// `/p/KEY/usage.json`: the data of the project page's usage section.
+/// `/p/KEY/usage.json`: one project's usage figures. The project page no
+/// longer shows them; `/usage?project=KEY` does.
 pub(super) async fn project_usage_json(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,

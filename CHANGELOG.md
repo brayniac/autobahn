@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web usage page `/usage` is the spend page
+  (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
+  gains the three heatmaps (they stay on `/` until the overview is
+  slimmed) and `?project=KEY`, which narrows the page, its heatmaps and
+  its scorecard to that project, names the filter as `project: KEY ✕`
+  with a link that clears it, keeps it in the period and JSON links, and
+  offers a project select. An unknown or hidden key shows a note and
+  lists no project. Every note on how the figures are counted (cost,
+  what is not counted, unattributed lead, task spend, cost coverage, the
+  heatmap legend and the scorecard's method) is said once, in a closed
+  "How these numbers are counted" `<details>` under the heading; the
+  By-project and Top-tasks cells show the dollar value, with the share
+  of records with a recorded cost as the cell's title. The project page
+  `/p/{KEY}`'s usage section is one line, `Spend 30 d: $X · N attempts ·
+  N reviews · N lead windows`, linking to `/usage?project=KEY`; its
+  chart, tables, heatmaps and notes are gone, and the period links move
+  under the pipeline's done count, which they also set. Its data carries
+  `usage` as that line (`days`, `total`, the three counts and `href`) in
+  place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
+  unchanged. A repeated `?project=` answers 400. The task page's usage
+  section links the project's spend to `/usage?project=KEY` alone.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2

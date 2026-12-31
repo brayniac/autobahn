@@ -115,38 +115,11 @@ const DATA: ProjectData = {
   ],
   usage: {
     days: 30,
-    from: "2026-11-11",
-    to: "2026-12-10",
-    projects: [],
-    kinds: {
-      attempts: spend(0.125, 10),
-      reviews: NONE,
-      lead: NONE,
-      lead_unattributed: NONE,
-      total: spend(0.125, 10),
-    },
-    by_model: [],
-    top_tasks: [],
-    daily: [],
-    note: "Cost is notional.",
-    not_covered: "Not counted: nothing.",
-  },
-  heatmaps: {
-    from: "2026-12-10",
-    to: "2026-12-10",
-    days: [
-      {
-        day: "2026-12-10",
-        events: 1,
-        completed: 0,
-        cost_usd: 0.125,
-        records: 1,
-        with_cost: 1,
-        tokens: 1,
-      },
-    ],
-    note: "n",
-    not_covered: "nc",
+    total: spend(153.7, 10, 50, 47),
+    attempts: 41,
+    reviews: 3,
+    lead_windows: 1,
+    href: "/usage?project=WEB&days=30",
   },
   period_links: [
     { days: 7, href: "/p/WEB?ws=log-in&days=7", current: false },
@@ -422,25 +395,40 @@ describe("Project page", () => {
     ).toBeTruthy();
   });
 
-  it("keeps the usage section on the whole project: links, notes, tables", () => {
+  it("cuts the usage section to one line linking to /usage", () => {
     const { container } = render(Project, { data: DATA });
-    expect(
-      screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
-    ).toBe("/p/WEB?ws=log-in&days=7");
-    expect(screen.queryByRole("link", { name: "30 days" })).toBeNull();
-    expect(screen.getByText("Cost is notional.")).toBeTruthy();
-    expect(screen.getByText("Not counted: nothing.")).toBeTruthy();
-    expect(
-      screen.getByRole("link", { name: "/p/WEB/usage.json?days=30" }),
-    ).toBeTruthy();
-    expect(container.querySelectorAll(".heatmap").length).toBe(3);
-    expect(container.querySelectorAll(".scroll-x > table").length).toBe(
-      container.querySelectorAll("table").length,
+    const section = container.querySelector("section.usage") as HTMLElement;
+    const lines = section.querySelectorAll("p");
+    expect(lines).toHaveLength(1);
+    const links = lines[0].querySelectorAll("a");
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute("href")).toBe("/usage?project=WEB&days=30");
+    expect(links[0].textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "Spend 30 d: $153.70 · 41 attempts · 3 reviews · 1 lead window",
     );
-    // 0.125 is an exact tie: Rust's {:.2} gives 0.12, toFixed(2) 0.13. The
-    // cost heatmap used to go through toFixed.
-    expect(container.textContent).toContain("0.12");
-    expect(container.textContent).not.toContain("0.13");
+    // The coverage is the link's title, not text.
+    expect(links[0].getAttribute("title")).toBe(
+      "47/50 records with a recorded cost",
+    );
+    // No chart, table, heatmap, period link or note is left on the page.
+    expect(section.querySelector("table, canvas, svg, details")).toBeNull();
+    expect(container.querySelectorAll(".heatmap")).toHaveLength(0);
+    expect(container.textContent).not.toContain("Each square");
+    expect(container.textContent).not.toContain("usage.json");
+  });
+
+  it("says when no usage record has a recorded cost", () => {
+    const { container } = render(Project, {
+      data: {
+        ...DATA,
+        usage: { ...DATA.usage, total: NONE, attempts: 0, reviews: 0 },
+      },
+    });
+    const link = container.querySelector("section.usage a")!;
+    expect(link.textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "Spend 30 d: no recorded cost · 0 attempts · 0 reviews · 1 lead window",
+    );
+    expect(link.getAttribute("title")).toBeNull();
   });
 
   it("sets the tab title", () => {
@@ -565,6 +553,11 @@ describe("Project pipeline", () => {
     const done = container.querySelector(".done-count")!;
     expect(done.textContent).toContain("Done in the last 30 days: 6");
     expect(done.querySelector("a")).toBeNull();
+    // The period links sit beside it and keep the page's filters.
+    expect(
+      screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
+    ).toBe("/p/WEB?ws=log-in&days=7");
+    expect(screen.queryByRole("link", { name: "30 days" })).toBeNull();
     expect(container.querySelector(".card")).toBeNull();
   });
 
@@ -671,14 +664,8 @@ describe("Project pipeline", () => {
 });
 
 describe("Project page charts", () => {
-  it("draws the daily chart once, redraws on a scheme change, destroys on unmount", () => {
-    const { unmount } = render(Project, { data: DATA });
-    expect(made).toHaveLength(1);
-    expect(listeners).toHaveLength(1);
-    listeners[0]();
-    expect(made[0].destroy).toHaveBeenCalledTimes(1);
-    expect(made).toHaveLength(2);
-    unmount();
-    expect(made[1].destroy).toHaveBeenCalledTimes(1);
+  it("draws no chart: the usage figures are on /usage", () => {
+    render(Project, { data: DATA });
+    expect(made).toHaveLength(0);
   });
 });
