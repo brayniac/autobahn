@@ -7,14 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-<<<<<<< HEAD
-- autobahn-client: a lead session's exit status is kept when the service
-  stops while it reads the journal for an OOM kill; before, a lead that
-  handed off and then failed could be recorded as ended clean. When
-  `systemd-run` gives no answer or fails without a message, the lead's pane
-  says so, and the log line for a lead outside its own scope also covers
-  leads started by an older client (AB-4114).
-=======
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
@@ -23,7 +15,6 @@ package when that version is new.
   a `<details>` on the row instead of a Data column. The event rows of
   `/activity.json` and of the `/p/{KEY}` page data carry it in a new field
   `summary`.
->>>>>>> origin/main
 - autobahn-server: the web project page `/p/{KEY}` opens on a pipeline
   view of its tasks by derived stage (AB-4045; `docs/pipeline.md` section
   4): a Waiting band ("Needs you" — tasks waiting for a person and every
@@ -126,6 +117,12 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a lead session's exit status is kept when the service
+  stops while it reads the journal for an OOM kill; before, a lead that
+  handed off and then failed could be recorded as ended clean. When
+  `systemd-run` gives no answer or fails without a message, the lead's pane
+  says so, and the log line for a lead outside its own scope also covers
+  leads started by an older client (AB-4114).
 - autobahn-client: a worker that fails on its own, by exiting with a
   failing status or by being stopped after a failing result, and whose
   last Claude Code result event in its stream (`trajectory_stdout`)
