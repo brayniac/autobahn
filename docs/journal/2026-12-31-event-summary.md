@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-31
 updated: 2026-12-31
 task: AB-4425
@@ -75,4 +75,9 @@ on this task, renders it on `/activity` and `/p/{key}`; this task exposes it.
 
 ## Verification
 
-Outcome open.
+On 2026-12-31, on a host at load average about 200:
+`cargo test --locked -p autobahn-server` passed (exit 0, no failed target;
+`tests/web.rs` 96 passed, 1 ignored). `bash scripts/ci-web.sh` passed:
+eslint, prettier, svelte-check (0 errors), vitest (268 tests) and
+"web-dist matches the source"; `web-dist/` needed no rebuild, as only the
+TypeScript types changed.
