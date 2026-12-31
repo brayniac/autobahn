@@ -305,6 +305,13 @@ pub struct State {
     /// older client) they count from `updated_at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
+    /// The worker's own error text that the supervisor added to the end of
+    /// `job.error` as `": <text>"` (AB-4295): the error text of a failed
+    /// worker's last result event. It is data from the worker, so nothing
+    /// decides on it; the credit guard reads `job.error` without it. Absent
+    /// in records written before AB-4295, whose error has no such text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_error_text: Option<String>,
     /// Who dispatched the job. Written once by `dispatch` and never changed,
     /// so a recovery keeps it. Absent in records written before AB-123.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +452,7 @@ impl State {
             last_progress_ms: None,
             last_progress: None,
             ended_at_ms: None,
+            worker_error_text: None,
             dispatcher: None,
             reported_profiles: BTreeSet::new(),
             stage1_owned: false,

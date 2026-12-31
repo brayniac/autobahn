@@ -90,6 +90,16 @@ package when that version is new.
   `whoami` refusal leaves one warning. The job is still left to the next
   recovery, as before, so a corrected token lets it finish. An unreachable
   server keeps the old message. No warning or notice holds a token.
+- autobahn-client: a worker that fails on its own, by exiting with a
+  failing status or by being stopped after a failing result, and whose
+  last Claude Code result event in its stream (`trajectory_stdout`)
+  reports an error, such as a reached model limit, has that text added to
+  its job error: `worker exited with exit status: 1: You've hit your limit
+  …` (AB-4295). The text is made one line, with control characters removed,
+  and cut to 300 characters. `job_status`, the notices and the handoff's
+  "did not finish cleanly" line show it. It decides nothing: the API-credit
+  guard reads the job error without it, so a job that only quotes the
+  credit error does not exhaust the credit.
 
 ## 0.1.37 - 2026-12-30
 
