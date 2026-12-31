@@ -79,14 +79,15 @@ package when that version is new.
   tree runs with `GIT_NO_LAZY_FETCH=1`.
 - autobahn-client: tests only (AB-4316). An audit of every client.toml key,
   switch and environment variable against a test that reaches it through
-  the parser (`docs/journal/2026-12-30-config-loader-audit.md`) found 25
+  the parser (`docs/journal/2026-12-30-config-loader-audit.md`) found 23
   keys that no test parsed with a value it then checked, two copies of the
   config made after the parse with no test from client.toml text (the
   sandboxed worker's copy and the job's spec.json), and environment
   variables no test set: the worker's base allowlist, what `service
   install` captures, and what the sandbox reads from a worker's
-  environment. Tests now cover each; five variables are left (the
-  journal's "Left to do"). No setting is dropped. The
+  environment. Tests now cover each; five variables and the default
+  location of client.toml are left (the journal's "Left to do"). No setting
+  is dropped. The
   worker's copy leaves out the `skip_serializing` worker fields
   (`subscription`, `api_credit`, `idle_timeout_minutes`,
   `result_grace_seconds`, `gateway`, `needs_lease`, `autobahn_mcp_servers`),

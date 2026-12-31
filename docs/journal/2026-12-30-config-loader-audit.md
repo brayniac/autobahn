@@ -28,9 +28,10 @@ method to autobahn-client:
 
 This applies a method. It did not start from a known bug. The refuting
 result would be that every surface already had a loader-level test. That is
-not the outcome: 25 keys, two copy paths, the 12 `BASE_ENV` names other
+not the outcome: 23 keys, two copy paths, the 12 `BASE_ENV` names other
 than `PATH` and `HOME`, and 11 other environment variables had none
-(below). Five of those variables still have none ("Left to do").
+(below). Five of those variables still have none, and neither has the
+default location of client.toml ("Left to do").
 
 "Tested" here means that a test fails when the loader drops the key: it
 sets the key in text to a value other than the default and asserts on that
@@ -79,12 +80,11 @@ it, or asserts only the default, does not count.
      client.toml, loads it with `Config::load`, dispatches, and checks each
      key it sets in spec.json, `api_credit` and `trajectory_stdout`
      included.
-- Keys no test reached through the loader, before this change (25):
+- Keys no test reached through the loader, before this change (23):
   `allow_api_billing`, `[leads] tmux` and `credentials_warn_hours`,
-  `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes` and
-  `idle_minutes` (only the defaults were asserted), `[isolation]
-  deny_read`, `[gateway] lease_wait_s` and `lease_ttl_s`,
-  `[subscriptions.*] automatic_share`,
+  `[leads.projects.*] max_sessions_per_day` and `suspend_grace_minutes`
+  (only the defaults were asserted), `[isolation] deny_read`, `[gateway]
+  lease_wait_s` and `lease_ttl_s`,
   `[subscriptions.*.api_credit] workspace_id`, `allow_over_credit`,
   `poll_minutes` and `stale_minutes` (the tests used the default values),
   `[push] urls`, `ssh_commands` and `receive_packs`, `[gc] build_dirs`,
@@ -185,9 +185,9 @@ it, or asserts only the default, does not count.
    does the test assert on the value or its effect? A hit that fails one of
    these does not count. That check moved `allow_over_credit`, `max_jobs`,
    `[maintain] interval_minutes` and `worker`, `poll_minutes`,
-   `stale_minutes`, `token`, `set_env_from_file`, `max_sessions_per_day`,
-   `suspend_grace_minutes` and `idle_minutes` to the gap list; the
-   mutation run of step 6 moved `[leads] tmux` and `automatic_share`.
+   `stale_minutes`, `token`, `set_env_from_file`, `max_sessions_per_day`
+   and `suspend_grace_minutes` to the gap list; the mutation run of step 6
+   moved `[leads] tmux`.
 3. Copy paths. Every place the config is written out or copied after the
    parse:
 
@@ -251,7 +251,7 @@ it, or asserts only the default, does not count.
 
    As a cross-check for a seventh way the script does not know, list every
    upper-case string literal with an underscore in the same code and read
-   each one the script did not print (130 on this branch; most are
+   each one the script did not print (about 100; most are
    Landlock right names, git file names such as `MERGE_HEAD`, or names the
    client sets for a child):
 
@@ -359,7 +359,8 @@ A sub-table parse is enough: the parent only nests it with
 | `[leads] stale_demand_minutes` | parse: `leads::decide::tests::a_huge_stale_demand_window_never_expires`, `leads::tests::the_loop_expires_the_suppression_after_the_configured_window` | |
 | `[leads.projects.*] repo`, `enabled`, `research_inbox`, `ready_aged`, `ready_aged_minutes` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys`, `leads::tests::demand_asks_carry_each_projects_opt_ins`, `config::tests::ready_aged_minutes_out_of_range_is_refused_on_load` | |
 | `[leads.projects.*] command`, `start_after_minutes`, `min_gap_minutes` | file: `tests/leads.rs` (each lead test writes them, with 0 for the two timings); parse: `leads::tests` (`min_gap_minutes = 5`, `command`) | the parse test now asserts each, off its default |
-| `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes`, `idle_minutes` | none (the parse test set them and asserted only the defaults of another project) | new: the parse test asserts each |
+| `[leads.projects.*] max_sessions_per_day`, `suspend_grace_minutes` | none (the parse test set them and asserted only the defaults of another project) | new: the parse test asserts each |
+| `[leads.projects.*] idle_minutes` | parse: `config::tests::leads_tables_parse_with_defaults_and_case_insensitive_keys` (5, asserted as 300 s) | |
 | `[host] min_available_mib`, `max_agent_jobs` | parse: `config::tests::host_values_that_cannot_gate_are_refused`, `host::tests::the_gate_names_the_limit_it_holds_on` | |
 | `[host] admission_settle_secs` | parse: `host::tests::an_admission_holds_the_floor_for_the_settle_time` | |
 | `[host] lead_memory_high_mib`, `lead_memory_max_mib` | parse: `leads::tests::the_host_floor_defers_a_launch_until_memory_frees` | |
@@ -367,7 +368,7 @@ A sub-table parse is enough: the parent only nests it with
 | `[host] job_memory_max_mib` | file: `tests/interrupt.rs::a_client_whose_binary_was_deleted_still_starts_scoped_jobs` | |
 | `[subscriptions.*] vendor`, `profile`, `profile_env` | parse: `config::tests::lead_subscriptions_route_by_profile_and_are_checked` | |
 | `[subscriptions.*] pacing`, `burn_window_hours`, `burn_share` | parse: `config::tests::subscription_pacing_keys_parse_with_defaults`; `budget::tests` helper `sub` | |
-| `[subscriptions.*] automatic_share` | none (`subscriptions_resolve_and_bad_references_are_refused` sets 0.5, the default) | `subscription_pacing_keys_parse_with_defaults` now asserts 0.25 |
+| `[subscriptions.*] automatic_share` | parse: `budget::tests::share_zero_always_pauses_and_share_one_never_does` | `subscription_pacing_keys_parse_with_defaults` now asserts 0.25 |
 | `[subscriptions.*] credentials`, `keychain_service` | parse: `budget::tests::a_missing_credentials_file_reads_the_profiles_keychain_item` | |
 | `[subscriptions.*] usage_url` | parse: `budget::tests::the_budget_reads_usage_with_the_keychains_token` | |
 | `[subscriptions.*.api_credit] grant_usd`, `cycle_day`, `reserve_usd` | parse: `config::tests::api_credit_tables_parse_and_are_checked`; `credit::tests` helper `credit` | |
@@ -412,8 +413,8 @@ Left out, each with its reason:
   reads `AUTOBAHN_STATE_DIR` and `AUTOBAHN_WORKER` from that set; they are
   in the table.
 - Read by shell text the client writes, not by the client:
-  `AUTOBAHN_ATTRIBUTION_HOOK` (a re-entry guard inside the commit-msg hook,
-  `shared_state::write_attribution_hook`), `DBUS_SESSION_BUS_ADDRESS` and
+  `AUTOBAHN_ATTRIBUTION_HOOK` (a re-entry guard inside the prepare-commit-msg
+  hook, `shared_state::write_attribution_hook`), `DBUS_SESSION_BUS_ADDRESS` and
   `XDG_RUNTIME_DIR` (how long the lead wrapper waits for its systemd scope,
   `leads::tmux::WRAPPER`; the tmux tests remove both to get the no-systemd
   path), `PPID`.
@@ -433,8 +434,9 @@ Left out, each with its reason:
 | `AUTOBAHN_MACHINE` | clap `env` (`main.rs`, `service.rs`); `CAPTURED_ENV` | captured: new `install_captures_every_listed_variable_from_its_environment`; the clap read: none (tests pass `--machine`) |
 | `AUTOBAHN_SESSION` | clap `env` (`notices.rs`) | `tests/notices.rs` |
 | `AUTOBAHN_CONFIG` | `service::plan` (service install's own lookup); `CAPTURED_ENV` | `tests/service_install.rs::print_writes_nothing_and_redacts_secrets` (the worker's `token_env` and `env` come from the file it names) |
-| `AUTOBAHN_CONFIG` | `Config::default_path` (every other command; a worker's own client finds its copy through it) | `tests/dispatch.rs::an_isolated_workers_own_client_calls_the_dispatching_server` (macOS) and `an_isolated_linux_worker_runs_sandboxed_and_still_hands_off` (Linux): the worker's client answers from the copy. Not mutation-checked; `print_writes_nothing_and_redacts_secrets` passes with this read dropped |
-| `XDG_CONFIG_HOME`, `HOME` | `Config::default_path`, `memory_cli::default_human_token_path` | `tests/memory_cli.rs` |
+| `AUTOBAHN_CONFIG` | `Config::default_path` (every other command; a worker's own client finds its copy through it) | `tests/dispatch.rs::an_isolated_workers_own_client_calls_the_dispatching_server` (macOS) and `an_isolated_linux_worker_runs_sandboxed_and_still_hands_off` (Linux): the worker's client answers from the copy; `print_writes_nothing_and_redacts_secrets` passes with this read dropped |
+| `XDG_CONFIG_HOME`, `HOME` | `memory_cli::default_human_token_path` | `tests/memory_cli.rs` |
+| `XDG_CONFIG_HOME`, `HOME` | `Config::default_path` (client.toml's default location) | none |
 | `AUTOBAHN_WORKER` | `main.rs` (`serve`), `notices.rs`, `service::run_main`, `gc.rs`, `Mcp::refuse_in_worker` | `tests/worker_guard.rs` (and `complete`, `cancel_job`, `record_lead_usage` now) |
 | `AUTOBAHN_LEAD_UNATTENDED`, `AUTOBAHN_LEAD_SUBSCRIPTION` | `dispatch::scope::check` (captured environment) | `tests/dispatch.rs` (`dispatcher_env`), `tests/supervisor/groups.rs` |
 | `AUTOBAHN_SUPERVISOR` | `procs::kill_owner_group` (`/proc/<pid>/environ`) | `tests/supervisor.rs` |
@@ -453,7 +455,7 @@ Left out, each with its reason:
 | `GIT_SSH_COMMAND`, `GIT_SSH` | `Repo::open_checked_job_tree`, `Repo::open_with`, `Repo::open_bare` | none (`core.sshCommand` is tested, `tests/push_transport.rs`) |
 | `BASE_ENV`: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | `Dispatcher::worker_env`: the only names every worker gets; `service install` captures them | new: `every_worker_gets_the_base_environment_and_nothing_else`, `install_captures_every_listed_variable_from_its_environment` |
 | `SYSTEMSLAB_URL` | read by no client code; the SystemsLab CLI that experiment resume starts inherits it; `CAPTURED_ENV` | new: `install_captures_every_listed_variable_from_its_environment` |
-| billing variables (`BILLING_ENV_VARS` and `is_billing_var`) | dropped by `Dispatcher::worker_env` and `GitCmd::without_billing_env`; refused in a worker's `env` by `WorkerConfig::check` | `tests/dispatch.rs::worker_runs_and_hands_off_for_review` (`ANTHROPIC_API_KEY` from the client's environment does not reach the worker), `billing_keys_are_dropped_even_if_a_config_lists_them` |
+| billing variables (`BILLING_ENV_VARS` and `is_billing_var`) | dropped by `Dispatcher::worker_env` and `Repo::without_billing_env`; refused in a worker's `env` by `WorkerConfig::check` | `tests/dispatch.rs::billing_keys_are_dropped_even_if_a_config_lists_them` (`worker_runs_and_hands_off_for_review` also passes without the filter: the allowlist leaves the key out) |
 | a worker's `token_env` name | `WorkerConfig::resolve_token` (captured environment) | `tests/dispatch.rs` (`WORKER_TOKEN`) |
 | a role's `token_env` name | `roles.rs` | `tests/supervisor/roles.rs` |
 | a worker's `env` names | `Dispatcher::worker_env` | `tests/require_env.rs` |
@@ -466,7 +468,7 @@ Left out, each with its reason:
 | --- | --- | --- |
 | `allow_api_billing` | `WorkerConfig::check` only, through `Config::check_dispatch` (dispatch, `groups.rs`, `experiment.rs`, `require_env`), `Dispatcher::current_workers` and `leads/registry.rs` | yes |
 | worker `headless` | `WorkerConfig::check`; `leads/cli.rs` lists | yes |
-| worker `trajectory_stdout` | `Supervisor::stdout_file` (stdout to `trajectory/stdout.jsonl`, else `worker.log`), gc rule 7 (`gc.rs`), the handoff fallback in `dispatch.rs` | yes; on from text reaches spec.json (the spec test); off is what most supervisor tests run |
+| worker `trajectory_stdout` | `Sup::stdout_file` (stdout to `trajectory/stdout.jsonl`, else `worker.log`), gc rule 7 (`gc.rs`), the handoff fallback in `dispatch.rs` | yes; on from text reaches spec.json (the spec test); off is what most supervisor tests run |
 | `[leads] enabled` | `LeadsConfig::enabled_projects`, `leads/mod.rs` | yes; off winds leads down, tested from a file (`leads::tests`) |
 | `[leads.projects.*] enabled` | `LeadProject::enabled` through `enabled_projects`, `leads/mod.rs`, `leads/cli.rs` | yes |
 | `allow_unsandboxed_workers` | `leads/registry.rs`, `leads/cli.rs` | yes |
@@ -522,6 +524,10 @@ Left out, each with its reason:
 - `AUTOBAHN_AGENT` and `AUTOBAHN_MACHINE` are read only through clap's `env`
   attribute; no test sets them for that read. `CLAUDE_CODE_OAUTH_TOKEN` is
   read in `LeadEnv::from_process`, and no test sets it.
+- The default location of client.toml (`Config::default_path` from
+  `XDG_CONFIG_HOME`, else `HOME`): no test was found that reads the file
+  there. `tests/memory_cli.rs` passes with either read dropped, and
+  `tests/service_install.rs` with the first.
 - The `workspace_ids[]` query parameter (`CreditBudget::fetch`) has no
   test; the key is now parsed, but the request it shapes is not checked.
 - `[resume] interval_minutes = 0` stopping an attempt group's next slot has
