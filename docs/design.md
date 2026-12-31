@@ -13587,7 +13587,10 @@ migration 0016, whose `lead_usage_mark` returns no `agent_id`, every
 subagent fails this way with an error saying to upgrade the server first. A
 call the server does not answer stops the later subagents, named there as
 not tried, but not the session's own stream, so a dead server costs two
-retry budgets at most; the next call records what was left. A subagent's
+retry budgets at most for each session recorded (a default call that
+switches after `/clear` records two sessions, so four); the next call
+records what was left. A subagent that was not tried does not count for that
+call's renewal. A subagent's
 recording that races another is read again once, as the session's is: the
 server's refusal of a straddling window ends with
 `autobahn_types::lead::MARK_STRADDLE` for both kinds of stream, and the
