@@ -136,9 +136,9 @@
 <h2>History</h2>
 <div class="scroll-x">
 <table>
-<tr><th>When</th><th>Who</th><th>Event</th><th>Data</th></tr>
+<tr><th>When</th><th>Who</th><th>Event</th></tr>
 {% for e in history %}
-<tr><td><time datetime="{{ e.at.at }}" title="{{ e.at.at }}">{{ e.at.age }}</time></td><td>{{ e.event.actor }}</td><td>{{ e.event.kind }}</td><td><code class="data">{{ e.event.data }}</code></td></tr>
+<tr><td><time datetime="{{ e.at.at }}" title="{{ e.at.at }}">{{ e.at.age }}</time></td><td>{{ e.event.actor }}</td><td><span title="{{ e.event.kind }}">{{ e.event.summary }}</span>{% if !e.event.data.is_empty() %}<details class="event-data"><summary>{{ e.event.kind }}</summary><code class="data">{{ e.event.data }}</code></details>{% endif %}</td></tr>
 {% endfor %}
 </table>
 </div>

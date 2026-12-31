@@ -470,6 +470,8 @@ pub(super) struct ActivityItem {
     /// The task's reference, `KEY-N`.
     pub task: Option<String>,
     pub task_title: Option<String>,
+    /// The event in one line of words (`event_summary`).
+    pub summary: String,
     /// The event's data as JSON text, clipped; empty when it has none.
     pub data: String,
     /// Set when the event is a handoff.
@@ -845,6 +847,8 @@ pub(super) struct EventRow {
     /// The task's reference, `KEY-N`.
     pub task: Option<String>,
     pub doc: Option<DocRef>,
+    /// The event in one line of words (`event_summary`).
+    pub summary: String,
     /// The event's data as JSON text, clipped; empty when it has none.
     pub data: String,
 }
