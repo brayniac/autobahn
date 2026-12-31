@@ -27,7 +27,9 @@
 //! - `attempt_untouched` (default 180): a task's newest attempt, recorded
 //!   past the threshold, with no review, in no running group, on a task that
 //!   is not done, canceled or blocked, held by no one, and on which no actor
-//!   other than the attempt's has recorded an event since.
+//!   other than the attempt's has recorded an event since its
+//!   `attempt_recorded` event (or, for an attempt with none, since its
+//!   time).
 //! - `group_idle` (default 30): an `open` or `abandoning` attempt group with
 //!   no claimed slot whose last activity (its creation or update, a slot
 //!   claim, an event on its task other than the scan's own) is past the
@@ -307,9 +309,10 @@ impl Service {
             self.scan_project(cfg, &p, row.lead_enabled, &mut scan)
                 .await?;
         }
-        scan.open = sqlx::query_scalar("SELECT COUNT(*) FROM stuck_findings WHERE cleared_at IS NULL")
-            .fetch_one(&self.pool)
-            .await?;
+        scan.open =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stuck_findings WHERE cleared_at IS NULL")
+                .fetch_one(&self.pool)
+                .await?;
         let finished = self.clock.now();
         sqlx::query(
             "INSERT INTO stuck_scans (started_at, finished_at, projects, open, raised, cleared) \
@@ -323,12 +326,10 @@ impl Service {
         .bind(scan.cleared)
         .execute(&self.pool)
         .await?;
-        sqlx::query(
-            "DELETE FROM stuck_scans WHERE id <= (SELECT MAX(id) FROM stuck_scans) - ?",
-        )
-        .bind(KEPT_SCANS)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("DELETE FROM stuck_scans WHERE id <= (SELECT MAX(id) FROM stuck_scans) - ?")
+            .bind(KEPT_SCANS)
+            .execute(&self.pool)
+            .await?;
         Ok(scan)
     }
 
@@ -811,7 +812,10 @@ impl Service {
                 self.clear_finding(&p, &id, "silenced").await?;
             }
         }
-        Ok(self.stuck_report(actor, Some(&p.key), false).await?.silenced)
+        Ok(self
+            .stuck_report(actor, Some(&p.key), false)
+            .await?
+            .silenced)
     }
 }
 
@@ -888,17 +892,20 @@ async fn attempt_untouched(
          AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.id = a.group_id \
              AND g.state IN ('open', 'abandoning')) \
          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id \
-             AND e.at > a.created_at AND e.actor_id IS NOT NULL \
-             AND e.actor_id != a.actor_id) \
+             AND e.id > COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
+                 AND r.kind = 'attempt_recorded' \
+                 AND json_extract(r.data, '$.attempt_id') = a.id), \
+                 (SELECT COALESCE(MAX(b.id), 0) FROM events b WHERE b.task_id = t.id \
+                 AND b.at <= a.created_at)) \
+             AND e.actor_id IS NOT NULL AND e.actor_id != a.actor_id) \
          ORDER BY a.created_at"
     );
-    let rows: Vec<(String, String, String, String, i64)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(&p.id)
-            .bind(now)
-            .bind(cfg.ms("attempt_untouched"))
-            .fetch_all(conn)
-            .await?;
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&p.id)
+        .bind(now)
+        .bind(cfg.ms("attempt_untouched"))
+        .fetch_all(conn)
+        .await?;
     for (id, task, attempt, outcome, at) in rows {
         found.push(Candidate {
             detector: "attempt_untouched",
@@ -940,13 +947,12 @@ async fn group_idle(
              AND j.state = 'claimed')) \
          WHERE at + ?3 <= ?2 ORDER BY at"
     );
-    let rows: Vec<(String, String, String, String, i64)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(&p.id)
-            .bind(now)
-            .bind(cfg.ms("group_idle"))
-            .fetch_all(conn)
-            .await?;
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&p.id)
+        .bind(now)
+        .bind(cfg.ms("group_idle"))
+        .fetch_all(conn)
+        .await?;
     for (gid, tid, task, state, at) in rows {
         found.push(Candidate {
             detector: "group_idle",

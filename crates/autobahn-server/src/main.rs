@@ -753,9 +753,8 @@ async fn main() -> anyhow::Result<()> {
             stuck_scan_minutes,
             stuck_thresholds,
         } => {
-            let stuck = autobahn_server::service::stuck::StuckConfig::with_overrides(
-                &stuck_thresholds,
-            )?;
+            let stuck =
+                autobahn_server::service::stuck::StuckConfig::with_overrides(&stuck_thresholds)?;
             if stuck_scan_minutes == 0 {
                 tracing::info!("--stuck-scan-minutes 0: the stuck-state scan is off");
             } else {
@@ -1308,13 +1307,14 @@ async fn main() -> anyhow::Result<()> {
             cleared,
             json,
         } => {
-            let report = svc
-                .stuck_report_admin(project.as_deref(), cleared)
-                .await?;
+            let report = svc.stuck_report_admin(project.as_deref(), cleared).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", autobahn_server::service::stuck::format_report(&report));
+                print!(
+                    "{}",
+                    autobahn_server::service::stuck::format_report(&report)
+                );
             }
         }
         Cmd::SearchEval { .. } => unreachable!("handled above"),
