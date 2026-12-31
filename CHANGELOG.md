@@ -40,6 +40,12 @@ package when that version is new.
   the lease" says what the client renews and its bound; `renew_lead`
   before a merge, `select_attempt` and `dispatch`, after a long wait and on
   `lease_renewed: false` once claimed stays.
+- autobahn-server: web sign-in refuses a discovery document whose
+  `authorization_endpoint` is not https, as it already did for the token
+  endpoint and JWKS. For a loopback http issuer, each of the three endpoints
+  must now be https or http on a loopback host; before, none was checked, so
+  the client secret could be sent in clear to an http token endpoint on
+  another host (AB-4566).
 - autobahn-client: S9 recovery, branch cleanup and `complete` check a job
   tree's `.git` before they use it, and gc's git in a sandboxed job's clone
   runs under the job's sandbox (AB-2546). The check reads the files, not
