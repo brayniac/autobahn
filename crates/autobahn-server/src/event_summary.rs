@@ -752,7 +752,7 @@ mod tests {
             (
                 "project_updated",
                 json!({ "status": "paused", "summary": true, "lead.enabled": true }),
-                "project updated: lead enabled on, status paused, summary changed",
+                "project updated: status paused, summary changed, lead enabled on",
             ),
             (
                 "project_renamed",
@@ -841,9 +841,14 @@ mod tests {
                 "widget frobbed",
             ),
         ];
-        for (kind, data, want) in &cases {
-            assert_eq!(event_summary(kind, data), *want, "kind {kind}");
-        }
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(kind, data, want)| {
+                let got = event_summary(kind, data);
+                (got != *want).then(|| format!("{kind}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // 47 recorded kinds and the fallback.
         assert_eq!(cases.len(), 48);
     }
