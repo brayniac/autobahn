@@ -280,9 +280,16 @@ Some stuck work gets no push of its own:
 - Demand that began before the open `demand_unserved` finding was filed,
   including demand that a merge brings in. That finding says that the project
   needs a lead.
-- After a silence, a merge or a pause, an old ready task that a lead names for
-  the first time. It is dated from its own update, so it looks like demand the
-  owner was told of.
+- Demand that began after that filing, while one reason from before it is still
+  unserved. One review left alone, followed by a new review a day, is one push
+  until the first is served.
+- After a silence, a merge, a pause or a time with leads off, an old ready task
+  that a lead names for the first time. It is dated from its own update, so it
+  looks like demand the owner was told of. This ends once a scan has seen the
+  demand from before go away
+  (`demand_after_a_silence_or_leads_off_is_pushed_once_the_old_was_served`).
+  When all of it was served while the detector was off, no scan saw that, and
+  such a task stays quiet, and with it newer demand while the task waits.
 
 The scan reads a project before its write transaction. Inside the transaction it
 reads the silences, the lead lease and the leases of the matched tasks again, so

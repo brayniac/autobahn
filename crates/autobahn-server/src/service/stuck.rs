@@ -1364,15 +1364,20 @@ async fn group_idle(
 /// or one merged into it. When that finding was cleared with its demand
 /// still there (a silence, a merge, a pause), it is also any demand that
 /// began by its filing, because the oldest reason may have been served
-/// since.
+/// since. That ends once the demand it left was seen to end: a later quiet
+/// finding of it was cleared as `resolved`.
 async fn told_before(conn: &mut SqliteConnection, c: &Candidate) -> Result<Option<i64>> {
     let sql = if c.detector == "demand_unserved" {
         "WITH RECURSIVE here(id) AS (SELECT ?2 UNION \
              SELECT p.id FROM projects p JOIN here ON p.merged_into = here.id) \
-         SELECT MAX(found_at) FROM stuck_findings WHERE detector = ?1 \
-         AND project_id IN (SELECT id FROM here) AND cleared_at IS NOT NULL \
-         AND (since = ?3 OR (cleared_reason != 'resolved' AND found_at >= ?3)) \
-         AND (notification_id IS NOT NULL OR quiet = 1)"
+         SELECT MAX(f.found_at) FROM stuck_findings f WHERE f.detector = ?1 \
+         AND f.project_id IN (SELECT id FROM here) AND f.cleared_at IS NOT NULL \
+         AND (f.since = ?3 OR (f.cleared_reason != 'resolved' AND f.found_at >= ?3 \
+             AND NOT EXISTS (SELECT 1 FROM stuck_findings r WHERE r.detector = ?1 \
+                 AND r.project_id IN (SELECT id FROM here) AND r.quiet = 1 \
+                 AND r.cleared_reason = 'resolved' AND r.cleared_at >= f.cleared_at \
+                 AND r.found_at >= f.found_at))) \
+         AND (f.notification_id IS NOT NULL OR f.quiet = 1)"
     } else {
         "SELECT MAX(found_at) FROM stuck_findings WHERE detector = ?1 \
          AND subject = ?2 AND since = ?3 AND cleared_at IS NOT NULL \

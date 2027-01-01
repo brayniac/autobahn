@@ -301,6 +301,16 @@ Verification is recorded under Verification below.
 
 ## Verification
 
+Round 7 (the review of round 6's head, c8ecfb60, found the opposite fault): a
+finding cleared by a silence, a merge, a pause or leads off counted as "told
+of" for good, so an old task named weeks later was never pushed, and it kept
+newer demand quiet too. `told_before` now leaves such a finding out once a
+later quiet finding was cleared as `resolved`. The new test,
+`demand_after_a_silence_or_leads_off_is_pushed_once_the_old_was_served`, fails
+without that condition. What is left is in `docs/stuck-scan.md`, "What is
+pushed again, and what is not pushed". Reopen it if an owner misses demand
+after a silence.
+
 Round 6 (the review of round 5's head, 30ecc1f6, found three more repeats in
 `demand_unserved`: six pushes for a backlog finished by hand, four for four
 lead sessions, two across a merge). `cargo test --locked -p autobahn-server
@@ -352,7 +362,11 @@ runs each (wall times varied with a load over 100):
 
 `AS MATERIALIZED` on the inner query alone gave 0.80 and 0.012. The second step,
 the job's release, was kept as well because it bounds the slow case; the fast
-case costs 55 ms more per 1,000 unreviewed attempts.
+case cost 55 ms more per 1,000 unreviewed attempts there. The reviewer timed
+both through sqlx with the server's SQLite (3.54.1, unoptimized build, best of
+7, loaded machine): 10.37 s before and 0.57 s after in the slow case, 0.02 s
+and 0.80 s in the fast one. That is acceptable for a scan every 5 minutes.
+
 Round 5 (the review of round 4's head, e364e82b, reproduced repeats and
 false pushes through the real `Service`). Each reproduced item has a test
 in `crates/autobahn-server/tests/stuck.rs`, and

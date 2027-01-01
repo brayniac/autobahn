@@ -1976,6 +1976,40 @@ async fn demand_seen_again_after_a_silence_is_quiet_up_to_its_filing() {
 }
 
 #[tokio::test]
+async fn demand_after_a_silence_or_leads_off_is_pushed_once_the_old_was_served() {
+    for how in ["silence", "leads off"] {
+        let w = world().await;
+        silence_others(&w, "demand_unserved").await;
+        // Ready since T0, and named by no one yet: not demand.
+        let old = task(&w, "old").await;
+        w.clock.advance(HOUR);
+        let t = in_review(&w, "WEB", "review").await;
+        scans_over(&w, 2 * HOUR).await;
+        assert_eq!(pushes(&w).await, 1, "{how}");
+        if how == "silence" {
+            silence_and_lift(&w, "demand_unserved").await;
+        } else {
+            leads_enabled(&w, false).await;
+            scans_over(&w, 30 * MIN).await;
+            leads_enabled(&w, true).await;
+        }
+        // What the owner was told of is still there: quiet.
+        scans_over(&w, 5 * MIN).await;
+        assert!(open(&w, "demand_unserved").await[0].quiet, "{how}");
+        set_state(&w, &t, TaskState::Done).await;
+        scans_over(&w, 5 * MIN).await;
+        assert!(open(&w, "demand_unserved").await.is_empty(), "{how}");
+        // All of it was served, so an old task named now is new demand.
+        lead_doc(&w, 0, &old).await;
+        scans_over(&w, 2 * HOUR).await;
+        let f = open(&w, "demand_unserved").await;
+        assert_eq!(f.len(), 1, "{how}");
+        assert!(!f[0].quiet, "{how}");
+        assert_eq!(pushes(&w).await, 2, "{how}");
+    }
+}
+
+#[tokio::test]
 async fn a_lease_expired_but_not_swept_counts_as_the_lead_s_end() {
     // attempt_untouched: a lead claims a day after the attempt and dies.
     let w = world().await;
