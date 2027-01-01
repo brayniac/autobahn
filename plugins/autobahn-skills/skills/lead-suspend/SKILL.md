@@ -246,7 +246,8 @@ task is still gated or undecided.
 ## Ready-aged
 Unattended, in a project with `ready_aged = true` (lead-resume's
 `references/unattended.md`, "Ready-aged tasks"): each `ready_aged` task,
-with what this session did (dispatched, asked, moved to `backlog`) and why.
+with what this session did (released, dispatched, asked, moved to
+`backlog`, left `ready` over the worker budget) and why.
 | Task | Done | Why |
 
 ## Next dispatches, in order

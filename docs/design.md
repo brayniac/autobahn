@@ -2049,10 +2049,12 @@ Notes on the reasons:
   Demand says only that there is work: the launched lead triages it. The owner
   decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
   may dispatch an aged ready task its triage finds fit although no handoff names
-  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's `references/unattended.md`,
-  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
-  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
+  it. The triage has five outcomes, in the order of lead-resume's
+  `references/unattended.md`, "Ready-aged tasks": release a release task, only
+  as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
+  budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
+  when the worker budget is used up. The handoff says what the lead did with
+  each. Without the opt-in a lead still may not start a new line of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
   not one. A task named in "Next dispatches" is reported under both kinds,
   because the client filters them against different times after a clean end (see
   "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc

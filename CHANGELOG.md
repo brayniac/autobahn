@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- skills (au 0.4.36), docs: wording left from the AB-3995 and AB-3694
+  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
+  docs/design.md name every outcome of a ready-aged task's triage that
+  `lead-resume/references/unattended.md` names, in its order: released,
+  dispatched, asked, moved to `backlog`, or left `ready` over the worker
+  budget; the 0.1.37 entry named only three. Only the full task row carries
+  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
+  job claimed from `backlog` goes to `ready` after the break and after a
+  failed worker; only a job that never started returns it to `backlog`.
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
