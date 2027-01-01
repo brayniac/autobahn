@@ -234,7 +234,7 @@ pub(super) struct LeadRow {
     pub oldest_age: Option<String>,
 }
 
-/// A lead lease on the inbox and the project page.
+/// A lead lease on /leads and the project page.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct LeadLeaseView {
@@ -732,7 +732,7 @@ pub(super) struct ProjectData {
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
-    /// The project's lead status, as on the inbox.
+    /// The project's lead status, as on /leads.
     pub lead: LeadRow,
     /// The project's lead settings: enabled, the required tags, and
     /// whether an unattended lead may merge.

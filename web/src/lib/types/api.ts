@@ -1015,7 +1015,7 @@ usage: UsageLine,
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
 /**
- * The project's lead status, as on the inbox.
+ * The project's lead status, as on /leads.
  */
 lead: LeadRow, 
 /**

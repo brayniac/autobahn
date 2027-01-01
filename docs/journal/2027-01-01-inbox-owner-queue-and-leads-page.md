@@ -20,19 +20,21 @@ needs-conversion line; this change leaves those three alone.
 ## What shipped
 
 - `web/src/pages/Inbox.svelte`: no intro paragraphs. One state line per
-  answering mode of section 4.3's table, above the first question card or,
-  with no question, above "Waiting on you". In the two "Answering is off"
-  modes `QuestionCard` and `ActionRow` get `disabled` (new prop on both).
-  The mode reads `data.auth` first and the stored token only in token
-  mode, so a signed-in owner's forms are enabled whatever `localStorage`
-  holds. Alerts and failed notifications merge into "Problems", absent
-  when both are empty; the notifications table keeps Project, Task,
-  Failed, Error, with kind, about and attempts in the row's `title`.
-  Proposed tasks read Task, Title, Project, By, Age, `view`, with the
-  excerpt in the row's `title`, under the one line `Accept or decline
-  with accept_task / update_task.` (shown only when there are proposed
-  tasks). The research-flag count links to `?proposed=true`, with the
-  title "N of the M listed there". Empty sections read `None.` (L8).
+  answering mode of section 4.3's table, above the first question card or, with
+  no question, above "Waiting on you"; with neither, only the signed-in line
+  with its `Sign out`, above `None.`. In the two "Answering is off" modes
+  `QuestionCard` and `ActionRow` get `disabled` (new prop on both). The mode
+  reads `data.auth` first and the stored token only in token mode, so a
+  signed-in owner's forms are enabled whatever `localStorage` holds. It reads
+  the token again on the window's `storage` event (another tab set or forgot it)
+  and on `pageshow` (the back/forward cache). Alerts and failed notifications
+  merge into "Problems", absent when both are empty; the notifications table
+  keeps Project, Task, Failed, Error, with kind, about and attempts in the row's
+  `title`. Proposed tasks read Task, Title, Project, By, Age, `view`, with the
+  excerpt in the row's `title`, under the one line `Accept or decline with
+  accept_task / update_task.` (shown only when there are proposed tasks). The
+  research-flag count links to `?proposed=true`, with the title "N of the M
+  listed there". Empty sections read `None.` (L8).
 - `web/src/pages/InboxToken.svelte`: the three modes of item 6; in token
   mode the state line (`id="token-state"`), the form, then a closed
   `<details class="method">` "How to issue a token".
@@ -49,17 +51,24 @@ needs-conversion line; this change leaves those three alone.
 - Tests: `web/test/leads.test.ts`; `web/test/questions.test.ts`
   "Answering modes on the inbox (section 4.3)" (the four rows: line text,
   link target, question and action fieldsets enabled or disabled, a
-  signed-in owner with and without a stored token) and "The token page
-  per mode"; `web/test/inbox.test.ts` updated for the new sections.
+  signed-in owner with and without a stored token; an empty queue; the
+  token read again on `storage` and `pageshow`) and "The token page per
+  mode"; `web/test/inbox.test.ts` updated for the new sections. The cases
+  for `LeadStatus.svelte`'s texts moved from there to
+  `web/test/project.test.ts`: only the project page still renders it.
   `crates/autobahn-server/tests/web.rs`:
   `leads_page_groups_projects_by_state_and_lists_clients` (order, ages,
   clients with per-project missing tags, a hidden project's client left
   out, `/leads.json` equal to the page's data, `inbox.json`'s `leads`
-  equal to the page's rows) and `leads_json_is_refused_for_a_disallowed_host`;
+  equal to the page's rows), `leads_json_is_refused_for_a_disallowed_host`
+  and `inbox_items_carry_the_age_of_the_proposed_task`;
   `/leads` joins `PAGES`, so the Host, CSP, no-writes, theme and
   scroll-box checks cover it.
+- `web/src/lib/LeadStatus.svelte`: the `showProject` branch is gone; only
+  the inbox used it.
 - `docs/design.md`: the `/inbox` and `/inbox/token` rows, and new
-  `/leads` and `/leads.json` rows.
+  `/leads` and `/leads.json` rows. `README.md` lists `/leads` and
+  describes the new inbox.
 
 ## Verification
 
@@ -67,6 +76,11 @@ needs-conversion line; this change leaves those three alone.
 failed, including the two new `/leads` tests. `bash scripts/ci-web.sh`:
 eslint, prettier and svelte-check clean, vitest 298 passed, "web-dist
 matches the source".
+
+After the review's fixes and a merge of main: `cargo test --locked -p
+autobahn-server --test web` 103 passed, 0 failed, 1 ignored;
+`scripts/ci-web.sh` clean with vitest 306 passed. Each new test was seen
+to fail with its fix, or the text it checks, undone.
 
 ## Decisions
 
@@ -89,9 +103,17 @@ matches the source".
   so it cannot drift from the constants.
 - Holder shows the holder actor; the session and the client id go in the
   `title`. The client id in a lease is a uuid, not a readable name.
-- With neither a question nor an action, the inbox shows no state line:
-  the line says whether answering works, and there is nothing to answer.
-  Sign-out stays on `/inbox/token`.
+- With neither a question nor an action, the inbox shows the state line
+  only to a signed-in owner. The two "Answering is off" lines say whether
+  answering works, and there is nothing to answer; but the signed-in line
+  carries `Sign out`, and in sign-in mode nothing in the UI links to
+  `/inbox/token`, the only other page with that button. An earlier version
+  of this change showed no line at all there, which left an owner with an
+  empty queue no way to sign out.
+- The forms are disabled without a token, so the page must notice a token
+  set after it loaded: "Set one." may be opened in a new tab. Hence the
+  `storage` and `pageshow` listeners. Before this change the form was
+  always enabled and read the token when it was submitted.
 - The proposed task's ref is plain text and `view` is the link, as item 4
   lists them.
 

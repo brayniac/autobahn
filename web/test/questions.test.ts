@@ -756,6 +756,56 @@ describe("Answering modes on the inbox (section 4.3)", () => {
     expect(forms(container)).toEqual({ card: false, action: false });
   });
 
+  it("with nothing to answer: only the signed-in line, with Sign out", () => {
+    const empty = (auth: InboxData["auth"]): InboxData => ({
+      ...data(auth, []),
+      waiting: [],
+    });
+    const signedIn = render(Inbox, {
+      data: empty({ actor: "dana" }),
+      store: memStore(),
+    });
+    const lines = signedIn.container.querySelectorAll("#signin-state");
+    expect(lines).toHaveLength(1);
+    expect(text(lines[0])).toBe("Signed in as dana · Sign out");
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+    signedIn.unmount();
+
+    for (const auth of [{ actor: null }, null]) {
+      const { container, unmount } = render(Inbox, {
+        data: empty(auth),
+        store: memStore(),
+      });
+      expect(
+        container.querySelector("#signin-state"),
+        JSON.stringify(auth),
+      ).toBeNull();
+      unmount();
+    }
+  });
+
+  // `storage`: another tab set or forgot the token. `pageshow`: the browser
+  // restored this page from its back/forward cache.
+  for (const event of ["storage", "pageshow"]) {
+    it(`token mode: reads the token again on ${event}`, async () => {
+      const store = memStore();
+      const { container } = render(Inbox, { data: data(null), store });
+      expect(forms(container)).toEqual({ card: false, action: false });
+
+      store.setItem(TOKEN_KEY, "answer-token");
+      await fireEvent(window, new Event(event));
+      expect(container.querySelector("#signin-state")).toBeNull();
+      expect(forms(container)).toEqual({ card: true, action: true });
+
+      store.removeItem(TOKEN_KEY);
+      await fireEvent(window, new Event(event));
+      expect(text(container.querySelector("#signin-state"))).toContain(
+        "no answer token in this browser",
+      );
+      expect(forms(container)).toEqual({ card: false, action: false });
+    });
+  }
+
   it("puts the line above the first card, or above Waiting on you", () => {
     const withQ = render(Inbox, {
       data: data({ actor: null }),

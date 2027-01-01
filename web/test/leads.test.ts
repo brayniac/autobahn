@@ -183,6 +183,24 @@ describe("Leads", () => {
     expect(off.getAttribute("title")).toContain("lead.enabled = false");
   });
 
+  it("says a session whose lease expired died", () => {
+    const row: LeadRow = {
+      ...QUIET,
+      last_end: {
+        kind: "expired",
+        by: "alice/claude-code",
+        session: "quiet-lead",
+        at: "2026-12-25T00:00:00Z",
+        at_age: "40 min ago",
+      },
+    };
+    const { container } = render(Leads, { data: { ...DATA, leads: [row] } });
+    const holder = container.querySelectorAll('tr[data-project="IDLE"] td')[2];
+    expect(holder.textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "last alice/claude-code died (lease expired) 40 min ago",
+    );
+  });
+
   it("lists the clients with their projects, seen age and state", () => {
     const { container } = render(Leads, { data: DATA });
     const heads = [...container.querySelectorAll("table.clients th")].map(
@@ -198,6 +216,7 @@ describe("Leads", () => {
     expect(
       [...cells[1].querySelectorAll("a")].map((a) => a.getAttribute("href")),
     ).toEqual(["/p/OPS", "/p/WEB"]);
+    expect(cells[1].textContent!.replace(/\s+/g, " ").trim()).toBe("OPS, WEB");
     expect(cells[3].querySelector("time")!.textContent).toBe("1 min ago");
     // Missing tags only where it is not capable, named per project.
     expect(cells[4].textContent!.replace(/\s+/g, " ").trim()).toBe(

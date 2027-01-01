@@ -79,7 +79,9 @@
                   {:else if r.last_end !== null}
                     <span class="muted">
                       last {r.last_end.by}
-                      {r.last_end.kind === "released" ? "released" : "died"}
+                      {r.last_end.kind === "released"
+                        ? "released"
+                        : "died (lease expired)"}
                       <Age at={r.last_end.at} age={r.last_end.at_age} />
                     </span>
                   {/if}
@@ -132,8 +134,11 @@
                   {c.display}
                 </td>
                 <td>
-                  {#each c.projects as p, i (p.project)}{#if i > 0},
-                    {/if}<a href={p.href}>{p.project}</a>{/each}
+                  {#each c.projects as p, i (p.project)}{i > 0 ? ", " : ""}<a
+                      href={p.href}
+                    >
+                      {p.project}
+                    </a>{/each}
                 </td>
                 <td>{c.tags.join(", ")}</td>
                 <td><Age at={c.last_seen} age={c.last_seen_age} /></td>

@@ -5957,11 +5957,11 @@ async fn inbox_lists_failed_notifications() {
 const LEAD_T0: i64 = 1_798_156_800_000;
 const LEAD_MIN: i64 = 60_000;
 
-/// A manual-clock world for the inbox's Leads section, at `LEAD_T0 + 40
-/// min`: WEB has two tasks in review and no lease (it needs a lead), OPS a
-/// live lease and one review, DOCS a lease that expired 10 minutes ago and
-/// that the sweep has not cleared, QUIET a lease released cleanly, IDLE
-/// nothing, and SECRET (hidden) a review task.
+/// A manual-clock world for the lead rows, at `LEAD_T0 + 40 min`: WEB has two
+/// tasks in review and no lease (it needs a lead), OPS a live lease and one
+/// review, DOCS a lease that expired 10 minutes ago and that the sweep has not
+/// cleared, QUIET a lease released cleanly, IDLE nothing, and SECRET (hidden) a
+/// review task.
 async fn lead_world() -> World {
     use autobahn_server::service::leads::{NewLeadClaim, NewLeadRelease};
     let clock = Clock::manual(LEAD_T0);
@@ -6381,6 +6381,41 @@ async fn leads_page_groups_projects_by_state_and_lists_clients() {
     // The inbox keeps its leads field, the same rows.
     let inbox = page_data("/inbox", &page(&w, "/inbox").await);
     assert_eq!(inbox["leads"], data["leads"]);
+}
+
+#[tokio::test]
+async fn inbox_items_carry_the_age_of_the_proposed_task() {
+    let w = lead_world().await;
+    // A held actor's task is proposed.
+    let (finder, _) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    task(
+        &w.svc,
+        &finder,
+        NewTask {
+            project: "WEB".into(),
+            title: "a proposal".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc.clock().advance(120 * LEAD_MIN);
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["items"].as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(data["items"][0]["title"], "a proposal");
+    assert_eq!(data["items"][0]["created_age"], "2 h ago");
 }
 
 #[tokio::test]

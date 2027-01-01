@@ -26,6 +26,11 @@
     if (data.auth !== null) clearToken(store);
   });
 
+  // Bumped when another tab changes the local storage and when the browser
+  // restores this page from its back/forward cache, so `mode` reads the
+  // token again.
+  let tokenReads = $state(0);
+
   // The answering mode (docs/web-ui-redesign.md section 4.3): sign-in
   // configured or not, then signed in or holding a token. A signed-in
   // owner answers with the session whatever the local storage holds.
@@ -34,7 +39,7 @@
       ? data.auth.actor !== null
         ? "signed-in"
         : "signed-out"
-      : getToken(store) !== null
+      : tokenReads >= 0 && getToken(store) !== null
         ? "token"
         : "no-token",
   );
@@ -52,6 +57,11 @@
     reload();
   }
 </script>
+
+<svelte:window
+  onstorage={() => (tokenReads += 1)}
+  onpageshow={() => (tokenReads += 1)}
+/>
 
 {#snippet stateLine()}
   {#if mode === "signed-in" && data.auth !== null}
@@ -77,6 +87,9 @@
   <section>
     <h2>Questions</h2>
     {#if data.questions.length === 0}
+      {#if mode === "signed-in" && data.waiting.length === 0}
+        {@render stateLine()}
+      {/if}
       <p class="muted">None.</p>
     {:else}
       {@render stateLine()}

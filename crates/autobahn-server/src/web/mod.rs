@@ -1937,8 +1937,8 @@ async fn inbox_data(
 
 // ---- Leads (docs/web-ui-redesign.md section 4.4) ---------------------------
 //
-// `web/src/pages/Leads.svelte` renders `app::LeadsData`: the inbox's lead
-// rows, grouped by state, and the clients that may lead those projects.
+// `web/src/pages/Leads.svelte` renders `app::LeadsData`: the lead rows,
+// grouped by state, and the clients that may lead those projects.
 
 /// A client's display-only facts as `key: value` items, e.g. "cores: 24".
 fn client_facts(facts: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
@@ -2030,8 +2030,9 @@ async fn leads_json(
 // server does not have, and only the client reads SystemsLab, so
 // `research_flag`, `ready_aged` and `experiment_returned` never show here.
 
-/// The inbox's lead rows: every active project the UI shows, and an
-/// inactive one that has a lease or demand; sorted by [`lead_rank`].
+/// The lead rows of `/leads` and of `/inbox.json`'s `leads`: every active
+/// project the UI shows, and an inactive one that has a lease or demand;
+/// sorted by [`lead_rank`].
 async fn lead_rows(
     svc: &Service,
     v: &Actor,
@@ -2059,7 +2060,7 @@ async fn lead_rows(
     Ok(rows)
 }
 
-/// The order of a lead row's status on the inbox.
+/// The order of a lead row's status on `/leads`.
 fn lead_rank(status: &str) -> usize {
     ["needed", "held", "expired", "off", "quiet"]
         .iter()
