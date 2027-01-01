@@ -1857,6 +1857,13 @@ mod file_and_keychain {
     /// A token expiring now is expired; one a millisecond later is live.
     #[test]
     fn the_expiry_boundary() {
+        let w = world(Some(login("fake-file-token", NOW)), None);
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains("expired at"), "{e}");
+        let w = world(None, Some(login("fake-kc-token", NOW)));
+        assert!(w.read().is_err());
+        let w = world(Some(login("fake-file-token", NOW + 1)), None);
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
         let w = world(
             Some(login("fake-file-token", NOW)),
             Some(login("fake-kc-token", NOW + 1)),

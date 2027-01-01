@@ -122,12 +122,16 @@ Round 1 (commit eab38b5e): on the old `token_for` the new tests failed 4
 of 6 (expired file beside a live item, both live, both expired, expired
 file with no item).
 
-Round 3: each new test in `budget.rs` and `preflight.rs` was run against
-the code with its rule undone (see the handoff of the round for which
-failed). `cargo test --locked -p autobahn-client --lib` passes; the
-integration suites' timing tests fail under the machine's load as in
-round 1 and none reaches the budget or the preflight. Not run on a Mac:
-the keychain is a fake in every test.
+Round 3: `cargo test --locked -p autobahn-client --lib -- budget
+preflight` passed 100 of 100. With ten rules undone at once (a tie to the
+file; the item read beside any file; no advice on the Linux expired
+message; a failed lookup beside a live file an error; `exp < now` for
+`exp <= now`; the Linux 401 advice for a macOS file; an unreadable file
+read as missing; no error at the time limit; `Fail` for the macOS stale
+preflight line), ten tests failed: every one aimed at a rule but
+`the_expiry_boundary`, which the other source masked; it was strengthened
+and then failed alone with `exp < now`. Not run on a Mac: the keychain is
+a fake in every test.
 
 ## Left to do
 
