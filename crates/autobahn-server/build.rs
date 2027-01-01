@@ -9,7 +9,9 @@
 //! It also writes `THEME_CSS_PATH`, the URL of the theme stylesheet the
 //! build made from `web/src/theme.css` (`/assets/theme-<hash>.css`), which
 //! the askama pages link. A `web-dist/` with no theme file, or more than
-//! one, stops the build. See docs/journal/2026-12-10-web-ui-theme.md.
+//! one, stops the build. See docs/journal/2026-12-10-web-ui-theme.md. It
+//! writes `TASK_INTAKE_JS_PATH` the same way, for the task page's Accept and
+//! Decline script built from `web/src/task-intake.ts` (AB-5906).
 //! See docs/journal/2026-12-10-web-ui-svelte.md.
 
 use std::fmt::Write as _;
@@ -81,6 +83,32 @@ fn main() {
         "/// The theme stylesheet's URL: `web/src/theme.css` as built into `web-dist/`.\n\
          pub const THEME_CSS_PATH: &str = {:?};",
         format!("/{}", themes[0])
+    )
+    .unwrap();
+    let intake: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .filter(|p| p.starts_with("assets/task-intake-") && p.ends_with(".js"))
+        .collect();
+    assert!(
+        intake.len() == 1,
+        "{} should hold exactly one assets/task-intake-*.js, built from \
+         web/src/task-intake.ts; it holds {:?}. Rebuild it with \
+         `npm ci && npm run build` in web/.",
+        root.display(),
+        intake
+    );
+    writeln!(
+        code,
+        "/// The task page's Accept and Decline script (AB-5906): \
+         `web/src/task-intake.ts` as built into `web-dist/`.\n\
+         pub const TASK_INTAKE_JS_PATH: &str = {:?};",
+        format!("/{}", intake[0])
     )
     .unwrap();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("web_assets.rs");

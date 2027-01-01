@@ -60,7 +60,7 @@ use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-pub use app::THEME_CSS_PATH;
+pub use app::{TASK_INTAKE_JS_PATH, THEME_CSS_PATH};
 
 /// How far back the inbox lists failed push notifications.
 pub(super) const FAILED_NOTIFICATION_DAYS: i64 = 7;
@@ -2036,6 +2036,7 @@ async fn inbox_data(
             excerpt: clip(t.body.trim(), EXCERPT_CHARS),
             created: ts::fmt(t.created_at),
             created_age: rel_age(now, t.created_at),
+            updated_at: ts::fmt(t.updated_at),
             reference: t.reference,
             project: t.project,
             title: t.title,
@@ -2158,7 +2159,7 @@ async fn inbox_data(
         items,
         flags,
         notifications,
-        auth: auth_view(ui, headers),
+        auth: auth_view(svc, ui, headers).await,
     })
 }
 
@@ -2399,12 +2400,30 @@ fn demand_label(kind: &str, n: i64) -> String {
 
 /// The signed-in state for a page, from the session cookie: `None` when
 /// web sign-in is not configured, else the signed-in actor handle or
-/// `None` of it (AB-3948).
-fn auth_view(ui: &Ui, headers: &axum::http::HeaderMap) -> Option<app::SignedIn> {
+/// `None` of it (AB-3948), and whether that actor may accept and decline
+/// proposed tasks (AB-5906).
+async fn auth_view(
+    svc: &Service,
+    ui: &Ui,
+    headers: &axum::http::HeaderMap,
+) -> Option<app::SignedIn> {
     let auth = ui.auth.as_ref()?;
-    Some(app::SignedIn {
-        actor: login::signed_in(auth, headers),
-    })
+    let actor = login::signed_in(auth, headers);
+    let can_accept = match &actor {
+        Some(handle) => may_accept(svc, handle).await,
+        None => false,
+    };
+    Some(app::SignedIn { actor, can_accept })
+}
+
+/// Whether the signed-in `handle`'s human actor may accept and decline
+/// proposed tasks, so a page shows it the controls: `can_accept` on, and
+/// not held. `Service::accept_task` and `update_task` check the same
+/// settings again on every request; this only decides what is shown.
+async fn may_accept(svc: &Service, handle: &str) -> bool {
+    svc.human_actor(handle)
+        .await
+        .is_ok_and(|a| a.can_accept && !a.is_held())
 }
 
 /// `/inbox/token`: keep an answer token in this browser. The page's script
@@ -2412,11 +2431,15 @@ fn auth_view(ui: &Ui, headers: &axum::http::HeaderMap) -> Option<app::SignedIn> 
 /// token check, `GET /api/me` with the token as a bearer header. With web
 /// sign-in configured the page shows the signed-in state instead of the
 /// paste form.
-async fn inbox_token(Extension(ui): Extension<Arc<Ui>>, headers: axum::http::HeaderMap) -> Page {
+async fn inbox_token(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    headers: axum::http::HeaderMap,
+) -> Page {
     app::shell(
         "inbox-token.html",
         &app::InboxTokenData {
-            auth: auth_view(&ui, &headers),
+            auth: auth_view(&svc, &ui, &headers).await,
         },
         ui.research_enabled(),
     )
@@ -2634,6 +2657,9 @@ struct TaskPage {
     usage_summary: String,
     usage_rows: Vec<UsageRow>,
     research_enabled: bool,
+    /// The updated_at (RFC 3339) the Accept and Decline controls send, when
+    /// the page shows them (AB-5906); `None` hides them and their script.
+    intake: Option<String>,
 }
 
 /// One owner question on the task page, with its state and answer.
@@ -2757,10 +2783,20 @@ async fn task(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
     Path(reference): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Page {
-    let page = task_page(&svc, &ui, &reference)
+    let mut page = task_page(&svc, &ui, &reference)
         .await
         .map_err(|e| ui.fail(e))?;
+    // Accept and Decline (AB-5906), for a signed-in owner whose actor may
+    // accept, on a proposed task that is still open.
+    if page.task.proposed
+        && !matches!(page.task.state.as_str(), "done" | "canceled")
+        && let Some(handle) = ui.auth.as_ref().and_then(|a| login::signed_in(a, &headers))
+        && may_accept(&svc, &handle).await
+    {
+        page.intake = Some(ts::fmt(page.task.updated_at));
+    }
     Ok(Html(page.render().map_err(|e| ui.fail(e))?))
 }
 
@@ -2891,6 +2927,7 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
         usage,
         task: t,
         research_enabled: ui.research_enabled(),
+        intake: None,
     })
 }
 

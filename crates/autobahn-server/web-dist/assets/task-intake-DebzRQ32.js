@@ -1,0 +1,1 @@
+import{x as e}from"./disclose-version-JbaL6wV2.js";import{t}from"./IntakeControls-DjVztkH9.js";var n=document.getElementById(`intake-app`);n!==null&&e(t,{target:n,props:{reference:n.dataset.task??``,updatedAt:n.dataset.updatedAt??``}});

@@ -568,7 +568,7 @@ async fn the_inbox_pages_carry_the_signed_in_state() {
     // Signed out: web sign-in is configured, nobody is signed in.
     let (s, b) = w.get("/inbox.json", None).await;
     assert_eq!(s, 200, "{b}");
-    assert_eq!(b["auth"], json!({ "actor": null }));
+    assert_eq!(b["auth"], json!({ "actor": null, "can_accept": false }));
 
     // Signed in: the pages name the person.
     let session = w.session("owner@example.test").await;
@@ -578,7 +578,10 @@ async fn the_inbox_pages_carry_the_signed_in_state() {
     let (s, page) = w.get("/inbox/token", Some(&session)).await;
     assert_eq!(s, 200);
     let page = page.as_str().unwrap();
-    assert!(page.contains("\"auth\":{\"actor\":\"alice\"}"), "{page}");
+    assert!(
+        page.contains("\"auth\":{\"actor\":\"alice\",\"can_accept\":true}"),
+        "{page}"
+    );
 }
 
 #[tokio::test]
@@ -785,3 +788,514 @@ async fn reused_state_is_refused() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+// ---- Accept and Decline from the web UI (AB-5906) -------------------------
+
+/// A held agent of alice's, whose tasks arrive proposed.
+async fn finder(w: &World) -> autobahn_server::model::Actor {
+    w.svc
+        .create_token_with_intake("alice", Some("finder"), "", true)
+        .await
+        .unwrap()
+        .0
+}
+
+/// A proposed task by `by`: its reference and the updated_at a page shows.
+async fn propose(w: &World, by: &autobahn_server::model::Actor, title: &str) -> (String, String) {
+    let t = w
+        .svc
+        .create_task(
+            by,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                body: format!("the body of {title}"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(t.proposed);
+    let read = autobahn_server::model::ts::fmt(t.updated_at);
+    (t.reference, read)
+}
+
+fn intake_path(reference: &str, action: &str) -> String {
+    format!("/api/tasks/{reference}/{action}")
+}
+
+/// The task's events after its creation, as (kind, actor, data).
+async fn events_after_creation(w: &World, reference: &str) -> Vec<(String, Option<String>, Value)> {
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    let mut events: Vec<_> = w
+        .svc
+        .get_task(&alice, reference)
+        .await
+        .unwrap()
+        .history
+        .into_iter()
+        .filter(|e| e.kind != "task_created")
+        .collect();
+    events.sort_by_key(|e| e.id);
+    events
+        .into_iter()
+        .map(|e| (e.kind, e.actor, e.data))
+        .collect()
+}
+
+/// The references of the proposed tasks `/inbox.json` lists.
+async fn inbox_refs(w: &World, session: Option<&str>) -> Vec<String> {
+    let (s, b) = w.get("/inbox.json", session).await;
+    assert_eq!(s, 200, "{b}");
+    b["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["reference"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_signed_in_owner_accepts_and_declines_from_the_web() {
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (accept, accept_read) = propose(&w, &finder, "accept me").await;
+    let (decline, decline_read) = propose(&w, &finder, "decline me").await;
+    let session = w.session("owner@example.test").await;
+
+    // The inbox lists both, with the updated_at to send, and says the
+    // signed-in owner may accept.
+    let (_, inbox) = w.get("/inbox.json", Some(&session)).await;
+    assert_eq!(inbox["auth"]["can_accept"], true, "{inbox}");
+    let item = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["reference"] == accept.as_str())
+        .unwrap();
+    assert_eq!(item["updated_at"], accept_read.as_str());
+
+    // Accept to ready at P1.
+    let (s, t) = w
+        .post(
+            &intake_path(&accept, "accept"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": accept_read, "state": "ready", "priority": 1 })),
+        )
+        .await;
+    assert_eq!(s, 200, "{t}");
+    assert_eq!(t["state"], "ready");
+    assert_eq!(t["priority"], 1);
+    assert_eq!(t["proposed"], false);
+    let events = events_after_creation(&w, &accept).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "task_accepted");
+    assert_eq!(events[0].1.as_deref(), Some("alice"));
+
+    // Decline with a reason: the reason is a progress note by the owner,
+    // then the decline, as a log_progress and an update_task would be.
+    let (s, t) = w
+        .post(
+            &intake_path(&decline, "decline"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": decline_read, "reason": "out of scope" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{t}");
+    assert_eq!(t["state"], "canceled");
+    let events = events_after_creation(&w, &decline).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].0, "progress");
+    assert_eq!(events[0].1.as_deref(), Some("alice"));
+    assert_eq!(events[0].2, json!({ "note": "out of scope" }));
+    assert_eq!(events[1].0, "task_updated");
+    assert_eq!(events[1].2["declined"], true);
+    assert_eq!(
+        events[1].2["state"],
+        json!({ "from": "backlog", "to": "canceled" })
+    );
+
+    // Neither is in the inbox any more.
+    let refs = inbox_refs(&w, Some(&session)).await;
+    assert!(!refs.contains(&accept) && !refs.contains(&decline), "{refs:?}");
+
+    // A decline needs a one-line reason.
+    let (other, other_read) = propose(&w, &finder, "no reason").await;
+    for reason in ["", "  ", "two\nlines"] {
+        let (s, b) = w
+            .post(
+                &intake_path(&other, "decline"),
+                &session,
+                Some(PUBLIC_ORIGIN),
+                Some(json!({ "updated_at": other_read, "reason": reason })),
+            )
+            .await;
+        assert_eq!(s, 400, "{reason:?}: {b}");
+    }
+    // Decline refuses a task that is not proposed rather than cancel it.
+    let (s, b) = w
+        .post(
+            &intake_path(&accept, "decline"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": t["updated_at"], "reason": "no" })),
+        )
+        .await;
+    assert_eq!(s, 409, "{b}");
+    assert!(b["error"].as_str().unwrap().contains("not proposed"), "{b}");
+    assert_eq!(b["task"]["state"], "ready");
+}
+
+#[tokio::test]
+async fn a_stale_updated_at_is_refused_with_the_current_task() {
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (reference, read) = propose(&w, &finder, "first text").await;
+    let session = w.session("owner@example.test").await;
+    // The finder edits the text after the page was rendered.
+    w.svc
+        .update_task(
+            &finder,
+            &reference,
+            autobahn_server::service::TaskPatch {
+                title: Some("second text".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    for (action, body) in [
+        ("accept", json!({ "updated_at": read })),
+        ("decline", json!({ "updated_at": read, "reason": "stale" })),
+    ] {
+        let (s, b) = w
+            .post(
+                &intake_path(&reference, action),
+                &session,
+                Some(PUBLIC_ORIGIN),
+                Some(body),
+            )
+            .await;
+        assert_eq!(s, 409, "{action}: {b}");
+        assert!(
+            b["error"].as_str().unwrap().contains("changed since you read it"),
+            "{action}: {b}"
+        );
+        // The current task comes back, for the page to show.
+        assert_eq!(b["task"]["title"], "second text", "{action}: {b}");
+        assert_eq!(b["task"]["proposed"], true, "{action}: {b}");
+        assert_ne!(b["task"]["updated_at"], read.as_str(), "{action}: {b}");
+    }
+    // Nothing was written: no accept, no note, no decline.
+    let kinds: Vec<String> = events_after_creation(&w, &reference)
+        .await
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(kinds, ["task_updated"], "only the finder's edit");
+    assert!(inbox_refs(&w, Some(&session)).await.contains(&reference));
+
+    // With the updated_at the refusal returned, the accept goes through.
+    let (_, current) = w.get("/inbox.json", Some(&session)).await;
+    let now_read = current["items"][0]["updated_at"].clone();
+    let (s, b) = w
+        .post(
+            &intake_path(&reference, "accept"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": now_read })),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["state"], "backlog");
+}
+
+/// POST `path` with `token` as a bearer header and no cookie.
+async fn post_bearer(w: &World, path: &str, token: &str, body: Value) -> (u16, Value) {
+    let resp = w
+        .client
+        .post(format!("{}{path}", w.base))
+        .bearer_auth(token)
+        .header(header::ORIGIN, PUBLIC_ORIGIN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+#[tokio::test]
+async fn only_a_signed_in_session_that_may_accept_uses_the_endpoint() {
+    use autobahn_server::model::Role;
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (reference, read) = propose(&w, &finder, "guarded").await;
+    let accept_body = json!({ "updated_at": read });
+    let decline_body = json!({ "updated_at": read, "reason": "no" });
+
+    // Tokens: alice's own full token, an agent's, an answer token, a role's
+    // long-lived token and a job token. Each could accept over MCP if its
+    // actor may; none may use the web routes.
+    let (_, human) = w.svc.create_token("alice", None, "").await.unwrap();
+    let (_, agent) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (_, answer) = w.svc.create_answer_token("alice", "").await.unwrap();
+    let (_, role) = w
+        .svc
+        .create_role_token("alice", Some("integrator"), "", Role::Integrator)
+        .await
+        .unwrap();
+    let integrator = w.svc.authenticate(&role).await.unwrap();
+    let ready = w
+        .svc
+        .create_task(
+            &w.svc.human_actor("alice").await.unwrap(),
+            NewTask {
+                project: "WEB".into(),
+                title: "a job's task".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let job = w
+        .svc
+        .mint_job_token(&integrator, &ready, "19a2b3c4-100-1-0a1b2c3d")
+        .await
+        .unwrap();
+    let job = job.worker_token.unwrap();
+    for (who, token) in [
+        ("human token", &human),
+        ("agent token", &agent),
+        ("answer token", &answer),
+        ("role token", &role),
+        ("job token", &job),
+    ] {
+        for (action, body) in [("accept", &accept_body), ("decline", &decline_body)] {
+            let (s, b) = post_bearer(&w, &intake_path(&reference, action), token, body.clone()).await;
+            assert_eq!(s, 403, "{who} {action}: {b}");
+            assert!(
+                b["error"].as_str().unwrap().contains("web sign-in session"),
+                "{who} {action}: {b}"
+            );
+        }
+        // A page requested with the token shows no controls.
+        let r = w
+            .client
+            .get(format!("{}/t/{reference}", w.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let page = r.text().await.unwrap();
+        assert!(!page.contains("intake-app"), "{who}");
+        let r = w
+            .client
+            .get(format!("{}/inbox.json", w.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(b["auth"]["can_accept"], false, "{who}: {b}");
+    }
+
+    // No cookie at all is unauthorized; a session from another origin is
+    // refused before any write.
+    let r = w
+        .client
+        .post(format!("{}{}", w.base, intake_path(&reference, "accept")))
+        .json(&accept_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let session = w.session("owner@example.test").await;
+    for origin in [None, Some("https://evil.example.test")] {
+        let (s, b) = w
+            .post(
+                &intake_path(&reference, "accept"),
+                &session,
+                origin,
+                Some(accept_body.clone()),
+            )
+            .await;
+        assert_eq!(s, 403, "{origin:?}: {b}");
+    }
+
+    // A signed-in owner whose actor cannot accept sees no controls and is
+    // refused by the service's own check; so is a held one.
+    for (setting, expect) in [("can_accept", "cannot accept"), ("held", "held actor")] {
+        match setting {
+            "can_accept" => {
+                w.svc.set_actor_can_accept("alice", None, false).await.unwrap();
+            }
+            _ => {
+                w.svc.set_actor_can_accept("alice", None, true).await.unwrap();
+                w.svc.set_actor_intake("alice", None, "held").await.unwrap();
+            }
+        }
+        let (_, inbox) = w.get("/inbox.json", Some(&session)).await;
+        assert_eq!(inbox["auth"]["can_accept"], false, "{setting}: {inbox}");
+        let (_, page) = w.get(&format!("/t/{reference}"), Some(&session)).await;
+        assert!(!page.as_str().unwrap().contains("intake-app"), "{setting}");
+        let (s, b) = w
+            .post(
+                &intake_path(&reference, "accept"),
+                &session,
+                Some(PUBLIC_ORIGIN),
+                Some(accept_body.clone()),
+            )
+            .await;
+        assert_eq!(s, 403, "{setting}: {b}");
+        assert!(b["error"].as_str().unwrap().contains(expect), "{setting}: {b}");
+        let (s, b) = w
+            .post(
+                &intake_path(&reference, "decline"),
+                &session,
+                Some(PUBLIC_ORIGIN),
+                Some(decline_body.clone()),
+            )
+            .await;
+        assert_eq!(s, 403, "{setting}: {b}");
+    }
+    // Nothing was written by any of it.
+    assert!(events_after_creation(&w, &reference).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_task_page_shows_the_controls_only_to_an_owner_who_may_accept() {
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (reference, read) = propose(&w, &finder, "on its page").await;
+    let page = |session: Option<String>| {
+        let w = &w;
+        let reference = reference.clone();
+        async move {
+            let (s, p) = w.get(&format!("/t/{reference}"), session.as_deref()).await;
+            assert_eq!(s, 200);
+            p.as_str().unwrap().to_string()
+        }
+    };
+    // Signed out: no controls, no script.
+    let p = page(None).await;
+    assert!(!p.contains("intake-app") && !p.contains("task-intake-"), "{p}");
+    // Signed in: the controls, with the updated_at to send, and the script.
+    let session = w.session("owner@example.test").await;
+    let p = page(Some(session.clone())).await;
+    assert!(
+        p.contains(&format!(
+            "<div id=\"intake-app\" data-task=\"{reference}\" data-updated-at=\"{read}\">"
+        )),
+        "{p}"
+    );
+    assert!(
+        p.contains(&format!(
+            "<script type=\"module\" src=\"{}\">",
+            autobahn_server::web::TASK_INTAKE_JS_PATH
+        )),
+        "{p}"
+    );
+    // The script is served.
+    let r = w
+        .client
+        .get(format!("{}{}", w.base, autobahn_server::web::TASK_INTAKE_JS_PATH))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    // Once the task is accepted, its page has no controls.
+    let (s, _) = w
+        .post(
+            &intake_path(&reference, "accept"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": read })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let p = page(Some(session)).await;
+    assert!(!p.contains("intake-app"), "{p}");
+}
+
+/// The web routes call the same service functions as the MCP tools: an
+/// accept, and a decline with its reason, record the same events either
+/// way (the ids and times apart).
+#[tokio::test]
+async fn the_mcp_and_web_paths_record_identical_events() {
+    use rmcp::ServiceExt;
+    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (_, token) = w.svc.create_token("alice", None, "").await.unwrap();
+    let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", w.base))
+        .auth_header(token);
+    let mcp = ClientConfig::default()
+        .serve(StreamableHttpClientTransport::from_config(cfg))
+        .await
+        .unwrap();
+    let call = |tool: &'static str, args: Value| {
+        let mcp = &mcp;
+        async move {
+            let params =
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+            let r = mcp.call_tool(params).await.unwrap();
+            assert_ne!(r.is_error, Some(true), "{tool}: {:?}", r.content);
+        }
+    };
+    let session = w.session("owner@example.test").await;
+
+    let (by_mcp, mcp_read) = propose(&w, &finder, "accept over MCP").await;
+    let (by_web, web_read) = propose(&w, &finder, "accept on the web").await;
+    call(
+        "accept_task",
+        json!({ "task": by_mcp, "updated_at": mcp_read, "state": "ready", "priority": 0 }),
+    )
+    .await;
+    let (s, b) = w
+        .post(
+            &intake_path(&by_web, "accept"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": web_read, "state": "ready", "priority": 0 })),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let mcp_events = events_after_creation(&w, &by_mcp).await;
+    assert_eq!(mcp_events.len(), 1);
+    assert_eq!(mcp_events, events_after_creation(&w, &by_web).await);
+
+    // A decline over MCP is a progress note, then update_task to canceled.
+    let (by_mcp, _) = propose(&w, &finder, "decline over MCP").await;
+    let (by_web, web_read) = propose(&w, &finder, "decline on the web").await;
+    call("log_progress", json!({ "task": by_mcp, "note": "not now" })).await;
+    call("update_task", json!({ "task": by_mcp, "state": "canceled" })).await;
+    let (s, b) = w
+        .post(
+            &intake_path(&by_web, "decline"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": web_read, "reason": "not now" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let mcp_events = events_after_creation(&w, &by_mcp).await;
+    assert_eq!(mcp_events.len(), 2);
+    assert_eq!(mcp_events, events_after_creation(&w, &by_web).await);
+}

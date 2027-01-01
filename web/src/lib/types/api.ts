@@ -50,7 +50,13 @@ export type SignedIn = {
  * The signed-in person's actor handle, e.g. `alice`; `None` when the
  * browser is not signed in.
  */
-actor: string | null, };
+actor: string | null, 
+/**
+ * Whether the signed-in actor may accept and decline proposed tasks
+ * (`can_accept`, not held), so the inbox shows it Accept and Decline
+ * (AB-5906). False when not signed in.
+ */
+can_accept: boolean, };
 
 export type InboxQuestion = { 
 /**
@@ -237,6 +243,11 @@ created: string,
  * `rel_age` of `created`.
  */
 created_age: string, 
+/**
+ * The task's updated_at (RFC 3339), which Accept and Decline send
+ * back so the server refuses them if the task changed since.
+ */
+updated_at: string, 
 /**
  * The body's first characters, trimmed (`EXCERPT_CHARS`).
  */

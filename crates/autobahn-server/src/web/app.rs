@@ -156,6 +156,10 @@ pub(super) struct SignedIn {
     /// The signed-in person's actor handle, e.g. `alice`; `None` when the
     /// browser is not signed in.
     pub actor: Option<String>,
+    /// Whether the signed-in actor may accept and decline proposed tasks
+    /// (`can_accept`, not held), so the inbox shows it Accept and Decline
+    /// (AB-5906). False when not signed in.
+    pub can_accept: bool,
 }
 
 /// An open no-capable-client alert on the inbox.
@@ -436,6 +440,9 @@ pub(super) struct InboxItem {
     pub created: String,
     /// `rel_age` of `created`.
     pub created_age: String,
+    /// The task's updated_at (RFC 3339), which Accept and Decline send
+    /// back so the server refuses them if the task changed since.
+    pub updated_at: String,
     /// The body's first characters, trimmed (`EXCERPT_CHARS`).
     pub excerpt: String,
 }
@@ -1747,6 +1754,7 @@ mod tests {
                 creator: "a/b".into(),
                 created: "2026-12-10 00:00".into(),
                 created_age: "1 d ago".into(),
+                updated_at: "2026-12-10T00:00:00Z".into(),
                 excerpt: String::new(),
             }],
             flags: vec![],

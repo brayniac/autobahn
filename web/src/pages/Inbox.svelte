@@ -1,6 +1,7 @@
 <script lang="ts">
   import ActionRow from "../lib/ActionRow.svelte";
   import Age from "../lib/Age.svelte";
+  import IntakeControls from "../lib/IntakeControls.svelte";
   import Layout from "../lib/Layout.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
   import { onMount } from "svelte";
@@ -44,6 +45,12 @@
         : "no-token",
   );
   let answerOff = $derived(mode === "signed-out" || mode === "no-token");
+  // Accept and Decline (AB-5906) only for a signed-in owner whose actor may
+  // accept: not with an answer token, and not for an actor without
+  // can_accept. The server refuses everyone else whatever the page shows.
+  let canAccept = $derived(
+    mode === "signed-in" && data.auth !== null && data.auth.can_accept,
+  );
 
   // A proposed-task count per project, for the research flags' titles:
   // the board's `?proposed=true` lists the flags and these together.
@@ -184,7 +191,9 @@
     {#if data.items.length === 0}
       <p class="muted">None.</p>
     {:else}
-      <p class="muted">Accept or decline with accept_task / update_task.</p>
+      {#if !canAccept}
+        <p class="muted">Accept or decline with accept_task / update_task.</p>
+      {/if}
       <div class="scroll-x">
         <table class="proposed">
           <thead>
@@ -192,6 +201,7 @@
               <th>Task</th><th>Title</th><th>Project</th><th>By</th><th>
                 Age
               </th><th></th>
+              {#if canAccept}<th></th>{/if}
             </tr>
           </thead>
           <tbody>
@@ -203,6 +213,18 @@
                 <td>{i.creator}</td>
                 <td><Age at={i.created} age={i.created_age} /></td>
                 <td><a href={taskHref(i.reference)}>view</a></td>
+                {#if canAccept}
+                  <td>
+                    <details class="intake-row">
+                      <summary>Accept or decline</summary>
+                      <IntakeControls
+                        reference={i.reference}
+                        updatedAt={i.updated_at}
+                        {fetchImpl}
+                      />
+                    </details>
+                  </td>
+                {/if}
               </tr>
             {/each}
           </tbody>
