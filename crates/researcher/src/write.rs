@@ -315,6 +315,22 @@ pub struct PostedSetTaskRefArgs {
     pub verdict: String,
 }
 
+/// Arguments of `posted.link`: the pair's task is another profile's task for
+/// the same paper in the same project, so none is created. The pair's row
+/// (inserted with `task_ref` NULL) becomes kind `link:<link_of>`. Its result
+/// is `changed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedLinkArgs {
+    pub paper_id: String,
+    pub profile: String,
+    /// The profile whose row holds the task.
+    pub link_of: String,
+    pub verdict: String,
+    pub prompt: String,
+    /// RFC 3339, set by the client.
+    pub posted_at: String,
+}
+
 /// Arguments of `posted.raise`. Its result is `changed`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostedRaiseArgs {
@@ -593,6 +609,7 @@ enum Op {
     PostedStamp(PostedStampArgs),
     PostedPrepare(PostedRowArgs),
     PostedSetTaskRef(PostedSetTaskRefArgs),
+    PostedLink(PostedLinkArgs),
     PostedRaise(PostedRaiseArgs),
     FeedbackRecord(FeedbackRecordArgs),
     DigestedRecord(DigestedRecordArgs),
@@ -719,6 +736,14 @@ impl Op {
                     return Err((Kind::Invalid, "task_ref must not be empty".into()));
                 }
                 Ok(Op::PostedSetTaskRef(a))
+            }
+            "posted.link" => {
+                let a: PostedLinkArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                pair(&a.paper_id, &a.link_of)?;
+                flag(&a.verdict)?;
+                time(&a.posted_at)?;
+                Ok(Op::PostedLink(a))
             }
             "posted.raise" => {
                 let a: PostedRaiseArgs = args_of(op, args)?;
@@ -869,6 +894,7 @@ impl Op {
             Op::PostedStamp(_) => "posted.stamp",
             Op::PostedPrepare(_) => "posted.prepare",
             Op::PostedSetTaskRef(_) => "posted.set_task_ref",
+            Op::PostedLink(_) => "posted.link",
             Op::PostedRaise(_) => "posted.raise",
             Op::FeedbackRecord(_) => "feedback.record",
             Op::DigestedRecord(_) => "digested.record",
@@ -924,6 +950,7 @@ impl Op {
             Op::PostedSetTaskRef(a) => {
                 json!({ "changed": crate::post::posted_set_task_ref(conn, a)? })
             }
+            Op::PostedLink(a) => json!({ "changed": crate::post::posted_link(conn, a)? }),
             Op::PostedRaise(a) => json!({ "changed": crate::post::posted_raise(conn, a)? }),
             Op::FeedbackRecord(a) => match crate::post::feedback_record(conn, a)? {
                 Inserted::Conflict(e) => return Err(Conflict(e).into()),
