@@ -1,6 +1,6 @@
 ---
 name: research
-description: Work the research inbox — the proposed tasks labelled `research-flag` that the researcher files for each arXiv paper it flags. The lead triages each flag on its abstract against the project's brief, open work and docs, and answers clear misses and clear hits at once; for a paper that may matter it files a reading task labelled `research-read` and dispatches it. The worker reads the paper, checks what the project already knows, writes the project doc `research/<flag ref>-<slug>` (claims, evidence, mechanism, where it applies, what to try and how to measure it, limits), files the tasks it calls for, and ends with a verdict line. The lead checks the doc against the paper, answers the flag the way the server and the researcher read it (accept or decline for a proposed flag; label and complete for one that is not proposed and has no accept or decline; complete only, for one already accepted or declined), accepts or declines the worker's tasks, and completes the reading task. Use when answering research flags, when a lead session has run out of other work, when filing or working a `research-read` task, and when reviewing one.
+description: Work the research inbox — the proposed tasks labelled `research-flag` that the researcher files for each arXiv paper it flags. The lead triages each flag on its abstract against the project's brief, open work and docs, and answers clear misses and clear hits at once; for a paper that may matter it files a reading task labelled `research-read` and dispatches it. The worker reads the paper, checks what the project already knows, writes the project doc `research/<flag ref>-<slug>` (claims, evidence, mechanism, where it applies, what to try and how to measure it, limits), files the tasks it calls for, and ends with a verdict line. The lead checks the doc against the paper, answers the flag the way the server and the researcher read it (accept or decline for a proposed flag; label and complete for one that is not proposed and has no accept or decline; complete only, for one already accepted or declined; revise an answered flag's verdict with the label `verdict-revised`), accepts or declines the worker's tasks, and completes the reading task. Use when answering research flags, when a lead session has run out of other work, when filing or working a `research-read` task, and when reviewing one.
 ---
 
 # research
@@ -30,7 +30,7 @@ separate reading task. The lead reviews the reading and answers the flag.
 | `create_task` | autobahn | the lead's reading task; the worker's follow-up tasks |
 | `log_progress` | autobahn | the one-sentence note before answering a flag |
 | `accept_task` | autobahn | answer a proposed flag "relevant"; accept a proposed follow-up task |
-| `update_task` | autobahn | decline a proposed flag or task (state `canceled`); label a flag that is not proposed |
+| `update_task` | autobahn | decline a proposed flag or task (state `canceled`); label a flag that is not proposed; revise an answered flag's verdict |
 | `complete_task` | autobahn | answer a flag that is not proposed; complete a reading task with no repository |
 | `list_workers` | autobahn-client | find a worker that can fetch web pages for a reading task |
 | `dispatch` | autobahn-client | start a worker on a reading task |
@@ -47,29 +47,34 @@ ships with.
 
 - A proposed task cannot be claimed, dispatched or completed until a trusted
   actor with `can_accept` accepts it: `claim_task` and `complete_task` refuse
-  it (`crates/autobahn-server/src/service/tasks.rs:1027` and `:1347`), and
+  it (`crates/autobahn-server/src/service/tasks.rs:1095` and `:1516`), and
   `dispatch` claims through `claim_task`
-  (`crates/autobahn-client/src/dispatch.rs:1344`). So a flag cannot be
+  (`crates/autobahn-client/src/dispatch.rs:1634`). So a flag cannot be
   dispatched while it is open, and accepting it is the "relevant" answer.
   The worker therefore reads in a separate task, the reading task.
-- The researcher reads an answer once and never again: `run_feedback` reads
-  only flags with no recorded answer (`crates/researcher/src/post.rs:1693`).
-  Treat an answer as final. Do not answer a flag until you have decided.
+- The researcher reads an answer once: `run_feedback` reads only flags with
+  no recorded answer (`crates/researcher/src/post.rs:2240`). After that it
+  reads a flag again only when it carries the label `verdict-revised`
+  (`read_revisions`, `post.rs:2376`); see "Revising an answer". Once it
+  does, every later change is read, and the newest accept, decline or
+  revision is the answer. On a flag without `verdict-revised`, a second
+  accept or decline, or any other label edit, is not read. Do not answer a
+  flag until you have decided.
 - A worker's actor loses `can_accept` when it records an attempt
   (`crates/autobahn-server/src/service/training.rs:722`), unless the actor
   has a role. It cannot accept or decline a proposed task.
 - Whether the tasks a worker files arrive proposed depends on its actor's
   intake, not on `can_accept`. A held actor's `create_task` puts the task in
   `backlog` with `proposed` set, whatever state it asked for
-  (`tasks.rs:509`). New actors are trusted (`docs/design.md`, "Data model"); an
+  (`tasks.rs:526`). New actors are trusted (`docs/design.md`, "Data model"); an
   actor with the role `worker` is held
   (`crates/autobahn-server/src/service/roles.rs:117` and `:126`), so a job
   dispatched with `role: "worker"` files proposed tasks. Read `proposed` on
   each task the worker filed (see "Review").
-- `accept_task` refuses a task that is not proposed (`tasks.rs:871`), and
+- `accept_task` refuses a task that is not proposed (`tasks.rs:936`), and
   needs the task's `updated_at` as you read it. `update_task` on a proposed
-  task accepts no state but `canceled` (`tasks.rs:626`); that is a decline
-  and needs `can_accept` (`tasks.rs:602`). `log_progress` does not change
+  task accepts no state but `canceled` (`tasks.rs:674`); that is a decline
+  and needs `can_accept` (`tasks.rs:651`). `log_progress` does not change
   `updated_at`, so a note before an accept does not make the read stale.
 
 ## How a flag is answered
@@ -78,13 +83,13 @@ The flag's "How to answer" section is what the researcher wrote when it
 filed the flag. Two forms exist:
 
 - Accept or decline (researcher 0.9.5 and later, `task_body` in
-  `crates/researcher/src/post.rs:1386`): a one-sentence progress note, then
+  `crates/researcher/src/post.rs:1860`): a one-sentence progress note, then
   accept the task (relevant) or decline it by setting its state to canceled
   (not relevant).
 - Label and complete (older flags): add the label `relevant` or
   `not-relevant`, then complete the task with a one-sentence summary.
 
-The researcher reads both, in `answer` (`post.rs:1445`):
+The researcher reads both, in `answer` (`post.rs:1965`):
 
 - An accept (`task_accepted` event) is `relevant` and a decline (a
   `task_updated` event with `declined: true`) is `not-relevant`, labels or
@@ -104,7 +109,7 @@ refused. Pick the form from `get_task`:
 | `proposed` | Relevant | Not relevant |
 | --- | --- | --- |
 | `true` | `log_progress` (one sentence), then `accept_task` with the `updated_at` you read | `log_progress` (one sentence), then `update_task` with `state: "canceled"` and the label list plus `not-relevant` |
-| `false`, history has `task_accepted`, or `task_updated` with `declined: true` | already answered: do not label it; `complete_task` with a one-sentence summary | already answered: do not label it; `complete_task` with a one-sentence summary |
+| `false`, history has `task_accepted`, or `task_updated` with `declined: true` | already answered: do not label it unless you are revising it ("Revising an answer"); `complete_task` with a one-sentence summary | already answered: do not label it unless you are revising it ("Revising an answer"); `complete_task` with a one-sentence summary |
 | `false`, neither event | `update_task` with the label list plus `relevant`, then `complete_task` with a one-sentence summary | `update_task` with the label list plus `not-relevant`, then `complete_task` with a one-sentence summary |
 
 When the body's form and the table agree, this is following the body. When
@@ -117,11 +122,42 @@ An accepted flag is a task in `backlog`. Complete it after answering, with
 `complete_task` and a summary naming the doc and the reading task, so it does
 not sit in the backlog. Completing it after the accept does not change the
 answer the researcher reads: `answer` looks for the accept before it reads
-the state (`post.rs:1479`).
+the state (`post.rs:2004`).
 
 The one sentence names the project's problem and how the paper bears on it,
 or why it does not ("acts at the cluster scheduler, which PROJ does not
 control"). After a reading, add the doc path.
+
+### Revising an answer
+
+A recorded answer can be changed: when a full reading or a later review
+shows the answer was wrong, when the owner disagrees with it, or when two
+leads answered the same flag differently. Revise it in two calls, as a
+trusted actor (a lead or the owner; the held researcher's label edit of a
+closed flag is refused, `crates/autobahn-server/src/service/tasks.rs:700`):
+
+1. `log_progress` with one sentence: the new verdict's reason, naming the
+   doc or review that changed it.
+2. `update_task` with `labels`: the labels `get_task` returned, without the
+   old verdict label (`relevant` or `not-relevant`), plus the new one and
+   `verdict-revised`. Change nothing else: no state, no accept.
+
+The next `match feedback` run finds the flag by its label and replaces its
+recorded answer with the new verdict, with your note as the reason and your
+actor as the source (`revision`, `post.rs:1902`). The first answer stays in
+the task's history: the accept or decline event and the note before it. To
+revise it again, the same two calls with the labels swapped; the label
+`verdict-revised` stays.
+
+Do not revise by accepting a declined flag or canceling an accepted one.
+`accept_task` on a declined flag reopens it into the backlog and a cancel is not
+a decline. Neither is read once the answer is recorded, unless the flag already
+carries `verdict-revised`: then the newest accept, decline or revision is the
+answer, so a later accept or decline replaces the revision. A flag that stands
+for two profiles (its second profile has a `link:` row and a progress note
+naming it) has one recorded answer, the first profile's, and a revision changes
+that answer only. A flag the researcher recorded as `missing`, and an answer
+given in the researcher's web form, are not revised.
 
 ## 1. Triage (lead)
 
@@ -134,7 +170,8 @@ Do this when the lead is out of other work (`lead-resume`, step 5).
    history:
    - It has a `task_accepted` event, or a `task_updated` event with
      `declined: true`: it is already answered, and the researcher reads that
-     answer whatever the labels (`post.rs:1479`). Do not label it. If a
+     answer whatever the labels (`post.rs:2004`). Do not label it, unless
+     you are revising it ("Revising an answer"). If a
      worker attempt is on it, review that per `delegate` first. Then complete
      it with `complete_task` and a one-sentence summary.
    - It has neither event: it is unanswered. Triage it as below and answer it
@@ -264,7 +301,9 @@ names them in the flag's answer and the reading task's summary.
    `delegate` skill's review step 6 says. Do not answer the flag.
 4. Answer the flag from the verdict, per "How a flag is answered". Read it
    with `get_task` first: take `proposed`, `updated_at` and the labels from
-   that read.
+   that read. If the flag was answered before the reading (declined on its
+   abstract, say) and the verdict differs, revise it per "Revising an
+   answer"; if it agrees, leave the answer as it is.
 5. For each task the worker filed, `get_task` it:
    - `proposed: true`: `accept_task` (state `backlog` or `ready`) the ones
      to keep; decline the rest with `update_task` `state: "canceled"`.
@@ -277,8 +316,9 @@ names them in the flag's answer and the reading task's summary.
 
 ### When the lead disagrees with the verdict
 
-The lead's answer is the one the researcher records, and it is final, so the
-lead answers with its own verdict.
+The lead's answer is the one the researcher records, so the lead answers
+with its own verdict. An owner who disagrees with it later revises it per
+"Revising an answer".
 
 - The doc's facts are wrong: send the task back (step 3) and answer after
   the corrected reading.

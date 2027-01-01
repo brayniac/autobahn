@@ -61,6 +61,8 @@ struct Task {
     priority: i64,
     state: String,
     proposed: bool,
+    /// `updated_at` in search results; the fixture's if None.
+    updated_at: Option<String>,
 }
 
 #[derive(Default)]
@@ -102,6 +104,9 @@ struct State {
     outage: Option<Outage>,
     /// Papers whose create_task gets HTTP 400.
     reject_papers: HashSet<String>,
+    /// At most this many tasks per search_tasks page, if set, whatever
+    /// the `limit`.
+    page_size: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -315,6 +320,44 @@ impl Fake {
             .insert(task_ref.to_string(), v);
     }
 
+    /// Set `task_ref` to `state` with `labels` and these history events,
+    /// given as (at, actor, kind, data), as a lead's calls would leave it.
+    /// Its `updated_at` is the last event's time.
+    fn history(
+        &self,
+        task_ref: &str,
+        state: &str,
+        proposed: bool,
+        labels: &[&str],
+        events: &[(&str, &str, &str, Value)],
+    ) {
+        let updated_at = events.last().unwrap().0.to_string();
+        self.edit(task_ref, |t| {
+            t.state = state.into();
+            t.proposed = proposed;
+            t.labels = labels.iter().map(|l| l.to_string()).collect();
+            t.updated_at = Some(updated_at.clone());
+        });
+        let history: Vec<Value> = events
+            .iter()
+            .enumerate()
+            .map(|(i, (at, actor, kind, data))| {
+                json!({"id": i + 1, "at": at, "actor": actor, "kind": kind, "data": data,
+                       "task": task_ref})
+            })
+            .collect();
+        let v = json!({
+            "task": {"ref": task_ref, "state": state, "proposed": proposed,
+                     "labels": labels, "updated_at": updated_at},
+            "history": history,
+        });
+        self.state
+            .lock()
+            .unwrap()
+            .views
+            .insert(task_ref.to_string(), v);
+    }
+
     fn cancel(&self, task_ref: &str) {
         let mut v = fixture("get_task_canceled.sse")["result"]["structuredContent"].clone();
         v["task"]["ref"] = json!(task_ref);
@@ -338,6 +381,25 @@ fn tool_error(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
+/// The fields of a task brief (`TaskBrief` in autobahn-server's
+/// `brief.rs`): no `updated_at`, no body.
+const BRIEF_FIELDS: &[&str] = &[
+    "ref",
+    "project",
+    "title",
+    "state",
+    "priority",
+    "assignee",
+    "workstream",
+    "labels",
+    "lease_holder",
+    "blocked_on",
+    "proposed",
+    "stage",
+    "needs_owner",
+    "excerpt",
+];
+
 /// One tool call: the fixture whose framing to use and the result.
 fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
     s.calls.push((tool.to_string(), args.clone()));
@@ -350,6 +412,9 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
         v["priority"] = json!(t.priority);
         v["state"] = json!(t.state);
         v["proposed"] = json!(t.proposed);
+        if let Some(at) = &t.updated_at {
+            v["updated_at"] = json!(at);
+        }
         if v.get("body").is_some() {
             v["body"] = json!(t.body);
         }
@@ -385,6 +450,7 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                     args["state"].as_str().unwrap().into()
                 },
                 proposed: s.held,
+                updated_at: None,
             };
             s.tasks.push(t.clone());
             if s.lose_create_response {
@@ -417,7 +483,7 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                 .tasks
                 .iter()
                 .rev()
-                .filter(|t| t.project == args["project"].as_str().unwrap())
+                .filter(|t| t.project == project)
                 .filter(|t| !open_only || !matches!(t.state.as_str(), "done" | "canceled"))
                 .filter(|t| {
                     args["label"]
@@ -426,8 +492,34 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                 })
                 .filter(|t| terms.iter().all(|w| t.body.contains(w.as_str())))
                 .map(|t| task_json(t, template.clone()))
+                .map(|mut v| {
+                    // A brief, as autobahn returns without detail full.
+                    if args["detail"] != "full" {
+                        v.as_object_mut()
+                            .unwrap()
+                            .retain(|k, _| BRIEF_FIELDS.contains(&k.as_str()));
+                    }
+                    v
+                })
                 .collect();
-            ("search_tasks.sse", ok(json!({ "items": items })))
+            // Pages as autobahn's: `cursor` is where the page starts, and
+            // `next_cursor` is "" after the last one.
+            let from: usize = args["cursor"].as_str().unwrap_or("").parse().unwrap_or(0);
+            let size = s.page_size.unwrap_or(usize::MAX);
+            let size = args["limit"]
+                .as_u64()
+                .map_or(size, |l| size.min(l as usize));
+            let to = items.len().min(from.saturating_add(size));
+            let next = if to < items.len() {
+                to.to_string()
+            } else {
+                String::new()
+            };
+            let items = items[from.min(to)..to].to_vec();
+            (
+                "search_tasks.sse",
+                ok(json!({ "items": items, "next_cursor": next })),
+            )
         }
         "get_task" => {
             let r = args["task"].as_str().unwrap();
@@ -3992,7 +4084,7 @@ fn the_cli_counts_a_failed_feedback_insert_as_a_failed_task() {
     assert_eq!(exit_code(&o), 1, "{out}");
     assert!(out.contains("read 2 tasks: 1 relevant"), "{out}");
     assert!(
-        out.contains("0 not found (recorded as no answer); 2 failed"),
+        out.contains("0 not found (recorded as no answer); 0 answers revised; 2 failed"),
         "{out}"
     );
     assert!(
@@ -4732,6 +4824,7 @@ fn server_task(fake: &Fake, task_ref: &str, profile: &str, id: &str) {
         priority: 3,
         state: "backlog".into(),
         proposed: false,
+        updated_at: None,
     });
 }
 
@@ -5447,4 +5540,413 @@ fn a_first_attempt_does_not_wait_for_an_old_unrecorded_row() {
         posted_link(&s, "2612.00001", "scheduler"),
         ("link:gpukern".to_string(), None)
     );
+}
+
+/// (source, answer, reason, answered_at) of the row read from `task_ref`.
+fn recorded(s: &Setup, task_ref: &str) -> (String, String, Option<String>, String) {
+    s.conn()
+        .query_row(
+            "SELECT source, answer, reason, answered_at FROM feedback WHERE task_ref = ?1",
+            params![task_ref],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+fn progress(text: &str) -> Value {
+    json!({"note": text})
+}
+
+fn declined() -> Value {
+    json!({"state": {"from": "backlog", "to": "canceled"}, "declined": true,
+           "labels": {"from": ["research-flag"], "to": ["not-relevant", "research-flag"]}})
+}
+
+fn accepted() -> Value {
+    json!({"proposed_by": "researcher", "state": {"from": "backlog", "to": "backlog"}})
+}
+
+fn relabelled(from: &[&str], to: &[&str]) -> Value {
+    json!({"labels": {"from": from, "to": to}})
+}
+
+#[test]
+fn a_declined_flag_revised_relevant_replaces_its_recorded_answer() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-15");
+    post_once(&s, &fake, "2026-12-15");
+    let decline = [
+        (
+            "2026-12-16T01:00:00Z",
+            "lead",
+            "progress",
+            progress("Acts at the scheduler."),
+        ),
+        ("2026-12-16T01:00:01Z", "lead", "task_updated", declined()),
+    ];
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["not-relevant", "research-flag"],
+        &decline,
+    );
+    // SCHED-2 is declined too and never revised.
+    fake.history(
+        "SCHED-2",
+        "canceled",
+        true,
+        &["not-relevant", "research-flag"],
+        &decline,
+    );
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.not_relevant, f.revised, f.failed), (2, 2, 0, 0));
+    assert_eq!(recorded(&s, "SCHED-1").1, "not-relevant");
+
+    // The owner disagrees, and a full reading says it is relevant.
+    let mut revised = decline.to_vec();
+    revised.push((
+        "2026-12-18T09:00:00Z",
+        "owner",
+        "progress",
+        progress("The full reading shows its cache bears on paging."),
+    ));
+    revised.push((
+        "2026-12-18T09:00:01Z",
+        "owner",
+        "task_updated",
+        relabelled(
+            &["not-relevant", "research-flag"],
+            &["relevant", "research-flag", "verdict-revised"],
+        ),
+    ));
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["relevant", "research-flag", "verdict-revised"],
+        &revised,
+    );
+    let before = fake.calls("get_task").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.revised, f.failed), (0, 1, 0));
+    // Only the revised task is read again, found by its label.
+    assert_eq!(fake.calls("get_task").len(), before + 1);
+    assert_eq!(fake.calls("get_task").last().unwrap()["task"], "SCHED-1");
+    let search = fake.calls("search_tasks").last().unwrap().clone();
+    assert_eq!(
+        (&search["project"], &search["label"], &search["open_only"]),
+        (&json!("SCHED"), &json!("verdict-revised"), &json!(false))
+    );
+    assert_eq!(
+        recorded(&s, "SCHED-1"),
+        (
+            "owner".into(),
+            "relevant".into(),
+            Some("The full reading shows its cache bears on paging.".into()),
+            "2026-12-18T09:00:01Z".into()
+        )
+    );
+    assert_eq!(recorded(&s, "SCHED-2").1, "not-relevant");
+    // One row per task still, and the hand label follows the revision.
+    assert_eq!(s.feedback().len(), 2);
+    let labels = post::answered_labels(&s.db()).unwrap();
+    assert!(labels[0].relevant && !labels[1].relevant, "{labels:?}");
+
+    // Recorded, it is not read again until it changes.
+    let before = fake.calls("get_task").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    assert_eq!(fake.calls("get_task").len(), before);
+}
+
+#[test]
+fn an_accepted_flag_revised_not_relevant_replaces_its_recorded_answer() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "strong", "2026-12-15");
+    post_once(&s, &fake, "2026-12-15");
+    let mut events = vec![
+        (
+            "2026-12-16T01:00:00Z",
+            "lead",
+            "progress",
+            progress("Bears on paging."),
+        ),
+        ("2026-12-16T01:00:01Z", "lead", "task_accepted", accepted()),
+    ];
+    fake.history("SCHED-1", "backlog", false, &["research-flag"], &events);
+    let f = feedback_once(&s, &fake);
+    assert_eq!(f.relevant, 1);
+    assert_eq!(recorded(&s, "SCHED-1").1, "relevant");
+
+    // The flag is completed, then a later review revises it.
+    events.push((
+        "2026-12-16T02:00:00Z",
+        "lead",
+        "task_completed",
+        json!({"state": "done", "summary": "Read in SCHED-9."}),
+    ));
+    events.push((
+        "2026-12-20T00:00:00Z",
+        "lead",
+        "progress",
+        progress("Its cache needs hardware the project does not run on."),
+    ));
+    events.push((
+        "2026-12-20T00:00:01Z",
+        "lead",
+        "task_updated",
+        relabelled(
+            &["research-flag"],
+            &["not-relevant", "research-flag", "verdict-revised"],
+        ),
+    ));
+    fake.history(
+        "SCHED-1",
+        "done",
+        false,
+        &["not-relevant", "research-flag", "verdict-revised"],
+        &events,
+    );
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (1, 0));
+    assert_eq!(
+        recorded(&s, "SCHED-1"),
+        (
+            "lead".into(),
+            "not-relevant".into(),
+            Some("Its cache needs hardware the project does not run on.".into()),
+            "2026-12-20T00:00:01Z".into()
+        )
+    );
+    assert!(!post::answered_labels(&s.db()).unwrap()[0].relevant);
+}
+
+#[test]
+fn a_revision_of_a_shared_task_changes_only_its_holders_answer() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked), (1, 1));
+    let mut events = vec![
+        (
+            "2026-12-16T01:00:00Z",
+            "lead",
+            "progress",
+            progress("Acts at the scheduler."),
+        ),
+        ("2026-12-16T01:00:01Z", "lead", "task_updated", declined()),
+    ];
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["not-relevant", "research-flag"],
+        &events,
+    );
+    feedback_once(&s, &fake);
+    events.push((
+        "2026-12-18T00:00:00Z",
+        "owner",
+        "task_updated",
+        relabelled(
+            &["not-relevant", "research-flag"],
+            &["relevant", "research-flag", "verdict-revised"],
+        ),
+    ));
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["relevant", "research-flag", "verdict-revised"],
+        &events,
+    );
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (1, 0));
+    // The holder's row is revised; the linked pair still has none, and no
+    // hand label.
+    let rows: Vec<(String, String)> = s.feedback().into_iter().map(|r| (r.1, r.3)).collect();
+    assert_eq!(rows, vec![("scheduler".into(), "relevant".into())]);
+    let labels = post::answered_labels(&s.db()).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].profile, "scheduler");
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:scheduler".into(), None)
+    );
+}
+
+#[test]
+fn a_revised_label_on_a_task_with_no_recorded_answer_is_not_read_twice() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    post_once(&s, &fake, "2026-12-15");
+    // Declined, then revised, before match feedback first reads it.
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["relevant", "research-flag", "verdict-revised"],
+        &[
+            ("2026-12-16T01:00:01Z", "lead", "task_updated", declined()),
+            (
+                "2026-12-16T02:00:00Z",
+                "owner",
+                "task_updated",
+                relabelled(
+                    &["not-relevant", "research-flag"],
+                    &["relevant", "research-flag", "verdict-revised"],
+                ),
+            ),
+        ],
+    );
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.relevant, f.revised), (1, 1, 0));
+    assert_eq!(fake.calls("get_task").len(), 1);
+    assert_eq!(recorded(&s, "SCHED-1").0, "owner");
+}
+
+#[test]
+fn a_web_answer_and_a_missing_task_are_not_revised() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    post_once(&s, &fake, "2026-12-15");
+    fake.state.lock().unwrap().gone.insert("SCHED-1".into());
+    let f = feedback_once(&s, &fake);
+    assert_eq!(f.missing, 1);
+    s.conn()
+        .execute(
+            "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+             VALUES ('2612.00001', 'scheduler', 'web', 'not-relevant', NULL, NULL, '192.0.2.5', '2026-12-16T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    fake.state.lock().unwrap().gone.clear();
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["relevant", "verdict-revised"],
+        &[(
+            "2026-12-18T00:00:00Z",
+            "owner",
+            "task_updated",
+            relabelled(&["not-relevant"], &["relevant", "verdict-revised"]),
+        )],
+    );
+    let searches = fake.calls("search_tasks").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    // No row is read from a task, so no project is searched.
+    assert_eq!(fake.calls("search_tasks").len(), searches);
+    let answers: Vec<(String, String)> = s.feedback().into_iter().map(|r| (r.2, r.3)).collect();
+    assert_eq!(
+        answers,
+        vec![
+            ("missing".into(), "none".into()),
+            ("web".into(), "not-relevant".into())
+        ]
+    );
+}
+
+#[test]
+fn a_failed_read_of_a_revised_flag_is_counted_and_tried_again() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    post_once(&s, &fake, "2026-12-15");
+    let mut events = vec![("2026-12-16T01:00:01Z", "lead", "task_updated", declined())];
+    fake.history("SCHED-1", "canceled", true, &["not-relevant"], &events);
+    feedback_once(&s, &fake);
+    events.push((
+        "2026-12-18T00:00:00Z",
+        "owner",
+        "task_updated",
+        relabelled(&["not-relevant"], &["relevant", "verdict-revised"]),
+    ));
+    fake.history(
+        "SCHED-1",
+        "canceled",
+        true,
+        &["relevant", "verdict-revised"],
+        &events,
+    );
+    fake.state.lock().unwrap().fail_get = true;
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (0, 1));
+    assert!(f.error("x").is_some());
+    assert_eq!(recorded(&s, "SCHED-1").1, "not-relevant");
+    fake.state.lock().unwrap().fail_get = false;
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (1, 0));
+    assert_eq!(recorded(&s, "SCHED-1").1, "relevant");
+}
+
+/// The search for revised flags reads every page, and asks for full tasks:
+/// a brief has no `updated_at`, and without it each revised flag would be
+/// read on every run.
+#[test]
+fn revised_flags_are_read_from_every_page() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    fake.state.lock().unwrap().page_size = Some(1);
+    for id in ["2612.00001", "2612.00002", "2612.00003"] {
+        s.flag(id, "scheduler", "weak", "2026-12-15");
+    }
+    post_once(&s, &fake, "2026-12-15");
+    let decline = ("2026-12-16T01:00:01Z", "lead", "task_updated", declined());
+    for r in ["SCHED-1", "SCHED-2", "SCHED-3"] {
+        fake.history(
+            r,
+            "canceled",
+            true,
+            &["not-relevant", "research-flag"],
+            std::slice::from_ref(&decline),
+        );
+    }
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.not_relevant, f.failed), (3, 3, 0));
+    // SCHED-1 and SCHED-3 are revised: two pages of one task.
+    for r in ["SCHED-1", "SCHED-3"] {
+        fake.history(
+            r,
+            "canceled",
+            true,
+            &["relevant", "research-flag", "verdict-revised"],
+            &[
+                decline.clone(),
+                (
+                    "2026-12-18T00:00:00Z",
+                    "owner",
+                    "task_updated",
+                    relabelled(
+                        &["not-relevant", "research-flag"],
+                        &["relevant", "research-flag", "verdict-revised"],
+                    ),
+                ),
+            ],
+        );
+    }
+    let searches = fake.calls("search_tasks").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (2, 0));
+    let pages = &fake.calls("search_tasks")[searches..];
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert!(pages.iter().all(|p| p["detail"] == "full"), "{pages:?}");
+    assert_eq!(recorded(&s, "SCHED-1").1, "relevant");
+    assert_eq!(recorded(&s, "SCHED-2").1, "not-relevant");
+    assert_eq!(recorded(&s, "SCHED-3").1, "relevant");
+    // Recorded, neither is read again.
+    let reads = fake.calls("get_task").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    assert_eq!(fake.calls("get_task").len(), reads);
 }
