@@ -10067,9 +10067,9 @@ exit 3
         kept(&format!("a truncated refs/{name}")).await;
         std::fs::remove_file(refs.join(name)).unwrap();
     }
-    // What the macOS Finder leaves is skipped by git, and by the check.
+    // What the macOS Finder leaves is skipped by git, and by both checks.
     std::fs::write(refs.join("heads/.DS_Store"), b"\0\0\0\x01Bud1").unwrap();
-    let work = autobahn_client::gc::unpushed_work(&wt, Some(&spec)).await;
+    let work = autobahn_client::gc::check_work(&wt, Some(&spec), false).await;
     assert_eq!(work, autobahn_client::gc::Work::None);
     std::fs::remove_file(refs.join("heads/.DS_Store")).unwrap();
     git(&wt, &["branch", "sub/extra", &extra]);

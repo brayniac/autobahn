@@ -47,8 +47,9 @@ must be one git skips too, shown against real git.
    (`crates/autobahn-client/tests/dispatch.rs`) asserts that
    `gc::unpushed_work` returns `Unknown` and `confirm_on_remote` returns
    `Err(Unknown)` for a truncated branch and stash, each alone. It also
-   asserts that a `.DS_Store` in `refs/heads` leaves `unpushed_work` at
-   `None`.
+   asserts that a `.DS_Store` in `refs/heads` leaves `gc::check_work` at
+   `None` (`unpushed_work` alone counts the pushed commit, as the clone's
+   remote-tracking refs are stale; `check_work` then asks the remote).
 5. Timing: measured, nothing changed (below).
 
 `docs/design.md` (gc, own clone) says all of this.
