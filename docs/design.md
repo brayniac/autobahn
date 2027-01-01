@@ -3612,6 +3612,15 @@ as given when no single row matches it (AB-1393).
   256 bytes.
 - `claim_task` returns the task's newest handoff alongside the task, and
   `get_task` includes it as `latest_handoff`.
+- That handoff carries `review`, the newest review of the attempt it belongs
+  to, when there is one (AB-5332). It belongs to the attempt tied to it by
+  the rule `index_review_in_tx` documents (`service/docs.rs`); a handoff tied
+  to no attempt, such as a lead's send-back handoff, belongs to the attempt of
+  the task's handoff before it, with `own` false. When that review is a
+  reject, the dispatch prompt says so before the handoff, says that the code
+  in the worktree is that attempt's, and lists the findings and the
+  unsupported claims (`render_rejected`, `dispatch.rs`). A server before
+  AB-5332 sends no `review`, and the prompt is as before.
 
 Handoffs live in the server, not in the repository, so they are covered by
 the customer's access control even when the code is in a public repository.
