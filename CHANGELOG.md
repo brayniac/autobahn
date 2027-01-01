@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.32): reviewers check where a test's expected values
+  come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
+  `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace
+  each asserted value of an added or changed test to the task body, the
+  acceptance criteria, a project doc or a hand derivation, tests that
+  expect an error first; a value only the new code supports is a finding,
+  blocking when it contradicts the task text, else a question to the
+  worker. An edited or deleted test that existed at the base is checked
+  against the task body, and the handoff should say why it changed.
 - researcher: a lead can revise a research flag's recorded answer (AB-4309).
   A progress note with the reason, then a label edit that swaps `relevant`
   and `not-relevant` and adds `verdict-revised`. `match feedback` searches

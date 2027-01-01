@@ -13982,7 +13982,7 @@ worker's attempt should be (AB-149). It diffs `base` (the job's
 | Tier | Review | When |
 | --- | --- | --- |
 | T0, mechanical | Waived only with the owner's agreement; without it, reviewed at T1. | Every changed file is a lockfile, a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`) whose only changed lines are `version` lines, or `CHANGELOG.md`, and at least one is a lockfile or manifest. |
-| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
+| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test and a trace of its expected values, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
 | T2, full | Every `cs:review` mandate. | Anything else, and always when an always-full rule matches. |
 
 The always-full rules give T2 whatever the diff's size and are checked
