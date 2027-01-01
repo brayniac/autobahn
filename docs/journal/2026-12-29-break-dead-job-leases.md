@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2027-01-01
 task: AB-3995
 branch: task/ab-3995
 prs: []
@@ -42,6 +42,10 @@ declared failure protects nothing, so a new dispatch takes it over at once.
   claims reads the winner's fresh lease and is refused.
 - Server: task reads carry `in_progress_from` while the task is
   `in_progress` (`crates/autobahn-server/src/model.rs`, `TASK_SELECT`).
+  Corrected 2027-01-01 (AB-4160): only the full task row carries it
+  (`get_task`, `claim_task`, `log_progress`, `release_task`, the REST API,
+  and `search_tasks` and `project_brief` with `detail: "full"`);
+  `TaskBrief` and `TaskAck` (`crates/autobahn-server/src/brief.rs`) do not.
 - Server: `lease_broken` closes a lease interval in `task_spans`
   (`crates/autobahn-server/src/service/accounting.rs`) and is reported by
   `catch_up` (`CATCH_UP_KINDS`, `service/attention.rs`).

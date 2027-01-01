@@ -1524,9 +1524,13 @@ impl Dispatcher {
             }
         }
         // Over a dead lease the task is `in_progress` with the dead job's
-        // claim; the claim breaks the lease first and puts the task back
-        // where that claim took it from, as an expiry would (AB-3995), so
-        // that origin is the state this job gives the task back to.
+        // claim, and `in_progress_from` is where that claim took it from.
+        // The claim breaks the lease first, as an expiry would (AB-3995):
+        // a task claimed from `review` goes back to `review`, any other to
+        // `ready`. This job keeps that origin as its prior state. After a
+        // failed worker `lost_state` maps it as the break did, so a task
+        // claimed from `backlog` goes to `ready`; only a job that never
+        // started (`release_prior`) returns it to `backlog`.
         let prior_state = match (&over, current["task"]["in_progress_from"].as_str()) {
             (Some(_), Some(from)) if current["task"]["state"] == "in_progress" => from,
             _ => current["task"]["state"].as_str().unwrap_or("ready"),
