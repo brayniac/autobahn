@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
+  and `token-list --holders`, to finish a token rotation (AB-4965;
+  docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,
+  `--label` or the token) revokes only a token whose last use, or creation
+  if never used, is at least the duration old (default 30 minutes, at least
+  5), in one write transaction; otherwise it revokes nothing, prints when
+  the token was last used and what holds it, and exits with status 3.
+  `--holders` lists each active token with how long it has been idle and
+  the lead sessions and jobs whose lease it took or extended in the last 30
+  minutes and that still hold it, or `none`. Neither prints a token.
+  Migration 0038 adds `token_leases`, written in each transaction that sets
+  or extends a lead lease or a task lease. To go back, stop the service,
+  then run on the database as root with sqlite3 and install the previous
+  version:
+
+  ```sql
+  BEGIN;
+  DROP TABLE token_leases;
+  DELETE FROM _sqlx_migrations WHERE version = 38;
+  COMMIT;
+  ```
 - autobahn-server, autobahn-client: the dispatch prompt says when an
   earlier attempt was rejected, and `search_knowledge` hits carry the
   attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,
