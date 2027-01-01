@@ -30,17 +30,12 @@ article.question textarea {
   width: 100%;
 }
 
-/* Lead status on the inbox and the project page (AB-2543). A project that
-   needs a lead and has none takes the "needs you" badge colours; a quiet
-   one is dim. */
+/* Lead status on the project page (AB-2543). A project that needs a lead
+   and has none takes the "needs you" badge colours; a quiet one is dim. */
 .lead-row {
   padding: 0.35rem 0.5rem;
   margin: 0 0 0.25rem;
   border: 1px solid transparent;
-}
-.lead-row .lead-project {
-  font-weight: bold;
-  margin-right: 0.5rem;
 }
 .lead-row.lead-needed {
   background: var(--badge-needs-you-bg);

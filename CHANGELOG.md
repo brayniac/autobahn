@@ -7,6 +7,32 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.32): reviewers check where a test's expected values
+  come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
+  `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace
+  each asserted value of an added or changed test to the task body, the
+  acceptance criteria, a project doc or a hand derivation, tests that
+  expect an error first; a value only the new code supports is a finding,
+  blocking when it contradicts the task text, else a question to the
+  worker. An edited or deleted test that existed at the base is checked
+  against the task body, and the handoff should say why it changed.
+- autobahn-server: the inbox is the owner's queue, and leads have their own
+  page, `/leads` (AB-4429; `docs/web-ui-redesign.md` sections 4.3 and 4.4).
+  `/inbox` drops its intro paragraphs and the Leads section. Above the first
+  question it shows one line for how this browser answers: `Signed in as NAME ·
+  Sign out`, `Answering is off: not signed in. Sign in.`, or `Answering is off:
+  no answer token in this browser. Set one.`; in the two "off" modes the
+  question forms and the "Waiting on you" buttons are disabled. With nothing to
+  answer, only the signed-in line shows, so `Sign out` is always there. A token
+  set or forgotten in another tab takes effect without a reload. Alerts and
+  failed notifications become one "Problems" section, shown only when there is
+  one. Proposed tasks read Task, Title, Project, By, Age and a `view` link.
+  `/inbox/token` shows each sign-in mode on its own, with the token how-to in a
+  closed `<details>`. `/leads` and `/leads.json` list each project's lead
+  grouped by state (needs a lead, held, expired, off, quiet) with its holder,
+  expiry, demand and oldest demand as ages, and the registered clients with
+  their projects, tags, last seen and state. The navigation links it.
+  `/inbox.json` keeps its `leads` field and adds `items[].created_age`.
 - autobahn-server: two MCP tools read the researcher's arXiv corpus
   mid-task (AB-5856). `search_papers` searches titles and abstracts and
   returns ranked hits with id, title, abstract snippet, categories,
@@ -95,6 +121,19 @@ package when that version is new.
   place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
   unchanged. A repeated `?project=` answers 400. The task page's usage
   section links the project's spend to `/usage?project=KEY` alone.
+- researcher: when two profiles post to one autobahn project and both flag a
+  paper, `match post` creates one task, also when the first profile's
+  `create_task` response was lost or its run stopped halfway. The second
+  profile's `posted` row is kind `link:<profile>` with no `task_ref`
+  (`posted.link`), the task gets a progress note naming the second profile,
+  and a stronger verdict raises it. A task autobahn reports gone does not
+  hold the paper. A second profile on its first attempt that finds no task
+  while another profile's row with no ref is under 30 minutes old creates
+  none and is tried again 30 minutes later, since that `create_task` may
+  still commit. The summary counts `linked` and waiting pairs, and
+  `--dry-run` counts `link` and `wait` apart from `create`, also for two new
+  flags of one paper in one run (AB-5484). Pairs already posted twice are
+  unchanged.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2

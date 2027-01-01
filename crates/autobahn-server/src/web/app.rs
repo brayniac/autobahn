@@ -234,7 +234,7 @@ pub(super) struct LeadRow {
     pub oldest_age: Option<String>,
 }
 
-/// A lead lease on the inbox and the project page.
+/// A lead lease on /leads and the project page.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct LeadLeaseView {
@@ -434,8 +434,69 @@ pub(super) struct InboxItem {
     pub creator: String,
     /// Creation time, formatted by `ts::fmt` (UTC).
     pub created: String,
+    /// `rel_age` of `created`.
+    pub created_age: String,
     /// The body's first characters, trimmed (`EXCERPT_CHARS`).
     pub excerpt: String,
+}
+
+/// `/leads` and `/leads.json` (docs/web-ui-redesign.md section 4.4): the
+/// lead status of every project the UI shows, and the registered clients
+/// that may lead one of them.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadsData {
+    /// One row per project, as the inbox's `leads`: projects that need a
+    /// lead first, then held leases, expired ones, projects whose demand
+    /// `lead.enabled = false` suppresses, then quiet projects.
+    pub leads: Vec<LeadRow>,
+    /// Every client that lists one of those projects in its lead projects,
+    /// by display.
+    pub clients: Vec<LeadsClient>,
+    /// A client is alive while seen within this many minutes
+    /// (`CLIENT_ALIVE_MINUTES`); otherwise it reads as stale.
+    pub alive_minutes: i64,
+    /// A client unseen this many days is deleted
+    /// (`CLIENT_RETENTION_DAYS`).
+    pub retention_days: i64,
+}
+
+/// One registered client on `/leads`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadsClient {
+    /// The client's id.
+    pub id: String,
+    /// The machine's name.
+    pub display: String,
+    /// The actor that registered it, `user/agent`.
+    pub owner: String,
+    pub version: String,
+    /// Capability tags, sorted.
+    pub tags: Vec<String>,
+    /// The display-only facts as `key: value` items, e.g. "cores: 24".
+    pub facts: Vec<String>,
+    /// The projects it may lead that the UI shows, by key.
+    pub projects: Vec<LeadsClientProject>,
+    /// Seen within `alive_minutes`.
+    pub alive: bool,
+    /// When it was last seen, formatted by `ts::fmt` (UTC).
+    pub last_seen: String,
+    /// `rel_age` of `last_seen`.
+    pub last_seen_age: String,
+}
+
+/// One project a client may lead, and the required tags it lacks there.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadsClientProject {
+    /// The project key.
+    pub project: String,
+    /// The project page, `/p/KEY`.
+    pub href: String,
+    /// Tags of the project's `lead.requires` the client lacks; empty when
+    /// it has them all.
+    pub missing: Vec<String>,
 }
 
 /// `/activity` and `/activity.json`: the catch-up feed for the last `hours`,
@@ -671,7 +732,7 @@ pub(super) struct ProjectData {
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
-    /// The project's lead status, as on the inbox.
+    /// The project's lead status, as on /leads.
     pub lead: LeadRow,
     /// The project's lead settings: enabled, the required tags, and
     /// whether an unattended lead may merge.
@@ -1446,6 +1507,9 @@ mod tests {
             LeadDemandCount::decl(&cfg),
             InboxAlert::decl(&cfg),
             ClientRowView::decl(&cfg),
+            LeadsData::decl(&cfg),
+            LeadsClient::decl(&cfg),
+            LeadsClientProject::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
             AboutData::decl(&cfg),
@@ -1576,6 +1640,7 @@ mod tests {
                 title: "</script><script>alert(1)</script> & co".into(),
                 creator: "a/b".into(),
                 created: "2026-12-10 00:00".into(),
+                created_age: "1 d ago".into(),
                 excerpt: String::new(),
             }],
             flags: vec![],

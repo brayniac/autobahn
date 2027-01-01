@@ -240,7 +240,7 @@ and would count NEW twice.
 
 The row is hidden from every listing: `list_projects` leaves out a project
 whose `merged_into` is set, even with `include_inactive`, and the overview,
-the usage page, the inbox's lead rows, the activity page and the scorecard
+the usage page, the lead rows of `/leads`, the activity page and the scorecard
 all list projects through it. `lead_alerts` with no project named and
 `catch_up` over every project leave out the row's alerts and events too, and
 `check_lead_alerts` skips a merged project and clears its open alert. `OLD`
@@ -2199,7 +2199,7 @@ registered" or "... none alive, last seen 2026-12-25T10:00:00Z
 (mac-studio)", plus "; 2 other clients list AB but lack a required tag or
 access" when some do. Raising it records `lead_alert_raised` and queues a
 `lead_alert` notification through `Service::queue_lead_alert` ("Push
-notifications" below); the inbox's Alerts section lists the open ones. It
+notifications" below); the inbox's Problems section lists the open ones. It
 clears itself on the first pass where the condition stops holding,
 recording the time, the reason (`capable_client_alive`, `demand_ended`,
 `lease_held`, `lead_disabled` or `project_inactive`) and
@@ -2210,7 +2210,7 @@ call behind the inbox, `lead_alerts`, also lists cleared alerts.
 
 The web UI's project page shows the settings and the clients that list the
 project: display, tags, facts, last seen, alive or stale, and the required
-tags each lacks.
+tags each lacks. `/leads` lists the clients of every project the UI shows.
 
 ## Owner questions
 
@@ -2408,7 +2408,7 @@ delivered.
 Retries and states. A row is `pending` until delivered. A failed attempt is
 retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
 fourth attempt marks it `failed`, with the last error. The inbox lists
-failed notifications of the last 7 days in a "Failed notifications" section
+failed notifications of the last 7 days in its "Problems" section
 (`/inbox.json`: `notifications`); the questions themselves are unaffected.
 With neither `--notify-command` nor `--notify-url`, a due row becomes
 `unsent`: recorded only, and the inbox shows the question as always. An
@@ -2542,6 +2542,762 @@ while the pass's earlier steps held the lock keeps a copy until its exec
 The experiment resume pass dispatches a task parked by a role job with the
 handoff's `role`, and refuses it rather than dispatching it with no role when
 the role cannot be used ("Resuming a parked role job", AB-2258).
+
+## Session tokens (AB-4964)
+
+Design, not built and not yet accepted. The owner chose to run AB-5981
+first and to decide on the rest with its result (AB-4964#q2, 2027-01-01).
+None of the other tasks ("Tasks", below) is dispatched before then.
+
+### The problem
+
+A machine's client holds two long-lived tokens: `AUTOBAHN_TOKEN`, of the
+`claude-code` actor, and `AUTOBAHN_TOKEN_CLAUDE_WORKER`, of the
+`claude-worker` actor (the `token_env` of the `[workers.claude]` entry in
+client.toml; `crates/autobahn-client/src/config.rs`, module comment). On
+one machine, when the owner rotated them for AB-3967, each was in several
+places: the service's env file (`<state_dir>/service/env`) and, in each of
+the two Claude Code profiles' `.claude.json`, the `autobahn` server's
+`Authorization` header and the `autobahn-client` server's `env` (AB-3967,
+progress note of 2026-12-30: "all 8 places"). The profiles and the service
+shared one token (same note).
+
+Every lead session has both values in its process environment:
+
+- An automatic lead runs in a pane of the service's tmux server. The tmux
+  server is started by the service, so its global environment is the
+  service's, which is the env file, and a pane inherits it. The launch's
+  `-e` can only set a variable, and its `env -u` list unsets only the names
+  the launch names (`launch` in `crates/autobahn-client/src/leads/tmux.rs`).
+- An attended session has whatever its shell exports, and its
+  `autobahn-client` process gets `AUTOBAHN_TOKEN` from `.claude.json`. The
+  client needs the worker's token in its own environment to dispatch:
+  `WorkerConfig::resolve_token` (`config.rs:2211`) reads `token_env` from
+  it, or takes an inline `token` from client.toml (`config.rs:2212`).
+- Both profiles' `.claude.json` hold the values in plain text, readable by
+  any process of the session.
+
+Two consequences, both seen:
+
+- Leads and reviewer subagents printed the values into transcripts, by
+  listing `AUTOBAHN_*` variables: the reviewer of AB-3891 (AB-3967), twice
+  in a lead of another project, and once more on 2026-12-31 in a lead of a
+  third project, which printed the worker token minted for AB-3967 the day
+  before. A transcript is sent to the model provider.
+- Rotation ends work. Revoking the old lead token fails every session that
+  holds it: 16 lead sessions on that machine at the restart of 2026-12-30
+  19:42Z, 8 still running at 2026-12-31 14:01Z. The owner revoked the old
+  worker token at 19:48Z that day accepting that the jobs dispatched before
+  14:03Z lose tracker access (AB-3967#q2). Nothing says when the old tokens
+  are free; AB-4965 is filed for that report.
+
+### The threat this addresses
+
+A Claude Code session, or a subagent of it, that prints its environment or
+its MCP configuration exposes only a session token, which expires with the
+session: the service revokes it within one pass (60 s) of the session's
+process ending, and if the service is not running it expires at most
+2 hours after its last renewal. It cannot mint a token that outlives it
+(Scope, below).
+
+This holds once a machine has finished the migration (section 7), and for
+Claude Code profiles only. Until then, and outside it:
+
+- A session started before the migration holds the long-lived values until
+  it ends.
+- Codex, pi and Antigravity profiles keep one long-lived token each in
+  their MCP configuration (section 6).
+- A tmux server started by an older service keeps them in its global
+  environment; a pane it started before the new service's first launch
+  has them too (section 3, "Automatic leads").
+- A worker with an inline `token` in client.toml (`config.rs:2212`) has it
+  in a file any session can read.
+
+It does not address code running as the user. Such code can read the env
+file, which holds the long-lived tokens, or ask the service's socket for a
+session token; so can a session that sets out to, and so can an
+unsandboxed worker, though the service refuses a peer it finds under a
+job's supervisor (section 3). The case is the accidental print, as each one
+above was. A session token printed while its session runs is valid for the
+rest of that session; it can be revoked alone, without touching the
+long-lived token or any other session.
+
+The socket's `role-token` request (section 4) returns a role's long-lived
+token, which can only mint and revoke job tokens, to a job's supervisor or to a
+session's client that recovers a job. Its `worker-token` request returns a
+worker's long-lived token to a session's `autobahn-client` process, for a
+worker with no role (pi and Antigravity until AB-5987, and Claude Code until
+step 4b). The client passes it to the job's supervisor on stdin and holds it in
+no environment and no file, so a print of the session's environment or
+configuration does not show it; a session that sets out to can still have it.
+Question 5 asks whether the socket answers this at all.
+
+### What job tokens do today when their parent is revoked
+
+A job token has no parent. Migration 0027
+(`crates/autobahn-server/migrations/0027_role_and_job_tokens.sql`, lines
+10-16) adds `job_id`, `task_id`, `job_side` and `expires_at` to `tokens`
+and nothing that names the token that minted it; `mint_job_token`
+(`crates/autobahn-server/src/service/auth.rs:661`) inserts the two rows
+with the caller's `actor_id` only. So:
+
+- Revoking the role token (`token-revoke`, `revoke_token_by_id` at
+  `auth.rs:907` and `revoke_token` at `auth.rs:951`) updates that one row.
+- `authenticate` (`auth.rs:812-826`) checks the presented token's own row:
+  not revoked and not past `expires_at`. It checks that the actor's role
+  still runs jobs (`auth.rs:838-842`), not the minting token.
+- The job's tokens therefore keep working after their role token is
+  revoked. `extend_job_tokens`
+  (`crates/autobahn-server/src/service/tasks.rs:341`) moves their expiry
+  to the lease's on every call that sets or extends the lease, so a job
+  that keeps renewing keeps its tokens to its end.
+- What stops is minting. A re-mint with the revoked role token is refused
+  at authentication, and `check_still_current` (`auth.rs:191`) refuses one
+  whose token was revoked during the call. A supervisor whose stored token
+  is refused re-mints with the role token it was started with
+  (`Tracker::with_remint`, `crates/autobahn-client/src/tracker.rs:460`),
+  which then fails with the 401 that AB-4042 made the supervisor report.
+- The only cascade is a change of role: `set_actor_role`
+  (`auth.rs:621-646`) revokes every unrevoked job token of the actor.
+
+So job tokens already survive a rotation, and after a compromise the
+tokens the compromised role token minted (an attacker's among them) live
+as long as their jobs' leases are renewed, unless the owner changes the
+actor's role or revokes each by id.
+
+### Overview
+
+The service holds the machine's long-lived tokens in its env file, as
+today, and no Claude Code profile or session on the machine does. Each
+agent session gets a session token minted from its actor's long-lived
+token: an automatic lead at launch, an attended session when its MCP
+servers first ask the service over a Unix socket. The service renews each
+live session's token and revokes it when the session's process ends. A
+dispatched job gets its tokens from the service too (Dispatched workers,
+below), so no lead's environment holds a worker's long-lived token.
+
+### 1. Lifetime
+
+A session token lives as long as the session's process, not as long as
+a lead lease.
+
+- It expires 2 hours after it is minted or last renewed. The service
+  renews each live session's token every 10 minutes and revokes it at the
+  first pass that finds the process gone (section 3).
+- It is not tied to the lead lease, for three reasons. An attended session
+  and its reviewer subagents hold no lead lease but make the same calls. A
+  lead whose lease lapsed still needs its token, to write its handoff and
+  to claim again. And a second way to extend the token, from the
+  session's own calls, would let whoever holds a printed token keep it
+  alive: `claim_lead` on a lapsed lease takes it, and each `renew_lead`
+  would then extend the token with it.
+- A lead whose lease lapses and is claimed again keeps its token: the
+  process did not end. The claim follows today's rules ("Lead leases"),
+  under which a claim by the same session renews and another session's
+  claim is refused while the lease is live. A relaunched automatic lead is
+  a new session with a new token; the dead session's token is revoked when
+  the service classifies its end.
+- 2 hours covers a service restart (10 s), an upgrade and a short outage.
+  A service down for longer fails its sessions' calls with 401 until it
+  runs again; then an attended session's next request to the socket, or
+  the first pass for an automatic lead's token file, renews the token or
+  replaces it. A longer expiry lengthens the life of a token printed by a
+  session that ended while the service was down.
+- An expired token that is not revoked can be renewed:
+  `renew_session_token` takes it as it takes a live one. After a sleep or
+  an outage of more than 2 hours the service's next pass renews the tokens
+  of the sessions still running, and revokes those of sessions that ended.
+  A call made before that pass gets 401; an attended session's next
+  request to the socket renews the token. The server cannot see the
+  process, so this relies on the long-lived token the renewal is made
+  with; whoever holds that can mint anyway.
+- `/clear` in Claude Code keeps the process, so the session keeps its
+  token. Several sessions in one profile are several processes, each with
+  its own token.
+- The service decides when to renew from its own record of the last
+  renewal, not from `expires_at`, so clock skew between the machine and
+  the server shortens or lengthens the 2 hours by the skew and does not
+  stop renewal. Renewals cost one call per live session per 10 minutes,
+  about 100 an hour for 16 sessions, plus one per repeated socket request
+  and one per session at a service start.
+
+### 2. Revoking the parent
+
+A token records its parent: `tokens.parent_token_id`, set by
+`mint_session_token` and, from this change on, by `mint_job_token`. A
+renewal moves it to the renewing token.
+
+- The default is that a child survives its parent's revoke, as a job
+  token does today. Rotation is the routine case (twice in two days for
+  AB-3967), and a revoke that ended the children would end every running
+  session, which is the cost this design removes.
+- `token-revoke --with-children` (with `--id`, `--label` or the token)
+  also revokes every unrevoked token whose `parent_token_id` is the
+  revoked one. It takes an already-revoked token too, so a parent revoked
+  by a rotation can still have its children revoked when it turns out to
+  have been compromised. It prints how many it revoked. It is for a
+  compromised parent: whoever held it could mint children. See
+  "Revoking a compromised token", below, for what it ends and when to run
+  it.
+- `token-list` gains a `parent` column and `--children ID`, which lists
+  the live children of one token. Because renewal moves the parent, a
+  rotated-out token has no live session children once the service,
+  restarted with the new token in its env file, has made its first pass
+  (section 3). Job tokens keep the parent they were minted with:
+  `extend_job_tokens` moves their expiry, not their parent.
+
+### 3. How a session gets its token
+
+Both autobahn-client (the stdio MCP server) and a new command,
+`autobahn-client mcp-header`, which prints `{"Authorization": "Bearer
+<token>"}` for the `autobahn` HTTP server's `headersHelper`, take the
+token from the first of:
+
+1. `--token`, then `AUTOBAHN_TOKEN`: today's behaviour, so a profile
+   connected as today keeps working;
+2. `AUTOBAHN_TOKEN_FILE`: a file holding the token, read again when the
+   server answers 401;
+3. the service's socket, `<state_dir>/service/session.sock`, asked again
+   on a 401.
+
+Because `AUTOBAHN_TOKEN` comes first, a profile whose `.claude.json` still
+sets it in the `autobahn-client` entry's `env` uses the long-lived token
+even in a session launched with a token file; that is why the migration
+reconnects profiles before relying on the launch (section 7).
+
+A client started with `AUTOBAHN_WORKER` set (a dispatched worker's) does
+not use the socket: a worker's tokens come from its job, and a socket
+answer would be a `claude-code` token.
+
+**Automatic leads.** The launch (`leads::launch`, after the reservation)
+mints a session token for the session's uuid (`AUTOBAHN_LEAD_SESSION`),
+writes it to `<state_dir>/leads/<KEY>/token`, mode 0600, and passes
+`AUTOBAHN_TOKEN_FILE=<that path>` with `-e`. It adds `AUTOBAHN_TOKEN`
+and every worker's and role's `token_env` to the `env -u` list, and
+starts the tmux server with those names removed from its environment, so
+the global environment a pane inherits holds none. A tmux server started
+by an older service still has them: the first launch by a new service
+runs `set-environment -g -u NAME` for each, which changes later panes
+only. The token is in a file rather than in the environment because `-e`
+puts a value in tmux's arguments, and because a lead that prints its
+environment then prints a path. The existing watch renews the token while
+the pane runs and revokes it, and removes the file, when it classifies the
+session's end. The lead's claim converts the reservation as today: a
+session token is of the same actor as the service's, and "same session"
+counts another token of the same user ("Lead leases").
+
+**Attended Claude Code sessions.** `scripts/connect-agent claude <label>
+--session-tokens` writes, at user scope:
+
+```json
+{"type": "http", "url": "http://autobahn:7400/mcp",
+ "headersHelper": "/path/to/autobahn-client mcp-header --state-dir /home/me/.local/state/autobahn"}
+{"type": "stdio", "command": "/path/to/autobahn-client",
+ "args": ["--agent", "claude-code"],
+ "env": {"AUTOBAHN_URL": "http://autobahn:7400",
+         "AUTOBAHN_STATE_DIR": "/home/me/.local/state/autobahn"}}
+```
+
+What remains in `.claude.json` is the server's URL, the client's path and
+the state directory: no token. The script creates no token for such a
+profile; it checks first that the service answers `status` on the socket,
+and that the answer says the server has session tokens, and refuses
+otherwise.
+
+Claude Code's MCP page documents `headersHelper`
+(<https://code.claude.com/docs/en/mcp>, "Use dynamic headers for custom
+authentication"), read on 2027-01-01:
+
+- It runs the helper "fresh on each connection, at session start and on
+  reconnect", and does not cache the result. On a 401 or 403 from a tool
+  call it "re-runs the helper ..., reconnects with the fresh headers, and
+  retries the call once". If the retry fails too, it marks the server as
+  needing authentication in `/mcp`. So an attended session whose token
+  expired or was revoked gets a good one at its next call, with no `/mcp`
+  by hand, as long as the service and the server answer: the socket renews
+  or replaces the token before it returns it (below).
+- It runs the command "in a shell and gives up on it after 10 seconds".
+  The helper's parent is that shell, whose parent is `claude`; the session
+  lookup below skips shells. `mcp-header` makes one call to the service,
+  which makes at most two to the server (a renewal, then a mint if the
+  token was revoked), each bounded so that the helper answers inside 10 s.
+- It sets `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
+  for the helper; for a user-scope server the working directory is the
+  configuration directory. Variables whose name looks like a credential
+  (with `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH` in it) are removed
+  from the helper's environment for project `.mcp.json` and plugin
+  servers, not at user scope. The page does not say that the helper
+  inherits the rest of the session's environment; an automatic lead's
+  helper needs `AUTOBAHN_TOKEN_FILE` from it, so AB-5981 checks that.
+- The trust dialog gates the helper of a project or local-scope server
+  only; the page names no rule for user scope.
+- `${VAR}` in a remote server's `headers` is expanded, except for known
+  credentials such as `ANTHROPIC_AUTH_TOKEN`, which read as empty; the
+  page says a name outside that set "expands as written". So a wrapper,
+  `autobahn-client session -- claude ...`, which starts `claude` with a
+  session token in a variable of its own name, is the fallback if the
+  helper cannot be used. AB-5981 checks it in a user-scope entry. It is
+  second choice: a variable cannot change while the session runs, so a
+  session whose token was revoked has to be restarted, and the wrapper,
+  started from a shell, would need its own rule on the socket.
+
+AB-5981 checks, with the Claude Code in use on Linux and macOS, what the
+page leaves open: that a user-scope entry runs the helper without a trust
+prompt, the process chain from the helper to `claude` and the names in it,
+what a session does when the helper fails or the socket is down, whether
+the helper sees `AUTOBAHN_TOKEN_FILE`, and whether `${VAR}` with a name of
+our own expands in a user-scope entry's `headers`. If neither can be used,
+the HTTP entry of an attended profile keeps a long-lived token and the
+owner decides whether that is enough.
+
+**The socket.** The service answers a socket request from a peer of its
+own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
+macOS). It finds the session from the peer's pid: the nearest ancestor
+that is not autobahn-client or a shell (`sh`, `bash`, `dash`, `zsh`,
+`fish`), which under Claude Code is the `claude` process that started both
+the stdio client and the header helper's shell. For a request that returns
+a token it refuses, and says why, when:
+
+- that ancestor is not an agent program: `claude`, or the program (first
+  element) of a `[leads.projects.<KEY>].command` in client.toml. It
+  compares the process name or the file name of `argv[0]`, not the
+  executable's file name, which for an installed `claude` can be its
+  version number. An MCP server left running after its CLI exited has
+  init, `systemd` or `launchd` as its nearest such ancestor, and
+  `mcp-header` run in a plain terminal has the terminal or `sshd`; without
+  this rule each would get a token the service renews for as long as that
+  ancestor lives.
+- any ancestor of the peer is a job's supervisor, recovery or worker
+  process: the `pid` and `start` of `worker`, or of `owner` when its
+  `kind` is `supervisor` or `recovery`, in a job's state under
+  `<state_dir>/supervisors/` (`Owner` and `WorkerProc`,
+  `crates/autobahn-client/src/jobfiles.rs`). An `owner` of kind `dispatch`
+  does not count: it is the dispatching client itself (`create_ctl`,
+  `dispatch.rs:2078`), which asks for the job's tokens. This keeps an
+  unsandboxed worker's agent from taking a `claude-code` token by
+  accident. It is not a boundary: such a worker runs as the user and can
+  read the env file.
+
+These two rules are for `session-token` (this section), `mint-job` and
+`worker-token` (section 4). `role-token` is answered only to a peer that
+is itself the live `owner` of a job with that role (same pid and start
+time, kind `supervisor` or `recovery`), or to a client that passes both
+rules. A supervisor cannot pass the first one: it forks and calls
+`setsid`, "so it is never a descendant of the MCP process"
+(`supervisor.rs:1-5`), and its nearest ancestor is init or the service
+manager. `status`, which returns no token, is answered to any peer of the
+uid: it says that the service runs and whether its server has session
+tokens.
+
+The session's key is that ancestor's pid and start time
+(`procs::StartTime`), so a reused pid is a new session. The first request
+for a key mints a token, stores it and its id with the key under
+`<state_dir>/sessions/<uuid>/`, mode 0600, and returns it; a later request
+for the key renews the stored token first, and mints a new one if the
+server says it was revoked or does not know it; if the server does not
+answer, it returns the stored one. Storing it lets a restarted service
+renew it instead of minting again. Each pass the service checks every
+stored session: a live process whose token is 10 minutes old or more is
+renewed; a process that is gone has its token revoked and its directory
+removed. A revoke that fails is tried at the next pass; the expiry is the
+backstop. A session token renewal refused as revoked (the owner revoked
+that one session, or its parent with `--with-children`) makes the service
+mint a new one for the key, which the session gets at its next 401.
+
+At its first pass after a start the service renews every stored token,
+whatever its age, automatic leads' included. One whose renewal gets no
+answer is tried again at each pass until it succeeds.
+
+The service renews and revokes by the token's id, which the mint returns,
+never by the session: `renew_session_token {id}` and `revoke_session_token
+{id}`. A lead's session id is visible in the tracker, so a call that named
+the session could renew a token someone else minted for it. A mint for a
+session that has an unrevoked token, expired or not, is a conflict. When
+the reply to a mint is lost, the service mints again under a new session
+uuid (the uuid only labels the token), and the lost token, which nobody
+holds, expires unrenewed.
+
+The socket's path must fit `sun_path` (108 bytes on Linux, 104 on macOS).
+The service refuses to start the socket, and logs why, when
+`<state_dir>/service/session.sock` is longer; the migration's steps then
+refuse too, automatic leads are launched as today, and sessions keep the
+long-lived tokens.
+
+Subagents run in the session's process, so they get the session's token.
+
+**Job isolation.** A sandboxed worker must reach neither the socket nor
+the session token files (`<state_dir>/leads/<KEY>/token` and
+`<state_dir>/sessions/`). The socket is already out of reach: on macOS
+every Unix socket connect outside the job's directory and the refusal
+socket is denied ("Worker isolation", "The profile", item 6), and on Linux
+connects are allowed only beneath the job and sandbox directories ("Worker
+isolation", "Linux", "Unix sockets"). The token files must be denied for
+read and write. AB-5989 covers the client's files that hold tokens, and
+AB-5983 applies the same rule to the new ones, with a probe in the
+self-test that a sandboxed worker can neither connect to the socket nor
+read or write those files. AB-5989 comes first, and both come before
+AB-5984 writes the first token file.
+
+### 4. Dispatched workers
+
+Yes: no long-lived worker token is in a lead's environment, and Claude
+Code workers move to per-job tokens. In two steps, because the second
+needs every machine's client upgraded first.
+
+**a. The token comes from the service.** Today every use of a worker's or
+role's token in the stdio client resolves it from the client's own config
+and environment: dispatch (`config.rs:2211`, `dispatch.rs:1386`), attempt
+groups (`groups.rs:786`, `976`, `1088`), and `worker_token`,
+`role_tokens` and `job_auth` in `dispatch.rs`, which the finder of a job
+whose owner is dead (`find`, `start_recovery`; run at client start by
+`recover_dead_jobs`), kept releases (`resume_kept_releases_every`) and
+pending attempts (`resume_pending_attempts`) use. A recovery without the
+token "gives up on pushing, releasing and uploading for good"
+(`dispatch.rs:2586-2593`),
+and only role jobs are guarded against it: `start_recovery`
+(`crates/autobahn-client/src/supervisor.rs:843`) leaves a role job it
+cannot authenticate to another client, and starts a no-role job's recovery
+with no token.
+
+Under the design all of these take the token through one resolver, which
+asks the socket first and then the config and environment as today:
+
+- `mint-job {role, task, job}` for a job with a role, which the service
+  mints with the role's token from its env file and returns as both
+  tokens. Dispatch writes them to the job's control directory, mode 0600,
+  as role jobs' `tokens.json` already is.
+- `worker-token {worker}` for one without, which returns the worker's
+  token. Dispatch passes it to the supervisor on stdin, as today
+  (`Payload` in `supervisor.rs`, which keeps it off disk on purpose), and
+  writes it nowhere.
+- `role-token {role}` for a supervisor's or finder's re-mint on a 401
+  (`Tracker::with_remint`), so after a rotation it gets the current role
+  token. The socket knows a supervisor as the job's live `owner` (section
+  3). Without a token from the socket it falls back to the role token it
+  was started with.
+
+A client that gets no token from the socket or its own config leaves a
+dead job to the service, for a job without a role as `start_recovery`
+does today for one with a role, instead of recovering it without one. The
+service reads its tokens from the env file and recovers it
+(`recover_dead_jobs_with_tokens`).
+
+A dispatch resolves its tokens before it claims the task
+(`dispatch.rs:1386`; the claim is at `dispatch.rs:1634`). The service
+leaves the socket file in place when it exits and binds it before its
+first pass. When the file is there and nothing answers, the dispatch
+retries for 60 s, which covers the service's restart (`RestartSec=10`,
+`service.rs:1092`, plus its start); then it refuses, with the task
+unchanged and no job made, and says that the service is down. A missing
+file means no service, and the dispatch behaves as today. On a machine
+whose service was removed for good, the file is deleted by hand; the
+refusal names its path.
+
+**b. Claude Code workers run with role `worker`.** A worker entry gains
+`role`, the role dispatch uses when the call names none; `[workers.claude]
+role = "worker"` with `[roles.worker].token_env` naming a token of a new
+actor with role `worker` (`token-create --role worker`). Its jobs then
+have per-job tokens in a per-job `--mcp-config` ("How the worker gets its
+token"), and the long-lived token is in the env file only: its role can
+only mint (`only_mints`, "Roles and job tokens"). A new actor, not
+`actor-role` on `claude-worker`: that would refuse every machine's
+no-role dispatch at once ("A dispatch with no role is refused when its
+worker's own token belongs to an actor with a role"), while machines move
+one at a time. Usage and attempts then name the new actor; the owner names
+it (question 3).
+
+Other worker kinds (pi, Antigravity) are refused a role today. They keep
+a long-lived token in their own MCP configuration, which step a keeps out
+of the lead's environment. Per-job tokens for them are later (question 4).
+
+### 5. Scope
+
+A session token can do what its actor can, except mint, renew or revoke
+tokens: `mint_session_token`, `renew_session_token`,
+`revoke_session_token`, `mint_job_token` and `revoke_job_token` refuse it.
+That keeps a printed session token from making one that outlives the
+session. Nothing else is narrowed: a lead session claims, dispatches,
+reviews, completes and answers as its actor does, and the role checks of
+the actor apply to it as to the actor's long-lived token. `whoami` reports
+`token_id` for every token, and `session` and `expires_at` for a session
+token, under `actor`. A session's dispatch still mints job tokens: the
+service mints them, with the role's long-lived token (section 4).
+
+### 6. Other agents
+
+Codex, pi and Antigravity profiles are later. The stdio half works for
+any agent whose `autobahn-client` is new, since the client reads
+`AUTOBAHN_TOKEN_FILE` and the socket whatever the agent. The HTTP header
+is the blocker: pi's `mcp.json` and Antigravity's `mcp_config.json` hold
+a static header (docs/agents.md, "Doing it by hand"), and Codex's
+`http_headers` is static too; this design does not know whether any of
+them has a header helper. Codex can read a bearer token from an
+environment variable, which would hold a session token for an automatic
+Codex lead. AB-5987 checks each. Until then these profiles keep one
+long-lived token each (docs/agents.md, "What an agent needs"), rotated as
+today.
+
+### 7. Migration
+
+The server goes first; then machines, one at a time.
+
+| Server | Client | Behaviour |
+| --- | --- | --- |
+| new | old | As today. The new tools and columns are unused; `token-revoke` without `--with-children` is unchanged. |
+| old | new | The service finds no `mint_session_token` in the server's tools and launches automatic leads as today, with the long-lived tokens in their environment, logging it once. The socket answers "the server has no session tokens", and `connect-agent --session-tokens` refuses to switch a profile. Dispatch's `worker-token` and `role-token` still answer, from the env file. |
+| new | new | A session whose profile has been reconnected with `--session-tokens` uses a session token. An automatic lead launched in a profile not yet reconnected gets a token file, but its `autobahn-client` entry still sets `AUTOBAHN_TOKEN`, which comes first, and its HTTP header is static: it still uses the long-lived tokens. |
+
+Rollback of the server: an older server does not ignore the new migration.
+It refuses to start, since `sqlx::migrate!` finds an applied migration it
+does not know (`crates/autobahn-server/src/service/mod.rs:175`). As for
+earlier migrations (CHANGELOG, migration 0035), stop the service, run on
+the database as root with sqlite3 and install the previous version:
+
+```sql
+BEGIN;
+DELETE FROM tokens WHERE session_id IS NOT NULL;
+DROP INDEX tokens_parent_token_id;
+ALTER TABLE tokens DROP COLUMN parent_token_id;
+ALTER TABLE tokens DROP COLUMN session_id;
+DELETE FROM _sqlx_migrations WHERE version = 36;
+COMMIT;
+```
+
+The version is the migration's number when AB-5982 lands. So that `DROP
+COLUMN` works, `parent_token_id` is a plain nullable column with an index,
+not a foreign key. A session token is a row with `session_id` set; `kind`
+stays NULL, since its CHECK allows only `'answer'` (migration 0029) and
+changing that needs a table rebuild. The rollback deletes those rows
+first, because the previous server would accept them as full tokens, as
+0027's and 0029's rollbacks do for theirs. Sessions then fail until their
+profile is reconnected without `--session-tokens` and automatic leads are
+relaunched; the CHANGELOG says so.
+
+On a machine, with the server upgraded:
+
+1. Upgrade `autobahn-client`. The service restarts on the binary change;
+   running leads and jobs run on ("Upgrade"). Dispatch takes workers' and
+   roles' tokens from the service from then on.
+2. For each Claude Code profile, run `scripts/connect-agent claude <label>
+   --session-tokens`, which removes the tokens from `.claude.json`. It
+   does not revoke the token the profile had: profiles and the service can
+   share one (The problem, above), and revoking it would fail the service
+   and every session and job that holds it. It prints that token's id,
+   which it reads from `whoami` called with the token (the file holds only
+   the value); the owner revokes it once no env file, profile or session
+   holds it. Running attended sessions keep the config they started with
+   until they are restarted. Remove any `AUTOBAHN_TOKEN*` export from
+   shell profiles; the script warns when its own environment has one.
+3. Move running automatic leads over early, if wanted: `autobahn-client
+   leads stop KEY` winds one down at its next idle prompt, and the next
+   launch, now in a reconnected profile, uses a session token. Otherwise
+   they move as they end.
+4. Configure `[workers.claude] role = "worker"` and `[roles.worker]`
+   (section 4, step b) once the server has the new actor and its token is
+   in the service's env file under the name `token_env` gives.
+
+The first rotation after a machine moves still waits for the sessions
+started before step 2 and the jobs started before step 4: they hold the
+long-lived values. `token-list`'s `last used` shows when the old tokens
+are free; AB-4965's report covers that.
+
+### Rotating a machine's long-lived token under the design
+
+On a machine that has finished the migration, with no session or job
+started before it still running:
+
+1. On the server: `sudo autobahn-admin token-list`, and note the id of the
+   token to rotate; the new one gets the same label, so the label alone
+   does not tell them apart afterwards. Then `sudo autobahn-admin
+   token-create <handle> --agent claude-code --label <machine>`. The new
+   token is printed once.
+2. On the machine: replace the `AUTOBAHN_TOKEN=` line of
+   `<state_dir>/service/env` (mode 0600) with the new value, read from
+   stdin so it is in no shell history. Of the machine's Claude Code
+   profiles and sessions, the env file is the only place the token is
+   written. `service install --token-stdin` does it too, but rewrites
+   the whole file from the shell's environment, which must then hold
+   every worker's and role's token; AB-5986 adds `autobahn-client service
+   set-token NAME`, which replaces one line from stdin, or adds it.
+3. The service sees its env file change and exits 75; launchd or systemd
+   starts it again 10 s later with the new token ("Upgrade"). tmux and the
+   job supervisors are outside what its stop kills (`KillMode=process`,
+   `AbandonProcessGroup`), so leads and jobs run on, with their own
+   session and job tokens, which the old token's revoke does not touch. A
+   dispatch during the restart waits for the socket (section 4).
+4. At its first pass the new service renews every stored session token,
+   automatic leads' included, which moves its parent to the new token:
+   about a minute after the restart. `sudo autobahn-admin token-list
+   --children <old id>` lists none once that is done.
+5. `sudo autobahn-admin token-revoke --id <old id>`, without
+   `--with-children`. Any child still on the old token survives and is
+   moved at its next renewal.
+6. The worker's or role's token: the same steps with its `--agent` (and
+   `--role`), and its `token_env` line in step 2. Step 4 does not apply: it
+   has no session tokens, and job tokens keep the role token that minted
+   them as parent, so `--children` lists those of running jobs. Jobs of a
+   role worker hold job tokens, which survive step 5, and a supervisor that
+   re-mints asks the socket, which has the new role token. A job of a
+   worker with no role (pi and Antigravity until AB-5987) holds the
+   worker's long-lived token itself; for such a worker, do step 5 once
+   `job_status` shows none of its jobs queued or unfinished, so that no job
+   is ended.
+
+No step ends a running lead session or job: the restart in step 3 leaves
+tmux and the supervisors running, and the revoke in step 5 touches one row
+that no session or role job uses by then.
+
+### Revoking a compromised token
+
+When the long-lived token may have been seen by someone else, the revoke
+does not wait for renewals:
+
+1. Rotation steps 1 to 3: a new token, in the env file, the service
+   restarted on it.
+2. At once: `sudo autobahn-admin token-revoke --id <old id>
+   --with-children`. It prints how many children it revoked.
+
+What ends:
+
+- Every child still parented by the old token: any token an attacker
+  minted with it (the service renews only the token ids it stored, so
+  those are never moved to the new parent), and the session tokens the new
+  service's first pass has not yet renewed. Those sessions do not end: the
+  renewal is refused as revoked, the service mints a new token for the
+  session, and the session gets it at its next 401 (the token file for an
+  automatic lead; the helper's re-run, or the stdio client's socket
+  request, for an attended one). An automatic lead reads its token from a
+  file, so its calls fail until that pass has replaced it, and its
+  `autobahn` server may then need a reconnect in `/mcp`.
+- The job tokens the old role token minted, for a role token. A running
+  role job's supervisor gets the new role token from the socket, as its
+  job's live `owner`, and re-mints with it; its worker's MCP configuration
+  holds the revoked worker-side token, so the worker's own tracker calls
+  fail with 401 for the rest of the job. Check each such job with
+  `job_status`.
+- A no-role worker's jobs hold the compromised token itself and lose
+  tracker access at the revoke.
+- Job tokens minted before AB-5982 have no parent, so `--with-children`
+  does not reach them. List the actor's job tokens with `token-list` and
+  revoke each by id.
+
+A session token that was printed, with its parent safe, is revoked by id
+alone (`token-revoke --id <session token id>`); the service mints that
+session a new one, at an attended session's next request to the socket and
+otherwise at the token's next renewal, up to about 11 minutes later, and
+nothing else changes. Until then an automatic lead's calls fail, and it
+may need the same reconnect.
+
+### Compared with signal-and-restart
+
+The alternative: after a rotation, the client winds every automatic lead
+down (`autobahn-client leads stop` exists) and relaunches it with the new
+token.
+
+| | Session tokens | Signal-and-restart |
+| --- | --- | --- |
+| Long-lived token in a session's environment | No | Yes, in every session's |
+| A printed value | A session token, dead with its session | The long-lived token; another rotation |
+| Rotation ends automatic leads | No | Each, at its next idle prompt |
+| Rotation ends attended sessions | No | Yes; restarted by hand |
+| Rotation ends running jobs | No, for role workers | Yes, when the worker token is revoked before they end |
+| Cost of a rotation | Two commands, a wait of about a minute after the restart, and a revoke | A suspend and a relaunch per lead, each a session of `max_sessions_per_day` and its usage, and a wait for idle prompts |
+| Work to build | Server tokens, the socket, the launch, `connect-agent`, dispatch | A `leads restart` after the env file changes |
+
+Signal-and-restart makes the revoke less manual but leaves the threat as
+it is: each print above would still have exposed a long-lived token.
+This design recommends session tokens and does not build
+signal-and-restart as a feature; `leads stop` is enough for the one use
+it keeps, moving running leads onto session tokens during the migration
+(step 3).
+
+### Ruled out
+
+- Tying the token's life to the lead lease: see section 1. Reopen if the
+  service cannot tell a session's process from another's on some
+  platform, so that liveness is unavailable.
+- Children revoked with the parent by default: see section 2. Reopen if a
+  compromise, not a rotation, becomes the common reason to revoke.
+- A local HTTP proxy for the `autobahn` server: Claude Code would
+  authenticate to the proxy with a static header in `.claude.json`, which
+  is the secret this design removes, or over a Unix socket, which its
+  `http` type does not speak (not tested). Reopen if AB-5981 finds that
+  neither `headersHelper` nor the wrapper (section 3) can be used.
+- Serving the server's tools through autobahn-client's stdio server: it
+  renames every tool from `mcp__autobahn__*` to `mcp__autobahn-client__*`,
+  which the skills and the profiles' permission settings name.
+- A fixed lifetime with no renewal: an attended session can run for days,
+  and a lifetime long enough for it is a long-lived token.
+- Renewal by the session token itself: whoever holds a printed token could
+  keep it alive.
+- `actor-role worker` on the existing `claude-worker` actor: see section
+  4.
+- `kind = 'session'` to mark a session token: the column's CHECK refuses
+  it (section 7), and `session_id` marks the row already. Reopen if
+  `tokens` is rebuilt for another reason.
+- Renewing and revoking by session id: see section 3.
+- `connect-agent --session-tokens` revoking the profile's previous token,
+  as a plain re-run does: see migration step 2. Reopen if profiles stop
+  sharing a token with the service.
+
+### Tasks
+
+Filed in the `access` workstream. AB-5981 runs first, as the owner chose;
+the others stay in `backlog` until the owner accepts this design. Each
+names its test command. The order: AB-5981 and AB-5982 first; then AB-5983
+(after AB-5989); then AB-5985; then AB-5984 and AB-5986. AB-5984 and
+AB-5986 take the worker's and roles' tokens out of the lead's environment
+and `.claude.json`, and until AB-5985 every use of them reads them only
+there (section 4a). AB-5987 can run at any time after acceptance.
+
+1. AB-5981: Check, with the Claude Code in use, what its MCP page leaves
+   open about `headersHelper` in a user-scope entry, and whether the
+   wrapper's `${VAR}` header works there.
+2. AB-5982: Server: session tokens, parents, `token-revoke
+   --with-children`, renewal by token id, of an expired token too, and
+   `token_id` in `whoami`.
+3. AB-5983: Client: the session socket, renewal and revocation, which peer
+   gets which request, and the token order in the stdio client and
+   `mcp-header`. Needs AB-5982, AB-5989 and AB-5981's findings.
+4. AB-5985: Every use of a worker's or role's token takes it from the
+   service; `role` on a worker entry. Needs AB-5983.
+5. AB-5984: Automatic leads launch with a session token file and no
+   long-lived token in the pane's or tmux server's environment. Needs
+   AB-5985.
+6. AB-5986: `connect-agent claude --session-tokens`, `service set-token`,
+   and docs/agents.md's rotation and compromise steps. Needs AB-5985 and
+   AB-5981.
+7. AB-5987: Codex, pi and Antigravity profiles: whether each can take a
+   session token.
+
+### Questions for the owner
+
+The lead asked the first with `ask_owner` once the design had passed
+review; the others wait until the owner accepts it.
+
+1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
+   it; run AB-5981 now and decide on the rest when its result is in
+   (recommended: the attended half depends on it); reject it, and build
+   signal-and-restart instead.
+2. The expiry. Options: 2 hours with renewal every 10 minutes
+   (recommended: it covers a restart and a short outage, and bounds a
+   token printed by a session that ended while the service was down); 8
+   hours, which also covers an outage of a working day and lengthens that
+   bound fourfold.
+3. The name of the new `worker`-role actor for Claude Code workers, since
+   usage and attempts will name it. Options: `claude-job` (recommended);
+   another name.
+4. Other agents. Options: their profiles and workers wait for AB-5987
+   (recommended: nothing is known yet about their header support);
+   include them now, with each profile's HTTP entry keeping a long-lived
+   token until AB-5987.
+5. Whether the socket answers `worker-token` with a no-role worker's
+   long-lived token to a session's client. Options: yes, until each such
+   worker has per-job tokens (recommended: without it, a lead cannot
+   dispatch pi or Antigravity workers once their tokens leave its
+   environment, and the token reaches no environment or file of the
+   session); no, and those workers' `token_env` stays in the lead's
+   environment until AB-5987.
 
 ## Intake gate
 
@@ -14018,7 +14774,7 @@ worker's attempt should be (AB-149). It diffs `base` (the job's
 | Tier | Review | When |
 | --- | --- | --- |
 | T0, mechanical | Waived only with the owner's agreement; without it, reviewed at T1. | Every changed file is a lockfile, a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`) whose only changed lines are `version` lines, or `CHANGELOG.md`, and at least one is a lockfile or manifest. |
-| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
+| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test and a trace of its expected values, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
 | T2, full | Every `cs:review` mandate. | Anything else, and always when an always-full rule matches. |
 
 The always-full rules give T2 whatever the diff's size and are checked
@@ -17047,10 +17803,11 @@ The app:
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
-| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage line for the period (`?days=`, default 30): the project's notional spend and its attempts, reviews and lead windows, as one link to `/usage?project={KEY}&days=N`, with the coverage as its title; it covers the whole project and ignores `?ws=`. The period links sit under the pipeline's done count, which reads the same `?days=`, and keep the shown view and its known filters (`?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`); the board does not show them. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the `UsageLine` (no heatmaps), the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
+| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage line for the period (`?days=`, default 30): the project's notional spend and its attempts, reviews and lead windows, as one link to `/usage?project={KEY}&days=N`, with the coverage as its title; it covers the whole project and ignores `?ws=`. The period links sit under the pipeline's done count, which reads the same `?days=`, and keep the shown view and its known filters (`?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`); the board does not show them. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the `UsageLine` (no heatmaps), the period links, the recent events and the docs, and `lead`, the project's lead row as on `/leads`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox/token` | Per answering mode (`docs/web-ui-redesign.md` section 4.3 item 6). Without web sign-in: `This browser has an answer token.` or `No answer token is set.`, then the form that keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it, then a closed `<details>` "How to issue a token" with the `autobahn-admin token-create <you> --answer` line. Sends nothing else. With web sign-in configured (AB-3948) the form is hidden and a stored token is deleted: signed in, `Signed in as NAME.` with a sign-out button and `No answer token is needed.`; signed out, `Not signed in.` and a link to `GET /api/oidc/login`. Every mode ends with a link back to the inbox. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
+| `/inbox` | The owner's queue (`docs/web-ui-redesign.md` section 4.3). First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. Above the first card (or above "Waiting on you" when there is no question) one state line per answering mode: signed in, `Signed in as NAME · Sign out`; sign-in configured and signed out, `Answering is off: not signed in. Sign in.` (linking `/api/oidc/login`); no sign-in and no token stored, `Answering is off: no answer token in this browser. Set one.` (linking `/inbox/token`); no sign-in with a token, no line. With neither a question nor an action, only the signed-in line shows, so its `Sign out` is always there. In the two "off" modes the cards' forms and the action rows' buttons are disabled; a signed-in owner's are enabled whatever the browser stores. The page reads the stored token again when another tab changes the local storage and when the browser restores the page from its back/forward cache. With web sign-in configured the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then, only when there are open no-capable-client alerts or push notifications that failed in the last week, "Problems": the alerts, one line each, and the failures as Project · Task · Failed (age) · Error, with the kind, what it was about and the attempts in the row's title. Then "Proposed tasks", the proposed tasks that are not research flags, newest first, across projects, as Task · Title · Project · By · Age · `view` (the body's first 300 characters in the row's title), under one line `Accept or decline with accept_task / update_task.`; then a "Research flags" table, one row per project with its open flags (linking `/p/{KEY}?proposed=true`; the title says how many of the tasks listed there they are) and the age of the oldest. An empty section reads `None.`. The lead rows moved to `/leads`; `inbox.json` keeps its `leads` field. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/leads` | Are the leads healthy (`docs/web-ui-redesign.md` section 4.4). The lead rows (AB-2543) grouped under "Needs a lead", "Held", "Expired", "Off" and "Quiet", in that order, one table each with Project · State (badge) · Holder (the session and client id in the title; with no lease, how the last session ended and when) · Expires (age; a passed expiry reads "expired 10 min ago") · Demand (`lead_demand` reasons counted by kind, "2 reviews, 1 answered question") · Oldest (age). One row per active project, and per inactive project with a lease or demand: the unscoped lead lease, or a lease past its expiry not yet swept, shown as expired and not held. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses; then the rest; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then "Clients": one row per registered client that lists a project the UI shows in its lead projects, by display, as Client (id, owner, version and facts in the title) · Leads (the projects, linked) · Tags · Seen (age) · State (`alive` when seen within 5 minutes, else `stale`; `missing TAG for KEY` per project whose `lead.requires` it does not meet; the rule, and the 30-day deletion, in the title). Served by the Svelte app (`web/src/pages/Leads.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage as one line (rounds, cost and coverage) with links to the attempts table and the project's spend and its per-kind table in a closed `<details>`, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -17066,7 +17823,8 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `waiting`, the open questions of kind `action`, each with `id`, `anchor`, `reference`, `project`, `title`, `action` (the one line, plain text), `context_html`, `options` (as for `questions`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `needs_conversion`, the count of open needs-owner tasks with no open question; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `waiting`, the open questions of kind `action`, each with `id`, `anchor`, `reference`, `project`, `title`, `action` (the one line, plain text), `context_html`, `options` (as for `questions`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `needs_conversion`, the count of open needs-owner tasks with no open question; `items`, each with `reference`, `project`, `title`, `creator`, `created`, `created_age` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/leads.json` | The `/leads` page's data: `leads` (the rows of `/inbox.json`'s `leads`, same shape and order), `clients` (each with `id`, `display`, `owner`, `version`, `tags`, `facts` as `key: value` strings, `projects` with `project`, `href` and `missing`, `alive`, `last_seen` and `last_seen_age`), `alive_minutes` (5) and `retention_days` (30). |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |

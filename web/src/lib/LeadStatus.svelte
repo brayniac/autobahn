@@ -1,16 +1,11 @@
 <script lang="ts">
   import type { LeadRow } from "./types/api";
 
-  // One project's lead status (AB-2543): on the inbox, one per project with
-  // its key; on the project page, the project's own row without it.
-  let { row, showProject = true }: { row: LeadRow; showProject?: boolean } =
-    $props();
+  // One project's lead status (AB-2543), on the project page.
+  let { row }: { row: LeadRow } = $props();
 </script>
 
 <div class="lead-row lead-{row.status}" data-project={row.project}>
-  {#if showProject}
-    <a class="lead-project" href={row.href}>{row.project}</a>
-  {/if}
   {#if row.status === "quiet" && row.last_end === null}
     <span class="muted">No lead and no demand.</span>
   {:else}
