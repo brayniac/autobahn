@@ -896,8 +896,9 @@ token; the longest interval between two changes is the gap.
    edited by hand; for a worker token the `token_env` variable of the worker
    in client.toml. Do not use `scripts/connect-agent` for a profile here: it
    mints a token of its own and revokes the profile's previous token at once,
-   under every session still on it. Restart the client service. Sessions and jobs started from now use the new token; those
-   started before hold the old one in their environment until they end.
+   under every session still on it. Restart the client service. Sessions and
+   jobs started from now use the new token; those started before hold the old
+   one in their environment until they end.
 3. See what still holds the old token:
    `token-list --holders --id <old id>`. Leads and jobs are named; `none`
    with a small idle time is an attended session or another caller the

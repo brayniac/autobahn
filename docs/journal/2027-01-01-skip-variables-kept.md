@@ -106,7 +106,7 @@ On this Linux machine (kernel `7.2.12+deb13-amd64`, load average 40 to
 
 ## Left to do
 
-- AB-6296: `exit_status_and_signals_pass_through` in
+- AB-5479: `exit_status_and_signals_pass_through` in
   `tests/sandbox_run.rs` fails at a load of about 50 (see "Measured").
 - Silent on macOS: six Linux-only tests in `leads/tmux.rs` return at a
   `cfg!` check without a skip line. In a release build the new sandbox test
