@@ -6638,6 +6638,10 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
             "lead_projects": ["WEB", "SECRET"],
         })
     };
+    let with = |mut v: serde_json::Value, k: &str, x: serde_json::Value| {
+        v[k] = x;
+        v
+    };
     let reg = |display: &str, subs: serde_json::Value| NewClientRegistration {
         display: display.into(),
         version: "0.1.40".into(),
@@ -6680,9 +6684,18 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
             "c1",
             &reg(
                 "mac-studio",
-                serde_json::json!([
+                serde_json::Value::Array(vec![
                     sub("team-max", "over_paced", now),
                     sub("old-reading", "under", t0),
+                    // The window reset 5 minutes ago, after a reading 10
+                    // minutes old.
+                    with(
+                        sub("reset-since", "under", now - 10 * LEAD_MIN),
+                        "resets_at",
+                        t(now - 5 * LEAD_MIN).into(),
+                    ),
+                    with(sub("zero-share", "over_spent", now), "automatic_share", 0.0.into()),
+                    with(sub("expired-old", "under", t0), "unread", "expired".into()),
                 ]),
             ),
         )
@@ -6731,6 +6744,39 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
     assert_eq!(old["stale"], true);
     assert_eq!(old["stale_reason"], "reading older than 15 min");
     assert_eq!(old["read_age"], "20 min ago");
+    let reset = &mac["subscriptions"][2];
+    assert_eq!(reset["stale"], true);
+    assert_eq!(reset["stale_reason"], "the window reset since the reading");
+    let zero = &mac["subscriptions"][3];
+    assert_eq!((&zero["badge"], &zero["reason"]), (&"paused".into(), &"share is 0".into()));
+    let expired = &mac["subscriptions"][4];
+    assert_eq!(
+        expired["stale_reason"],
+        "reading older than 15 min: login expired"
+    );
+    assert_eq!(mac["budget_unreadable"], false);
+    assert_eq!(mac["left_out_routes"], 0);
+
+    // A stored summary this server cannot read lists the client, flagged;
+    // a summary that left entries out says how many.
+    sqlx::query("UPDATE clients SET budget = '[1]' WHERE id = 'c2'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let mut r = reg("mac-studio", serde_json::json!([sub("team-max", "under", now)]));
+    r.budget.as_mut().unwrap().left_out = Some(autobahn_types::budget::LeftOut {
+        subscriptions: 2,
+        routes: 3,
+    });
+    w.svc.register_client(&alice, "c1", &r).await.unwrap();
+    let data = page_data("/accounts", &page(&w, "/accounts").await);
+    let linux = &data["clients"][0];
+    assert_eq!(linux["display"], "linux-box");
+    assert_eq!(linux["budget_unreadable"], true);
+    assert_eq!(linux["subscriptions"], serde_json::json!([]));
+    let mac = &data["clients"][1];
+    assert_eq!(mac["left_out_subscriptions"], 2);
+    assert_eq!(mac["left_out_routes"], 3);
 }
 
 #[tokio::test]

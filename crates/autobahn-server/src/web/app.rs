@@ -545,6 +545,13 @@ pub(super) struct AccountsClient {
     pub last_seen_age: String,
     /// One per subscription, by name.
     pub subscriptions: Vec<AccountRow>,
+    /// A summary is stored that this server cannot read: no rows.
+    pub budget_unreadable: bool,
+    /// Subscriptions the client left out of its summary (past the limit,
+    /// or a name too long), and worker or project names left out of the
+    /// rows' routes.
+    pub left_out_subscriptions: u32,
+    pub left_out_routes: u32,
 }
 
 /// One subscription of a client on `/accounts`.
@@ -556,10 +563,12 @@ pub(super) struct AccountRow {
     pub vendor: String,
     /// "running", "paused", "unlimited" or "unknown".
     pub badge: String,
-    /// Why, in a few words: "ahead of pace", "share spent", "usage unread:
-    /// login expired".
+    /// Why, in a few words: "ahead of pace", "share spent", "share is 0",
+    /// "usage unread: login expired".
     pub reason: String,
-    /// The reading or the client is stale; `stale_reason` says which.
+    /// The reading or the client is stale; `stale_reason` says which, and
+    /// why the last read failed when it did: "reading older than 15 min:
+    /// login expired".
     pub stale: bool,
     pub stale_reason: Option<String>,
     /// The budget's state as the client sent it, e.g. "over_paced".

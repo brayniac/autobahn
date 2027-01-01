@@ -39,6 +39,9 @@ const CLIENT: AccountsClient = {
   alive: true,
   last_seen: "2027-01-01T00:01:00Z",
   last_seen_age: "1 min ago",
+  budget_unreadable: false,
+  left_out_subscriptions: 0,
+  left_out_routes: 0,
   subscriptions: [
     ROW,
     {
@@ -156,6 +159,58 @@ describe("Accounts", () => {
     ).toContain("needs-you");
   });
 
+  it("draws a red bar only when the budget pauses", () => {
+    // Equal once rounded, and still running.
+    const level: AccountRow = {
+      ...ROW,
+      name: "level",
+      used_percent: 28.6,
+      allowed_percent: 28.6,
+    };
+    const { container } = render(Accounts, {
+      data: { ...DATA, clients: [{ ...CLIENT, subscriptions: [level] }] },
+    });
+    const bar = container.querySelector(
+      'tr[data-subscription="level"] .usage-bar',
+    )!;
+    expect(bar.classList.contains("over")).toBe(false);
+  });
+
+  it("keeps the bar and its numbers in one cell that does not wrap", () => {
+    const { container } = render(Accounts, { data: DATA });
+    const cell = container.querySelectorAll(
+      'tr[data-subscription="team-max"] td',
+    )[2];
+    expect(cell.classList).toContain("usage");
+  });
+
+  it("flags a budget the server cannot read, and what was left out", () => {
+    const { container } = render(Accounts, {
+      data: {
+        ...DATA,
+        clients: [
+          {
+            ...CLIENT,
+            budget_unreadable: true,
+            subscriptions: [],
+          },
+          {
+            ...CLIENT,
+            id: "c3",
+            left_out_subscriptions: 2,
+            left_out_routes: 1,
+          },
+        ],
+      },
+    });
+    const bad = container.querySelector('section[data-client="c1"]')!;
+    expect(text(bad.querySelector("h2")!)).toBe("mac-studio budget unreadable");
+    const cut = container.querySelector('section[data-client="c3"]')!;
+    expect(text(cut.querySelector(".left-out")!)).toBe(
+      "left out: 2 subscriptions, 1 routes",
+    );
+  });
+
   it("marks stale readings and stale clients, and hides neither", () => {
     const { container } = render(Accounts, { data: DATA });
     const old = container.querySelector('tr[data-subscription="old-reading"]')!;
@@ -164,11 +219,9 @@ describe("Accounts", () => {
       (b) => b.textContent,
     );
     expect(badges).toEqual(["unlimited", "stale"]);
-    expect(old.querySelectorAll(".badge")[1].getAttribute("title")).toBe(
-      "reading older than 15 min",
-    );
-    expect(text(old.querySelectorAll("td")[0])).toContain(
-      "usage unread: login expired",
+    // The reason is text beside the badge, not a tooltip.
+    expect(text(old.querySelectorAll("td")[0])).toBe(
+      "unlimited usage unread: login expired stale reading older than 15 min",
     );
     expect(text(old.querySelectorAll("td")[2])).toBe("– / 100%");
 

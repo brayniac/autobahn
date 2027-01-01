@@ -780,6 +780,24 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    // A second machine, seen a minute ago, with every state the Accounts
+    // page draws: running, paused, a share of 0, unlimited, unknown, and
+    // a reading past its age.
+    clock.set(now - MINUTE);
+    svc.register_client(
+        &lead,
+        "build-box-1",
+        &NewClientRegistration {
+            display: "build-box".into(),
+            version: "0.1.36".into(),
+            tags: vec!["os:linux".into(), "worker:claude".into(), "lead".into()],
+            facts: None,
+            lead_projects: vec!["NOVA".into()],
+            budget: Some(fixture_budget_states(now - MINUTE)),
+        },
+    )
+    .await?;
+
     println!("Seeded {path}.");
     println!("Serve it: cargo run -p autobahn-server -- --db {path} serve");
     Ok(())
@@ -874,6 +892,48 @@ fn fixture_budget(at: i64) -> autobahn_types::budget::BudgetReport {
                 "workers": [], "leads": true, "lead_projects": ["NOVA"],
             },
         ],
+    }))
+    .expect("the fixture budget is valid")
+}
+
+/// A budget summary with every badge and a stale reading, read at `at`,
+/// with invented names.
+fn fixture_budget_states(at: i64) -> autobahn_types::budget::BudgetReport {
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .expect("a time in range")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let resets = t(at + 2 * 24 * 60 * MINUTE);
+    let sub = |name: &str, share: f64, state: &str, used: Option<f64>, allowed: Option<f64>| {
+        serde_json::json!({
+            "name": name, "vendor": "claude", "automatic_share": share,
+            "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
+            "state": state, "phase": used.map(|_| "paced"),
+            "used_percent": used, "allowed_percent": allowed,
+            "resets_at": used.map(|_| resets.clone()),
+            "read_at": used.map(|_| t(at)),
+            "workers": ["claude"], "leads": false,
+        })
+    };
+    let mut stale = sub("night-shift", 0.5, "under", Some(12.5), Some(35.7));
+    stale["read_at"] = t(at - 40 * MINUTE).into();
+    stale["unread"] = "expired".into();
+    let mut unknown = sub("fresh-login", 0.5, "unknown", None, None);
+    unknown["unread"] = "not_signed_in".into();
+    let mut unlimited = sub("overflow", 1.0, "unlimited", Some(3.0), Some(100.0));
+    unlimited["pacing"] = "none".into();
+    unlimited["phase"] = serde_json::Value::Null;
+    serde_json::from_value(serde_json::json!({
+        "at": t(at),
+        "subscriptions": [
+            sub("day-shift", 0.5, "over_paced", Some(41.0), Some(35.7)),
+            unknown,
+            stale,
+            unlimited,
+            sub("reserve", 0.0, "over_spent", Some(8.0), Some(0.0)),
+        ],
+        "left_out": {"subscriptions": 0, "routes": 1},
     }))
     .expect("the fixture budget is valid")
 }

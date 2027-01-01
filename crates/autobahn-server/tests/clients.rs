@@ -1271,3 +1271,91 @@ async fn a_budget_out_of_bounds_is_refused() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_job_worker_token_and_a_held_actor_do_not_get_the_budget() {
+    use autobahn_server::model::Role;
+    let w = world().await;
+    let r = NewClientRegistration {
+        budget: Some(budget_report()),
+        ..reg(&[], &["WEB"])
+    };
+    w.svc.register_client(&w.client, "c1", &r).await.unwrap();
+
+    // A job's worker token, minted for alice's task: it sees the client,
+    // not its budget. The supervisor's token is alice's own session.
+    let (_, token) = w
+        .svc
+        .create_role_token("alice", Some("integrator"), "", Role::Integrator)
+        .await
+        .unwrap();
+    let integrator = w.svc.authenticate(&token).await.unwrap();
+    let task = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "Fix the footer".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let tokens = w
+        .svc
+        .mint_job_token(&integrator, &task, "19a2b3c4-100-1-0a1b2c3d")
+        .await
+        .unwrap();
+    let worker = w
+        .svc
+        .authenticate(tokens.worker_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    let list = w.svc.list_clients(&worker, "WEB").await.unwrap();
+    assert_eq!(list[0].id, "c1");
+    assert_eq!(list[0].budget, None);
+    let v = serde_json::to_value(&list[0]).unwrap();
+    assert!(v.get("budget").is_none(), "{v}");
+    let list = w.svc.list_clients(&w.lead, "WEB").await.unwrap();
+    assert_eq!(list[0].budget, Some(budget_report()));
+
+    // A held agent actor of alice's.
+    let held = w
+        .svc
+        .set_actor_intake("alice", Some("claude-code"), "held")
+        .await
+        .unwrap();
+    let list = w.svc.list_clients(&held, "WEB").await.unwrap();
+    assert_eq!(list[0].budget, None);
+    assert!(serde_json::to_value(&list[0]).unwrap().get("budget").is_none());
+    // alice herself still does.
+    let list = w.svc.list_clients(&w.alice, "WEB").await.unwrap();
+    assert_eq!(list[0].budget, Some(budget_report()));
+}
+
+#[tokio::test]
+async fn a_stored_budget_the_server_cannot_read_is_flagged_to_the_owner() {
+    let w = world().await;
+    let r = NewClientRegistration {
+        budget: Some(budget_report()),
+        ..reg(&[], &["WEB"])
+    };
+    w.svc.register_client(&w.client, "c1", &r).await.unwrap();
+    sqlx::query("UPDATE clients SET budget = '{\"at\": 7}' WHERE id = 'c1'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let list = w.svc.list_clients(&w.alice, "WEB").await.unwrap();
+    assert_eq!(list[0].budget, None);
+    assert!(list[0].budget_unreadable);
+    let v = serde_json::to_value(&list[0]).unwrap();
+    assert_eq!(v["budget_unreadable"], true);
+    // bob learns nothing of it.
+    let list = w.svc.list_clients(&w.bob, "WEB").await.unwrap();
+    assert!(!list[0].budget_unreadable);
+    let v = serde_json::to_value(&list[0]).unwrap();
+    assert!(v.get("budget_unreadable").is_none(), "{v}");
+}

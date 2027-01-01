@@ -2341,6 +2341,7 @@ fn account_row(
             },
         ),
         State::OverPaced => ("paused", "ahead of pace".to_string()),
+        State::OverSpent if s.automatic_share <= 0.0 => ("paused", "share is 0".to_string()),
         State::OverSpent => ("paused", "share spent".to_string()),
         State::OverBurn => ("paused", "burn allowance spent".to_string()),
         State::OverLimit => ("paused", "weekly limit reached".to_string()),
@@ -2360,12 +2361,18 @@ fn account_row(
     };
     let resets = parse_ms(s.resets_at.as_deref());
     let read = parse_ms(s.read_at.as_deref());
+    // A reading that is stale says why the client could not read a newer
+    // one, when its last read failed.
+    let why = |stale: String| match unread {
+        Some(u) if read.is_some() => format!("{stale}: {u}"),
+        _ => stale,
+    };
     let stale_reason = if !alive {
         Some(format!("client not seen in {CLIENT_ALIVE_MINUTES}+ min"))
     } else if resets.is_some_and(|t| t <= now) {
-        Some("the window reset since the reading".to_string())
+        Some(why("the window reset since the reading".to_string()))
     } else if read.is_some_and(|t| now - t > READING_STALE_MINUTES * MINUTE_MS) {
-        Some(format!("reading older than {READING_STALE_MINUTES} min"))
+        Some(why(format!("reading older than {READING_STALE_MINUTES} min")))
     } else {
         None
     };
@@ -2422,17 +2429,24 @@ async fn accounts_data(
             continue;
         }
         for c in svc.list_clients(&reader, &p.key).await? {
-            let Some(budget) = c.budget.as_ref() else {
+            // A summary the server cannot read still lists the client, with
+            // no rows and "budget unreadable".
+            if c.budget.is_none() && !c.budget_unreadable {
                 continue;
-            };
+            }
+            let left_out = c.budget.as_ref().and_then(|b| b.left_out);
             clients
                 .entry(c.id.clone())
                 .or_insert_with(|| app::AccountsClient {
-                    subscriptions: budget
-                        .subscriptions
+                    subscriptions: c
+                        .budget
                         .iter()
+                        .flat_map(|b| &b.subscriptions)
                         .map(|s| account_row(s, c.alive, &hidden, now))
                         .collect(),
+                    budget_unreadable: c.budget_unreadable,
+                    left_out_subscriptions: left_out.map_or(0, |l| l.subscriptions),
+                    left_out_routes: left_out.map_or(0, |l| l.routes),
                     last_seen: ts::fmt(c.last_seen),
                     last_seen_age: rel_age(now, c.last_seen),
                     id: c.id.clone(),

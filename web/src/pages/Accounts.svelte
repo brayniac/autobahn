@@ -5,7 +5,11 @@
   // 100%), the thresholds and the reset. Stale data is marked, not hidden.
   import Age from "../lib/Age.svelte";
   import Layout from "../lib/Layout.svelte";
-  import type { AccountRow, AccountsData } from "../lib/types/api";
+  import type {
+    AccountRow,
+    AccountsClient,
+    AccountsData,
+  } from "../lib/types/api";
 
   let { data }: { data: AccountsData } = $props();
 
@@ -24,12 +28,19 @@
     return `${Math.min(Math.max(x, 0), 100)}%`;
   }
 
+  // Red only when the budget pauses: rounded numbers can read equal while
+  // the subscription still runs.
   function over(r: AccountRow): boolean {
-    return (
-      r.used_percent !== null &&
-      r.allowed_percent !== null &&
-      r.used_percent >= r.allowed_percent
-    );
+    return r.badge === "paused";
+  }
+
+  function leftOut(c: AccountsClient): string {
+    const parts: string[] = [];
+    if (c.left_out_subscriptions > 0) {
+      parts.push(`${c.left_out_subscriptions} subscriptions`);
+    }
+    if (c.left_out_routes > 0) parts.push(`${c.left_out_routes} routes`);
+    return parts.length > 0 ? `left out: ${parts.join(", ")}` : "";
   }
 
   function routes(r: AccountRow): string {
@@ -63,9 +74,13 @@
         <h2>
           {c.display}
           {#if !c.alive}<span class="badge quiet">stale</span>{/if}
+          {#if c.budget_unreadable}<span class="badge waiting">
+              budget unreadable
+            </span>{/if}
         </h2>
         <p class="muted">
           {c.owner} · seen <Age at={c.last_seen} age={c.last_seen_age} />
+          {#if leftOut(c)}· <span class="left-out">{leftOut(c)}</span>{/if}
         </p>
         <div class="scroll-x">
           <table class="accounts">
@@ -89,16 +104,12 @@
                     <span class="badge {BADGE[r.badge] ?? 'waiting'}">
                       {r.badge}
                     </span>
-                    {#if r.stale}<span
-                        class="badge quiet"
-                        title={r.stale_reason ?? undefined}
-                      >
-                        stale
-                      </span>{/if}
                     <span class="muted">{r.reason}</span>
+                    {#if r.stale}<span class="badge quiet">stale</span>
+                      <span class="stale-reason">{r.stale_reason}</span>{/if}
                   </td>
                   <td title={r.vendor}>{r.name}</td>
-                  <td>
+                  <td class="usage">
                     {#if r.used_percent !== null || r.allowed_percent !== null}
                       <span
                         class="usage-bar"

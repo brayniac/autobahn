@@ -162,6 +162,10 @@ pub struct ClientInfo {
     /// for everyone else, and when the client sent none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetReport>,
+    /// A budget summary is stored but this server cannot read it. Only
+    /// for a reader who would get `budget`; absent when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub budget_unreadable: bool,
 }
 
 /// Whether a client can lead a project, for `lead_demand` and `claim_lead`.
@@ -547,12 +551,26 @@ impl Service {
         // A subscription's name and usage are its owner's business: a
         // reader who shares a project with the client sees the client, not
         // its budget (AB-5349).
-        let budget = (reader.is_admin || reader.user_id == row.owner_user)
-            .then_some(row.budget.as_deref())
-            .flatten()
-            .and_then(|b| serde_json::from_str(b).ok());
+        // A job's worker token and a held actor of the owner do not get it
+        // either: the owner's own sessions and the web UI do.
+        let may_read = (reader.is_admin || reader.user_id == row.owner_user)
+            && reader.refuse_job_worker("budget").is_ok()
+            && !reader.is_held();
+        let stored = may_read.then_some(row.budget.as_deref()).flatten();
+        let budget: Option<BudgetReport> = stored.and_then(|b| match serde_json::from_str(b) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    "client {}: its stored budget summary cannot be read: {e}",
+                    row.id
+                );
+                None
+            }
+        });
+        let budget_unreadable = stored.is_some() && budget.is_none();
         Ok(ClientInfo {
             budget,
+            budget_unreadable,
             facts: serde_json::from_str(&row.facts).unwrap_or_default(),
             id: row.id,
             owner: row.owner,

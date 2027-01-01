@@ -582,7 +582,17 @@ last_seen_age: string,
 /**
  * One per subscription, by name.
  */
-subscriptions: Array<AccountRow>, };
+subscriptions: Array<AccountRow>, 
+/**
+ * A summary is stored that this server cannot read: no rows.
+ */
+budget_unreadable: boolean, 
+/**
+ * Subscriptions the client left out of its summary (past the limit,
+ * or a name too long), and worker or project names left out of the
+ * rows' routes.
+ */
+left_out_subscriptions: number, left_out_routes: number, };
 
 export type AccountRow = { 
 /**
@@ -594,12 +604,14 @@ name: string, vendor: string,
  */
 badge: string, 
 /**
- * Why, in a few words: "ahead of pace", "share spent", "usage unread:
- * login expired".
+ * Why, in a few words: "ahead of pace", "share spent", "share is 0",
+ * "usage unread: login expired".
  */
 reason: string, 
 /**
- * The reading or the client is stale; `stale_reason` says which.
+ * The reading or the client is stale; `stale_reason` says which, and
+ * why the last read failed when it did: "reading older than 15 min:
+ * login expired".
  */
 stale: boolean, stale_reason: string | null, 
 /**
