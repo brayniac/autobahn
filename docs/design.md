@@ -2833,9 +2833,10 @@ authentication"), read on 2027-01-01:
     Code also writes an `mcpOAuth` entry for the server to its credential
     store.
   - At session start, a header the server rejects makes Claude Code run
-    the helper again, about 3, 6 and 12 s later (the MCP page, "Failed
-    first connections"), and the session connects by itself once a run
-    returns a good token. No discovery is made and nothing is written.
+    the helper again, about 2 to 4, 5 to 7 and 9 to 13 s after the first
+    run (the MCP page, "Failed first connections"), and the session
+    connects by itself once a run returns a good token. No discovery is
+    made and nothing is written.
     When every run is rejected, the helper runs four times in all, the
     last about 9 to 13 s after the first, and not again in the next 60 s;
     the server then stays failed until `/mcp`.
@@ -2844,7 +2845,7 @@ authentication"), read on 2027-01-01:
     output, a run past 10 s or a header the server rejects again, and the
     call returns an error that says to run `/mcp`. The server is then
     disconnected: later calls fail at once ("is not connected") with no
-    helper run, however long the session waits.
+    helper run (none in the 25 s AB-5981 watched).
   - `/mcp reconnect <name>` runs the helper again and, with a good token,
     connects. AB-5981 probed it against a server that answers 401 on the
     discovery paths and `/register`, as the autobahn server does (its
@@ -2857,8 +2858,9 @@ authentication"), read on 2027-01-01:
   service does not answer or refuses the peer. At session start that
   keeps the server in Claude Code's retries, so a session started while
   the service restarts connects if the service answers within about 10 s;
-  a failure would need `/mcp` at once. After a 401 neither helps: a session whose helper
-  cannot get a good token at that moment is disconnected until `/mcp`.
+  a failure would need `/mcp` at once. After a 401 neither helps: a
+  session whose helper cannot get a good token at that moment is
+  disconnected until `/mcp`.
   For an attended session the user sees the error and types `/mcp`.
 - It runs the command "in a shell and gives up on it after 10 seconds".
   The shell is `/bin/sh` (with `SHELL=/bin/bash` too), whose parent is

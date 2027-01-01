@@ -124,11 +124,12 @@ below and in the design.
      entry the review saw. A sleeping helper is given up on about 10 s
      after it started; the header-less connection follows.
    - At start, a header the server rejects (interactive): no discovery,
-     no credentials file. The helper ran again about 1.5 to 3, 4.5 to 7 and
-     11 to 13 s after the first run, and the session connected by itself
-     on the first good run. When every run was rejected the helper ran
-     four times, the last about 9 s after the first, and not again in the
-     60 s the probe watched; the server stays failed.
+     no credentials file. Over four runs the helper ran again about 1.5 to
+     3.6, 4.5 to 7 and 9 to 13 s after the first run, and the session
+     connected by itself on the first good run. When every run was
+     rejected the helper ran four times, the last 9 to 11 s after the
+     first, and not again in the 60 s the probe watched; the server stays
+     failed.
    - After a 401, helper exits 1, prints nothing or times out (`-p`): the
      same header-less reconnect and OAuth discovery, and the tool call
      returns an error to the model: `MCP server "probe" rejected the

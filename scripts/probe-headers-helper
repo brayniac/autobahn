@@ -299,25 +299,41 @@ out="$dir/helper.log"
   fi
   echo "run n=$n pid=$$ pgid=$pgid what=$what start=$now cwd=$(pwd)"
   pid=$$
-  while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
-    if [ -z "$all" ]; then
+  if [ -z "$all" ]; then
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
       name=$(cat "/proc/$pid/comm")
       argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)
       exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
       ppid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")
-    else
+      printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" \
+        "$exe"
+      [ "$pid" = "@ROOT@" ] && break
+      pid=$ppid
+    done
+  else
+    # Walk the listing, then one `ps` each for argv[0] and the executable
+    # (on macOS `comm` is its path) of every process in the chain. No
+    # lsof: it can take seconds.
+    chain=
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+      chain="$chain $pid"
+      [ "$pid" = "@ROOT@" ] && break
+      pid=$(echo "$all" | awk -v p="$pid" '$1 == p {print $2}')
+    done
+    list=$(echo $chain | tr ' ' ',')
+    args=$(ps -o pid= -o args= -p "$list")
+    comms=$(ps -o pid= -o comm= -p "$list")
+    for pid in $chain; do
       line=$(echo "$all" | awk -v p="$pid" '$1 == p')
       ppid=$(echo "$line" | awk '{print $2}')
       name=$(echo "$line" | sed 's/^ *[0-9]* *[0-9]* *[0-9]* *//; s/ *$//')
-      argv0=$(ps -o args= -p "$pid" | sed 's/^ *//' | awk '{print $1}')
-      # On macOS `comm` is the executable's path. No lsof: it can take
-      # seconds.
-      exe=$(ps -o comm= -p "$pid" | sed 's/^ *//; s/ *$//')
-    fi
-    printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" "$exe"
-    [ "$pid" = "@ROOT@" ] && break
-    pid=$ppid
-  done
+      argv0=$(echo "$args" | awk -v p="$pid" '$1 == p {print $2}')
+      exe=$(echo "$comms" | awk -v p="$pid" '$1 == p' \
+        | sed 's/^ *[0-9]* *//; s/ *$//')
+      printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" \
+        "$exe"
+    done
+  fi
   env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/env \1/p' | sort -u
   echo "end"
 } >> "$out"
