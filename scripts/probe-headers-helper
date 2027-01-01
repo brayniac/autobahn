@@ -5,15 +5,42 @@ Runs the local `claude` (or $CLAUDE_BIN) in a throwaway profile
 (CLAUDE_CONFIG_DIR and HOME in a temp dir) against a local HTTP server that
 plays both an MCP server and the Anthropic Messages API, and prints five
 findings and the Claude Code version, each as FOUND or OPEN with the reason.
+Each finding's title is the claim; FOUND means the runs it needs all ran and
+showed it, OPEN names what is missing.
 
 No login and no real token are used: the API key and every bearer value are
 dummies (`dummy-probe-...`), the API is the local fake, and no credentials
 file is copied. The helper logs its pid, the ppid chain and the names (not
 values) of its environment variables.
 
-Usage: scripts/probe-headers-helper [--keep] [--verbose]
-  --keep     keep the temp dir and print its path
-  --verbose  print each scenario's server and helper log
+Usage: scripts/probe-headers-helper [--failures] [--keep] [--verbose]
+  --failures  run the failure scenarios (finding 3) on macOS too
+  --keep      keep the temp dir and print its path
+  --verbose   print each scenario's server and helper log
+
+On macOS the failure scenarios are off by default: a helper that fails at
+session start makes Claude Code write an `mcpOAuth` entry to its credential
+store (on Linux `.credentials.json` in the throwaway profile; on macOS the
+keychain), so finding 3 prints OPEN there unless --failures is given. On
+macOS the default runs `baseline`, `-p` in a folder not trusted,
+`retry-after-401`, `var-expansion`, the two interactive trust runs, and the
+interactive runs whose helper prints a header the server rejects, which
+wrote no credentials on Linux. On Linux every scenario runs. After each scenario the script reports a credentials
+file the run left in the throwaway profile, and removes it.
+
+HOME stays in the temp dir on macOS too, so Claude Code cannot find the
+user's own login in the login keychain and send it anywhere. The cost is
+that `security` may find no keychain there and macOS may show a "Keychain
+Not Found" dialog: cancel it.
+
+The output names no private path: the home directory is printed as `~`, the
+temp dir as `<tmp>`, and a process chain stops at the script's own process.
+An interrupted run (Ctrl-C, SIGTERM) kills every process group it started
+and waits for them before it removes the temp dir.
+
+PROBE_PLATFORM=Darwin on Linux picks the macOS scenario set, and
+PROBE_FORCE_PS=1 makes the helper read the chain with `ps` and `lsof` as on
+macOS; neither makes Claude Code behave as on macOS.
 
 Runs on Linux and macOS with python3 (stdlib only). Exits 0 when it ran to
 the end, whatever it found; 2 when `claude` cannot be run.
@@ -36,6 +63,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ARGS = sys.argv[1:]
 KEEP = "--keep" in ARGS
 VERBOSE = "--verbose" in ARGS
+PLATFORM = os.environ.get("PROBE_PLATFORM") or os.uname().sysname
+FAILURES = PLATFORM != "Darwin" or "--failures" in ARGS
 TOOL = "mcp__probe__probe_echo"
 DUMMY_KEY = "sk-ant-api03-dummy-probe-key-not-real-0000000000"
 SHELLS = {"sh", "bash", "dash", "zsh", "fish"}
@@ -51,18 +80,23 @@ class State:
         self.call401 = 0  # how many tools/call to answer with 401
         self.calls = 1  # how many tool calls the fake model makes
         self.sleeps = 0  # how many `sleep 3` the fake model may run
+        # As the autobahn server (crates/autobahn-server/src/api.rs, the
+        # fallback inside the authentication layer): 401 on any other path
+        # without a good bearer, in place of 404.
+        self.other401 = False
 
     def add(self, rec):
         with self.lock:
             rec["t"] = round(time.time(), 3)
             self.log.append(rec)
 
-    def reset(self, call401=0, calls=1, sleeps=3):
+    def reset(self, call401=0, calls=1, sleeps=3, other401=False):
         with self.lock:
             self.log = []
             self.call401 = call401
             self.calls = calls
             self.sleeps = sleeps
+            self.other401 = other401
 
 
 STATE = State()
@@ -83,9 +117,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def good(self):
+        return (self.headers.get("Authorization") or "").startswith(
+            "Bearer dummy-probe")
+
     def do_GET(self):
         STATE.add({"kind": "get", "path": self.path,
                    "auth": self.headers.get("Authorization")})
+        if STATE.other401 and not self.good():
+            return self.send(401, b"{}")
         self.send(404 if self.path.startswith("/.well-known") else 405)
 
     def do_DELETE(self):
@@ -99,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/messages"):
             return self.api(raw)
         STATE.add({"kind": "other", "path": self.path})
+        if STATE.other401 and not self.good():
+            return self.send(401, b"{}")
         self.send(404, b"{}")
 
     def unauthorized(self, method):
@@ -116,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
         probe = {k: v for k, v in self.headers.items()
                  if k.lower().startswith("x-probe-")}
         STATE.add({"kind": "mcp", "method": m, "auth": auth, "probe": probe})
-        if not (auth or "").startswith("Bearer dummy-probe"):
+        if not self.good():
             return self.unauthorized(m)
         if m == "tools/call":
             with STATE.lock:
@@ -242,10 +284,11 @@ what=$(echo "$seq" | tr ',' '\n' | sed -n "${n}p")
 out="$dir/helper.log"
 {
   now=$(@PY@ -c 'import time; print("%.3f" % time.time())')
-  echo "run n=$n pid=$$ what=$what start=$now cwd=$(pwd)"
+  pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+  echo "run n=$n pid=$$ pgid=$pgid what=$what start=$now cwd=$(pwd)"
   pid=$$
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
-    if [ -r "/proc/$pid/comm" ]; then
+    if [ -z "$PROBE_FORCE_PS" ] && [ -r "/proc/$pid/comm" ]; then
       name=$(cat "/proc/$pid/comm")
       argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)
       exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
@@ -259,6 +302,7 @@ out="$dir/helper.log"
       ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
     fi
     printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" "$exe"
+    [ "$pid" = "@ROOT@" ] && break
     pid=$ppid
   done
   env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/env \1/p' | sort -u
@@ -268,6 +312,8 @@ case "$what" in
   fail) echo "probe helper failing" >&2; exit 1 ;;
   empty) exit 0 ;;
   sleep) sleep 20; echo "slept-through n=$n $(date +%s)" >> "$dir/slept.log" ;;
+  reject)
+    printf '{"Authorization": "Bearer rejected-probe-%s"}\n' "$n"; exit 0 ;;
 esac
 printf '{"Authorization": "Bearer dummy-probe-helper-%s"}\n' "$n"
 '''
@@ -308,16 +354,55 @@ class Probe:
         self.helper = os.path.join(self.dir, "helper.sh")
         with open(self.helper, "w") as f:
             f.write(HELPER.replace("@DIR@", "'%s'" % self.dir)
-                    .replace("@PY@", "'%s'" % sys.executable))
+                    .replace("@PY@", "'%s'" % sys.executable)
+                    .replace("@ROOT@", str(os.getpid())))
         os.chmod(self.helper, 0o755)
+        self.groups = set()  # process groups started, killed at the end
+        self.creds = []  # (scenario, file) a run left in the profile
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.port
 
+    def helper_groups(self):
+        """Process groups of every helper run logged so far."""
+        return {int(r["head"]["pgid"]) for r in parse_helper_log(
+            os.path.join(self.dir, "helper.log"))
+            if r["head"].get("pgid", "").isdigit()}
+
+    def kill_all(self, wait=10):
+        """SIGKILL every process group this probe started (claude, its
+        shells and helpers), and wait until none is left."""
+        groups = set(self.groups) | (self.helper_groups() - {os.getpgid(0)})
+        for g in groups:
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.time() + wait
+        while groups and time.time() < end:
+            for g in list(groups):
+                try:
+                    os.killpg(g, 0)
+                except (ProcessLookupError, PermissionError):
+                    groups.discard(g)
+            # Reap our own children, so a killed one is not a zombie.
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+            if groups:
+                time.sleep(0.2)
+        return groups
+
     def close(self):
+        left = self.kill_all()
+        if left:
+            print("warning: process groups %s still alive; kept %s" % (
+                sorted(left), "<tmp>"))
         self.srv.shutdown()
-        if KEEP:
+        if KEEP or left:
             print("kept: %s" % self.tmp)
         else:
             shutil.rmtree(self.tmp, ignore_errors=True)
@@ -342,6 +427,8 @@ class Probe:
             "AUTOBAHN_TOKEN": "dummy-probe-long-lived",
             "PROBE_PLAIN_VAR": "plain",
         }
+        if os.environ.get("PROBE_FORCE_PS"):
+            env["PROBE_FORCE_PS"] = "1"
         env.update(extra or {})
         return env
 
@@ -361,8 +448,8 @@ class Probe:
         return {"type": "http", "url": self.url + "/mcp",
                 "headersHelper": self.helper}
 
-    def reset(self, seq="ok", call401=0, calls=1, sleeps=3):
-        STATE.reset(call401, calls, sleeps)
+    def reset(self, seq="ok", call401=0, calls=1, sleeps=3, other401=False):
+        STATE.reset(call401, calls, sleeps, other401)
         for n in ("helper.log", "helper-count"):
             p = os.path.join(self.dir, n)
             if os.path.exists(p):
@@ -370,27 +457,45 @@ class Probe:
         with open(os.path.join(self.dir, "helper-seq"), "w") as f:
             f.write(seq)
 
+    def check_creds(self, name):
+        """Report, and remove, a credentials file the run left in the
+        profile, so that the next scenario starts without it."""
+        found = []
+        skip = (self.dir, os.path.join(self.cfg, "plugins"))
+        for root, _, files in os.walk(self.tmp):
+            if root.startswith(skip):
+                continue  # the helper's logs, and plugin repositories
+            for f in files:
+                if "credential" in f.lower() and f.endswith(".json"):
+                    path = os.path.join(root, f)
+                    found.append(path)
+                    self.creds.append((name, path))
+                    os.remove(path)
+        return found
+
     def run_p(self, name, seq="ok", call401=0, entry=None, extra_env=None,
-              limit=90, calls=1, sleeps=3):
+              limit=90, calls=1, sleeps=3, trusted=True, claude=None):
         """One `claude -p` run. Returns a dict with what was seen."""
         self.reset(seq, call401, calls, sleeps)
-        self.profile(entry or self.helper_entry())
-        cmd = [self.claude, "-p", "call the probe tool",
+        self.profile(entry or self.helper_entry(), trusted=trusted)
+        cmd = [claude or self.claude, "-p", "call the probe tool",
                "--output-format", "stream-json", "--verbose",
                "--allowedTools", TOOL, "Bash"]
         t0 = time.time()
         p = subprocess.Popen(cmd, cwd=self.work, env=self.env(extra_env),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
-        init_at = None
+        self.groups.add(p.pid)
         status = None
         lines = []
+        killed = False
         try:
             out, err = p.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             out, err = p.communicate()
             err = (err or b"") + b"\n[probe: killed after %ds]" % limit
+            killed = True
         for line in out.decode(errors="replace").splitlines():
             try:
                 ev = json.loads(line)
@@ -403,29 +508,38 @@ class Probe:
                         status = s.get("status")
         res = {"name": name, "rc": p.returncode, "end": time.time(),
                "elapsed": round(time.time() - t0, 1), "status": status,
-               "log": list(STATE.log),
+               "killed": killed, "log": list(STATE.log),
                "helper": parse_helper_log(os.path.join(self.dir,
                                                        "helper.log")),
                "stderr": err.decode(errors="replace").strip()[-600:],
                "result": next((ev.get("result") for ev in lines
                                if ev.get("type") == "result"), None)}
+        res["creds"] = self.check_creds(name)
         if VERBOSE:
             show(res)
         return res
 
-    def run_interactive(self, name, trusted, wait=20):
-        """Start `claude` on a pty, wait for the helper or `wait` seconds,
-        and return the helper runs and the screen text."""
-        self.reset("ok")
+    def run_interactive(self, name, trusted=True, seq="ok", call401=0,
+                        other401=False, wait=20, prompt=None, reconnect=False,
+                        watch=25):
+        """Start `claude` on a pty. Answer the folder trust dialog after 8 s
+        if it shows. Without `prompt`, stop 4 s after the helper's first run
+        or at `wait`. With `prompt` "", stop once the server is connected or
+        at `wait`. With a `prompt`, type it once the server is connected,
+        watch for `watch` seconds after the first 401, and with `reconnect`
+        then type `/mcp reconnect probe` and watch again."""
+        self.reset(seq, call401, other401=other401)
         self.profile(self.helper_entry(), trusted=trusted)
         env = self.env({"COLUMNS": "120", "LINES": "40"})
+        cmd = [self.claude, "--allowedTools", TOOL]
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.work)
             try:
-                os.execve(self.claude, [self.claude], env)
+                os.execve(self.claude, cmd, env)
             finally:
                 os._exit(127)
+        self.groups.add(pid)  # pty.fork's child leads a new session
         try:
             import fcntl
             import struct
@@ -434,58 +548,103 @@ class Probe:
                         struct.pack("HHHH", 40, 120, 0, 0))
         except Exception:
             pass
-        buf = b""
-        t0 = time.time()
-        ran_at = None
-        answered = None
-        answered_runs = None
-        while time.time() - t0 < wait:
-            r, _, _ = select.select([fd], [], [], 0.5)
-            if r:
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                # Answer a cursor-position query, which some TUIs wait on.
-                if b"\x1b[6n" in chunk:
-                    os.write(fd, b"\x1b[1;1R")
-            text = strip_ansi(buf.decode(errors="replace"))
-            if answered is None and "Yes, I trust this folder" in text:
-                # Wait, to see whether the helper runs before the answer.
-                if time.time() - t0 > 8:
-                    answered = time.time()
-                    answered_runs = len(parse_helper_log(
-                        os.path.join(self.dir, "helper.log")))
+        buf = [b""]
+        hlog = os.path.join(self.dir, "helper.log")
+        res = {"name": name, "trusted": trusted, "answered": False,
+               "runs_before_answer": None, "typed": False,
+               "reconnect_at": None}
+        t_start = time.time()
+
+        def pump(secs, until=None):
+            end = time.time() + secs
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.3)
+                if r:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        return False
+                    if not chunk:
+                        return False
+                    buf[0] += chunk
+                    # Answer a cursor-position query, which TUIs wait on.
+                    if b"\x1b[6n" in chunk:
+                        os.write(fd, b"\x1b[1;1R")
+                text = strip_ansi(buf[0].decode(errors="replace"))
+                if not res["answered"] and "Yes, I trust this folder" in text \
+                        and time.time() - t_start > 8:
+                    # Waited, to see whether the helper runs before it.
+                    res["answered"] = True
+                    res["runs_before_answer"] = len(parse_helper_log(hlog))
                     os.write(fd, b"\x1b[B")
                     time.sleep(0.5)
                     os.write(fd, b"\r")
-                    t0 = time.time()
-            if ran_at is None and parse_helper_log(
-                    os.path.join(self.dir, "helper.log")):
-                ran_at = time.time()
-            if ran_at and time.time() - ran_at > 4:
-                break
-        screen = strip_ansi(buf.decode(errors="replace"))
+                if until and until():
+                    return True
+            return None
+
+        def connected():
+            return any(r["kind"] == "mcp" and r["method"] == "tools/list"
+                       and str(r.get("auth")).startswith("Bearer dummy")
+                       for r in STATE.log)
+
+        def got401():
+            return any(r["kind"] == "mcp-401" and r["method"] == "tools/call"
+                       for r in STATE.log)
+
+        def typeit(text):
+            for ch in text:
+                os.write(fd, ch.encode())
+                time.sleep(0.03)
+            time.sleep(0.8)
+            os.write(fd, b"\r")
+
         try:
-            os.kill(pid, signal.SIGTERM)
-            time.sleep(1)
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
-        os.close(fd)
-        res = {"name": name, "trusted": trusted, "screen": screen,
-               "answered": answered is not None,
-               "runs_before_answer": answered_runs if answered else None,
-               "log": list(STATE.log),
-               "helper": parse_helper_log(os.path.join(self.dir,
-                                                       "helper.log"))}
+            if prompt is None:
+                if pump(wait, lambda: bool(parse_helper_log(hlog))):
+                    pump(4)
+            elif prompt == "":
+                # Only watch: stop once connected, or at `wait`.
+                if pump(wait, connected):
+                    pump(3)
+            else:
+                if pump(wait, connected):
+                    pump(2)
+                    res["typed"] = True
+                    typeit(prompt)
+                    if pump(30, got401):
+                        pump(watch)
+                        if reconnect:
+                            res["reconnect_at"] = time.time()
+                            typeit("/mcp reconnect probe")
+                            pump(15)
+                else:
+                    # Not connected: watch for the rest of `watch`.
+                    pump(watch)
+        finally:
+            res["screen"] = strip_ansi(buf[0].decode(errors="replace"))
+            os.close(fd)  # a TUI blocked on a write to the pty gets EIO
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            end = time.time() + 5
+            while time.time() < end:
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0]:
+                        break
+                except ChildProcessError:
+                    break
+                time.sleep(0.2)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+        res.update({"t0": t_start, "log": list(STATE.log),
+                    "helper": parse_helper_log(hlog)})
+        res["creds"] = self.check_creds(name)
         if VERBOSE:
             show(res)
         return res
@@ -575,9 +734,58 @@ def session_of(procs):
     return None
 
 
+def inter_desc(r):
+    """An interactive run: each helper run's offset from the first, what it
+    did, and what reached the server."""
+    h = r["helper"]
+    if not h:
+        return "helper did not run; requests %d" % len(
+            [x for x in r["log"] if x["kind"] == "mcp"])
+    t1 = float(h[0]["head"].get("start", 0))
+    runs = ", ".join("+%.1f s %s" % (float(x["head"].get("start", 0)) - t1,
+                                    x["head"].get("what", "?")) for x in h)
+    good = [x for x in r["log"] if x["kind"] == "mcp" and
+            str(x.get("auth")).startswith("Bearer dummy")
+            and x["method"] == "tools/list"]
+    s = "helper runs %s; tools/list with a good header: %d; tool calls " \
+        "answered 401: %d" % (runs, len(good), len(
+            [x for x in r["log"] if x["kind"] == "mcp-401"
+             and x["method"] == "tools/call"]))
+    if r.get("typed"):
+        s += "; prompt typed, tool %s" % tool_outcome(r)
+    if r.get("reconnect_at"):
+        t = r["reconnect_at"]
+        after = [x for x in h if float(x["head"].get("start", 0)) >= t]
+        ok = [x for x in r["log"] if x["t"] >= t and x["kind"] == "mcp"
+              and x["method"] == "tools/list"
+              and str(x.get("auth")).startswith("Bearer dummy")]
+        s += "; after `/mcp reconnect probe`: helper ran %d time(s), " \
+             "connected %s" % (len(after), "yes" if ok else "no")
+    return s
+
+
+def privacy(text, pr):
+    """The home directory as `~`, the temp dir as `<tmp>`."""
+    text = text.replace(pr.tmp, "<tmp>")
+    home = os.path.expanduser("~")
+    if home and home != "/":
+        text = text.replace(home, "~")
+    return text
+
+
+class Stop(Exception):
+    pass
+
+
+def on_term(signum, frame):
+    raise Stop("signal %d" % signum)
+
+
 def main():
     claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
-    plat = "%s %s" % (os.uname().sysname, os.uname().release)
+    plat = "%s %s" % (PLATFORM, os.uname().release)
+    if PLATFORM != os.uname().sysname:
+        plat += " (simulated on %s)" % os.uname().sysname
     print("probe-headers-helper (AB-5981) on %s" % plat)
     if not claude:
         print("OPEN all: no `claude` on PATH and CLAUDE_BIN unset")
@@ -586,27 +794,30 @@ def main():
         ver = subprocess.run([claude, "--version"], capture_output=True,
                              text=True, timeout=30).stdout.strip()
     except Exception as e:
-        print("OPEN all: `%s --version` failed: %s" % (claude, e))
+        print("OPEN all: `claude --version` failed: %s" % e)
         return 2
-    print("claude: %s -> %s" % (claude, os.path.realpath(claude)))
-    print("version: %s" % ver)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+    pr = Probe(claude)
+    real = os.path.realpath(claude)
+    out = []
+    print(privacy("claude: %s -> %s" % (claude, real), pr))
+    print("version: %s" % (ver or "(none printed)"))
     print("shell: SHELL=%s, /bin/sh -> %s" % (
         os.environ.get("SHELL"), os.path.realpath("/bin/sh")))
-
-    pr = Probe(claude)
-    out = []
+    print("failure scenarios: %s" % ("on" if FAILURES else
+                                     "off (macOS; --failures turns them on)"))
+    sys.stdout.flush()
+    starts, after, again, inter_f = {}, {}, None, {}
+    slept = []
+    interrupted = None
     try:
         base = pr.run_p("baseline")
+        vpath = None
+        if os.path.basename(real) != os.path.basename(claude):
+            vpath = pr.run_p("baseline-versions-path", claude=real)
+        untr = pr.run_p("p-untrusted-folder", trusted=False)
         retry = pr.run_p("retry-after-401", call401=1)
-        # Five sleeps: keep the session open past the helper's 10 s limit.
-        starts = {w: pr.run_p("start-" + w, seq=w, sleeps=5)
-                  for w in ("fail", "empty", "sleep")}
-        after = {w: pr.run_p("after-401-" + w, seq="ok," + w, call401=1)
-                 for w in ("fail", "empty", "sleep")}
-        # A second call after the failed re-run: does the session recover
-        # by itself once the helper works again?
-        again = pr.run_p("after-401-fail-then-ok", seq="ok,fail,ok",
-                         call401=1, calls=2)
         var_entry = {"type": "http", "url": pr.url + "/mcp", "headers": {
             "Authorization": "Bearer ${AUTOBAHN_SESSION_TOKEN}",
             "X-Probe-Neutral": "${AUTOBAHN_PROBE_VALUE}",
@@ -616,82 +827,202 @@ def main():
             "AUTOBAHN_SESSION_TOKEN": "dummy-probe-session",
             "AUTOBAHN_PROBE_VALUE": "dummy-probe-neutral",
             "ANTHROPIC_AUTH_TOKEN": "dummy-probe-known"})
-        inter_t = pr.run_interactive("interactive-trusted", trusted=True)
+        inter_t = pr.run_interactive("interactive-trusted")
         inter_u = pr.run_interactive("interactive-untrusted", trusted=False,
                                      wait=30)
-        # A sleeping helper from above may still run: give it time to log.
-        time.sleep(max(0, 22 - (time.time() - after["sleep"]["end"])))
-        try:
-            slept = open(os.path.join(pr.dir, "slept.log")).read().split()
-        except FileNotFoundError:
-            slept = []
+        # Interactive, a header the server rejects: at start ("Failed
+        # first connections" on the MCP page), once and for good, and after
+        # a 401, then `/mcp reconnect`. The server answers 401 off /mcp, as
+        # autobahn's does. On Linux none of these wrote a credentials file,
+        # so they run on macOS too.
+        inter_f["start-reject"] = pr.run_interactive(
+            "interactive-start-reject", seq="reject,reject,reject,ok",
+            other401=True, prompt="", wait=40)
+        inter_f["start-reject-always"] = pr.run_interactive(
+            "interactive-start-reject-always", seq="reject", other401=True,
+            prompt="", wait=60)
+        inter_f["after-401-reject"] = pr.run_interactive(
+            "interactive-after-401-reject", seq="ok,reject,ok", call401=1,
+            other401=True, prompt="call the probe tool", reconnect=True,
+            wait=30, watch=25)
+        last_sleep = 0
+        if FAILURES:
+            # Five sleeps: keep the session open past the helper's limit.
+            starts = {w: pr.run_p("start-" + w, seq=w, sleeps=5)
+                      for w in ("fail", "empty", "sleep")}
+            after = {w: pr.run_p("after-401-" + w, seq="ok," + w, call401=1)
+                     for w in ("fail", "empty", "sleep")}
+            last_sleep = after["sleep"]["end"]
+            # A second call after the failed re-run: does the session
+            # recover by itself once the helper works again?
+            again = pr.run_p("after-401-fail-then-ok", seq="ok,fail,ok",
+                             call401=1, calls=2)
+            # Interactive, a failing helper at start, and after a 401.
+            inter_f["start-fail"] = pr.run_interactive(
+                "interactive-start-fail", seq="fail,ok", other401=True,
+                prompt="", wait=40)
+            inter_f["after-401-fail"] = pr.run_interactive(
+                "interactive-after-401-fail", seq="ok,fail,ok", call401=1,
+                other401=True, prompt="call the probe tool", reconnect=True,
+                wait=30, watch=25)
+            # A sleeping helper from above may still run: give it time.
+            if any(x["head"].get("what") == "sleep" for r in
+                   list(starts.values()) + list(after.values())
+                   for x in r["helper"]):
+                time.sleep(max(0, 22 - (time.time() - last_sleep)))
+            try:
+                slept = open(os.path.join(pr.dir, "slept.log")).read() \
+                    .splitlines()
+            except FileNotFoundError:
+                slept = []
+    except (KeyboardInterrupt, Stop) as e:
+        interrupted = e
     finally:
         pr.close()
+    if interrupted is not None:
+        print("interrupted (%s): every process group started was killed "
+              "and the temp dir removed" % (interrupted or "Ctrl-C"))
+        return 130
 
     # 1. Trust prompt.
     prompt_words = re.compile(r"trust|headersHelper|approve|Allow", re.I)
 
-    def inter_desc(r):
-        words = sorted({m.group(0).lower() for m in
-                        prompt_words.finditer(r["screen"])})
-        return "helper ran %d time(s); screen words %s" % (
-            len(r["helper"]), words or "none")
-    f1 = []
-    f1.append("claude -p: %s" % describe(base))
-    f1.append("interactive, folder trusted: %s" % inter_desc(inter_t))
-    f1.append("interactive, folder not trusted: before answering the folder "
-              "trust dialog: helper ran %s time(s); after 'Yes, I trust this "
-              "folder': %s" % (inter_u["runs_before_answer"],
-                               inter_desc(inter_u)))
-    ok_p = bool(base["helper"]) and base["rc"] == 0
-    ok_i = bool(inter_t["helper"])
-    out.append(("1. user-scope http entry runs headersHelper without a trust "
-                "prompt", "FOUND" if ok_p and ok_i else "OPEN", f1))
+    def words(r):
+        return sorted({m.group(0).lower() for m in
+                       prompt_words.finditer(r["screen"])}) or "none"
+    f1 = ["claude -p, folder trusted: %s" % describe(base),
+          "claude -p, folder not trusted: %s" % describe(untr),
+          "interactive, folder trusted: helper ran %d time(s); screen "
+          "words %s" % (len(inter_t["helper"]), words(inter_t))]
+    if inter_u["answered"]:
+        f1.append("interactive, folder not trusted: while the folder trust "
+                  "dialog was on screen (8 s): helper ran %d time(s); after "
+                  "'Yes, I trust this folder': helper ran %d time(s) in "
+                  "all; screen words %s" % (
+                      inter_u["runs_before_answer"],
+                      len(inter_u["helper"]), words(inter_u)))
+    else:
+        f1.append("interactive, folder not trusted: the folder trust dialog "
+                  "was not seen; helper ran %d time(s)" %
+                  len(inter_u["helper"]))
+    miss = []
+    tool = [x for x in base["log"] if x["kind"] == "api"
+            and "tool_result" in x]
+    if not (base["helper"] and base["rc"] == 0 and tool
+            and not tool[-1].get("is_error")):
+        miss.append("baseline (-p) did not run the helper and call the tool")
+    if not untr["helper"]:
+        miss.append("-p in a folder not trusted did not run the helper")
+    if not inter_t["helper"] or words(inter_t) != "none":
+        miss.append("interactive-trusted: helper did not run, or the screen "
+                    "showed a prompt word")
+    if not inter_u["answered"] or not inter_u["helper"]:
+        miss.append("interactive-untrusted: trust dialog not answered or "
+                    "helper not run after it")
+    out.append(("1. a user-scope http entry runs headersHelper without a "
+                "trust prompt of its own (the folder trust dialog gates it "
+                "interactively only)", miss, f1))
 
     # 2. Process chain.
     f2 = []
-    st2 = "OPEN"
-    if base["helper"]:
-        procs = base["helper"][0]["procs"]
+    miss = []
+
+    def chain(res, label):
+        if not res or not res["helper"]:
+            f2.append("%s: the helper did not run" % label)
+            return None
+        procs = res["helper"][0]["procs"]
+        f2.append("%s:" % label)
         for p in procs:
-            f2.append("pid %s ppid %s name=%s argv0=%s exe=%s" % (
-                p["pid"], p["ppid"], p["name"], p["argv0"], p["exe"]))
+            f2.append("  pid %s ppid %s name=%s argv0=%s exe=%s%s" % (
+                p["pid"], p["ppid"], p["name"], p["argv0"], p["exe"],
+                " (this script; the chain stops here)"
+                if p["pid"] == str(os.getpid()) else ""))
         s = session_of(procs)
         if s:
             ok = s["name"] == "claude" or \
                 os.path.basename(s["argv0"]) == "claude"
-            f2.append("nearest non-shell ancestor: pid %s name=%s argv0=%s "
-                      "exe file name=%s; name or argv0 is claude: %s" % (
-                          s["pid"], s["name"], s["argv0"],
-                          os.path.basename(s["exe"]), ok))
-            st2 = "FOUND"
-        if inter_t["helper"]:
-            s = session_of(inter_t["helper"][0]["procs"])
-            chain = " <- ".join("%s(%s)" % (p["name"], p["pid"]) for p in
-                                inter_t["helper"][0]["procs"][:4])
-            f2.append("interactive: %s; nearest non-shell ancestor %s" % (
-                chain, s and "%s argv0=%s" % (s["name"], s["argv0"])))
-    else:
-        f2.append("the helper did not run")
-    out.append(("2. process chain from the helper to claude", st2, f2))
+            f2.append("  nearest ancestor not a shell: pid %s name=%s "
+                      "argv0=%s exe file name=%s; name or argv0 is claude: "
+                      "%s" % (s["pid"], s["name"], s["argv0"],
+                              os.path.basename(s["exe"]), ok))
+            return ok
+        return None
+    if not chain(base, "claude -p, started as %s" % claude):
+        miss.append("baseline: no chain up to a process named claude")
+    if vpath is not None:
+        chain(vpath, "claude -p, started by its versions path")
+    if inter_t["helper"]:
+        s = session_of(inter_t["helper"][0]["procs"])
+        f2.append("interactive: %s; nearest ancestor not a shell: %s" % (
+            " <- ".join("%s(%s)" % (p["name"], p["pid"]) for p in
+                        inter_t["helper"][0]["procs"][:3]),
+            s and "%s argv0=%s" % (s["name"], s["argv0"])))
+    out.append(("2. the process chain from the helper reaches claude, named "
+                "claude", miss, f2))
 
     # 3. Failures.
     f3 = ["401 then good helper (smoke): %s" % describe(retry)]
-    for w, r in starts.items():
-        f3.append("at start, helper %s: %s" % (w, describe(r)))
-    for w, r in after.items():
-        f3.append("after a 401, helper %s: %s" % (w, describe(r)))
-    f3.append("after a 401, helper fail, then a second call with the helper "
-              "good again: %s" % describe(again))
-    f3.append("helpers that slept 20 s and were not killed at the limit: %d "
-              "(of %d started)" % (len([x for x in slept if x.startswith("n=")]),
-                                   2))
-    out.append(("3. helper exits non-zero, prints nothing or times out",
-                "FOUND", f3))
+    miss = []
+    if not FAILURES:
+        miss.append("the fail, empty and sleep scenarios are not run on "
+                    "macOS by default, they write to the keychain "
+                    "(--failures runs them)")
+    else:
+        for w, r in starts.items():
+            f3.append("-p, at start, helper %s: %s" % (w, describe(r)))
+            if len(r["helper"]) != 1 or "None" not in auth_seen(r):
+                miss.append("start-%s: helper runs %d, header-less request "
+                            "%s" % (w, len(r["helper"]),
+                                    "None" in auth_seen(r)))
+        for w, r in after.items():
+            f3.append("-p, after a 401, helper %s: %s" % (w, describe(r)))
+            whats = [x["head"].get("what") for x in r["helper"]]
+            err = [x for x in r["log"] if x["kind"] == "api"
+                   and "tool_result" in x]
+            if whats != ["ok", w] or not err or not err[-1].get("is_error"):
+                miss.append("after-401-%s: helper ran %s, tool result %s" % (
+                    w, ",".join(map(str, whats)) or "never",
+                    "error" if err and err[-1].get("is_error") else
+                    "not an error or none"))
+        f3.append("-p, after a 401, helper fail, then a second call with the "
+                  "helper good again: %s" % describe(again))
+        ncalls = len([x for x in again["log"] if x["kind"] == "api"
+                      and "tool_result" in x])
+        if ncalls != 2:
+            miss.append("after-401-fail-then-ok: %d tool call(s), not 2"
+                        % ncalls)
+        killed = [r["name"] for r in list(starts.values()) +
+                  list(after.values()) + [again] if r["killed"]]
+        if killed:
+            miss.append("killed at 90 s: %s" % ", ".join(killed))
+        nsleep = sum(1 for r in list(starts.values()) + list(after.values())
+                     for x in r["helper"] if x["head"].get("what") == "sleep")
+        nslept = len([x for x in slept if x.startswith("slept-through")])
+        f3.append("helpers that slept 20 s and ran to their end although "
+                  "the limit is 10 s: %d of %d started" % (nslept, nsleep))
+        if nsleep == 0:
+            miss.append("no sleeping helper ran")
+        if not inter_f["start-fail"]["helper"]:
+            miss.append("interactive-start-fail: helper did not run")
+    for k, r in inter_f.items():
+        f3.append("interactive, %s: %s" % (k, inter_desc(r)))
+    for k in ("start-reject", "start-reject-always"):
+        if len(inter_f[k]["helper"]) < 2:
+            miss.append("interactive-%s: helper ran %d time(s)"
+                        % (k, len(inter_f[k]["helper"])))
+    for k in [k for k in inter_f if k.startswith("after-401-")]:
+        r = inter_f[k]
+        if not r["typed"] or not any(
+                x["kind"] == "mcp-401" and x["method"] == "tools/call"
+                for x in r["log"]):
+            miss.append("interactive-%s: no tool call got its 401" % k)
+    out.append(("3. what a session does when the helper exits non-zero, "
+                "prints nothing, times out or is rejected", miss, f3))
 
     # 4. ${VAR}.
     f4 = []
-    st4 = "OPEN"
+    miss = []
     calls = [r for r in var["log"] if r["kind"] == "mcp"]
     if calls:
         c = calls[0]
@@ -699,16 +1030,17 @@ def main():
                   % c.get("auth"))
         for k, v in sorted(c.get("probe", {}).items()):
             f4.append("%s: %r" % (k, v))
-        f4.append(describe(var))
-        st4 = "FOUND"
+        if c.get("auth") != "Bearer dummy-probe-session":
+            miss.append("the Authorization header was not expanded")
     else:
-        f4.append("no request reached the server: " + describe(var))
-    out.append(("4. ${VAR} with a name of our own in a user-scope entry's "
-                "headers", st4, f4))
+        miss.append("no request reached the server")
+    f4.append(describe(var))
+    out.append(("4. ${VAR} with a name of our own expands in a user-scope "
+                "entry's headers", miss, f4))
 
     # 5. Environment.
     f5 = []
-    st5 = "OPEN"
+    miss = []
     if base["helper"]:
         names = set(base["helper"][0]["env"])
         for n in ("AUTOBAHN_TOKEN_FILE", "AUTOBAHN_TOKEN", "PROBE_PLAIN_VAR",
@@ -725,14 +1057,29 @@ def main():
         f5.append("helper cwd: %s (config dir %s)" % (
             base["helper"][0]["head"].get("cwd"), "is" if
             base["helper"][0]["head"].get("cwd") == pr.cfg else "is not"))
-        st5 = "FOUND"
-    out.append(("5. the helper inherits the session's environment", st5, f5))
+        if "AUTOBAHN_TOKEN_FILE" not in names:
+            miss.append("AUTOBAHN_TOKEN_FILE is absent in the helper")
+    else:
+        miss.append("the helper did not run")
+    out.append(("5. the helper inherits the session's environment, "
+                "AUTOBAHN_TOKEN_FILE included", miss, f5))
 
     print()
-    for title, st, lines in out:
-        print("%s: %s" % (st, title))
+    for title, miss, lines in out:
+        if miss:
+            print("OPEN: %s" % title)
+            print("    open because: %s" % "; ".join(miss))
+        else:
+            print("FOUND: %s" % title)
         for line in lines:
-            print("    " + line)
+            print(privacy("    " + line, pr))
+    print()
+    if pr.creds:
+        print("credentials files left in the throwaway profile (removed):")
+        for name, path in pr.creds:
+            print(privacy("    %s: %s" % (name, path), pr))
+    else:
+        print("credentials files left in the throwaway profile: none")
     return 0
 
 
