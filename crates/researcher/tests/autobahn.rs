@@ -3662,7 +3662,9 @@ fn failures_of_one_paper_or_project_skip_only_their_pairs() {
         f.reject_papers.insert("2612.00001".into());
     }
     let r = post_at(&s, &fake, &p, minutes(0));
-    assert_eq!((r.stopped, r.failed), (false, 6));
+    // telemetry waits on scheduler's row in SCHED, tried a moment ago; its
+    // retry 30 minutes later fails as the others do.
+    assert_eq!((r.stopped, r.failed, r.waiting), (false, 5, 1), "{r:?}");
     {
         let mut f = fake.state.lock().unwrap();
         f.fail_create = false;
