@@ -10536,7 +10536,10 @@ async fn a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches() {
     // The job pushed task/web-1 again; delete it from this checkout, which
     // takes the remote-tracking ref and its reflog with it.
     let pushed = job.code.clone().expect("the job's code").commit;
-    git(&s.repo, &["push", "--quiet", "origin", "--delete", "task/web-1"]);
+    git(
+        &s.repo,
+        &["push", "--quiet", "origin", "--delete", "task/web-1"],
+    );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
@@ -10646,7 +10649,12 @@ probe
     let handoff = record_handoff(&s, remote, &foreign).await;
     let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
     let msg = format!("{err:#}");
-    for want in [handoff.as_str(), foreign.as_str(), remote, "shares no history"] {
+    for want in [
+        handoff.as_str(),
+        foreign.as_str(),
+        remote,
+        "shares no history",
+    ] {
         assert!(msg.contains(want), "{want:?} not in {msg}");
     }
 }
