@@ -497,7 +497,9 @@ async fn task_now(tracker: &Tracker, task: &str) -> Result<Value> {
 }
 
 fn closed(task: &Value) -> bool {
-    matches!(task["state"].as_str(), Some("done" | "canceled"))
+    task["state"]
+        .as_str()
+        .is_some_and(autobahn_types::task_state_closed)
 }
 
 // ---------------------------------------------------------------------------

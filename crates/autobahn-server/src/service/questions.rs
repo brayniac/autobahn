@@ -582,7 +582,7 @@ impl Service {
         let mut tx = self.write_tx().await?;
         let t = find_task(&mut tx, actor, task).await?;
         actor.check_job_task(&t)?;
-        if matches!(t.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&t.state) {
             return Err(Error::Conflict(format!(
                 "{} is {}; ask on an open task",
                 t.reference, t.state
@@ -922,11 +922,13 @@ impl Service {
              JOIN projects p ON p.id = t.project_id \
              JOIN task_labels l ON l.task_id = t.id AND l.label = ",
         );
-        qb.push_bind(NEEDS_OWNER_LABEL).push(
-            " WHERE t.state NOT IN ('done', 'canceled') AND p.merged_into IS NULL \
+        qb.push_bind(NEEDS_OWNER_LABEL).push(concat!(
+            " WHERE t.state NOT IN ",
+            closed_task_states!(),
+            " AND p.merged_into IS NULL \
                  AND NOT EXISTS (SELECT 1 FROM owner_questions q \
                      WHERE q.task_id = t.id AND q.state = 'open')",
-        );
+        ));
         super::push_visible(&mut qb, actor, "p.customer_id");
         qb.push(" ORDER BY t.updated_at DESC, t.id DESC");
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)

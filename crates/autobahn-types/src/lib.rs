@@ -65,6 +65,49 @@ impl TaskState {
             TaskState::Canceled => "canceled",
         }
     }
+
+    /// Every state, in the order of the lifecycle. A test checks it against
+    /// the serde names, so a state added to the enum and not here fails.
+    pub const ALL: [TaskState; 7] = [
+        TaskState::Backlog,
+        TaskState::Ready,
+        TaskState::InProgress,
+        TaskState::Review,
+        TaskState::Blocked,
+        TaskState::Done,
+        TaskState::Canceled,
+    ];
+
+    /// The state whose name is `s`, or None for a name this build does not
+    /// know.
+    pub fn parse(s: &str) -> Option<Self> {
+        TaskState::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// Whether a task in this state is closed: nothing more is done on it
+    /// until someone reopens it. Every "is this task open" check in the
+    /// workspace goes through this or [`task_state_closed`] (AB-5331). The
+    /// match names every state, so a new one does not compile until it is
+    /// classified here.
+    pub fn is_closed(self) -> bool {
+        match self {
+            TaskState::Done | TaskState::Canceled => true,
+            TaskState::Backlog
+            | TaskState::Ready
+            | TaskState::InProgress
+            | TaskState::Review
+            | TaskState::Blocked => false,
+        }
+    }
+}
+
+/// Whether the task state named `s`, as the server stores and returns it,
+/// is closed ([`TaskState::is_closed`]). A name this build does not know is
+/// open, as every such check treated it before AB-5331: a newer server's
+/// state is not taken for a closed one, so the caller does not skip work on
+/// a task that may still want it.
+pub fn task_state_closed(s: &str) -> bool {
+    TaskState::parse(s).is_some_and(TaskState::is_closed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -337,6 +380,13 @@ impl AttemptOutcome {
             AttemptOutcome::Failed => "failed",
         }
     }
+
+    /// The outcome named `s`, or None for a name this build does not know.
+    pub fn parse(s: &str) -> Option<Self> {
+        [AttemptOutcome::Succeeded, AttemptOutcome::Failed]
+            .into_iter()
+            .find(|o| o.as_str() == s)
+    }
 }
 
 /// One headless worker run on a task, as autobahn-client records it when
@@ -545,6 +595,13 @@ impl Verdict {
             Verdict::Accept => "accept",
             Verdict::Reject => "reject",
         }
+    }
+
+    /// The verdict named `s`, or None for a name this build does not know.
+    pub fn parse(s: &str) -> Option<Self> {
+        [Verdict::Accept, Verdict::Reject]
+            .into_iter()
+            .find(|v| v.as_str() == s)
     }
 }
 
@@ -759,6 +816,47 @@ pub fn redact_repo_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AB-5331: `TaskState::ALL` holds every state the enum has. The
+    /// schema's list comes from the derive, so a state added to the enum
+    /// and not to `ALL` fails here.
+    #[test]
+    fn all_task_states_are_listed() {
+        let schema = serde_json::to_value(schemars::schema_for!(TaskState)).unwrap();
+        let names: Vec<&str> = schema["enum"]
+            .as_array()
+            .expect("TaskState's schema lists its names")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let all: Vec<&str> = TaskState::ALL.iter().map(|s| s.as_str()).collect();
+        assert_eq!(all, names);
+        for s in TaskState::ALL {
+            assert_eq!(
+                serde_json::to_value(s).unwrap(),
+                serde_json::json!(s.as_str())
+            );
+            assert_eq!(TaskState::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(TaskState::parse("archived"), None);
+    }
+
+    /// AB-5331: done and canceled are closed and nothing else is; a name
+    /// this build does not know counts as open.
+    #[test]
+    fn closed_task_states() {
+        let closed: Vec<&str> = TaskState::ALL
+            .into_iter()
+            .filter(|s| s.is_closed())
+            .map(TaskState::as_str)
+            .collect();
+        assert_eq!(closed, ["done", "canceled"]);
+        for s in TaskState::ALL {
+            assert_eq!(task_state_closed(s.as_str()), s.is_closed());
+        }
+        assert!(!task_state_closed("archived"));
+        assert!(!task_state_closed(""));
+    }
 
     /// AB-5332: a text is cut by characters, not bytes, and cutting a cut
     /// text again changes nothing.

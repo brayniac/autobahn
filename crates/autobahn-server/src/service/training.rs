@@ -16,13 +16,14 @@ use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, validate_agent, validate_code};
+use super::stored::{listed, stored, stored_or_warn};
 use super::tasks::scope;
 use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
-    HandoffReview, NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource,
-    Verdict, session_id, ts,
+    HandoffReview, NewAttempt, NewReview, Project, Review, Selection, SiblingRef, SlotState,
+    TextSource, Verdict, session_id, ts,
 };
 use crate::usage::Usage;
 
@@ -91,7 +92,9 @@ struct AttemptRow {
 }
 
 impl AttemptRow {
-    fn into_attempt(self, reviews: Vec<Review>) -> Attempt {
+    /// The attempt; an unknown outcome is an error (`super::stored`).
+    fn into_attempt(self, reviews: Vec<Review>) -> Result<Attempt> {
+        let outcome = stored(|| format!("attempt {}", self.id), &self.outcome)?;
         let code = match (self.repo, self.commit_sha) {
             (Some(repo), Some(commit)) => Some(CodeRef {
                 repo,
@@ -100,7 +103,7 @@ impl AttemptRow {
             }),
             _ => None,
         };
-        Attempt {
+        Ok(Attempt {
             id: self.id,
             task: self.task,
             recorded_by: self.recorded_by,
@@ -111,7 +114,7 @@ impl AttemptRow {
                 machine: self.machine,
             },
             worker: self.worker,
-            outcome: parse_outcome(&self.outcome),
+            outcome,
             error: self.error,
             base_commit: self.base_commit,
             code,
@@ -135,7 +138,7 @@ impl AttemptRow {
                 .and_then(MemoryFetchStatus::parse),
             created_at: ts::fmt(self.created_at),
             reviews,
-        }
+        })
     }
 }
 
@@ -164,8 +167,11 @@ struct ReviewRow {
     created_at: i64,
 }
 
-impl From<ReviewRow> for Review {
-    fn from(r: ReviewRow) -> Self {
+impl ReviewRow {
+    /// The review; an unknown verdict is an error (`super::stored`).
+    fn into_review(self) -> Result<Review> {
+        let r = self;
+        let verdict = stored(|| format!("review {}", r.id), &r.verdict)?;
         let usage = Usage {
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
@@ -175,7 +181,7 @@ impl From<ReviewRow> for Review {
             api_ms: r.api_ms,
             cost_usd: r.cost_usd,
         };
-        Review {
+        Ok(Review {
             usage: (usage != Usage::default()).then_some(usage),
             id: r.id,
             attempt: r.attempt_id,
@@ -185,11 +191,7 @@ impl From<ReviewRow> for Review {
                 model: r.model,
                 ..Default::default()
             }),
-            verdict: if r.verdict == "accept" {
-                Verdict::Accept
-            } else {
-                Verdict::Reject
-            },
+            verdict,
             findings: serde_json::from_str(&r.findings).unwrap_or_default(),
             claims: serde_json::from_str(&r.claims).unwrap_or_default(),
             corrected_handoff: r.corrected_handoff,
@@ -201,7 +203,7 @@ impl From<ReviewRow> for Review {
             prompt_template: r.prompt_template,
             prompt_template_version: r.prompt_template_version,
             created_at: ts::fmt(r.created_at),
-        }
+        })
     }
 }
 
@@ -382,15 +384,20 @@ async fn handoff_step(
         .push(TRUSTED_REVIEW)
         .push(" ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1");
     let row: Option<ReviewRow> = qb.build_query_as().fetch_optional(&mut *conn).await?;
+    // An unknown verdict or outcome stops the walk with no review: the
+    // handoff is shown without one, with a warning (AB-5331).
     if let Some(r) = row {
-        return Ok(HandoffStep::Review(Box::new(bounded_review(
-            attempt,
-            attempt_commit,
-            r.into(),
-        ))));
+        return Ok(match listed(r.into_review())? {
+            Some(r) => HandoffStep::Review(Box::new(bounded_review(attempt, attempt_commit, r))),
+            None => HandoffStep::Stop,
+        });
     }
-    let unjudged = parse_outcome(&outcome) == AttemptOutcome::Succeeded
-        && !parked(conn, task_id, &id, &body).await?;
+    let Some(outcome) = stored_or_warn::<AttemptOutcome>(|| format!("attempt {id}"), &outcome)
+    else {
+        return Ok(HandoffStep::Stop);
+    };
+    let unjudged =
+        outcome == AttemptOutcome::Succeeded && !parked(conn, task_id, &id, &body).await?;
     Ok(if unjudged {
         HandoffStep::Stop
     } else {
@@ -477,21 +484,9 @@ pub(crate) async fn review_attempt_verdict(
         .push(TRUSTED_REVIEW)
         .push(" ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1");
     let v: Option<String> = qb.build_query_scalar().fetch_optional(&mut *conn).await?;
-    Ok(v.map(|v| {
-        if v == "accept" {
-            Verdict::Accept
-        } else {
-            Verdict::Reject
-        }
-    }))
-}
-
-fn parse_outcome(s: &str) -> AttemptOutcome {
-    if s == "succeeded" {
-        AttemptOutcome::Succeeded
-    } else {
-        AttemptOutcome::Failed
-    }
+    // An unknown verdict leaves the hit without one, with a warning
+    // (AB-5331).
+    Ok(v.and_then(|v| stored_or_warn(|| format!("a review of the attempt of {review_id}"), &v)))
 }
 
 fn check_size(name: &str, v: &str, max: usize) -> Result<()> {
@@ -1105,11 +1100,16 @@ impl Service {
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| Error::NotFound(format!("attempt {id}")))?;
-        let reviews = self.reviews_of(&[id.to_string()]).await?;
-        Ok(row.into_attempt(reviews))
+        let reviews = self
+            .reviews_of(&[id.to_string()])
+            .await?
+            .into_iter()
+            .map(ReviewRow::into_review)
+            .collect::<Result<_>>()?;
+        row.into_attempt(reviews)
     }
 
-    async fn reviews_of(&self, attempt_ids: &[String]) -> Result<Vec<Review>> {
+    async fn reviews_of(&self, attempt_ids: &[String]) -> Result<Vec<ReviewRow>> {
         let mut out = Vec::new();
         for chunk in attempt_ids.chunks(IDS_PER_QUERY) {
             let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
@@ -1120,7 +1120,7 @@ impl Service {
             }
             qb.push(") ORDER BY r.created_at ASC, r.id ASC");
             let rows: Vec<ReviewRow> = qb.build_query_as().fetch_all(&self.pool).await?;
-            out.extend(rows.into_iter().map(Review::from));
+            out.extend(rows);
         }
         Ok(out)
     }
@@ -1134,14 +1134,18 @@ impl Service {
             .push(" ORDER BY a.created_at DESC, a.id DESC LIMIT 100");
         let rows: Vec<AttemptRow> = qb.build_query_as().fetch_all(&self.pool).await?;
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let mut reviews = self.reviews_of(&ids).await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.id).collect();
-                r.into_attempt(mine)
-            })
-            .collect())
+        // An unknown verdict leaves the review out, and an unknown outcome
+        // the attempt, with a warning (AB-5331).
+        let mut reviews = Vec::new();
+        for r in self.reviews_of(&ids).await? {
+            reviews.extend(listed(r.into_review())?);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.id).collect();
+            out.extend(listed(r.into_attempt(mine))?);
+        }
+        Ok(out)
     }
 
     /// Record a review of `attempt`, one of `reference`'s attempts. An
@@ -1420,7 +1424,7 @@ impl Service {
                 .await
                 .map_err(Error::from),
         )?;
-        Ok(row.into())
+        row.into_review()
     }
 
     /// Set a customer's training default. CLI only, so no agent can change
@@ -1623,18 +1627,30 @@ impl Service {
         .fetch_all(&self.pool)
         .await?;
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let mut reviews = self.reviews_of(&ids).await?;
+        // The export refuses an unknown outcome, verdict or slot state
+        // rather than export a guess (AB-5331).
+        let mut reviews: Vec<Review> = self
+            .reviews_of(&ids)
+            .await?
+            .into_iter()
+            .map(ReviewRow::into_review)
+            .collect::<Result<_>>()?;
         // Decompressed here, so a caller gets the text as it was recorded.
         rows.into_iter()
             .map(|r| {
                 let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.id).collect();
+                let of = || format!("attempt {}", r.id);
+                let outcome = stored(of, &r.outcome)?;
+                if let Some(st) = &r.slot_state {
+                    stored::<SlotState>(of, st)?;
+                }
                 Ok(TrainingAttempt {
                     id: r.id,
                     task: r.task,
                     customer: r.customer,
                     agent: r.agent,
                     model: r.model,
-                    outcome: parse_outcome(&r.outcome),
+                    outcome,
                     prompt: r.prompt,
                     prompt_sha256: r.prompt_sha256,
                     prompt_sources: serde_json::from_str(&r.prompt_sources).unwrap_or_default(),
@@ -1699,7 +1715,7 @@ impl Service {
         for r in rows {
             let selection = super::selections::newest_selection(&mut conn, &r.id).await?;
             out.push(TrainingGroup {
-                state: GroupState::parse(&r.state).unwrap_or(GroupState::Open),
+                state: stored(|| format!("group {}", r.id), &r.state)?,
                 id: r.id,
                 project: r.project,
                 task: r.task,

@@ -17,8 +17,11 @@ use crate::model::{
 };
 
 /// `open_tasks` leaves out open proposed tasks, which wait in the inbox.
-pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.repos, p.status, \
-    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled') AND t.proposed = 0) AS open_tasks, \
+pub(super) const PROJECT_SELECT: &str = concat!(
+    "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.repos, p.status, \
+    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ",
+    closed_task_states!(),
+    " AND t.proposed = 0) AS open_tasks, \
     p.created_at, p.updated_at, \
     COALESCE(p.training, c.training_opt_in) != 0 AS training, \
     CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source, \
@@ -26,7 +29,8 @@ pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key,
     'requires', json(p.lead_requires), \
     'allow_merge', json(CASE WHEN p.lead_allow_merge THEN 'true' ELSE 'false' END), \
     'allow_release', json(CASE WHEN p.lead_allow_release THEN 'true' ELSE 'false' END)) AS lead \
-    FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
+    FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1"
+);
 
 /// Push a condition matching the project whose current key, or one of whose
 /// former keys (project_key_aliases), is `key`. `key` must be upper-case.

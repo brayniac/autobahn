@@ -393,7 +393,7 @@ impl Service {
         let projects = self.scope_projects(actor, &keys).await?;
         let now = self.clock.now();
         let mut items: Vec<AttentionItem> = Vec::new();
-        let open = "t.state NOT IN ('done', 'canceled')";
+        let open = concat!("t.state NOT IN ", closed_task_states!());
 
         let sel = format!("{TASK_COLS}, t.updated_at AS since, NULL AS extra{TASK_FROM}");
         let cond = format!("t.state = 'review' AND {LEADS_OFF}");

@@ -1,6 +1,18 @@
 //! The service layer. The MCP server and the HTTP API both call these methods;
 //! every access check and every event write happens here.
 
+/// The closed task states as an SQL list, `('done', 'canceled')`: the SQL
+/// form of [`autobahn_types::TaskState::is_closed`]. Every SQL "is this task
+/// open" test is written `t.state NOT IN ` followed by this (AB-5331). It is
+/// a macro, not a const, so a `concat!` can take it; it is defined before
+/// the modules so that each can use it. A test checks it against
+/// `TaskState`.
+macro_rules! closed_task_states {
+    () => {
+        "('done', 'canceled')"
+    };
+}
+
 pub mod accounting;
 mod attention;
 mod auth;
@@ -29,6 +41,7 @@ pub mod roles;
 pub mod scorecard;
 mod selections;
 pub mod stage;
+mod stored;
 pub mod stuck;
 mod tasks;
 pub mod token_holders;
@@ -96,7 +109,14 @@ const EVENT_SELECT: &str = "SELECT e.id, e.at, an.display AS actor, e.kind, c.sl
 /// SQL condition, over a task aliased `t`, for an open proposed task: one
 /// waiting in the inbox for `accept_task` or a decline. A declined task keeps
 /// `proposed = 1` in `canceled` and is not open.
-pub(crate) const OPEN_PROPOSED: &str = "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled'))";
+/// [`closed_task_states!`] as a const, for `format!`.
+pub(crate) const CLOSED_TASK_STATES: &str = closed_task_states!();
+
+pub(crate) const OPEN_PROPOSED: &str = concat!(
+    "(t.proposed = 1 AND t.state NOT IN ",
+    closed_task_states!(),
+    ")"
+);
 
 /// The research-flag label as a literal, so [`OPEN_FLAG`] can be built from
 /// it with `concat!`.
@@ -121,7 +141,9 @@ pub const RESEARCH_FLAG_LABEL: &str = research_flag_label!();
 /// declines or changes priority, state, assignee or workstream is not a
 /// text edit.
 pub(crate) const OPEN_FLAG: &str = concat!(
-    "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled') ",
+    "(t.proposed = 1 AND t.state NOT IN ",
+    closed_task_states!(),
+    " ",
     "AND EXISTS (SELECT 1 FROM task_labels fl WHERE fl.task_id = t.id AND fl.label = '",
     research_flag_label!(),
     "') AND t.created_by IN (SELECT id FROM actors WHERE files_flags = 1) ",
@@ -329,5 +351,22 @@ pub(crate) fn unique_to_conflict(e: sqlx::Error, msg: impl FnOnce() -> String) -
     match &e {
         sqlx::Error::Database(db) if db.is_unique_violation() => Error::Conflict(msg()),
         _ => Error::Db(e),
+    }
+}
+
+#[cfg(test)]
+mod closed_states_tests {
+    use autobahn_types::TaskState;
+
+    /// AB-5331: the SQL list of closed states names the states
+    /// `TaskState::is_closed` calls closed, no more and no fewer.
+    #[test]
+    fn the_sql_list_is_the_closed_states() {
+        let closed: Vec<String> = TaskState::ALL
+            .into_iter()
+            .filter(|s| s.is_closed())
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect();
+        assert_eq!(closed_task_states!(), format!("({})", closed.join(", ")));
     }
 }

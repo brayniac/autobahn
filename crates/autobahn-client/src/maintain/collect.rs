@@ -895,7 +895,7 @@ fn branches(
             .as_deref()
             .and_then(|r| input.tasks.iter().find(|t| t.reference == r));
         let mut reason = match task {
-            Some(t) if t.state == "done" || t.state == "canceled" => {
+            Some(t) if autobahn_types::task_state_closed(&t.state) => {
                 Some(format!("task {} is {}", t.reference, t.state))
             }
             _ => None,

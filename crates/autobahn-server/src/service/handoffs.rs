@@ -356,7 +356,7 @@ impl Service {
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &id).await?;
         actor.check_job_task(&task)?;
-        if matches!(task.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&task.state) {
             return Err(Error::Conflict(format!(
                 "{} is {}; a closed task takes no handoff. Reopen it with update_task",
                 task.reference, task.state

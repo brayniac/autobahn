@@ -259,7 +259,10 @@ fn reject(p: &Path) {
 pub fn refusal(detail: &Value, me: &str, session: Option<&str>, release: bool) -> Option<String> {
     let t = &detail["task"];
     let reference = t["ref"].as_str().unwrap_or("the task");
-    if let Some(state @ ("done" | "canceled")) = t["state"].as_str() {
+    if let Some(state) = t["state"]
+        .as_str()
+        .filter(|s| autobahn_types::task_state_closed(s))
+    {
         return Some(format!(
             "{reference} is {state}; a closed task takes no handoff"
         ));
@@ -306,7 +309,9 @@ pub fn lapsed_release(detail: &Value, me: &str) -> bool {
         .as_array()
         .and_then(|h| h.iter().rev().find(|e| e["kind"] == "task_claimed"))
         .and_then(|e| e["actor"].as_str());
-    !matches!(t["state"].as_str(), Some("done" | "canceled"))
+    !t["state"]
+        .as_str()
+        .is_some_and(autobahn_types::task_state_closed)
         && t["lease_holder"].is_null()
         && last_claimant == Some(me)
 }

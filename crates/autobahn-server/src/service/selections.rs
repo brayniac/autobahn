@@ -12,12 +12,13 @@ use super::groups::{
     next_step_after_newer_group, visible_group,
 };
 use super::handoffs::{Body, MAX_HANDOFF_BYTES, check_len, insert_handoff};
+use super::stored::{listed, stored};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{
     Actor, AgentInfo, AttemptOutcome, CodeRef, Group, GroupAttempt, GroupDetail, GroupState,
-    NewHandoff, Selection, SelectionAck, SiblingRef, Task, Verdict, ts,
+    NewHandoff, Selection, SelectionAck, SiblingRef, SlotState, Task, Verdict, ts,
 };
 
 /// Largest selection reason, in bytes.
@@ -97,8 +98,12 @@ impl AttemptRow {
 }
 
 /// The group's attempts, by slot, each with its newest review's verdict.
+/// An unknown outcome, slot state or verdict is an error
+/// (`super::stored`): a selection, and `get_group` that a selection is made
+/// from, would otherwise rank a new verdict as a reject and a new outcome
+/// as a failure.
 async fn group_attempts(conn: &mut SqliteConnection, group_id: &str) -> Result<Vec<AttemptRow>> {
-    Ok(sqlx::query_as(
+    let rows: Vec<AttemptRow> = sqlx::query_as(
         "SELECT a.id, a.job_id, a.worker, a.outcome, a.repo, a.branch, a.commit_sha, \
          a.handoff_id, a.sibling_refs, a.default_branch_commit, j.slot, j.state AS slot_state, j.claimed_at, \
          (SELECT r.verdict FROM reviews r WHERE r.attempt_id = a.id \
@@ -109,7 +114,18 @@ async fn group_attempts(conn: &mut SqliteConnection, group_id: &str) -> Result<V
     )
     .bind(group_id)
     .fetch_all(&mut *conn)
-    .await?)
+    .await?;
+    for a in &rows {
+        let of = || format!("attempt {} of group {group_id}", a.id);
+        stored::<AttemptOutcome>(of, &a.outcome)?;
+        if let Some(st) = &a.slot_state {
+            stored::<SlotState>(of, st)?;
+        }
+        if let Some(v) = &a.verdict {
+            stored::<Verdict>(of, v)?;
+        }
+    }
+    Ok(rows)
 }
 
 /// Whether `actor` claimed a slot of the group or recorded one of its
@@ -346,7 +362,7 @@ async fn check_selectable(
     g: &GroupRow,
     attempts: &[AttemptRow],
 ) -> Result<()> {
-    if matches!(task.state.as_str(), "done" | "canceled") {
+    if autobahn_types::task_state_closed(&task.state) {
         return Err(Error::Conflict(format!(
             "{} is {}; a closed task takes no selection",
             task.reference, task.state
@@ -376,7 +392,7 @@ async fn check_selectable(
             newer.state.as_str()
         )));
     }
-    match g.state() {
+    match g.state()? {
         GroupState::Finished => {}
         GroupState::Abandoned if !attempts.is_empty() => {}
         GroupState::Abandoned => {
@@ -645,8 +661,10 @@ impl Service {
         let mut tx = self.pool.begin().await?;
         let ids: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
         let mut groups = Vec::with_capacity(ids.len());
+        // An unknown group or slot state leaves the group out of the
+        // listing, with a warning (AB-5331).
         for id in ids {
-            groups.push(fetch_group(&mut tx, &id).await?);
+            groups.extend(listed(fetch_group(&mut tx, &id).await)?);
         }
         tx.commit().await?;
         Ok(groups)
@@ -669,13 +687,8 @@ impl Service {
                 } else {
                     AttemptOutcome::Failed
                 },
-                verdict: a.verdict.as_deref().map(|v| {
-                    if v == "accept" {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Reject
-                    }
-                }),
+                // Checked by `group_attempts`.
+                verdict: a.verdict.as_deref().and_then(Verdict::parse),
                 sibling_refs: a
                     .sibling_refs
                     .as_deref()

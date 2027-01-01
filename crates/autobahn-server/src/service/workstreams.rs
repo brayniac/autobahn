@@ -9,12 +9,16 @@ use crate::error::{Error, Result};
 use crate::model::{Actor, Workstream, WorkstreamState};
 
 /// `open_tasks` leaves out open proposed tasks, as the brief's counts do.
-pub(super) const WORKSTREAM_SELECT: &str = "SELECT w.id, p.key AS project, w.slug, w.name, w.goal, \
+pub(super) const WORKSTREAM_SELECT: &str = concat!(
+    "SELECT w.id, p.key AS project, w.slug, w.name, w.goal, \
     w.done_condition, w.state, \
-    (SELECT COUNT(*) FROM tasks t WHERE t.workstream_id = w.id AND t.state NOT IN ('done', 'canceled') AND t.proposed = 0) AS open_tasks, \
+    (SELECT COUNT(*) FROM tasks t WHERE t.workstream_id = w.id AND t.state NOT IN ",
+    closed_task_states!(),
+    " AND t.proposed = 0) AS open_tasks, \
     (SELECT COUNT(*) FROM tasks t WHERE t.workstream_id = w.id AND t.state = 'done') AS done_tasks, \
     w.created_at, w.updated_at \
-    FROM workstreams w JOIN projects p ON p.id = w.project_id WHERE 1=1";
+    FROM workstreams w JOIN projects p ON p.id = w.project_id WHERE 1=1"
+);
 
 /// Order: active, paused, done, then by name.
 pub(super) const WORKSTREAM_ORDER: &str = " ORDER BY CASE w.state WHEN 'active' THEN 0 \

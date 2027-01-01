@@ -1968,7 +1968,7 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         .get("state")
         .and_then(Value::as_str)
         .context("task has no state")?;
-    let closed = matches!(state, "done" | "canceled");
+    let closed = autobahn_types::task_state_closed(state);
     if !closed && task.get("proposed").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }

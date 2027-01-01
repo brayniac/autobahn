@@ -13,6 +13,7 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 
 use super::handoffs::{check_len, validate_code};
+use super::stored::{listed, stored};
 use super::tasks::{fetch_task, scope};
 use super::{Service, unique_to_conflict};
 use crate::error::{Error, Result};
@@ -71,8 +72,9 @@ pub(crate) struct GroupRow {
 }
 
 impl GroupRow {
-    pub fn state(&self) -> GroupState {
-        GroupState::parse(&self.state).unwrap_or(GroupState::Abandoned)
+    /// The group's state; an unknown one is an error (`super::stored`).
+    pub fn state(&self) -> Result<GroupState> {
+        stored(|| format!("group {}", self.id), &self.state)
     }
 }
 
@@ -97,8 +99,9 @@ struct SlotRow {
     start_failures: i64,
 }
 
-fn slot_state(s: &str) -> SlotState {
-    SlotState::parse(s).unwrap_or(SlotState::Replaced)
+/// A slot's state; an unknown one is an error (`super::stored`).
+fn slot_state(group: &str, s: &str) -> Result<SlotState> {
+    stored(|| format!("a slot of group {group}"), s)
 }
 
 pub(crate) async fn group_row(conn: &mut SqliteConnection, id: &str) -> Result<Option<GroupRow>> {
@@ -153,9 +156,12 @@ pub(crate) async fn newer_group(
     .bind(group_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|(id, state, has_attempt)| NewerGroup {
+    let Some((id, state, has_attempt)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(NewerGroup {
+        state: stored(|| format!("group {id}"), &state)?,
         id,
-        state: GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
         has_attempt,
     }))
 }
@@ -188,10 +194,8 @@ pub(crate) async fn earlier_selectable_group(
     if newer_group(&mut *conn, task_id, &id).await?.is_some() {
         return Ok(None);
     }
-    Ok(Some((
-        id,
-        GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
-    )))
+    let state = stored(|| format!("group {id}"), &state)?;
+    Ok(Some((id, state)))
 }
 
 /// What to do next when a newer group keeps this one from being selected or
@@ -242,10 +246,24 @@ pub(crate) async fn fetch_group(conn: &mut SqliteConnection, id: &str) -> Result
     .fetch_all(&mut *conn)
     .await?;
     let selected = has_selection(conn, id).await?;
+    let slots = slots
+        .into_iter()
+        .map(|s| {
+            Ok(GroupSlot {
+                slot: s.slot,
+                worker: s.worker,
+                state: slot_state(id, &s.state)?,
+                job_id: s.job_id,
+                claimed_at: s.claimed_at.map(ts::fmt),
+                replaces_job_id: s.replaces_job_id,
+                start_failures: s.start_failures,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Group {
         id: g.id.clone(),
         task: row.0,
-        state: g.state(),
+        state: g.state()?,
         created_by: row.1,
         created_at: ts::fmt(row.3),
         repo: g.repo,
@@ -255,18 +273,7 @@ pub(crate) async fn fetch_group(conn: &mut SqliteConnection, id: &str) -> Result
         task_text_sha256: g.task_text_sha256,
         abandon_reason: g.abandon_reason,
         selected,
-        slots: slots
-            .into_iter()
-            .map(|s| GroupSlot {
-                slot: s.slot,
-                worker: s.worker,
-                state: slot_state(&s.state),
-                job_id: s.job_id,
-                claimed_at: s.claimed_at.map(ts::fmt),
-                replaces_job_id: s.replaces_job_id,
-                start_failures: s.start_failures,
-            })
-            .collect(),
+        slots,
     })
 }
 
@@ -285,7 +292,11 @@ pub(crate) async fn slot_of_job(
     .bind(job_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|(g, s, st)| (g, s, slot_state(&st))))
+    let Some((g, s, st)) = row else {
+        return Ok(None);
+    };
+    let st = slot_state(&g, &st)?;
+    Ok(Some((g, s, st)))
 }
 
 /// An `open` group moves to `finished` when no slot is planned or claimed. Only an `open` group finishes; an `abandoning` one becomes
@@ -433,7 +444,7 @@ pub(crate) async fn after_lease_cleared(
         return Ok(());
     };
     let task = fetch_task(conn, task_id).await?;
-    match (canceled_by, g.state()) {
+    match (canceled_by, g.state()?) {
         (Some(actor), _) => {
             let reason = g
                 .abandon_reason
@@ -499,7 +510,7 @@ pub(crate) async fn check_slot_claim(
             .await?;
     let Some((state, job)) = row else {
         // An abandoned group's planned slots are dropped.
-        if g.state() != GroupState::Open {
+        if g.state()? != GroupState::Open {
             return Err(Error::Conflict(format!(
                 "group {group} is {}; no slot of it is started",
                 g.state
@@ -507,12 +518,13 @@ pub(crate) async fn check_slot_claim(
         }
         return Err(Error::NotFound(format!("slot {slot} of group {group}")));
     };
-    match slot_state(&state) {
-        SlotState::Claimed if job.as_deref() == Some(session) && g.state().is_live() => {
+    let group_state = g.state()?;
+    match slot_state(group, &state)? {
+        SlotState::Claimed if job.as_deref() == Some(session) && group_state.is_live() => {
             Ok(SlotClaim::Reclaim)
         }
         SlotState::Planned => {
-            if g.state() != GroupState::Open {
+            if group_state != GroupState::Open {
                 return Err(Error::Conflict(format!(
                     "group {group} is {}; no slot of it is started",
                     g.state
@@ -704,7 +716,7 @@ impl Service {
                 task.reference
             )));
         }
-        if matches!(task.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&task.state) {
             return Err(Error::Conflict(format!(
                 "{} is {}; a closed task takes no attempt group",
                 task.reference, task.state
@@ -848,7 +860,7 @@ impl Service {
                 "group {group} has a selection; it takes no more slots"
             )));
         }
-        match g.state() {
+        match g.state()? {
             GroupState::Abandoning | GroupState::Abandoned => {
                 return Err(Error::Conflict(format!(
                     "group {group} is {}; it takes no more slots",
@@ -876,7 +888,7 @@ impl Service {
             }
             GroupState::Open => {}
         }
-        if matches!(task.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&task.state) {
             return Err(Error::Conflict(format!(
                 "{} is {}; a closed task takes no more group jobs",
                 task.reference, task.state
@@ -899,7 +911,7 @@ impl Service {
             .await?;
             let (slot, state) =
                 row.ok_or_else(|| Error::NotFound(format!("job {r} in group {group}")))?;
-            match slot_state(&state) {
+            match slot_state(group, &state)? {
                 SlotState::Canceled | SlotState::Claimed => {}
                 SlotState::Ended => {
                     let succeeded: bool = sqlx::query_scalar(
@@ -1012,7 +1024,7 @@ impl Service {
             )));
         }
         let leased = task.lease_actor_id.is_some();
-        match (g.state(), leased) {
+        match (g.state()?, leased) {
             (GroupState::Abandoned, _) | (GroupState::Abandoning, true) => {}
             (GroupState::Abandoning, false) => {
                 let stored = g
@@ -1065,7 +1077,9 @@ impl Service {
         .fetch_optional(&mut *conn)
         .await?;
         match id {
-            Some(id) => Ok(Some(fetch_group(&mut conn, &id).await?)),
+            // An unknown group or slot state leaves the group out of the
+            // task's view, with a warning, rather than fail it (AB-5331).
+            Some(id) => listed(fetch_group(&mut conn, &id).await),
             None => Ok(None),
         }
     }

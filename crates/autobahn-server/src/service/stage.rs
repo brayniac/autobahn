@@ -18,9 +18,10 @@ use std::collections::{HashMap, HashSet};
 use sqlx::SqliteConnection;
 
 use super::Service;
+use super::stored::stored_or_warn;
 use crate::brief::excerpt;
 use crate::error::Result;
-use crate::model::Task;
+use crate::model::{GroupState, SlotState, Task};
 
 /// The labels that put a task in the `research` stage (docs/pipeline.md
 /// section 2.1; adopted by the owner on AB-3996, 2026-12-29).
@@ -380,7 +381,7 @@ fn ready_detail(s: &StageSignals, now: i64) -> String {
 /// The derivation table of docs/pipeline.md section 2: one stage per task,
 /// first matching row wins. Total over every (state, signals) combination.
 pub fn derive(s: &StageSignals, now: i64) -> StageRead {
-    let closed = matches!(s.state.as_str(), "done" | "canceled");
+    let closed = autobahn_types::task_state_closed(&s.state);
     let needs_owner =
         s.question.is_some() || (!closed && s.label(super::questions::NEEDS_OWNER_LABEL));
     let read = |stage, detail| StageRead {
@@ -486,7 +487,10 @@ struct AttemptRow {
 #[derive(sqlx::FromRow)]
 struct GroupRow {
     task_id: String,
+    group_id: String,
     state: String,
+    /// A slot state this server does not know, if any.
+    unknown_slot: Option<String>,
     slots: i64,
     ended_slots: i64,
     chosen_slot: Option<i64>,
@@ -567,7 +571,10 @@ async fn newest_groups(
     ids: &str,
 ) -> Result<HashMap<String, GroupSignal>> {
     let rows: Vec<GroupRow> = sqlx::query_as(
-        "SELECT g.task_id, g.state, \
+        "SELECT g.task_id, g.id AS group_id, g.state, \
+                (SELECT MIN(j.state) FROM group_jobs j WHERE j.group_id = g.id \
+                 AND j.state NOT IN ('planned', 'claimed', 'ended', 'canceled', 'replaced')) \
+                 AS unknown_slot, \
                 (SELECT COUNT(*) FROM group_jobs j WHERE j.group_id = g.id \
                  AND j.state NOT IN ('replaced', 'canceled')) AS slots, \
                 (SELECT COUNT(*) FROM group_jobs j WHERE j.group_id = g.id \
@@ -584,19 +591,26 @@ async fn newest_groups(
     .bind(ids)
     .fetch_all(conn)
     .await?;
+    // A group with an unknown group or slot state is left out, as if the
+    // task had none, with a warning (AB-5331; `super::stored`).
     Ok(rows
         .into_iter()
-        .map(|r| {
-            (
+        .filter_map(|r| {
+            let of = || format!("group {}", r.group_id);
+            let state: GroupState = stored_or_warn(of, &r.state)?;
+            if let Some(slot) = &r.unknown_slot {
+                stored_or_warn::<SlotState>(of, slot)?;
+            }
+            Some((
                 r.task_id,
                 GroupSignal {
-                    live: matches!(r.state.as_str(), "open" | "abandoning"),
-                    abandoned: r.state == "abandoned",
+                    live: state.is_live(),
+                    abandoned: state == GroupState::Abandoned,
                     slots: r.slots,
                     ended_slots: r.ended_slots,
                     chosen_slot: r.chosen_slot,
                 },
-            )
+            ))
         })
         .collect())
 }

@@ -65,7 +65,7 @@ use super::leads::{LeadEnd, LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
 use super::questions::NEEDS_OWNER_LABEL;
 use super::questions::OwnerQuestion;
-use super::{OPEN_FLAG, Service};
+use super::{CLOSED_TASK_STATES, OPEN_FLAG, Service};
 use crate::error::{Error, Result};
 use crate::model::{Actor, LeadSettings, ts};
 use autobahn_types::experiment::{is_experiment_id, parked_experiments};
@@ -387,7 +387,7 @@ impl Service {
              LEFT JOIN group_selections s ON s.rowid = (SELECT MAX(s2.rowid) \
                  FROM group_selections s2 WHERE s2.group_id = g.id) \
              WHERE t.project_id = ?1 AND g.state = 'finished' \
-             AND t.state NOT IN ('done', 'canceled') AND {UNHELD} \
+             AND t.state NOT IN {CLOSED_TASK_STATES} AND {UNHELD} \
              AND NOT EXISTS (SELECT 1 FROM attempt_groups g2 \
                  WHERE g2.task_id = g.task_id AND g2.rowid > g.rowid) \
              AND (s.rowid IS NULL OR s.chosen_attempt_id IS NOT NULL)"

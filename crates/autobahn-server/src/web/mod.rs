@@ -783,7 +783,7 @@ fn status_badge(
     let backlog = n("backlog");
     let open: i64 = counts
         .iter()
-        .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
+        .filter(|(s, _)| !autobahn_types::task_state_closed(s))
         .map(|(_, c)| *c)
         .sum();
     let reason = if open > 0 {
@@ -1196,7 +1196,7 @@ fn needs_conversion(
     tasks
         .iter()
         .filter(|t| {
-            let open = !matches!(t.state.as_str(), "done" | "canceled");
+            let open = !autobahn_types::task_state_closed(&t.state);
             open && t.labels.iter().any(|l| l == NEEDS_OWNER_LABEL)
                 && !questions.contains_key(&t.reference)
         })
@@ -2814,7 +2814,7 @@ async fn task(
     // accept, on a proposed task that is still open and not a research
     // flag (a lead answers those with the research skill).
     if page.task.proposed
-        && !matches!(page.task.state.as_str(), "done" | "canceled")
+        && !autobahn_types::task_state_closed(&page.task.state)
         && !is_research_flag(&page.task)
         && let Some(handle) = ui.auth.as_ref().and_then(|a| login::signed_in(a, &headers))
         && may_accept(&svc, &handle).await

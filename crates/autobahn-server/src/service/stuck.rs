@@ -60,7 +60,7 @@ use super::lead_demand::{DemandReason, LeadDemandQuery};
 use super::leads::LeadStatus;
 use super::projects::{ProjectRef, refuse_held_project_write};
 use super::questions::NEEDS_OWNER_LABEL;
-use super::{EventScope, Service, new_id, push_visible};
+use super::{CLOSED_TASK_STATES, EventScope, Service, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{Actor, ts};
 
@@ -1250,7 +1250,7 @@ async fn attempt_untouched(
          FROM tasks t JOIN projects p ON p.id = t.project_id \
          JOIN attempts a ON a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
              ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
-         WHERE t.project_id = ?1 AND t.state NOT IN ('done', 'canceled', 'blocked') \
+         WHERE t.project_id = ?1 AND t.state NOT IN {CLOSED_TASK_STATES} AND t.state != 'blocked' \
          AND a.created_at + ?3 <= ?2 AND {UNHELD} \
          AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.attempt_id = a.id) \
          AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.id = a.group_id \

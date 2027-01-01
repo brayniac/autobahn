@@ -142,7 +142,7 @@ impl WebIntake {
                 t.reference
             )));
         }
-        if matches!(t.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&t.state) {
             return Err(Error::Conflict(format!(
                 "{} is already {}; nothing to accept or decline here",
                 t.reference, t.state
@@ -263,7 +263,7 @@ fn derive_live_triage(
     has_relevant: bool,
     has_not_relevant: bool,
 ) -> LiveTaskTriage {
-    let closed = matches!(state, TaskState::Done | TaskState::Canceled);
+    let closed = state.is_closed();
     if proposed && !closed {
         return LiveTaskTriage::Proposed;
     }
@@ -867,7 +867,7 @@ impl Service {
             || labels.as_ref().is_some_and(|l| l != &before.labels);
         let reproposes = held && text_changed && !before.proposed;
         if held && text_changed {
-            if matches!(before.state.as_str(), "done" | "canceled") {
+            if autobahn_types::task_state_closed(&before.state) {
                 return Err(Error::Forbidden(format!(
                     "{} is {}; a held actor cannot edit its title, body, acceptance or labels",
                     before.reference, before.state
@@ -1383,15 +1383,16 @@ impl Service {
             return Err(job_lease_conflict(&before, lease_session));
         }
         let suppress = suppress_memories || memories_stay_suppressed(&mut tx, &id, actor).await?;
-        let n = sqlx::query(
+        let n = sqlx::query(concat!(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
              state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, \
              updated_at = MAX(updated_at, ?3), lease_suppress_memories = ?5, \
              lease_session_id = ?6 \
-             WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
-             AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
-        )
+             WHERE id = ?4 AND state NOT IN ",
+            closed_task_states!(),
+            " AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
+        ))
         .bind(&actor.id)
         .bind(now + minutes * MINUTE_MS)
         .bind(now)
@@ -1546,7 +1547,7 @@ impl Service {
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
-        if matches!(before.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&before.state) {
             return Err(Error::Conflict(format!(
                 "{} is {}; use update_task to reopen it",
                 before.reference, before.state
@@ -1555,9 +1556,7 @@ impl Service {
         // Releasing to done or canceled finishes the task. A held actor, or
         // one with can_claim off, finishes a task only through complete_task
         // on a live lease; release to ready, review or blocked stays open.
-        if matches!(state, TaskState::Done | TaskState::Canceled)
-            && (actor.is_held() || !actor.can_claim)
-        {
+        if state.is_closed() && (actor.is_held() || !actor.can_claim) {
             return Err(Error::Forbidden(format!(
                 "{} cannot release {} to {}: a held actor, or one with can_claim off, \
                  finishes a task only with complete_task on a live lease",
@@ -1726,7 +1725,7 @@ impl Service {
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
         }
-        if matches!(before.state.as_str(), "done" | "canceled") {
+        if autobahn_types::task_state_closed(&before.state) {
             return Err(Error::Conflict(format!(
                 "{} is already {}",
                 before.reference, before.state
@@ -1917,7 +1916,7 @@ impl Service {
             }
             qb.push(")");
         } else if f.open_only {
-            qb.push(" AND t.state NOT IN ('done', 'canceled')");
+            qb.push(concat!(" AND t.state NOT IN ", closed_task_states!()));
         }
         match f.workstream.as_deref().map(str::trim) {
             None => {}
@@ -2016,10 +2015,12 @@ impl Service {
         push_visible(&mut qb, actor, "p.customer_id");
         qb.push(" AND t.project_id IN (SELECT value FROM json_each(")
             .push_bind(ids)
-            .push(
-                ")) AND (t.state NOT IN ('done', 'canceled') OR EXISTS (SELECT 1 \
+            .push(concat!(
+                ")) AND (t.state NOT IN ",
+                closed_task_states!(),
+                " OR EXISTS (SELECT 1 \
                  FROM owner_questions q WHERE q.task_id = t.id AND q.state = 'open'))",
-            );
+            ));
         let mut tasks: Vec<Task> = qb.build_query_as().fetch_all(&self.pool).await?;
         self.fill_stages(&mut tasks).await?;
         Ok(tasks)

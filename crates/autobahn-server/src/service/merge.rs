@@ -170,14 +170,15 @@ impl Service {
         }
         // A finished group without a selection can be reopened by
         // add_group_jobs while its task is open.
-        let groups: Vec<String> = sqlx::query_scalar(
+        let groups: Vec<String> = sqlx::query_scalar(concat!(
             "SELECT g.id || ' (' || ? || '-' || t.number || ', ' || g.state || ')' \
              FROM attempt_groups g JOIN tasks t ON t.id = g.task_id WHERE t.project_id = ? \
              AND (g.state IN ('open', 'abandoning') OR (g.state = 'finished' \
-               AND t.state NOT IN ('done', 'canceled') \
-               AND NOT EXISTS (SELECT 1 FROM group_selections s WHERE s.group_id = g.id))) \
+               AND t.state NOT IN ",
+            closed_task_states!(),
+            " AND NOT EXISTS (SELECT 1 FROM group_selections s WHERE s.group_id = g.id))) \
              ORDER BY t.number, g.id",
-        )
+        ))
         .bind(&src.key)
         .bind(&src.id)
         .fetch_all(&mut *tx)

@@ -877,7 +877,7 @@ fn check_distinct_reason(allow_similar: bool, reason: Option<&str>) -> Result<Op
 }
 
 fn is_closed(task: &Task) -> bool {
-    matches!(task.state.as_str(), "done" | "canceled")
+    autobahn_types::task_state_closed(&task.state)
 }
 
 /// Mark the active memories that expire with `task` as stale, if it was moved
