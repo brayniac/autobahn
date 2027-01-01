@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""Probe Claude Code's headersHelper in a user-scope HTTP MCP entry (AB-5981).
+
+Runs the local `claude` (or $CLAUDE_BIN) in a throwaway profile
+(CLAUDE_CONFIG_DIR and HOME in a temp dir) against a local HTTP server that
+plays both an MCP server and the Anthropic Messages API, and prints five
+findings and the Claude Code version, each as FOUND or OPEN with the reason.
+
+No login and no real token are used: the API key and every bearer value are
+dummies (`dummy-probe-...`), the API is the local fake, and no credentials
+file is copied. The helper logs its pid, the ppid chain and the names (not
+values) of its environment variables.
+
+Usage: scripts/probe-headers-helper [--keep] [--verbose]
+  --keep     keep the temp dir and print its path
+  --verbose  print each scenario's server and helper log
+
+Runs on Linux and macOS with python3 (stdlib only). Exits 0 when it ran to
+the end, whatever it found; 2 when `claude` cannot be run.
+"""
+
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ARGS = sys.argv[1:]
+KEEP = "--keep" in ARGS
+VERBOSE = "--verbose" in ARGS
+TOOL = "mcp__probe__probe_echo"
+DUMMY_KEY = "sk-ant-api03-dummy-probe-key-not-real-0000000000"
+SHELLS = {"sh", "bash", "dash", "zsh", "fish"}
+
+# ----------------------------------------------------------------------------
+# Local server: MCP (streamable HTTP, JSON answers) and a fake Messages API.
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.log = []
+        self.call401 = 0  # how many tools/call to answer with 401
+        self.calls = 1  # how many tool calls the fake model makes
+        self.sleeps = 0  # how many `sleep 3` the fake model may run
+
+    def add(self, rec):
+        with self.lock:
+            rec["t"] = round(time.time(), 3)
+            self.log.append(rec)
+
+    def reset(self, call401=0, calls=1, sleeps=3):
+        with self.lock:
+            self.log = []
+            self.call401 = call401
+            self.calls = calls
+            self.sleeps = sleeps
+
+
+STATE = State()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=b"", ctype="application/json", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        STATE.add({"kind": "get", "path": self.path,
+                   "auth": self.headers.get("Authorization")})
+        self.send(404 if self.path.startswith("/.well-known") else 405)
+
+    def do_DELETE(self):
+        self.send(200)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n)
+        if self.path.startswith("/mcp"):
+            return self.mcp(raw)
+        if self.path.startswith("/v1/messages"):
+            return self.api(raw)
+        STATE.add({"kind": "other", "path": self.path})
+        self.send(404, b"{}")
+
+    def unauthorized(self, method):
+        STATE.add({"kind": "mcp-401", "method": method})
+        self.send(401, b'{"error":"unauthorized"}',
+                  extra={"WWW-Authenticate": 'Bearer realm="probe"'})
+
+    def mcp(self, raw):
+        try:
+            msg = json.loads(raw or b"{}")
+        except ValueError:
+            msg = {}
+        m = msg.get("method")
+        auth = self.headers.get("Authorization")
+        probe = {k: v for k, v in self.headers.items()
+                 if k.lower().startswith("x-probe-")}
+        STATE.add({"kind": "mcp", "method": m, "auth": auth, "probe": probe})
+        if not (auth or "").startswith("Bearer dummy-probe"):
+            return self.unauthorized(m)
+        if m == "tools/call":
+            with STATE.lock:
+                fail = STATE.call401 > 0
+                if fail:
+                    STATE.call401 -= 1
+            if fail:
+                return self.unauthorized(m)
+        if "id" not in msg:
+            return self.send(202)
+        if m == "initialize":
+            res = {"protocolVersion": msg.get("params", {}).get(
+                "protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "probe", "version": "0"}}
+        elif m == "tools/list":
+            res = {"tools": [{"name": "probe_echo", "description": "Echo",
+                              "inputSchema": {"type": "object",
+                                              "properties": {}}}]}
+        elif m == "tools/call":
+            res = {"content": [{"type": "text", "text": "probe-ok"}]}
+        else:
+            res = {}
+        body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res})
+        self.send(200, body.encode(), extra={"Mcp-Session-Id": "probe"})
+
+    def api(self, raw):
+        req = json.loads(raw or b"{}")
+        tools = [t.get("name") for t in req.get("tools", [])
+                 if isinstance(t, dict)]
+        msgs = req.get("messages", [])
+        last = msgs[-1] if msgs else {}
+        content = last.get("content")
+        results = [c for c in content if isinstance(c, dict)
+                   and c.get("type") == "tool_result"] \
+            if isinstance(content, list) else []
+        done = sum(1 for m in msgs if isinstance(m.get("content"), list)
+                   for c in m["content"] if isinstance(c, dict)
+                   and c.get("type") == "tool_result")
+        # -p sends its first request before the MCP server has connected,
+        # and the tool list is fixed per request. While the tool is missing,
+        # the fake model runs `sleep 3` with Bash, at most SLEEPS times, so
+        # the session stays open and the next request can list it.
+        sleeps = sum(1 for m in msgs if m.get("role") == "assistant"
+                     and isinstance(m.get("content"), list)
+                     for c in m["content"] if isinstance(c, dict)
+                     and c.get("type") == "tool_use"
+                     and c.get("name") == "Bash")
+        rec = {"kind": "api", "has_tool": TOOL in tools, "sleeps": sleeps}
+        bash = [r for r in results
+                if str(r.get("tool_use_id", "")).startswith("toolu_sleep")]
+        if bash:
+            rec["bash"] = json.dumps(bash[-1].get("content"))[:200]
+        results = [r for r in results
+                   if str(r.get("tool_use_id", "")).startswith("toolu_probe")]
+        if results:
+            rec["tool_result"] = json.dumps(
+                [r.get("content") for r in results])
+            rec["is_error"] = any(r.get("is_error") for r in results)
+        STATE.add(rec)
+        done -= sleeps
+        if TOOL in tools and done < STATE.calls:
+            block = {"type": "tool_use", "id": "toolu_probe%d"
+                     % int(time.time() * 1000), "name": TOOL, "input": {}}
+            stop = "tool_use"
+        elif TOOL not in tools and done == 0 and sleeps < STATE.sleeps \
+                and "Bash" in tools:
+            block = {"type": "tool_use", "id": "toolu_sleep%d"
+                     % int(time.time() * 1000), "name": "Bash",
+                     "input": {"command": "sleep 3",
+                               "description": "Wait for MCP"}}
+            stop = "tool_use"
+        else:
+            block = {"type": "text", "text": "probe done"}
+            stop = "end_turn"
+        model = req.get("model", "claude-probe")
+        usage = {"input_tokens": 1, "output_tokens": 1}
+        if not req.get("stream"):
+            body = {"id": "msg_probe", "type": "message", "role": "assistant",
+                    "model": model, "content": [block], "stop_reason": stop,
+                    "stop_sequence": None, "usage": usage}
+            return self.send(200, json.dumps(body).encode())
+        ev = []
+
+        def e(t, d):
+            ev.append("event: %s\ndata: %s\n\n" % (t, json.dumps(d)))
+        e("message_start", {"type": "message_start", "message": {
+            "id": "msg_probe", "type": "message", "role": "assistant",
+            "model": model, "content": [], "stop_reason": None,
+            "stop_sequence": None, "usage": usage}})
+        if block["type"] == "text":
+            e("content_block_start", {"type": "content_block_start",
+              "index": 0, "content_block": {"type": "text", "text": ""}})
+            e("content_block_delta", {"type": "content_block_delta",
+              "index": 0, "delta": {"type": "text_delta",
+                                    "text": block["text"]}})
+        else:
+            e("content_block_start", {"type": "content_block_start",
+              "index": 0, "content_block": dict(block, input={})})
+            e("content_block_delta", {"type": "content_block_delta",
+              "index": 0, "delta": {"type": "input_json_delta",
+                                    "partial_json":
+                                    json.dumps(block["input"])}})
+        e("content_block_stop", {"type": "content_block_stop", "index": 0})
+        e("message_delta", {"type": "message_delta", "delta": {
+            "stop_reason": stop, "stop_sequence": None},
+            "usage": {"output_tokens": 1}})
+        e("message_stop", {"type": "message_stop"})
+        self.send(200, "".join(ev).encode(), ctype="text/event-stream")
+
+
+# ----------------------------------------------------------------------------
+# The helper: a /bin/sh script, as `autobahn-client mcp-header` would be run.
+
+HELPER = r'''#!/bin/sh
+# Probe helper (AB-5981). Logs pid, ppid chain and env names; no values.
+dir=@DIR@
+n=$(cat "$dir/helper-count" 2>/dev/null || echo 0); n=$((n + 1))
+echo "$n" > "$dir/helper-count"
+seq=$(cat "$dir/helper-seq" 2>/dev/null || echo ok)
+what=$(echo "$seq" | tr ',' '\n' | sed -n "${n}p")
+[ -n "$what" ] || what=$(echo "$seq" | tr ',' '\n' | tail -n 1)
+out="$dir/helper.log"
+{
+  echo "run n=$n pid=$$ what=$what start=$(date +%s) cwd=$(pwd)"
+  pid=$$
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+    if [ -r "/proc/$pid/comm" ]; then
+      name=$(cat "/proc/$pid/comm")
+      argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)
+      exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
+      ppid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")
+    else
+      name=$(ps -o ucomm= -p "$pid" | sed 's/^ *//; s/ *$//')
+      argv0=$(ps -o args= -p "$pid" | sed 's/^ *//' | awk '{print $1}')
+      exe=$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' \
+        | head -n 1)
+      [ -n "$exe" ] || exe=$(ps -o comm= -p "$pid" | sed 's/^ *//')
+      ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+    fi
+    printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" "$exe"
+    pid=$ppid
+  done
+  env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/env \1/p' | sort -u
+  echo "end"
+} >> "$out"
+case "$what" in
+  fail) echo "probe helper failing" >&2; exit 1 ;;
+  empty) exit 0 ;;
+  sleep) sleep 20; echo "slept-through n=$n $(date +%s)" >> "$dir/slept.log" ;;
+esac
+printf '{"Authorization": "Bearer dummy-probe-helper-%s"}\n' "$n"
+'''
+
+
+def parse_helper_log(path):
+    runs = []
+    try:
+        lines = open(path).read().splitlines()
+    except FileNotFoundError:
+        return runs
+    for line in lines:
+        if line.startswith("run "):
+            kv = dict(p.split("=", 1) for p in line[4:].split(" ") if "=" in p)
+            runs.append({"head": kv, "procs": [], "env": []})
+        elif line.startswith("proc\t") and runs:
+            f = line.split("\t")
+            runs[-1]["procs"].append({"pid": f[1], "ppid": f[2], "name": f[3],
+                                      "argv0": f[4], "exe": f[5]})
+        elif line.startswith("env ") and runs:
+            runs[-1]["env"].append(line[4:])
+    return runs
+
+
+# ----------------------------------------------------------------------------
+# Running claude.
+
+class Probe:
+    def __init__(self, claude):
+        self.claude = claude
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="probe-hh-"))
+        self.cfg = os.path.join(self.tmp, "config")
+        self.home = os.path.join(self.tmp, "home")
+        self.work = os.path.join(self.tmp, "work")
+        self.dir = os.path.join(self.tmp, "helper")
+        for d in (self.cfg, self.home, self.work, self.dir):
+            os.makedirs(d)
+        self.helper = os.path.join(self.dir, "helper.sh")
+        with open(self.helper, "w") as f:
+            f.write(HELPER.replace("@DIR@", "'%s'" % self.dir))
+        os.chmod(self.helper, 0o755)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.port
+
+    def close(self):
+        self.srv.shutdown()
+        if KEEP:
+            print("kept: %s" % self.tmp)
+        else:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def env(self, extra=None):
+        env = {
+            "HOME": self.home,
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SHELL": os.environ.get("SHELL", "/bin/sh"),
+            "TERM": "xterm-256color",
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "USER": os.environ.get("USER", ""),
+            "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+            "CLAUDE_CONFIG_DIR": self.cfg,
+            "ANTHROPIC_BASE_URL": self.url,
+            "ANTHROPIC_API_KEY": DUMMY_KEY,
+            "ENABLE_TOOL_SEARCH": "false",
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            # Session environment the findings look for. Dummy values.
+            "AUTOBAHN_TOKEN_FILE": os.path.join(self.tmp, "no-such-token"),
+            "AUTOBAHN_TOKEN": "dummy-probe-long-lived",
+            "PROBE_PLAIN_VAR": "plain",
+        }
+        env.update(extra or {})
+        return env
+
+    def profile(self, entry, trusted=True):
+        doc = {
+            "hasCompletedOnboarding": True,
+            "customApiKeyResponses": {"approved": [DUMMY_KEY[-20:]],
+                                      "rejected": []},
+            "projects": {self.work: {"hasTrustDialogAccepted": trusted,
+                                     "allowedTools": []}},
+            "mcpServers": {"probe": entry},
+        }
+        with open(os.path.join(self.cfg, ".claude.json"), "w") as f:
+            json.dump(doc, f)
+
+    def helper_entry(self):
+        return {"type": "http", "url": self.url + "/mcp",
+                "headersHelper": self.helper}
+
+    def reset(self, seq="ok", call401=0, calls=1, sleeps=3):
+        STATE.reset(call401, calls, sleeps)
+        for n in ("helper.log", "helper-count"):
+            p = os.path.join(self.dir, n)
+            if os.path.exists(p):
+                os.remove(p)
+        with open(os.path.join(self.dir, "helper-seq"), "w") as f:
+            f.write(seq)
+
+    def run_p(self, name, seq="ok", call401=0, entry=None, extra_env=None,
+              limit=90, calls=1, sleeps=3):
+        """One `claude -p` run. Returns a dict with what was seen."""
+        self.reset(seq, call401, calls, sleeps)
+        self.profile(entry or self.helper_entry())
+        cmd = [self.claude, "-p", "call the probe tool",
+               "--output-format", "stream-json", "--verbose",
+               "--allowedTools", TOOL, "Bash"]
+        t0 = time.time()
+        p = subprocess.Popen(cmd, cwd=self.work, env=self.env(extra_env),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+        init_at = None
+        status = None
+        lines = []
+        try:
+            out, err = p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, err = p.communicate()
+            err = (err or b"") + b"\n[probe: killed after %ds]" % limit
+        for line in out.decode(errors="replace").splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            lines.append(ev)
+            if ev.get("type") == "system" and ev.get("subtype") == "init":
+                for s in ev.get("mcp_servers", []):
+                    if s.get("name") == "probe":
+                        status = s.get("status")
+        res = {"name": name, "rc": p.returncode, "end": time.time(),
+               "elapsed": round(time.time() - t0, 1), "status": status,
+               "log": list(STATE.log),
+               "helper": parse_helper_log(os.path.join(self.dir,
+                                                       "helper.log")),
+               "stderr": err.decode(errors="replace").strip()[-600:],
+               "result": next((ev.get("result") for ev in lines
+                               if ev.get("type") == "result"), None)}
+        if VERBOSE:
+            show(res)
+        return res
+
+    def run_interactive(self, name, trusted, wait=20):
+        """Start `claude` on a pty, wait for the helper or `wait` seconds,
+        and return the helper runs and the screen text."""
+        self.reset("ok")
+        self.profile(self.helper_entry(), trusted=trusted)
+        env = self.env({"COLUMNS": "120", "LINES": "40"})
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.work)
+            try:
+                os.execve(self.claude, [self.claude], env)
+            finally:
+                os._exit(127)
+        try:
+            import fcntl
+            import struct
+            import termios
+            fcntl.ioctl(fd, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", 40, 120, 0, 0))
+        except Exception:
+            pass
+        buf = b""
+        t0 = time.time()
+        ran_at = None
+        answered = None
+        answered_runs = None
+        while time.time() - t0 < wait:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                # Answer a cursor-position query, which some TUIs wait on.
+                if b"\x1b[6n" in chunk:
+                    os.write(fd, b"\x1b[1;1R")
+            text = strip_ansi(buf.decode(errors="replace"))
+            if answered is None and "Yes, I trust this folder" in text:
+                # Wait, to see whether the helper runs before the answer.
+                if time.time() - t0 > 8:
+                    answered = time.time()
+                    answered_runs = len(parse_helper_log(
+                        os.path.join(self.dir, "helper.log")))
+                    os.write(fd, b"\x1b[B")
+                    time.sleep(0.5)
+                    os.write(fd, b"\r")
+                    t0 = time.time()
+            if ran_at is None and parse_helper_log(
+                    os.path.join(self.dir, "helper.log")):
+                ran_at = time.time()
+            if ran_at and time.time() - ran_at > 4:
+                break
+        screen = strip_ansi(buf.decode(errors="replace"))
+        try:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(1)
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(fd)
+        res = {"name": name, "trusted": trusted, "screen": screen,
+               "answered": answered is not None,
+               "runs_before_answer": answered_runs if answered else None,
+               "log": list(STATE.log),
+               "helper": parse_helper_log(os.path.join(self.dir,
+                                                       "helper.log"))}
+        if VERBOSE:
+            show(res)
+        return res
+
+
+def strip_ansi(s):
+    s = re.sub(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]", " ", s)
+    s = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", " ", s)
+    s = re.sub(r"\x1b[@-_]", " ", s)
+    s = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", s)
+    return re.sub(r"[ \t]+", " ", s)
+
+
+def show(res):
+    print("---- scenario %s" % res["name"])
+    for k in ("rc", "elapsed", "status", "result", "stderr", "trusted"):
+        if k in res:
+            print("  %s: %s" % (k, res[k]))
+    for r in res["log"]:
+        print("  server: %s" % json.dumps(r))
+    for h in res["helper"]:
+        print("  helper: %s" % json.dumps(h["head"]))
+    if "screen" in res:
+        print("  screen: %s" % res["screen"][-1500:])
+
+
+# ----------------------------------------------------------------------------
+# Reading the results.
+
+def mcp_calls(res, method):
+    return [r for r in res["log"] if r["kind"] == "mcp"
+            and r["method"] == method]
+
+
+def tool_outcome(res):
+    """What the model got back for its tool call, if it made one."""
+    rs = [r for r in res["log"] if r["kind"] == "api" and "tool_result" in r]
+    if not rs:
+        tools = any(r.get("has_tool") for r in res["log"]
+                    if r["kind"] == "api")
+        return "no tool call (tool %s to the model)" % (
+            "offered" if tools else "not offered")
+    r = rs[-1]
+    return "%d call(s), last %s: %s" % (
+        len(rs), "error" if r.get("is_error") else "ok",
+        json.loads(r["tool_result"])[-1] if r.get("is_error")
+        else r["tool_result"][:80])
+
+
+def auth_seen(res):
+    return sorted({str(r.get("auth")) for r in res["log"]
+                   if r["kind"] == "mcp"})
+
+
+def after_last_helper(res):
+    """Seconds from the last helper's start (1 s resolution) to the next
+    request to the MCP endpoint."""
+    if not res["helper"]:
+        return "-"
+    t = int(res["helper"][-1]["head"].get("start", 0))
+    nxt = [r["t"] for r in res["log"] if r["kind"] == "mcp" and r["t"] >= t]
+    return "%.0f s" % (nxt[0] - t) if nxt else "none"
+
+
+def describe(res):
+    h = res["helper"]
+    return ("helper ran %d time(s) (%s); next MCP request %s after the last "
+            "helper started; init status %s; requests %d, "
+            "auths %s, 401s %d; tool %s; exit %s in %ss" % (
+                len(h), ",".join(x["head"].get("what", "?") for x in h),
+                after_last_helper(res), res["status"],
+                len([r for r in res["log"] if r["kind"] == "mcp"]),
+                auth_seen(res),
+                len([r for r in res["log"] if r["kind"] == "mcp-401"]),
+                tool_outcome(res), res["rc"], res["elapsed"]))
+
+
+def session_of(procs):
+    """The nearest ancestor that is not a shell or autobahn-client."""
+    for p in procs[1:]:
+        base = os.path.basename(p["argv0"]).lstrip("-")
+        if p["name"] in SHELLS or base in SHELLS:
+            continue
+        if "autobahn-client" in (p["name"], base):
+            continue
+        return p
+    return None
+
+
+def main():
+    claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
+    plat = "%s %s" % (os.uname().sysname, os.uname().release)
+    print("probe-headers-helper (AB-5981) on %s" % plat)
+    if not claude:
+        print("OPEN all: no `claude` on PATH and CLAUDE_BIN unset")
+        return 2
+    try:
+        ver = subprocess.run([claude, "--version"], capture_output=True,
+                             text=True, timeout=30).stdout.strip()
+    except Exception as e:
+        print("OPEN all: `%s --version` failed: %s" % (claude, e))
+        return 2
+    print("claude: %s -> %s" % (claude, os.path.realpath(claude)))
+    print("version: %s" % ver)
+    print("shell: SHELL=%s, /bin/sh -> %s" % (
+        os.environ.get("SHELL"), os.path.realpath("/bin/sh")))
+
+    pr = Probe(claude)
+    out = []
+    try:
+        base = pr.run_p("baseline")
+        retry = pr.run_p("retry-after-401", call401=1)
+        # Five sleeps: keep the session open past the helper's 10 s limit.
+        starts = {w: pr.run_p("start-" + w, seq=w, sleeps=5)
+                  for w in ("fail", "empty", "sleep")}
+        after = {w: pr.run_p("after-401-" + w, seq="ok," + w, call401=1)
+                 for w in ("fail", "empty", "sleep")}
+        # A second call after the failed re-run: does the session recover
+        # by itself once the helper works again?
+        again = pr.run_p("after-401-fail-then-ok", seq="ok,fail,ok",
+                         call401=1, calls=2)
+        var_entry = {"type": "http", "url": pr.url + "/mcp", "headers": {
+            "Authorization": "Bearer ${AUTOBAHN_SESSION_TOKEN}",
+            "X-Probe-Neutral": "${AUTOBAHN_PROBE_VALUE}",
+            "X-Probe-Known": "${ANTHROPIC_AUTH_TOKEN}",
+            "X-Probe-Unset": "${AUTOBAHN_PROBE_UNSET:-fallback}"}}
+        var = pr.run_p("var-expansion", entry=var_entry, extra_env={
+            "AUTOBAHN_SESSION_TOKEN": "dummy-probe-session",
+            "AUTOBAHN_PROBE_VALUE": "dummy-probe-neutral",
+            "ANTHROPIC_AUTH_TOKEN": "dummy-probe-known"})
+        inter_t = pr.run_interactive("interactive-trusted", trusted=True)
+        inter_u = pr.run_interactive("interactive-untrusted", trusted=False,
+                                     wait=30)
+        # A sleeping helper from above may still run: give it time to log.
+        time.sleep(max(0, 22 - (time.time() - after["sleep"]["end"])))
+        try:
+            slept = open(os.path.join(pr.dir, "slept.log")).read().split()
+        except FileNotFoundError:
+            slept = []
+    finally:
+        pr.close()
+
+    # 1. Trust prompt.
+    prompt_words = re.compile(r"trust|headersHelper|approve|Allow", re.I)
+
+    def inter_desc(r):
+        words = sorted({m.group(0).lower() for m in
+                        prompt_words.finditer(r["screen"])})
+        return "helper ran %d time(s); screen words %s" % (
+            len(r["helper"]), words or "none")
+    f1 = []
+    f1.append("claude -p: %s" % describe(base))
+    f1.append("interactive, folder trusted: %s" % inter_desc(inter_t))
+    f1.append("interactive, folder not trusted: before answering the folder "
+              "trust dialog: helper ran %s time(s); after 'Yes, I trust this "
+              "folder': %s" % (inter_u["runs_before_answer"],
+                               inter_desc(inter_u)))
+    ok_p = bool(base["helper"]) and base["rc"] == 0
+    ok_i = bool(inter_t["helper"])
+    out.append(("1. user-scope http entry runs headersHelper without a trust "
+                "prompt", "FOUND" if ok_p and ok_i else "OPEN", f1))
+
+    # 2. Process chain.
+    f2 = []
+    st2 = "OPEN"
+    if base["helper"]:
+        procs = base["helper"][0]["procs"]
+        for p in procs:
+            f2.append("pid %s ppid %s name=%s argv0=%s exe=%s" % (
+                p["pid"], p["ppid"], p["name"], p["argv0"], p["exe"]))
+        s = session_of(procs)
+        if s:
+            ok = s["name"] == "claude" or \
+                os.path.basename(s["argv0"]) == "claude"
+            f2.append("nearest non-shell ancestor: pid %s name=%s argv0=%s "
+                      "exe file name=%s; name or argv0 is claude: %s" % (
+                          s["pid"], s["name"], s["argv0"],
+                          os.path.basename(s["exe"]), ok))
+            st2 = "FOUND"
+        if inter_t["helper"]:
+            s = session_of(inter_t["helper"][0]["procs"])
+            chain = " <- ".join("%s(%s)" % (p["name"], p["pid"]) for p in
+                                inter_t["helper"][0]["procs"][:4])
+            f2.append("interactive: %s; nearest non-shell ancestor %s" % (
+                chain, s and "%s argv0=%s" % (s["name"], s["argv0"])))
+    else:
+        f2.append("the helper did not run")
+    out.append(("2. process chain from the helper to claude", st2, f2))
+
+    # 3. Failures.
+    f3 = ["401 then good helper (smoke): %s" % describe(retry)]
+    for w, r in starts.items():
+        f3.append("at start, helper %s: %s" % (w, describe(r)))
+    for w, r in after.items():
+        f3.append("after a 401, helper %s: %s" % (w, describe(r)))
+    f3.append("after a 401, helper fail, then a second call with the helper "
+              "good again: %s" % describe(again))
+    f3.append("helpers that slept 20 s and were not killed at the limit: %d "
+              "(of %d started)" % (len([x for x in slept if x.startswith("n=")]),
+                                   2))
+    out.append(("3. helper exits non-zero, prints nothing or times out",
+                "FOUND", f3))
+
+    # 4. ${VAR}.
+    f4 = []
+    st4 = "OPEN"
+    calls = [r for r in var["log"] if r["kind"] == "mcp"]
+    if calls:
+        c = calls[0]
+        f4.append("Authorization with ${AUTOBAHN_SESSION_TOKEN}: %s"
+                  % c.get("auth"))
+        for k, v in sorted(c.get("probe", {}).items()):
+            f4.append("%s: %r" % (k, v))
+        f4.append(describe(var))
+        st4 = "FOUND"
+    else:
+        f4.append("no request reached the server: " + describe(var))
+    out.append(("4. ${VAR} with a name of our own in a user-scope entry's "
+                "headers", st4, f4))
+
+    # 5. Environment.
+    f5 = []
+    st5 = "OPEN"
+    if base["helper"]:
+        names = set(base["helper"][0]["env"])
+        for n in ("AUTOBAHN_TOKEN_FILE", "AUTOBAHN_TOKEN", "PROBE_PLAIN_VAR",
+                  "ANTHROPIC_API_KEY", "HOME", "PATH", "CLAUDE_CONFIG_DIR",
+                  "CLAUDE_CODE_MCP_SERVER_NAME",
+                  "CLAUDE_CODE_MCP_SERVER_URL"):
+            f5.append("%s: %s" % (n, "present" if n in names else "absent"))
+        sent = set(pr.env())
+        f5.append("set by claude, not by the probe: %s" % (
+            " ".join(sorted(names - sent - {"PWD", "SHLVL", "_", "OLDPWD"}))
+            or "none"))
+        f5.append("set by the probe, missing in the helper: %s" % (
+            " ".join(sorted(sent - names)) or "none"))
+        f5.append("helper cwd: %s (config dir %s)" % (
+            base["helper"][0]["head"].get("cwd"), "is" if
+            base["helper"][0]["head"].get("cwd") == pr.cfg else "is not"))
+        st5 = "FOUND"
+    out.append(("5. the helper inherits the session's environment", st5, f5))
+
+    print()
+    for title, st, lines in out:
+        print("%s: %s" % (st, title))
+        for line in lines:
+            print("    " + line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
