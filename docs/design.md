@@ -2054,12 +2054,13 @@ Notes on the reasons:
   as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
   budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
   when the worker budget is used up. The handoff says what the lead did with
-  each. Without the opt-in a lead still may not start a new line of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
-  not one. A task named in "Next dispatches" is reported under both kinds,
-  because the client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
-  written before the release, it would never start a lead. A proposed task (a
-  research flag included) is never one, so flags still wake a lead only through
+  each. Without the opt-in a lead still may not start a new line of work. A task
+  labelled `needs-owner` waits on the owner, not a lead, and is not one. A task
+  named in "Next dispatches" is reported under both kinds, because the client
+  filters them against different times after a clean end (see "Lead sessions in
+  tmux"): reported only as `ready_dispatch`, dated from a doc written before the
+  release, it would never start a lead. A proposed task (a research flag
+  included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's

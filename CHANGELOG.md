@@ -16,6 +16,9 @@ package when that version is new.
   `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
   job claimed from `backlog` goes to `ready` after the break and after a
   failed worker; only a job that never started returns it to `backlog`.
+
+## 0.1.38 - 2027-01-01
+
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
