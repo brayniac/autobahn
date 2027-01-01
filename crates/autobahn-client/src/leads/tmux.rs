@@ -1164,6 +1164,20 @@ mod tests {
         }
         let (kills, stopped) = lines;
         let journal = format!("the journal of {unit}: {kills} kills, stopped {stopped}");
+        // The client's own reader says the same of that journal.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let seen = rt.block_on(s.t.oom(std::slice::from_ref(&unit), since));
+        let want = match (stopped, kills) {
+            (true, _) => Some(Oom::Stopped),
+            (false, 0) => None,
+            _ => Some(Oom::Killed),
+        };
+        if seen != want {
+            return OomRun::Failed(format!("Tmux::oom read {seen:?}; {journal}\n{screen}"));
+        }
         if stopped {
             return OomRun::Failed(format!("systemd stopped the scope; {journal}\n{screen}"));
         }

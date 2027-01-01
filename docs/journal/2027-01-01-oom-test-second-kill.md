@@ -44,7 +44,8 @@ scope, and that still fails for the latter.
 - `oom_run` runs the scenario once and classifies it (`OomRun`): passed; a
   second kill (pane ended by SIGKILL, at least two kill lines in the
   scope's journal and no "Failed with result"); failed; or no 200 MB cap
-  (the existing skip). A stop line is waited for 2 s longer where the shell
+  (the existing skip). Each run also checks that the client's own reader,
+  `Tmux::oom`, says the same of the scope's journal. A stop line is waited for 2 s longer where the shell
   did not exit 7, because systemd logs it after the kill line.
 - `a_lead_scope_outlives_an_oom_kill_of_a_child` runs it at most
   `OOM_TRIES` (3) times while each run is a second kill, and prints a line
@@ -91,10 +92,13 @@ after another, at the machine's own load (1-minute load average 54 to 64
 at the start of each run, not the 150 of the failure): both OOM tests
 passed in 20 of 20, with no retry, so the second kill did not occur in
 them. Two runs each failed another test, not changed here and not
-investigated:
+investigated here (AB-6310):
 `leads::tests::a_launch_at_the_floor_holds_the_next_for_the_settle_time`
 (`crates/autobahn-client/src/leads/tests.rs:5766`, run 5) and
 `a_systemd_run_without_expand_environment_still_gives_the_scope`
 (`crates/autobahn-client/src/leads/tmux.rs:1080`, its `settled` assertion,
 run 14). The retry path and the stop check were shown by the temporary
 copies under Findings.
+
+After the check of `Tmux::oom` was added to each run, the two OOM tests
+passed in 9 of 9 more runs of the pair, with no retry.

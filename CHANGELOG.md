@@ -18,7 +18,6 @@ package when that version is new.
   `exit_status_and_signals_pass_through` names the program's exit status
   when its output ends before the `trap-set` line. docs/pipeline.md 3.2: a
   finished group's `updated_at` is when it finished.
-
 - autobahn-client: a queued job whose token the server refuses (401) says
   so (AB-4852). Its lease check on leaving the queue adds one warning,
   "the server refused the token for the queue's lease check (HTTP 401)",
