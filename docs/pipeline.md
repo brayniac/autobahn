@@ -277,19 +277,23 @@ actor. A release, a completion, a state change, `lease_expired` or
 `lease_broken` ends it; after a `lease_broken`, the claim that broke the lease
 follows in the same transaction and starts a new one.
 
-Two values are not recorded today. Task 1 adds them:
+Two values were not recorded before task 1 (AB-4043), which adds them:
 
 - `blocked_on` in the `task_released` event;
 - `group_jobs.ended_at`, because a group's finish writes no event.
 
-Migration 0033 fills `ended_at` for slots already `ended`, `canceled` or
-`replaced`: the attempt's `created_at`, else the group's `updated_at`. New
-writes set it when a slot first leaves `planned` or `claimed` for one of
-those states. A slot exists from its `group_created` or `group_jobs_added`
-event.
+Migration 0039 fills `ended_at` for slots already `ended`, `canceled` or
+`replaced`: the attempt's `created_at`, else the later of the group's
+`updated_at` and the slot's `claimed_at`. An open group's `updated_at` is
+when it was created or last reopened, so for its slots without an attempt
+this is an approximation: too early for a slot that ended after that time,
+too late for one that ended before the group was reopened. New writes set
+it when a slot first leaves `planned` or `claimed` for one of those states.
+A slot exists from its `group_created` or `group_jobs_added` event.
 
 Older history uses these defaults: no labels before migration 0011;
-`blocked_on` replayed from the release rule, and unset before 0032;
+`blocked_on` replayed from the release rule for a `task_released`
+event without the key (before AB-4043), and unset before 0032;
 `lease_expired` without `to` means `ready`.
 
 ## 4. The web pipeline view
@@ -508,7 +512,7 @@ instructions in the task body). Order: 1 and 2 (AB-4044, shipped), then 3
 the owner deferred it (Q3, 2026-12-29).
 
 1. **server: record what a past stage needs.** `blocked_on` in
-   `task_released` and `group_jobs.ended_at` (migration 0033, with the
+   `task_released` and `group_jobs.ended_at` (migration 0039, with the
    backfill of `docs/pipeline.md` section 3.2). Acceptance: a test per
    writer reads the value back; the backfill is tested on slots with and
    without an attempt; a reopened group keeps its earlier slots' end times;
