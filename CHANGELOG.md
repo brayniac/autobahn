@@ -7,6 +7,33 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server, autobahn-client, skills (au 0.4.34): an unattended lead
+  may release, on the owner's answer or by a per-project grant (AB-5490).
+  `lead-resume/references/unattended.md` gains "Releasing": with
+  `lead.allow_release` false (the default), an owner's yes to a release
+  question on the release task, carrying the version, the commit it was
+  asked at and the content since the last tag, lets the lead carry the
+  release out by the repository's own procedure (release PR, recorded
+  review, pinned merge, tag, tag check), recording each action on the task.
+  With `allow_release` true no question is needed. `cargo publish` to
+  crates.io stays the owner's; a step needing a machine the lead lacks is
+  asked for by name. An answer is stale once the default branch moves past
+  the asked commit, the version changes, or an agent answered it.
+  `update_project` takes `lead: {allow_release: bool}`, refused for a held
+  actor as `allow_merge` is; `get_project`, `list_projects` and
+  `lead_demand`'s `settings` return it, and the client parses it. An older
+  client that leaves the field out keeps the stored value; a server before
+  it sends none, which the client and the skill read as false. Migration
+  0037 adds `projects.lead_allow_release`, default 0. To go back, stop the
+  service, then run on the database as root with sqlite3 and install the
+  previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE projects DROP COLUMN lead_allow_release;
+  DELETE FROM _sqlx_migrations WHERE version = 37;
+  COMMIT;
+  ```
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace

@@ -351,7 +351,7 @@ async fn update_project_sets_and_reads_lead_settings_with_defaults() {
     assert_eq!(p.lead, LeadSettings::default());
     assert_eq!(
         serde_json::to_value(&p.lead).unwrap(),
-        json!({"enabled": true, "requires": [], "allow_merge": true})
+        json!({"enabled": true, "requires": [], "allow_merge": true, "allow_release": false})
     );
     let d = w
         .svc
@@ -377,6 +377,7 @@ async fn update_project_sets_and_reads_lead_settings_with_defaults() {
                 enabled: Some(false),
                 requires: Some(vec!["Label:GPU".into(), "os:macos".into()]),
                 allow_merge: Some(false),
+                allow_release: Some(true),
             }),
         )
         .await
@@ -385,6 +386,7 @@ async fn update_project_sets_and_reads_lead_settings_with_defaults() {
         enabled: false,
         requires: vec!["label:gpu".into(), "os:macos".into()],
         allow_merge: false,
+        allow_release: true,
     };
     assert_eq!(p.lead, want);
     // A partial update keeps the other fields.
@@ -464,6 +466,91 @@ async fn update_project_sets_and_reads_lead_settings_with_defaults() {
         .await
         .unwrap_err();
     assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+}
+
+/// `lead.allow_release` (AB-5490): off by default, set and cleared on its
+/// own, kept by an update that leaves it out (as an older client's does),
+/// recorded in the project_updated event, and returned by lead_demand
+/// beside allow_merge.
+#[tokio::test]
+async fn allow_release_defaults_false_and_round_trips_beside_allow_merge() {
+    let w = world().await;
+    let p = w.svc.get_project(&w.alice, "WEB").await.unwrap();
+    assert!(!p.lead.allow_release);
+    let update = |lead: LeadSettingsUpdate| {
+        let svc = &w.svc;
+        let alice = &w.alice;
+        async move {
+            svc.update_project(alice, "WEB", None, None, None, None, None, Some(&lead))
+                .await
+                .unwrap()
+        }
+    };
+    let p = update(LeadSettingsUpdate {
+        allow_release: Some(true),
+        ..Default::default()
+    })
+    .await;
+    assert!(p.lead.allow_release);
+    assert!(p.lead.allow_merge, "allow_merge keeps its default");
+    let d = w
+        .svc
+        .lead_demand(&w.alice, "WEB", &LeadDemandQuery::default())
+        .await
+        .unwrap();
+    let settings = serde_json::to_value(&d.settings).unwrap();
+    assert_eq!(settings["allow_merge"], true);
+    assert_eq!(settings["allow_release"], true);
+    // An update naming only allow_merge, as a client that does not know
+    // allow_release sends, keeps it.
+    let p = update(LeadSettingsUpdate {
+        allow_merge: Some(false),
+        ..Default::default()
+    })
+    .await;
+    assert!(!p.lead.allow_merge);
+    assert!(p.lead.allow_release);
+    // Cleared on its own.
+    let p = update(LeadSettingsUpdate {
+        allow_release: Some(false),
+        ..Default::default()
+    })
+    .await;
+    assert!(!p.lead.allow_release);
+    assert!(!p.lead.allow_merge);
+    // The other project is untouched.
+    assert!(
+        !w.svc
+            .get_project(&w.alice, "API")
+            .await
+            .unwrap()
+            .lead
+            .allow_release
+    );
+    // The update that set it is recorded.
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM events WHERE kind = 'project_updated' ORDER BY id",
+    )
+    .fetch_all(w.svc.pool())
+    .await
+    .unwrap();
+    let sets: Vec<_> = events
+        .iter()
+        .map(|e| serde_json::from_str::<serde_json::Value>(e).unwrap())
+        .filter_map(|e| e.get("lead.allow_release").cloned())
+        .collect();
+    assert_eq!(sets, [json!(true), json!(false)]);
+}
+
+/// Settings stored by a server before `allow_release`, read back by this
+/// one: the field is absent and reads as false.
+#[test]
+fn lead_settings_without_allow_release_read_as_false() {
+    let s: LeadSettings =
+        serde_json::from_value(json!({"enabled": true, "requires": [], "allow_merge": true}))
+            .unwrap();
+    assert!(!s.allow_release);
+    assert!(s.allow_merge);
 }
 
 #[tokio::test]

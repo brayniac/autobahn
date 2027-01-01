@@ -46,7 +46,7 @@ before acting on it.
 | `record_lead_usage` | autobahn-client | start recording this session's token usage for the project; renews the lead lease |
 | `claim_lead` | autobahn | take the project's lead lease (step 0) |
 | `renew_lead` | autobahn | keep the lead lease; a refusal means it is lost |
-| `lead_demand` | autobahn | the project's `allow_merge` setting, unattended |
+| `lead_demand` | autobahn | the project's `allow_merge` and `allow_release` settings, unattended |
 | `ask_owner` | autobahn | file an owner question, unattended |
 | `get_question` | autobahn | one owner question's state and answer |
 | `withdraw_question` | autobahn | close an open question answered in the session |
@@ -399,9 +399,11 @@ steps above where they differ. In short:
 - merge only when `lead_demand`'s `settings.allow_merge` is true and the
   PR has a recorded accepting review and green CI; otherwise list it under
   "Ready to merge" in the handoff;
-- nothing on the reference's may-not list: no tag or release, no direct
-  push, no config, tracker-settings or lead-settings change, no accepting
-  what needs an owner, never answering its own questions, no new line of
+- release only per the reference's "Releasing" (an owner's fresh yes, or
+  `settings.allow_release` true); never `cargo publish`;
+- nothing else on the reference's may-not list: no direct push, no
+  config, tracker-settings or lead-settings change, no accepting what
+  needs an owner, never answering its own questions, no new line of
   work but aged ready tasks in a `ready_aged` project (its "Ready-aged
   tasks"), nothing outward beyond PRs on the project's repository;
 - when the backlog is groomed and only running jobs, open owner questions

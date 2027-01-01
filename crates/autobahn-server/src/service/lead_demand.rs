@@ -177,7 +177,8 @@ pub struct LeadDemand {
     /// yet applied, oldest first. The client acts on each answer and marks
     /// it with apply_answer. Empty without client.
     pub client_questions: Vec<OwnerQuestion>,
-    /// The project's lead settings: enabled, requires, allow_merge.
+    /// The project's lead settings: enabled, requires, allow_merge,
+    /// allow_release.
     pub settings: LeadSettings,
     /// Only with client: whether that client may lead the project now (the
     /// project is in its lead_projects, it has every required tag, and it
