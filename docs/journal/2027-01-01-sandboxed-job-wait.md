@@ -85,6 +85,24 @@ directory is.
 (85.8 s, task text) and leaves room for the loads of 190 seen in full
 runs.
 
+The first full run with `wait_job` (load about 75 to 85) passed 230 and
+failed 2 tests, both on timers rather than job waits; commit c15a59f2:
+
+- `a_claude_worker_alive_after_its_result_is_stopped_and_succeeds`
+  asserted a duration under 5 s and measured 5198 ms. What the bound
+  rules out is the slow ends: a SIGKILL after the test's 10 s
+  `term_grace_ms` (11 s or more) and its 30 s cap. It is now under 11 s,
+  which still fails both.
+- `extend_job_just_before_the_idle_deadline_keeps_the_worker` called
+  `Dispatcher::extend`, which waits 5 s for the supervisor to take the
+  request; the deadline was up to 4 s away, and the deadline branch took
+  it after those 5 s ("did not apply the extension within 5 s"). The test
+  now writes the request itself with `jobfiles::request_extend`, checks it
+  is before the deadline, and waits up to 60 s for its removal. Its checks
+  are kept: the deadline moved by at least 50 s, the supervisor log says
+  the deadline branch applied it, and the worker runs past the old
+  deadline. `extend`'s own 5 s in `src/dispatch.rs` is unchanged.
+
 ## Ruled out
 
 - Making the job faster in this task. The cost is the ruleset's size,
