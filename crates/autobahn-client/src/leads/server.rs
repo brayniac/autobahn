@@ -19,6 +19,10 @@ pub struct Demand {
     pub reasons: Vec<Reason>,
     #[serde(default)]
     pub lead_lease: Option<Lease>,
+    /// A lease or reservation past its expiry that the server's sweep has
+    /// not cleared. Until it does, `last_end` is the end before this one.
+    #[serde(default)]
+    pub expired_lease: Option<Lease>,
     #[serde(default)]
     pub last_release: Option<Release>,
     #[serde(default)]
