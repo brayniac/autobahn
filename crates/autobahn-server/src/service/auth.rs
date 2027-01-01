@@ -58,7 +58,7 @@ struct ActorRow {
     role: Option<String>,
 }
 
-type TokenRow = (
+pub(super) type TokenRow = (
     String,
     String,
     String,

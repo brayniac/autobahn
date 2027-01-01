@@ -1028,3 +1028,256 @@ actor = "alcie"
     assert_eq!(warnings.len(), 1, "{log}");
     assert!(warnings[0].contains("alcie"), "{log}");
 }
+
+/// Opens the database the binary uses, with the system clock it uses.
+async fn open(db: &std::path::Path) -> autobahn_server::service::Service {
+    autobahn_server::service::Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap()
+}
+
+fn token_id(db: &std::path::Path, label: &str) -> String {
+    stdout(&run(db, &["token-list"]))
+        .lines()
+        .find(|l| l.split('\t').nth(3) == Some(label))
+        .and_then(|l| l.split('\t').next())
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn token_revoke_when_idle_refuses_a_token_in_use_and_revokes_an_idle_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let mut values = Vec::new();
+    for label in ["old-lead", "fresh"] {
+        let t = stdout(&run(
+            &db,
+            &[
+                "token-create",
+                "brian",
+                "--agent",
+                "claude-code",
+                "--label",
+                label,
+            ],
+        ));
+        values.push(t.trim().to_string());
+    }
+    let (old, fresh) = (&values[0], &values[1]);
+    let id = token_id(&db, "old-lead");
+    {
+        let svc = open(&db).await;
+        svc.authenticate(old).await.unwrap();
+        svc.pool().close().await;
+    }
+    let no_value = |o: &Output| {
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        for v in &values {
+            assert!(!all.contains(v.as_str()), "token printed: {all}");
+        }
+        all
+    };
+
+    // Used just now: not revoked, says when, exit status 3.
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle=30m"]);
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    let out = no_value(&o);
+    assert!(
+        out.starts_with(&format!(
+            "not revoked {id} (brian/claude-code, old-lead): last used "
+        )),
+        "{out}"
+    );
+    assert!(out.contains("less than 30m ago"), "{out}");
+    assert!(out.contains("\tnone\t"), "{out}");
+    assert_eq!(token_id(&db, "old-lead"), id);
+    // By the token itself and by label, the same; bare --when-idle is 30m.
+    let o = run(&db, &["token-revoke", old, "--when-idle"]);
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    assert!(no_value(&o).contains("less than 30m ago"));
+    let o = run(
+        &db,
+        &["token-revoke", "--label", "old-lead", "--when-idle=2h"],
+    );
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    // Never used and created just now counts as in use.
+    let o = run(&db, &["token-revoke", fresh, "--when-idle=10m"]);
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    assert!(no_value(&o).contains("never used; created "));
+    // A threshold under 5 minutes, or no duration, is an error, status 1.
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle=1m"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(no_value(&o).contains("under 5 minutes"));
+    assert!(
+        !run(&db, &["token-revoke", "--id", &id, "--when-idle=soon"])
+            .status
+            .success()
+    );
+
+    // Last used two hours ago: revoked, exit status 0.
+    {
+        let svc = open(&db).await;
+        let two_hours_ago = svc.clock().now() - 2 * 3_600_000;
+        sqlx::query("UPDATE tokens SET last_used_at = ? WHERE id = ?")
+            .bind(two_hours_ago)
+            .bind(&id)
+            .execute(svc.pool())
+            .await
+            .unwrap();
+        svc.pool().close().await;
+    }
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle=1h30m"]);
+    assert_eq!(o.status.code(), Some(0), "{}", no_value(&o));
+    let out = no_value(&o);
+    assert!(
+        out.starts_with(&format!(
+            "revoked {id} (brian/claude-code, old-lead): last used "
+        )),
+        "{out}"
+    );
+    assert!(out.contains("idle for more than 1h30m"), "{out}");
+    {
+        let svc = open(&db).await;
+        assert!(svc.authenticate(old).await.is_err());
+        svc.pool().close().await;
+    }
+    // Already revoked: an error, status 1.
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle"]);
+    assert_eq!(o.status.code(), Some(1));
+    no_value(&o);
+}
+
+#[tokio::test]
+async fn token_list_holders_names_the_lead_sessions_and_jobs_on_a_token() {
+    use autobahn_server::model::AgentInfo;
+    use autobahn_server::service::NewTask;
+    use autobahn_server::service::leads::NewLeadClaim;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    let job = "6b37d893-3330907-33-1f0ee30b";
+    let (lead, worker, attended) = {
+        let svc = open(&db).await;
+        let admin = svc.create_user("brian", "Brian", true).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "brian").await.unwrap();
+        svc.create_project(&admin, "acme", "AB", "A", "", None)
+            .await
+            .unwrap();
+        let (_, lead) = svc
+            .create_token("brian", Some("claude-code"), "lead")
+            .await
+            .unwrap();
+        let (_, worker) = svc
+            .create_token("brian", Some("claude-worker"), "worker")
+            .await
+            .unwrap();
+        let (_, attended) = svc
+            .create_token("brian", Some("codex"), "attended")
+            .await
+            .unwrap();
+        let (_, _idle) = svc.create_token("brian", Some("pi"), "idle").await.unwrap();
+        let lead_actor = svc.authenticate(&lead).await.unwrap();
+        svc.claim_lead(
+            &lead_actor,
+            "AB",
+            &NewLeadClaim {
+                session: "lead-one".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        svc.renew_lead(&lead_actor, "AB", None, "lead-one")
+            .await
+            .unwrap();
+        let t = svc
+            .create_task(
+                &admin,
+                NewTask {
+                    project: "AB".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let worker_actor = svc.authenticate(&worker).await.unwrap();
+        let agent = AgentInfo {
+            agent: "claude-code".into(),
+            model: None,
+            session_id: Some(job.into()),
+            machine: None,
+        };
+        svc.claim_task(&worker_actor, &t.reference, None, Some(&agent))
+            .await
+            .unwrap();
+        svc.authenticate(&attended).await.unwrap();
+        svc.pool().close().await;
+        (lead, worker, attended)
+    };
+
+    let out = stdout(&run(&db, &["token-list", "--holders"]));
+    for v in [&lead, &worker, &attended] {
+        assert!(!out.contains(v.as_str()), "token printed: {out}");
+    }
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "id\tuser\tagent\tlabel\tlast_used\tidle\tholder\tsession\trenewed\tlease_expires"
+    );
+    assert_eq!(lines.len(), 5, "{out}");
+    let line = |label: &str| {
+        *lines
+            .iter()
+            .find(|l| l.split('\t').nth(3) == Some(label))
+            .unwrap_or_else(|| panic!("no {label}: {out}"))
+    };
+    let f: Vec<&str> = line("lead").split('\t').collect();
+    assert_eq!((f[6], f[7]), ("lead AB", "lead-one"), "{out}");
+    let f: Vec<&str> = line("worker").split('\t').collect();
+    assert_eq!((f[6], f[7]), ("job AB-1", job), "{out}");
+    // Used with no lease: an attended session, shown as held by none.
+    let f: Vec<&str> = line("attended").split('\t').collect();
+    assert_eq!(f[6..], ["none", "-", "-", "-"], "{out}");
+    assert_ne!(f[4], "-", "{out}");
+    let f: Vec<&str> = line("idle").split('\t').collect();
+    assert_eq!((f[4], f[6]), ("-", "none"), "{out}");
+
+    // --id narrows it, and the in-use refusal names the holder.
+    let lead_id = line("lead").split('\t').next().unwrap().to_string();
+    let one = stdout(&run(&db, &["token-list", "--holders", "--id", &lead_id]));
+    assert_eq!(one.lines().count(), 2, "{one}");
+    let o = run(&db, &["token-revoke", "--label", "lead", "--when-idle"]);
+    assert_eq!(o.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains("\tlead AB\tlead-one\t"), "{said}");
+    assert!(!said.contains(lead.as_str()));
+
+    // A lease that ended no longer holds the token.
+    {
+        let svc = open(&db).await;
+        sqlx::query(
+            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
+             lease_session_id = NULL",
+        )
+        .execute(svc.pool())
+        .await
+        .unwrap();
+        svc.pool().close().await;
+    }
+    let out = stdout(&run(&db, &["token-list", "--holders"]));
+    let f: Vec<String> = out
+        .lines()
+        .find(|l| l.split('\t').nth(3) == Some("worker"))
+        .unwrap()
+        .split('\t')
+        .map(String::from)
+        .collect();
+    assert_eq!(f[6], "none", "{out}");
+}

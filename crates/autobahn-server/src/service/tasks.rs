@@ -1230,6 +1230,7 @@ impl Service {
             return Err(Error::Conflict(reason));
         }
         extend_job_tokens(&mut tx, &id).await?;
+        super::token_holders::note_task_lease(&mut tx, actor, &id, now).await?;
         if let (Some(SlotClaim::First), Some(gc), Some(job)) = (&slot_claim, group, session) {
             fill_slot(&mut tx, &gc.group, gc.slot, job, now).await?;
         }
@@ -1302,6 +1303,7 @@ impl Service {
             .execute(&mut *tx)
             .await?;
         extend_job_tokens(&mut tx, &id).await?;
+        super::token_holders::note_task_lease(&mut tx, actor, &id, now).await?;
         let task = fetch_task(&mut tx, &id).await?;
         self.record(
             &mut tx,
