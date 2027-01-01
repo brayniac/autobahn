@@ -30,6 +30,7 @@ use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
 use crate::service::scorecard::Scorecard;
+use crate::service::stuck::{StuckReport, StuckSilence};
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
     KnowledgeQuery, MemoryFilter, MemoryReview, MemoryReviewAction, MemoryRoute, NewGroup,
@@ -881,6 +882,27 @@ pub struct GetGroupArgs {
 pub struct AttentionArgs {
     /// Project key. Omit for every project you can see.
     pub project: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StuckFindingsArgs {
+    /// Project key. Omit for every project you can see.
+    pub project: Option<String>,
+    /// Also return the newest 50 cleared findings. Default false.
+    #[serde(default)]
+    pub include_cleared: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StuckSilenceArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// demand_unserved, ready_undemanded, attempt_untouched or group_idle.
+    pub detector: String,
+    /// True to silence the detector for the project, false to lift it.
+    pub silenced: bool,
+    /// Why, required when silencing (e.g. "parked until Q2").
+    pub reason: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1897,7 +1919,38 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), lead_alert_raised and lead_alert_cleared (no capable client alive for a project that needs a lead; data has alert, the id, and text and since or reason), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
+        description = "What the server's stuck-state scan found (AB-4879; docs/stuck-scan.md): the last scan (started_at, finished_at, open: the open findings you can see; for an admin also projects, raised, cleared and failed, over every project), the open findings in one project or every project you can see, and the silenced detectors. A finding has id, project, detector, task (if about a task), group (for group_idle), text (as of filing), since (when the stuck shape began), found_at, seen_at (the last scan that still saw it), quiet (filed without a push: by the first scan, or the same shape seen again) and, among cleared ones, cleared_at and cleared_reason (resolved, silenced, lead_disabled, project_inactive). Detectors: demand_unserved (lead_demand needed and no lead lease for longer than the threshold since the oldest reason or the last lead's end, filed while a capable client is alive), ready_undemanded (a ready, unheld, unproposed task past the threshold in a lead-enabled project, filed while its lead demand is empty and no lead runs), attempt_untouched (a task's newest attempt unreviewed and untouched since the job's own release, past the threshold from the later of the attempt and the last lead's end, task unheld, filed while no lead runs), group_idle (an open or abandoning attempt group with no job running and no activity past the threshold). A finding a scan may not file now keeps its open row; it clears only when its subject no longer matches. The scan only files: one stuck_found event per project per scan names each new finding's detector, and one lead_alert notification per project pushes the findings not pushed yet; it changes no task and writes no event to a task. include_cleared adds the newest 50 cleared findings."
+    )]
+    async fn stuck_findings(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckFindingsArgs>,
+    ) -> Out<StuckReport> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .stuck_report(&a, p.project.as_deref(), p.include_cleared)
+            .await)
+    }
+
+    #[tool(
+        description = "Silence one stuck-scan detector for a project, or lift the silence (silenced false). A silenced detector is not run for the project and its open findings are cleared at once (reason silenced); a parked project trips ready_undemanded by design. reason is required when silencing. The reason is 1 to 500 characters with no control characters. Records stuck_silenced or stuck_unsilenced, and one stuck_cleared for the findings it clears. Returns the project's silenced detectors. Refused for a held actor and for a job's worker."
+    )]
+    async fn stuck_silence(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckSilenceArgs>,
+    ) -> Out<List<StuckSilence>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .stuck_silence(&a, &p.project, &p.detector, p.silenced, p.reason.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), lead_alert_raised and lead_alert_cleared (no capable client alive for a project that needs a lead; data has alert, the id, and text and since or reason), stuck_found and stuck_cleared (the stuck-state scan, one per project per scan; data has action, count, text and findings, each with finding, detector, subject and since or reason), stuck_silenced and stuck_unsilenced (a stuck detector silenced or lifted for the project; data has detector and reason), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

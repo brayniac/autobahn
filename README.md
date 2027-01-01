@@ -973,11 +973,12 @@ done (no theme picker) and, unless you turned them on, browser tools off
 credentials file is there and has not expired: if it has, no lead launches
 and a task asks you to sign in again (`claude auth login`), and it closes
 once the login is valid; 48 hours before the expiry (`[leads]
-credentials_warn_hours`) a task warns you once. It launches the CLI with
-`DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
-update the lead CLI yourself (`claude update`). It checks that the login
-has the MCP servers `autobahn` and `autobahn-client` (at user scope, for
-the repo, or in its `.mcp.json`) and the skills plugin
+credentials_warn_hours`) a task warns you once. On macOS such a file is only
+reported as not checked, since the login may be in the keychain. It launches
+the CLI with `DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an
+update prompt: update the lead CLI yourself (`claude update`). It checks that
+the login has the MCP servers `autobahn` and `autobahn-client` (at user
+scope, for the repo, or in its `.mcp.json`) and the skills plugin
 (`autobahn-skills@autobahn`) enabled, reading their names only; without
 them a lead could not claim its lease, so none launches and a notice
 names the file and what is missing. `leads check` shows each
@@ -1021,7 +1022,7 @@ automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never d
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
 # credentials = "~/.claude/.credentials.json"   # the default
-# keychain_service = "..."     # macOS: the keychain item, when no file exists
+# keychain_service = "..."     # macOS: the keychain item the login is in
 
 [workers.claude]
 subscription = "anthropic"     # billing = "subscription" workers only
@@ -1040,9 +1041,11 @@ window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
 proceeds. While the usage cannot be read (or the reading is stale) the
 service launches no lead either, and a `dispatch` warns and proceeds. On
-macOS, with no credentials file, the token is read from the keychain item
-Claude Code keeps its login in; `leads check` names the file or item each
-subscription's usage was read with. An open burn window and an unreadable
+macOS the token is read from the keychain item Claude Code keeps its login
+in as well as from the profile's credentials file, and the one with a live
+token is used (the later expiry when both are live), so a stale file beside
+a live keychain login stops nothing; `leads check` names the file or item
+each subscription's usage was read with. An open burn window and an unreadable
 or stale budget raise notices of their own; a budget notice that names its
 window's reset expires there.
 
@@ -1398,6 +1401,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/memories/context?surface=&task=&project=&repo=&max_bytes=&max_items=` | The shared memories to deliver for a task (`surface` `pickup` or `dispatch`) or a checkout (`sync`, with `project` or `repo`) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
+| `GET /api/stuck?project=&include_cleared=` | The stuck-state scan's last run, open findings and silences (`docs/stuck-scan.md`) |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `GET /api/projects/{KEY}/journal` | The project's `repo`, the repository and commit of its last journal sync, and each stored entry's path and sha256 |
 | `POST /api/projects/{KEY}/journal` | Replace the project's journal entries (`autobahn-client journal-sync` calls this; refused for a held actor; body up to 48 MiB) |

@@ -4,7 +4,8 @@
 //!
 //! The account's weekly usage is read as a percentage from the provider,
 //! the way Claude Code's own `/usage` display reads it: `GET` the OAuth
-//! usage endpoint with the access token from the CLI's credentials file.
+//! usage endpoint with the access token from the CLI's credentials file
+//! or, on macOS, its keychain item.
 //! No token arithmetic and no attribution: every client of the account
 //! reads the same percentage, and the owner's own interactive use eating
 //! into the first half only pauses automatic work earlier, which is what
@@ -56,7 +57,8 @@ pub enum Source {
     /// The agent CLI's credentials file.
     File(PathBuf),
     /// The macOS keychain item of this service name, which Claude Code
-    /// keeps its login in on macOS when it writes no credentials file.
+    /// keeps its login in on macOS; used when the file is absent, or holds
+    /// no live token, or one that expires earlier (AB-5862).
     Keychain { service: String },
 }
 
@@ -244,8 +246,9 @@ struct Cached {
 struct Inner {
     cache: Mutex<HashMap<String, Cached>>,
     fake: Option<FakeUsage>,
-    /// The keychain consulted when the credentials file is absent: the
-    /// macOS keychain on macOS, none elsewhere, or a test's fake.
+    /// The keychain [`token_for`] reads beside or instead of the
+    /// credentials file: the macOS keychain on macOS, none elsewhere, or a
+    /// test's fake.
     keychain: Option<KeychainFn>,
 }
 
@@ -426,8 +429,10 @@ impl Budget {
     }
 }
 
-/// One `GET` of the subscription's usage endpoint with the token from its
-/// credentials file, or from the keychain when the file is absent.
+/// One `GET` of the subscription's usage endpoint with the token
+/// [`token_for`] chooses: from the credentials file, or on macOS from the
+/// profile's keychain item when it is live and the file is not, or expires
+/// later.
 async fn fetch(
     sub: &SubscriptionConfig,
     keychain: Option<&KeychainFn>,
@@ -437,13 +442,23 @@ async fn fetch(
     if sub.vendor() != crate::config::DEFAULT_VENDOR {
         bail!("vendor {:?} has no usage reader", sub.vendor());
     }
-    let (token, source) = token_for(
-        sub,
-        std::env::var_os("CLAUDE_CONFIG_DIR"),
-        std::env::var_os("HOME"),
-        keychain,
-        now_ms,
-    )?;
+    // The keychain lookup runs a program and may wait up to its time
+    // limit: off the async runtime.
+    let has_keychain = keychain.is_some();
+    let (token, source) = {
+        let (sub, keychain) = (sub.clone(), keychain.cloned());
+        tokio::task::spawn_blocking(move || {
+            token_for(
+                &sub,
+                std::env::var_os("CLAUDE_CONFIG_DIR"),
+                std::env::var_os("HOME"),
+                keychain.as_ref(),
+                now_ms,
+            )
+        })
+        .await
+        .context("the credentials lookup stopped")??
+    };
     let url = sub.usage_url.as_deref().unwrap_or(USAGE_URL);
     // The parse requires https (or loopback) for a custom usage_url; a
     // non-default host is legal but worth a line in the log, since the
@@ -463,7 +478,10 @@ async fn fetch(
     let body = resp.text().await.with_context(|| format!("GET {url}"))?;
     if !status.is_success() {
         let refused = if status.as_u16() == 401 {
-            format!("; the token in {source} was refused (an interactive session refreshes it)")
+            format!(
+                "; the token in {source} was refused ({})",
+                refused_advice(&source, has_keychain)
+            )
         } else {
             String::new()
         };
@@ -475,12 +493,36 @@ async fn fetch(
     Ok(r)
 }
 
-/// The OAuth access token for `sub` and where it came from: the
-/// credentials file when it exists, else (on macOS) the keychain item
-/// Claude Code keeps its login in (AB-3693). Any other failure to read the
-/// file is an error, not a fallback: a file that exists but is unreadable
-/// is the owner's to fix. The file is the subscription's `credentials`,
-/// else its `profile`'s (AB-3041), else the process environment's.
+/// What to do about a token the endpoint refused (401), by where it came
+/// from. Off macOS the file is the login and an interactive session
+/// refreshes it; on macOS the CLI refreshes its keychain item, and a file
+/// beside it may be a copy it no longer writes.
+fn refused_advice(source: &Source, has_keychain: bool) -> &'static str {
+    match (source, has_keychain) {
+        (Source::Keychain { .. }, _) => "an interactive session in the profile refreshes it",
+        (Source::File(_), false) => "an interactive session refreshes it",
+        (Source::File(_), true) => {
+            "an interactive session in the profile refreshes its login, which on macOS the \
+             CLI may keep in the keychain item instead; if so the file is stale and can be \
+             removed"
+        }
+    }
+}
+
+/// The OAuth access token for `sub` and where it came from (AB-3693,
+/// AB-5862). The file is the subscription's `credentials`, else its
+/// `profile`'s (AB-3041), else the process environment's. With no keychain
+/// (off macOS) the file is the only source. With one, a missing file leaves
+/// the profile's keychain item as the login. Beside a file, the item is
+/// read too when the file is the profile's own `.credentials.json` or
+/// `keychain_service` names the item (a file of another name may be
+/// another account's login, which the profile's item must not replace),
+/// and the one with an unexpired access token is used, the later expiry
+/// when both have one (a token with no expiry on file counts as the
+/// earliest live one; a tie goes to the item, where the CLI keeps its login
+/// on macOS). A file that exists but cannot be read is an error, not a
+/// fallback: it is the owner's to fix. When neither holds a live token,
+/// the error names both.
 fn token_for(
     sub: &SubscriptionConfig,
     config_dir: Option<std::ffi::OsString>,
@@ -490,33 +532,251 @@ fn token_for(
 ) -> Result<(String, Source)> {
     let configured = sub.credentials_file();
     let path = resolve_credentials_path(configured.as_deref(), config_dir.clone(), home.clone())?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => {
-            let default_dir = home.map(|h| PathBuf::from(h).join(".claude"));
-            let service = keychain_service(sub, &path, config_dir, default_dir.as_deref());
-            let found = (keychain.unwrap())(&service).with_context(|| {
-                format!(
-                    "reading {}: no such file, and the keychain lookup of {service:?} failed",
-                    path.display()
-                )
-            })?;
-            let Some(text) = found else {
-                bail!(
-                    "reading {}: no such file, and the macOS keychain has no item {service:?} \
-                     (set keychain_service on the subscription if Claude Code named it \
-                     otherwise)",
-                    path.display()
-                );
-            };
-            let source = Source::Keychain { service };
-            return Ok((token_in(&text, &source, now_ms)?, source));
-        }
+    let file_text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let source = Source::File(path);
-    Ok((token_in(&text, &source, now_ms)?, source))
+    let file_source = Source::File(path.clone());
+    let profiles_own = path.file_name() == Some(std::ffi::OsStr::new(".credentials.json"))
+        || sub.keychain_service.is_some();
+    let keychain = match (keychain, &file_text) {
+        (Some(k), None) => k,
+        (Some(k), Some(_)) if profiles_own => k,
+        // Off macOS, or a file of another name: the file is the login, as
+        // before AB-5862, and an interactive session refreshes it there.
+        _ => {
+            let text = file_text.expect("a missing file without a keychain errors above");
+            return match token_in(&text, &file_source, now_ms) {
+                Ok((token, _)) => Ok((token, file_source)),
+                Err(e) if e.is::<Expired>() => {
+                    Err(anyhow::anyhow!("{e} (an interactive session refreshes it)"))
+                }
+                Err(e) => Err(e),
+            };
+        }
+    };
+    let default_dir = home.map(|h| PathBuf::from(h).join(".claude"));
+    let service = keychain_service(sub, &path, config_dir, default_dir.as_deref());
+    let item_source = Source::Keychain {
+        service: service.clone(),
+    };
+    let item = match keychain(&service) {
+        Ok(Some(text)) => {
+            lookup_recovered(&service);
+            match token_in(&text, &item_source, now_ms) {
+                Ok((token, exp)) => Item::Live(token, exp),
+                Err(e) => Item::Bad(e),
+            }
+        }
+        Ok(None) => {
+            lookup_recovered(&service);
+            Item::Missing
+        }
+        Err(e) => Item::Unreadable(e),
+    };
+    let Some(file_text) = file_text else {
+        // No file: the item is the login.
+        return match item {
+            Item::Live(token, _) => Ok((token, item_source)),
+            Item::Bad(e) => Err(e.context(format!(
+                "reading {}: no such file, and no unexpired token in {item_source} (an \
+                 interactive session in the profile refreshes it)",
+                path.display()
+            ))),
+            Item::Unreadable(e) => Err(e.context(format!(
+                "reading {}: no such file, and {item_source} could not be read",
+                path.display()
+            ))),
+            Item::Missing => bail!(
+                "reading {}: no such file, and the macOS keychain has no item {service:?} \
+                 (set keychain_service on the subscription if Claude Code named it \
+                 otherwise)",
+                path.display()
+            ),
+        };
+    };
+    let from_file = token_in(&file_text, &file_source, now_ms);
+    match (from_file, item) {
+        (Ok((f, f_exp)), Item::Live(k, k_exp)) => {
+            // `None` (no expiry on file) sorts first: a known later expiry
+            // wins over it.
+            if f_exp > k_exp {
+                Ok((f, file_source))
+            } else {
+                Ok((k, item_source))
+            }
+        }
+        (Ok((f, _)), Item::Unreadable(e)) => {
+            lookup_failed(&service, &e, &file_source);
+            Ok((f, file_source))
+        }
+        (Ok((f, _)), _) => Ok((f, file_source)),
+        (Err(fe), Item::Live(k, _)) => {
+            tracing::info!(
+                "budget: {fe:#}; the token in {item_source} is used instead (the file is stale \
+                 and can be removed)"
+            );
+            Ok((k, item_source))
+        }
+        (Err(fe), Item::Bad(ke)) => bail!(
+            "neither {file_source} nor {item_source} holds an unexpired token: {fe:#}; \
+             {ke:#} (an interactive session in the profile refreshes its login, which on \
+             macOS the CLI keeps in the keychain item; a file it no longer writes is stale \
+             and can be removed)"
+        ),
+        (Err(fe), Item::Unreadable(ke)) => bail!(
+            "{fe:#}, and {item_source} could not be read: {ke:#} (if the CLI keeps the \
+             profile's login there, the file is stale and can be removed)"
+        ),
+        (Err(fe), Item::Missing) => bail!(
+            "{fe:#}, and the macOS keychain has no item {service:?} (an interactive session \
+             in the profile refreshes the file; set keychain_service on the subscription if \
+             Claude Code named the item otherwise)"
+        ),
+    }
 }
+
+/// What the profile's keychain item held.
+enum Item {
+    /// A token, unexpired, and its expiry when on file.
+    Live(String, Option<i64>),
+    /// An item with no usable token: garbled, with none, or expired.
+    Bad(anyhow::Error),
+    /// No such item.
+    Missing,
+    /// The lookup itself failed: the item was never read.
+    Unreadable(anyhow::Error),
+}
+
+/// The services whose lookup failed beside a live file and was logged,
+/// so a failing lookup is logged once, not on every read, until it works
+/// again.
+static LOOKUP_WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn lookup_failed(service: &str, e: &anyhow::Error, file: &Source) {
+    let mut warned = LOOKUP_WARNED.lock().unwrap();
+    if warned.get_or_insert_default().insert(service.to_string()) {
+        tracing::warn!(
+            "budget: the keychain lookup of {service:?} failed ({e:#}); the token in {file} is \
+             used (logged once until a lookup works again)"
+        );
+    }
+}
+
+fn lookup_recovered(service: &str) {
+    if let Some(w) = LOOKUP_WARNED.lock().unwrap().as_mut() {
+        w.remove(service);
+    }
+}
+
+/// How long one keychain lookup may take. `security` can wait on a dialog
+/// (a locked keychain, an access prompt), and the caller of the budget read
+/// waits with it: a round of the leads loop, `leads` and `leads check`, or
+/// the dispatch of a job billed to a subscription. This is the most one
+/// lookup holds them up; a live file still serves when it runs out.
+pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Runs `cmd` with stdin closed and its output captured, and kills and
+/// reaps it when it has not exited within `limit`, which is then an error.
+/// So is output still open at `limit` after it exited: a process it left
+/// behind holds the pipe, and is not waited for. Blocking: call it off the
+/// async runtime.
+// Used by the macOS keychain lookup and by the tests elsewhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn output_within(
+    mut cmd: std::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {program}"))?;
+    // Read both pipes on threads, so a child that fills one does not stall.
+    // Each sends its bytes at the end of the pipe rather than being joined,
+    // so a pipe that something else holds open is waited for only to the
+    // limit; its thread ends when the pipe closes.
+    let pipe = |r: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {program}"))?
+        {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{program} did not finish within {}s and was stopped",
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rest = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .with_context(|| {
+                format!(
+                    "{program} exited, but its output was not closed within {}s",
+                    limit.as_secs()
+                )
+            })
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: rest(out)?,
+        stderr: rest(err)?,
+    })
+}
+
+/// An expired access token, as [`token_in`] reports it.
+#[derive(Debug)]
+struct Expired {
+    source: String,
+    at_ms: i64,
+}
+
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the token in {} expired at {}",
+            self.source,
+            crate::leads::rfc3339(self.at_ms)
+        )
+    }
+}
+
+impl std::error::Error for Expired {}
 
 /// The keychain service name Claude Code stores the login of a profile
 /// under: [`KEYCHAIN_SERVICE`] for the default profile, and for a
@@ -578,11 +838,9 @@ fn platform_keychain() -> Option<KeychainFn> {
 fn macos_keychain(service: &str) -> Result<Option<String>> {
     // `security` exits 44 when no item matches (errSecItemNotFound).
     const NOT_FOUND: i32 = 44;
-    let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-w"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("running /usr/bin/security")?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-w"]);
+    let out = output_within(cmd, KEYCHAIN_TIMEOUT)?;
     if out.status.success() {
         let s = String::from_utf8(out.stdout).context("the keychain item is not UTF-8")?;
         return Ok(Some(s.trim_end_matches('\n').to_string()));
@@ -629,7 +887,7 @@ pub(crate) fn resolve_credentials_path(
 /// file's, or the keychain item's, which has the same shape). The agent
 /// CLI refreshes it itself; an expired token is an error that says so
 /// rather than a refused request. Errors name `source`, never the text.
-fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<String> {
+fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<(String, Option<i64>)> {
     // serde_json's error names a line and column, never the text.
     let v: Value = serde_json::from_str(text).with_context(|| format!("parsing {source}"))?;
     let oauth = &v["claudeAiOauth"];
@@ -637,15 +895,17 @@ fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<String> {
         .as_str()
         .filter(|t| !t.is_empty())
         .with_context(|| format!("{source} has no claudeAiOauth.accessToken"))?;
-    if let Some(exp) = oauth["expiresAt"].as_i64()
+    let expires_at = oauth["expiresAt"].as_i64();
+    if let Some(exp) = expires_at
         && exp <= now_ms
     {
-        bail!(
-            "the token in {source} expired at {} (an interactive session refreshes it)",
-            crate::leads::rfc3339(exp)
-        );
+        return Err(Expired {
+            source: source.to_string(),
+            at_ms: exp,
+        }
+        .into());
     }
-    Ok(token.to_string())
+    Ok((token.to_string(), expires_at))
 }
 
 /// The weekly percentage of the usage response: `seven_day`, else the
@@ -799,7 +1059,7 @@ mod tests {
 
     fn token_of(p: &Path, now_ms: i64) -> Result<String> {
         let text = std::fs::read_to_string(p).unwrap();
-        token_in(&text, &Source::File(p.to_path_buf()), now_ms)
+        token_in(&text, &Source::File(p.to_path_buf()), now_ms).map(|(t, _)| t)
     }
 
     fn creds_file(dir: &std::path::Path, body: &str) -> PathBuf {
@@ -1310,12 +1570,12 @@ mod tests {
         assert!(e.contains("no usage reader"), "{e}");
     }
 
-    /// An existing file wins and the keychain is not asked; with no
-    /// keychain (off macOS) a missing file is the file's error; a missing
-    /// item names the service and the override; no error carries the
-    /// item's text.
+    /// A live file with no item is used (AB-5862: the keychain is asked
+    /// too); with no keychain (off macOS) a missing file is the file's
+    /// error; a missing item names the service and the override; no error
+    /// carries the item's text.
     #[test]
-    fn the_file_wins_and_a_missing_item_says_where_it_looked() {
+    fn a_live_file_serves_and_a_missing_item_says_where_it_looked() {
         let tmp = tempfile::tempdir().unwrap();
         let profile = tmp.path().join("p");
         std::fs::create_dir(&profile).unwrap();
@@ -1326,7 +1586,7 @@ mod tests {
         let (tok, src) = token_for(&sub(""), os(&profile), None, Some(&kc), NOW).unwrap();
         assert!(tok == "fake-file-token", "the file's token was not used");
         assert_eq!(src, Source::File(profile.join(".credentials.json")));
-        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(*asked.lock().unwrap(), vec![suffixed(&profile)]);
 
         let empty = tmp.path().join("empty");
         let e = format!(
@@ -1427,5 +1687,565 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("fake-keychain-token"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod file_and_keychain {
+    //! AB-5862: on macOS a credentials file and the profile's keychain item
+    //! can both exist; the one with an unexpired access token is used.
+    use super::*;
+    use std::sync::Mutex;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
+
+    fn login(token: &str, expires_at: i64) -> String {
+        format!(r#"{{"claudeAiOauth": {{"accessToken": "{token}", "expiresAt": {expires_at}}}}}"#)
+    }
+
+    fn service_of(dir: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        let hex: String = d[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("Claude Code-credentials-{hex}")
+    }
+
+    /// A profile directory holding `file` as its `.credentials.json` (none
+    /// when `None`), and a fake keychain serving `item` for its service.
+    struct World {
+        _tmp: tempfile::TempDir,
+        profile: PathBuf,
+        service: String,
+        keychain: KeychainFn,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn world(file: Option<String>, item: Option<String>) -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join(".claude-work");
+        std::fs::create_dir(&profile).unwrap();
+        if let Some(body) = file {
+            std::fs::write(profile.join(".credentials.json"), body).unwrap();
+        }
+        let service = service_of(&profile);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (a, s) = (asked.clone(), service.clone());
+        let keychain: KeychainFn = Arc::new(move |name: &str| {
+            a.lock().unwrap().push(name.to_string());
+            Ok(if name == s { item.clone() } else { None })
+        });
+        World {
+            _tmp: tmp,
+            profile,
+            service,
+            keychain,
+            asked,
+        }
+    }
+
+    impl World {
+        fn read(&self) -> Result<(String, Source)> {
+            let dir = Some(self.profile.as_os_str().to_os_string());
+            token_for(
+                &SubscriptionConfig::default(),
+                dir,
+                None,
+                Some(&self.keychain),
+                NOW,
+            )
+        }
+        fn file(&self) -> PathBuf {
+            self.profile.join(".credentials.json")
+        }
+    }
+
+    /// The incident: an expired file beside a live keychain item. The
+    /// item's token is used.
+    #[test]
+    fn an_expired_file_does_not_hide_a_live_keychain_item() {
+        let w = world(
+            Some(login("fake-file-token", NOW - MIN)),
+            Some(login("fake-kc-token", NOW + 60 * MIN)),
+        );
+        let (tok, src) = w.read().unwrap();
+        assert!(
+            tok == "fake-kc-token",
+            "the keychain item's token was not used"
+        );
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: w.service.clone()
+            }
+        );
+        assert_eq!(*w.asked.lock().unwrap(), vec![w.service.clone()]);
+    }
+
+    /// The reverse: a live file beside an expired, garbled or missing item.
+    #[test]
+    fn a_live_file_is_used_beside_an_expired_or_missing_item() {
+        for item in [
+            Some(login("fake-kc-token", NOW - MIN)),
+            Some("fake-secret-not-json".to_string()),
+            None,
+        ] {
+            let w = world(Some(login("fake-file-token", NOW + MIN)), item.clone());
+            let (tok, src) = w.read().unwrap();
+            assert!(tok == "fake-file-token", "the file's token was not used");
+            assert_eq!(src, Source::File(w.file()), "{item:?}");
+        }
+    }
+
+    /// Both live: the later expiry wins, either way round.
+    #[test]
+    fn with_both_live_the_later_expiry_wins() {
+        let w = world(
+            Some(login("fake-file-token", NOW + 90 * MIN)),
+            Some(login("fake-kc-token", NOW + 60 * MIN)),
+        );
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
+        let w = world(
+            Some(login("fake-file-token", NOW + 60 * MIN)),
+            Some(login("fake-kc-token", NOW + 90 * MIN)),
+        );
+        assert!(matches!(w.read().unwrap().1, Source::Keychain { .. }));
+    }
+
+    /// Both expired: the error names the file and the item, gives both
+    /// expiries, does not say an interactive session refreshes the file,
+    /// and carries no token.
+    #[test]
+    fn with_both_expired_the_error_names_both() {
+        let w = world(
+            Some(login("fake-file-token", NOW - 60 * MIN)),
+            Some(login("fake-kc-token", NOW - MIN)),
+        );
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains(&w.file().display().to_string()), "{e}");
+        assert!(e.contains(&w.service), "{e}");
+        assert!(e.contains(&crate::leads::rfc3339(NOW - 60 * MIN)), "{e}");
+        assert!(e.contains(&crate::leads::rfc3339(NOW - MIN)), "{e}");
+        assert!(!e.contains("an interactive session refreshes it"), "{e}");
+        assert!(!e.contains("fake-"), "{e}");
+    }
+
+    /// An expired file with no item: the file is the login, and the error
+    /// says the keychain was checked too.
+    #[test]
+    fn an_expired_file_with_no_item_says_the_keychain_was_checked() {
+        let w = world(Some(login("fake-file-token", NOW - MIN)), None);
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains(&w.file().display().to_string()), "{e}");
+        assert!(e.contains(&w.service) && e.contains("no item"), "{e}");
+    }
+
+    /// Off macOS (no keychain) the file is the only source, and its
+    /// expired token's error keeps the refresh advice.
+    #[test]
+    fn with_no_keychain_the_file_alone_decides() {
+        let w = world(Some(login("fake-file-token", NOW - MIN)), None);
+        let dir = Some(w.profile.as_os_str().to_os_string());
+        let e = format!(
+            "{:#}",
+            token_for(&SubscriptionConfig::default(), dir, None, None, NOW).unwrap_err()
+        );
+        assert!(e.contains("expired") && !e.contains("keychain"), "{e}");
+        assert!(e.contains("an interactive session refreshes it"), "{e}");
+    }
+
+    fn failing_keychain() -> KeychainFn {
+        Arc::new(|_: &str| bail!("fake lookup failure"))
+    }
+
+    fn read_with(w: &World, sub: &SubscriptionConfig, kc: &KeychainFn) -> Result<(String, Source)> {
+        let dir = Some(w.profile.as_os_str().to_os_string());
+        token_for(sub, dir, None, Some(kc), NOW)
+    }
+
+    /// Both live with the same expiry: the item, where the CLI keeps its
+    /// login on macOS.
+    #[test]
+    fn a_tie_goes_to_the_item() {
+        let w = world(
+            Some(login("fake-file-token", NOW + MIN)),
+            Some(login("fake-kc-token", NOW + MIN)),
+        );
+        assert!(matches!(w.read().unwrap().1, Source::Keychain { .. }));
+    }
+
+    /// A token with no expiry on file counts as the earliest live one.
+    #[test]
+    fn a_token_with_no_expiry_counts_as_the_earliest() {
+        let bare = |t: &str| format!(r#"{{"claudeAiOauth": {{"accessToken": "{t}"}}}}"#);
+        let w = world(
+            Some(bare("fake-file-token")),
+            Some(login("fake-kc-token", NOW + MIN)),
+        );
+        assert!(matches!(w.read().unwrap().1, Source::Keychain { .. }));
+        let w = world(
+            Some(login("fake-file-token", NOW + MIN)),
+            Some(bare("fake-kc-token")),
+        );
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
+    }
+
+    /// A token expiring now is expired; one a millisecond later is live.
+    #[test]
+    fn the_expiry_boundary() {
+        let w = world(Some(login("fake-file-token", NOW)), None);
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains("expired at"), "{e}");
+        let w = world(None, Some(login("fake-kc-token", NOW)));
+        assert!(w.read().is_err());
+        let w = world(Some(login("fake-file-token", NOW + 1)), None);
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
+        let w = world(
+            Some(login("fake-file-token", NOW)),
+            Some(login("fake-kc-token", NOW + 1)),
+        );
+        assert!(matches!(w.read().unwrap().1, Source::Keychain { .. }));
+        let w = world(
+            Some(login("fake-file-token", NOW + 1)),
+            Some(login("fake-kc-token", NOW)),
+        );
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
+    }
+
+    /// A file that exists but cannot be read is an error, even beside a
+    /// live item, and the keychain is not asked.
+    #[test]
+    fn an_unreadable_file_is_an_error() {
+        let w = world(None, Some(login("fake-kc-token", NOW + MIN)));
+        std::fs::create_dir(w.file()).unwrap();
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(
+            e.starts_with(&format!("reading {}", w.file().display())),
+            "{e}"
+        );
+        assert!(w.asked.lock().unwrap().is_empty());
+    }
+
+    /// A garbled file, or one with no token, falls to a live item.
+    #[test]
+    fn a_garbled_file_falls_to_the_item() {
+        for body in ["fake-not-json", r#"{"claudeAiOauth": {}}"#] {
+            let w = world(Some(body.into()), Some(login("fake-kc-token", NOW + MIN)));
+            let (tok, src) = w.read().unwrap();
+            assert!(tok == "fake-kc-token", "{body}");
+            assert!(matches!(src, Source::Keychain { .. }), "{body}");
+        }
+    }
+
+    /// A lookup that fails beside a live file: the file serves. Beside an
+    /// expired file, or with no file, the error says the item could not
+    /// be read, not that it holds no token, and gives no refresh advice.
+    #[test]
+    fn a_failed_lookup_is_not_an_item_without_a_token() {
+        let kc = failing_keychain();
+        let s = SubscriptionConfig::default();
+        let w = world(Some(login("fake-file-token", NOW + MIN)), None);
+        assert_eq!(read_with(&w, &s, &kc).unwrap().1, Source::File(w.file()));
+
+        let w = world(Some(login("fake-file-token", NOW - MIN)), None);
+        let e = format!("{:#}", read_with(&w, &s, &kc).unwrap_err());
+        assert_eq!(
+            e,
+            format!(
+                "the token in the credentials file {} expired at {}, and the macOS keychain \
+                 item {:?} could not be read: fake lookup failure (if the CLI keeps the \
+                 profile's login there, the file is stale and can be removed)",
+                w.file().display(),
+                crate::leads::rfc3339(NOW - MIN),
+                w.service
+            )
+        );
+
+        let w = world(None, None);
+        let e = format!("{:#}", read_with(&w, &s, &kc).unwrap_err());
+        assert_eq!(
+            e,
+            format!(
+                "reading {}: no such file, and the macOS keychain item {:?} could not be \
+                 read: fake lookup failure",
+                w.file().display(),
+                w.service
+            )
+        );
+    }
+
+    /// The error texts: both expired gives the stale-file advice; a
+    /// missing file says so.
+    #[test]
+    fn the_error_texts_give_the_stale_file_advice() {
+        let w = world(
+            Some(login("fake-file-token", NOW - MIN)),
+            Some(login("fake-kc-token", NOW - MIN)),
+        );
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(
+            e.ends_with("a file it no longer writes is stale and can be removed)"),
+            "{e}"
+        );
+        let w = world(None, Some(login("fake-kc-token", NOW - MIN)));
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(
+            e.starts_with(&format!(
+                "reading {}: no such file, and no unexpired token in",
+                w.file().display()
+            )),
+            "{e}"
+        );
+    }
+
+    /// A configured file of another name may be another account's login:
+    /// the file alone decides, with the messages of before AB-5862, and
+    /// the keychain is not asked. `keychain_service` makes the item a
+    /// source again.
+    #[test]
+    fn a_file_of_another_name_alone_decides() {
+        let w = world(None, Some(login("fake-kc-token", NOW + 90 * MIN)));
+        let other = w.profile.join("other-account.json");
+        let configured = format!("credentials = {other:?}");
+        let s: SubscriptionConfig = toml::from_str(&configured).unwrap();
+
+        std::fs::write(&other, login("fake-other-token", NOW + MIN)).unwrap();
+        let (tok, src) = read_with(&w, &s, &w.keychain).unwrap();
+        assert!(
+            tok == "fake-other-token",
+            "the configured file was not used"
+        );
+        assert_eq!(src, Source::File(other.clone()));
+
+        std::fs::write(&other, login("fake-other-token", NOW - MIN)).unwrap();
+        let e = format!("{:#}", read_with(&w, &s, &w.keychain).unwrap_err());
+        assert_eq!(
+            e,
+            format!(
+                "the token in the credentials file {} expired at {} (an interactive session \
+                 refreshes it)",
+                other.display(),
+                crate::leads::rfc3339(NOW - MIN)
+            )
+        );
+        assert!(w.asked.lock().unwrap().is_empty());
+
+        let named: SubscriptionConfig =
+            toml::from_str(&format!("{configured}\nkeychain_service = {:?}", w.service)).unwrap();
+        let (_, src) = read_with(&w, &named, &w.keychain).unwrap();
+        assert!(matches!(src, Source::Keychain { .. }));
+    }
+
+    /// Off macOS the messages are those of before AB-5862, whole.
+    #[test]
+    fn with_no_keychain_the_messages_are_unchanged() {
+        let read = |body: &str| {
+            let w = world(Some(body.into()), None);
+            let dir = Some(w.profile.as_os_str().to_os_string());
+            let e = token_for(&SubscriptionConfig::default(), dir, None, None, NOW).unwrap_err();
+            (format!("{e}"), format!("{e:#}"), w)
+        };
+        let (e, _, w) = read(&login("fake-file-token", NOW - MIN));
+        assert_eq!(
+            e,
+            format!(
+                "the token in the credentials file {} expired at {} (an interactive session \
+                 refreshes it)",
+                w.file().display(),
+                crate::leads::rfc3339(NOW - MIN)
+            )
+        );
+        let (e, _, w) = read(r#"{"claudeAiOauth": {}}"#);
+        assert_eq!(
+            e,
+            format!(
+                "the credentials file {} has no claudeAiOauth.accessToken",
+                w.file().display()
+            )
+        );
+        let (e, full, w) = read("fake-not-json");
+        assert_eq!(
+            e,
+            format!("parsing the credentials file {}", w.file().display())
+        );
+        assert!(
+            !full.contains("refreshes") && !full.contains("fake-"),
+            "{full}"
+        );
+    }
+
+    /// The advice on a refused token, by source and platform.
+    #[test]
+    fn the_refused_advice_follows_the_source() {
+        let file = Source::File("/p/.credentials.json".into());
+        let item = Source::Keychain {
+            service: "s".into(),
+        };
+        assert_eq!(
+            refused_advice(&file, false),
+            "an interactive session refreshes it"
+        );
+        assert!(refused_advice(&file, true).contains("stale and can be removed"));
+        assert!(!refused_advice(&item, true).contains("stale"));
+    }
+
+    /// The bounded runner kills and reaps a program that overruns, and
+    /// returns a quick one's output.
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_that_overruns_its_limit_is_stopped() {
+        let mut slow = std::process::Command::new("sleep");
+        slow.arg("30");
+        let t = std::time::Instant::now();
+        let e = output_within(slow, Duration::from_millis(200)).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(e.to_string().contains("did not finish within"), "{e}");
+
+        let mut quick = std::process::Command::new("sh");
+        quick.args(["-c", "printf out; printf err >&2; exit 3"]);
+        let o = output_within(quick, Duration::from_secs(10)).unwrap();
+        assert_eq!(o.stdout, b"out");
+        assert_eq!(o.stderr, b"err");
+        assert_eq!(o.status.code(), Some(3));
+    }
+
+    /// A program that exits but leaves a process holding its output open
+    /// does not keep the runner past its limit.
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_after_the_exit_is_waited_for_only_to_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & echo $! > \"$0\""])
+            .arg(&pid_file);
+        let t = std::time::Instant::now();
+        let r = output_within(cmd, Duration::from_secs(1));
+        let took = t.elapsed();
+        // Stop the process left behind before any assertion can fail.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: kill has no memory-safety preconditions; the pid is
+            // the `sleep` started above, which outlives the 1 s limit.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        let e = r.unwrap_err().to_string();
+        // On a loaded machine `sh` itself can overrun the limit.
+        assert!(
+            e.contains("its output was not closed within 1s")
+                || e.contains("did not finish within 1s"),
+            "{e}"
+        );
+    }
+
+    /// A 401 through [`Budget`]: a file's advice follows whether there is a
+    /// keychain, so `fetch` must say which it had.
+    #[tokio::test]
+    async fn a_refused_file_token_gives_the_platforms_advice() {
+        let app = axum::Router::new().route(
+            "/usage",
+            axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let w = world(Some(login("fake-file-token", now + 60 * MIN)), None);
+        let s: SubscriptionConfig = toml::from_str(&format!(
+            "automatic_share = 0.5\ncredentials = {:?}\nusage_url = \"http://{addr}/usage\"\n",
+            w.file()
+        ))
+        .unwrap();
+        let refused = format!("returned 401 Unauthorized; the token in {}", {
+            Source::File(w.file())
+        });
+        for (keychain, advice) in [
+            (
+                Some(w.keychain.clone()),
+                "was refused (an interactive session in the profile refreshes its login, which \
+                 on macOS the CLI may keep in the keychain item instead; if so the file is \
+                 stale and can be removed)",
+            ),
+            (None, "was refused (an interactive session refreshes it)"),
+        ] {
+            let b = Budget::with_keychain(keychain);
+            match b.standing("anthropic", &s, now).await {
+                Standing::Unknown { message } => {
+                    assert!(
+                        message.ends_with(&format!("{refused} {advice}")),
+                        "{message}"
+                    );
+                    assert!(!message.contains("fake-"), "{message}");
+                }
+                other => panic!("expected a refused read, got {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A lookup that keeps failing beside a live file is logged once; a
+    /// lookup that works, with an item or without one, clears that, so the
+    /// next failure is logged again.
+    #[test]
+    fn a_failing_lookup_is_logged_once_until_one_works() {
+        // With a single dispatcher alive, tracing asks the current thread's
+        // about a new call site, so another test reaching the warning first
+        // would turn it off for this one. A second dispatcher avoids that.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let buf = LogBuf::default();
+        let log = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(buf.clone())
+                .finish(),
+        );
+        let failing = failing_keychain();
+        let s = SubscriptionConfig::default();
+        for item in [None, Some(login("fake-kc-token", NOW + 90 * MIN))] {
+            let w = world(Some(login("fake-file-token", NOW + MIN)), item.clone());
+            // The service is of this test's own directory, so no other
+            // test's lookups count.
+            let logged = || {
+                let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+                assert!(!text.contains("fake-file") && !text.contains("fake-kc"));
+                text.matches(&format!("the keychain lookup of {:?} failed", w.service))
+                    .count()
+            };
+            tracing::dispatcher::with_default(&log, || {
+                for _ in 0..3 {
+                    read_with(&w, &s, &failing).unwrap();
+                }
+                assert_eq!(logged(), 1, "{item:?}");
+                read_with(&w, &s, &w.keychain).unwrap();
+                assert_eq!(logged(), 1, "{item:?}");
+                for _ in 0..3 {
+                    read_with(&w, &s, &failing).unwrap();
+                }
+                assert_eq!(logged(), 2, "{item:?}");
+            });
+        }
     }
 }

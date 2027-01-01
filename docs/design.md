@@ -177,6 +177,7 @@ undo: back up the database first. Below, SOURCE is
 | `lead_leases` | OLD's rows are deleted: a merged project has no leads, and NEW keeps its own lease and last release per scope. See "Lead leases". |
 | `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
 | `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
+| `stuck_silences` | OLD's are copied to NEW, which keeps its own for a detector both silence. A silence covers the whole project, so a detector silenced in OLD is off for NEW's own tasks from then on. OLD's `stuck_findings` stay with it and are cleared by the next scan. See `docs/stuck-scan.md`. |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
@@ -187,8 +188,9 @@ docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal ent
 `memories_fts` and `attempt_memories` to memories (and attempts) by id. They
 follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `lead_leases`, `memories`,
-`workstreams`, `journal_syncs`, `journal_entries` and `project_key_aliases`
-are the only tables with a `project_id`.
+`workstreams`, `journal_syncs`, `journal_entries`, `project_key_aliases`,
+`notifications`, `lead_alerts`, `stuck_findings`, `stuck_silences` and
+`stuck_scanned_projects` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -2371,8 +2373,8 @@ question is never recorded without one. Kinds: `owner_question` (every
 question, the client's "keeps dying" question included, which is an
 ordinary owner question with `applied_by: "client"`) and `lead_alert`
 (`Service::queue_lead_alert`, for the server's own alerts such as AB-2531's
-no-capable-client alert). An `ask_owner` that returns an open question
-instead of asking again queues nothing.
+no-capable-client alert and the stuck scan's findings). An `ask_owner` that
+returns an open question instead of asking again queues nothing.
 
 Coalescing. A new `owner_question` notification is due 2 minutes after its
 first question (`COALESCE_MS`). A question asked on the same project while
@@ -2417,10 +2419,11 @@ can hold questions on several tasks of the project. `url` points at the
 question's card when the notification holds one question and at `/inbox`
 otherwise. A question's context and its options' details are never sent. A
 `lead_alert` carries `alert` (the text) instead of `questions`, `url`
-`/inbox`, and `task` and `title` when the alert names a task. `minimal`
-sends only `kind`, `project`, `task` and `url`. The row stores the full
-payload with paths; `--public-url` and `--notify-payload` apply when it is
-delivered.
+`/inbox` (`/activity` for the stuck scan's pushes, whose findings are
+listed there; `docs/stuck-scan.md`), and `task` and `title` when the alert names
+a task. `minimal` sends only `kind`, `project`, `task` and `url`. The row stores
+the full payload with paths; `--public-url` and `--notify-payload` apply when it
+is delivered.
 
 Retries and states. A row is `pending` until delivered. A failed attempt is
 retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
@@ -10689,7 +10692,9 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   (below). A key that is not a boolean fails the preflight and nothing is
   written.
 - Credentials. The file the budget reads (the lead subscription's
-  `credentials`, else `<config dir>/.credentials.json`), of which only
+  `credentials`, else `<config dir>/.credentials.json`); on macOS the
+  budget reads the keychain item too, which this check does not (below).
+  Of the file only
   `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
   two tokens are present are parsed; the tokens are never held as strings
   and a parse error's text is not reported, since it can quote the file.
@@ -10713,7 +10718,17 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   to done (`update_task`).
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
-  checked" and blocks nothing.
+  checked" and blocks nothing. On macOS a present file that would fail or
+  warn (expired, no token, not parsable, within the warning) is "not
+  checked" too, and raises no owner task, since it may be a stale copy
+  beside the keychain item the CLI uses (AB-5862); its line says so and
+  that the file can then be removed. So a Mac whose only login is an expired
+  file is no longer stopped by the preflight. The budget read stops it only when
+  a `[leads]` subscription with `automatic_share` below 1 is set and the service
+  holds no reading of the current weekly window; otherwise the lead launches and
+  fails to sign in, and the death backoff and owner question apply. Every line
+  about a present file on macOS says the keychain is not read; the budget line
+  names the source the budget read used.
 - Lead tools (AB-4113, AB-4148, AB-5290). A lead claims its lease with
   the MCP servers `autobahn` and `autobahn-client` and works from the
   skills plugin; a profile without them starts a lead that cannot claim,
@@ -10906,10 +10921,20 @@ example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
 with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
-login in the login keychain and writes no file (AB-3693); when the file
-does not exist there, the token is read with `/usr/bin/security
-find-generic-password -s <service> -w`, whose output is used only as the
-request's bearer token and never logged. The service is `Claude
+login in the login keychain and writes no file (AB-3693); the token is
+read with `/usr/bin/security find-generic-password -s <service> -w`, whose
+output is used only as the request's bearer token and never logged. A
+profile may hold a stale `.credentials.json` beside the item (AB-5862), so
+on macOS the item is read when the file does not exist and also beside a
+file named `.credentials.json` (or any file when `keychain_service` is
+set), and the one with an unexpired access token is used, the later expiry
+when both have one, a tie to the item. A configured file of another name
+may be another account's login and alone decides. The lookup runs off the
+async runtime and is stopped after 8 seconds (`budget::KEYCHAIN_TIMEOUT`),
+so a keychain dialog holds up the read by at most that, and with it the
+leads round, `leads`, `leads check` or dispatch that waits for it; a failed
+lookup beside a live file leaves the file serving, with one warning in the
+log. The service is `Claude
 Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
@@ -17841,6 +17866,7 @@ a copy of a live database rather than the live file.
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+| `stuck_findings`, `stuck_silence` | The server's stuck-state scan: the last scan, open findings and silenced detectors; silence a detector for a project. See `docs/stuck-scan.md`. |
 | `search_papers` | Full-text search of the researcher's arXiv corpus (titles and abstracts): ranked hits with id, title, abstract snippet, categories, submission time and arxiv.org link. `k` 1 to 25 (default 10), `category`, `since`. See "Paper corpus tools". |
 | `get_paper` | A paper's extracted text from the researcher, mirrored and extracted on first demand, in parts of at most 50,000 characters (`max_chars`, default 20,000) from `offset`, with `next_offset` for the next part. See "Paper corpus tools". |
 
