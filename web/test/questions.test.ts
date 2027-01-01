@@ -704,7 +704,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
       string
     >[]) {
       const { container, unmount } = render(Inbox, {
-        data: data({ actor: "dana" }),
+        data: data({ actor: "dana", can_accept: false }),
         store: memStore(init),
       });
       const line = container.querySelector("#signin-state")!;
@@ -768,7 +768,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
       waiting: [],
     });
     const signedIn = render(Inbox, {
-      data: empty({ actor: "dana" }),
+      data: empty({ actor: "dana", can_accept: false }),
       store: memStore(),
     });
     const lines = signedIn.container.querySelectorAll("#signin-state");
@@ -839,7 +839,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
 describe("The token page per mode (section 4.3 item 6)", () => {
   it("signed in: the person, Sign out, one line, no form", () => {
     const { container } = render(InboxToken, {
-      data: { auth: { actor: "dana" } },
+      data: { auth: { actor: "dana", can_accept: false } },
       store: memStore(),
     });
     expect(container.querySelector("#signin-state")!.textContent).toContain(

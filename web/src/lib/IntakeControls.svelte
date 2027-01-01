@@ -16,7 +16,7 @@
     fetchImpl?: typeof fetch;
   } = $props();
 
-  let state = $state<"backlog" | "ready">("backlog");
+  let target = $state<"backlog" | "ready">("backlog");
   let priority = $state("");
   let reason = $state("");
   let sending = $state(false);
@@ -47,7 +47,7 @@
             reference,
             {
               updated_at: readAt,
-              state,
+              state: target,
               priority: priority === "" ? null : Number(priority),
             },
             fetchImpl,
@@ -104,7 +104,7 @@
       <fieldset disabled={sending} class="intake-accept">
         <label>
           To
-          <select bind:value={state}>
+          <select bind:value={target}>
             <option value="backlog">backlog</option>
             <option value="ready">ready</option>
           </select>
