@@ -2017,8 +2017,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                          tools (`autobahn-client leads check` checks its login for them)"
                     )
                 };
-                self.kill_and_end_at(key, cur, &why, prompt, banner.is_some(), demand, did)
-                    .await;
+                let at = if banner.is_some() {
+                    KilledAt::Limit
+                } else if prompt {
+                    KilledAt::Prompt
+                } else {
+                    KilledAt::Other
+                };
+                self.kill_and_end_at(key, cur, &why, at, demand, did).await;
                 return;
             }
         }
@@ -2318,7 +2324,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         demand: Option<&Demand>,
         did: &mut Vec<String>,
     ) {
-        self.kill_and_end_at(key, cur, why, false, false, demand, did)
+        self.kill_and_end_at(key, cur, why, KilledAt::Other, demand, did)
             .await;
     }
 
@@ -2329,8 +2335,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         key: &str,
         mut cur: Current,
         why: &str,
-        prompt: bool,
-        limit: bool,
+        at: KilledAt,
         demand: Option<&Demand>,
         did: &mut Vec<String>,
     ) {
@@ -2345,10 +2350,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             status: None,
             killed: Some(why.into()),
             log,
-            prompt,
+            prompt: at == KilledAt::Prompt,
             signal: None,
             oom: None,
-            limit,
+            limit: at == KilledAt::Limit,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -2699,6 +2704,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 /// (`OOMPolicy=stop`, tmux's own scope), which a pane reads as SIGTERM. An
 /// OOM kill of a child the lead survived is mentioned after the real
 /// reason.
+/// What the pane of a session the client kills showed, for its [`Ended`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KilledAt {
+    /// An interactive prompt the launch preflight does not know (AB-3709).
+    Prompt,
+    /// The subscription's usage-limit banner (AB-4996).
+    Limit,
+    /// Neither.
+    Other,
+}
+
 fn death_reason(ended: &Ended, handed_off: bool) -> String {
     if let Some(k) = &ended.killed {
         return k.clone();
