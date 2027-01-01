@@ -573,7 +573,10 @@ enum MatchCommand {
     /// create_task response was lost, found by search first), which gets a
     /// progress note naming the second profile and is raised if the second
     /// flag is strong and the task is not answered. A task autobahn reports
-    /// gone does not hold the paper. A failed call skips the pair, which is
+    /// gone does not hold the paper. A second profile on its first attempt
+    /// that finds no task while the first's row with no ref is under 30
+    /// minutes old creates none and is tried again 30 minutes later: that
+    /// create_task may still commit. A failed call skips the pair, which is
     /// tried again by a run 30 minutes or more later, not sooner; the
     /// command then exits 1. A pair whose judgement is more than 7 days old
     /// does not make the command exit 1 when its call fails, unless
@@ -593,8 +596,9 @@ enum MatchCommand {
         /// Default: the instance's [judge] model.
         #[arg(long, env = "RESEARCHER_LLM_MODEL")]
         model: Option<String>,
-        /// Print what the run would create, search for and raise, and make
-        /// no call to autobahn and no change to the database.
+        /// Print what the run would create, link, wait on, search for and
+        /// raise, and make no call to autobahn and no change to the
+        /// database.
         #[arg(long)]
         dry_run: bool,
         /// Do not retry or raise a pair whose judgement is more than 7 days
@@ -1565,11 +1569,12 @@ fn main() -> Result<()> {
             if dry_run {
                 println!(
                     "would create {} tasks, link {} pairs to another profile's task for the \
-                     same paper, search for {} tasks whose create response was lost, and \
-                     raise {} to priority 2; {} pairs flagged by models other than {} are \
-                     not posted",
+                     same paper, wait on {} pairs for another profile's task to show, search \
+                     for {} tasks whose create response was lost, and raise {} to priority \
+                     2; {} pairs flagged by models other than {} are not posted",
                     r.would_create,
                     r.would_link,
+                    r.would_wait,
                     r.would_recover,
                     r.would_raise,
                     r.other_model,

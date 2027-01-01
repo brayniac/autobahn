@@ -597,8 +597,8 @@ release that changes the hash, is not posted until the pair is judged under
 the current one, and then only if it is still a flag. A flag from another
 model is not posted; the summary line counts those pairs, and when some of
 them were judged in the last 24 hours the run logs a warning naming the
-models. `--dry-run` prints what a run would create, link, search for and
-raise, and makes no call to autobahn and no change to `posted`. Like every
+models. `--dry-run` prints what a run would create, link, wait on, search for
+and raise, and makes no call to autobahn and no change to `posted`. Like every
 command that opens the database for writing, it creates the
 `judgements_flags` index if it is missing.
 
@@ -665,12 +665,20 @@ gets one task. Before creating a pair's task, `match post` looks for
 another profile's `posted` row of kind `flag` for the paper with a task in
 the project: its ref's key is the project, or its profile posts to the
 project in the plan (so a renamed or merged key, whose refs come back
-under the new key, still matches). The oldest is taken. If there is none,
-another profile's row of the paper with a NULL `task_ref` in the project
-is searched for as above, and a task found is recorded for that pair
-first, so a lost `create_task` response or a run that stopped halfway
-does not give a second task. The task found gets a progress note naming
-the second profile, and the pair's row becomes kind `link:<profile>`, with
+under the new key, still matches). The oldest is taken. A holder whose
+profile moved from project X to K still matches by that profile, so
+another profile's flag for K links to the holder's task in X: one task
+stands for the paper, in X, and the log line names that task. If none of
+these rows takes the link, other profiles' rows of the paper with a NULL
+`task_ref` in the project are searched for as above, oldest first, and a
+task found is recorded for that pair first, so a lost `create_task`
+response or a run that stopped halfway does not give a second task. If
+none is found, the pair is on its first attempt, and one of those rows was
+tried less than 30 minutes ago, its `create_task` may have timed out here
+and still commit there: the pair creates nothing, keeps its row with no
+task ref, and is tried again 30 minutes later, when it may create. The
+summary line counts such pairs as waiting, and `--dry-run` as `wait`. The
+task found gets a progress note naming the second profile, and the pair's row becomes kind `link:<profile>`, with
 no `task_ref`, its own verdict and prompt hash. If the pair's flag is
 strong, the task was created weak and has no answer recorded, the task is
 raised in the same run; a raise that fails is retried like any other. A
@@ -1203,8 +1211,9 @@ researcher --instance /var/lib/researcher serve
   pair at its verdict or a stronger one. A `posted` row of kind `flag`
   with no task ref counts while its pair still meets these rules, however
   old it is; a row linked to another profile's task (kind `link:<profile>`)
-  has no task ref of its own and does not. Once
-  it is old (more than 7 days, see Posting flags to autobahn), the post
+  has no task ref of its own and does not, unless that task is recorded
+  `missing`. Once a `flag` row is old (more than 7 days, see Posting flags
+  to autobahn), the post
   timer, which runs with `--skip-old`, leaves it; a run without
   `--skip-old`, such as the daily run, still retries it. Before
   `post_from` no flag awaits a task. Without `post_from` (serve run without

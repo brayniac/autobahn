@@ -147,9 +147,12 @@ A paper two profiles of one project both flag gets one task (AB-5484,
 creating a pair's task, `match post` looks for another profile's `flag` row
 of the paper whose task is in the project, by the ref's key or by that
 profile's project in the plan, leaving out a task `match feedback` recorded
-`missing`; with none, it searches for the task of another profile's row of
-the paper with a NULL `task_ref`, as for a lost task (below), and records
-it for that pair. The task found gets a progress note naming the second
+`missing`. If none takes the link, it searches for the task of each other
+profile's row of the paper with a NULL `task_ref`, as for a lost task
+(below), and records one found for that pair. If none is found, the pair is
+on its first attempt, and such a row was tried less than 30 minutes ago, the
+pair creates nothing and is retried 30 minutes later: that `create_task` may
+still commit. The task found gets a progress note naming the second
 profile; one autobahn reports `not found` is passed over. The second pair's
 row becomes kind `link:<profile>` with `task_ref` NULL (`posted.link`), and
 a stronger verdict raises the task as for a weak flag turned strong. A

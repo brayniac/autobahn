@@ -63,8 +63,12 @@ package when that version is new.
   profile's `posted` row is kind `link:<profile>` with no `task_ref`
   (`posted.link`), the task gets a progress note naming the second profile,
   and a stronger verdict raises it. A task autobahn reports gone does not
-  hold the paper. The summary counts `linked` pairs and `--dry-run` counts
-  `link` apart from `create` (AB-5484). Pairs already posted twice are
+  hold the paper. A second profile on its first attempt that finds no task
+  while another profile's row with no ref is under 30 minutes old creates
+  none and is tried again 30 minutes later, since that `create_task` may
+  still commit. The summary counts `linked` and waiting pairs, and
+  `--dry-run` counts `link` and `wait` apart from `create`, also for two new
+  flags of one paper in one run (AB-5484). Pairs already posted twice are
   unchanged.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed

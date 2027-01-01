@@ -130,7 +130,7 @@ Post (`post.rs`, `run_post`):
 | `posted.stamp` | `paper_id`, `profile`, `posted_at` | `changed` | `stamp` |
 | `posted.prepare` | `paper_id`, `profile`, `verdict`, `prompt`, `posted_at` | `changed`; the row becomes kind `flag` | the update in `create` before `create_task` |
 | `posted.set_task_ref` | `paper_id`, `profile`, `task_ref`, `verdict` | `changed`; a `task_ref` already on another pair is `conflict` | `set_task_ref` |
-| `posted.link` | `paper_id`, `profile`, `link_of`, `verdict`, `prompt`, `posted_at` | `changed`: the pair's row, if its `task_ref` is NULL, becomes kind `link:<link_of>` | `link` in `create` |
+| `posted.link` | `paper_id`, `profile`, `link_of`, `verdict`, `prompt`, `posted_at` | `changed`: the pair's row, if its `task_ref` is NULL, becomes kind `link:<link_of>` | `link` in `Linking::to`, from `create` |
 | `posted.raise` | `paper_id`, `profile` | `changed` | the update in `raise` |
 
 Feedback (`post.rs`, `run_feedback`):

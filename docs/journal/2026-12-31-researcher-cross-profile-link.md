@@ -30,16 +30,33 @@ Before `create_task` for `(paper, P)` into project `K`, `post::create`
    when its ref's key is `K`, or when its profile posts to `K` in the plan
    (`in_project`). A row whose task `match feedback` recorded with
    `source = 'missing'` is left out.
-2. With none: `unrecorded_holders`, another profile's `flag` row of the paper
-   with a NULL `task_ref` whose profile posts to `K`. Its task is searched for
-   with `find`, as for any lost ref; a task found is recorded for that pair
-   (`posted.set_task_ref`) and then holds P. This covers a first profile whose
-   `create_task` succeeded but whose response was lost, and a run that stopped
-   halfway.
+2. If no recorded holder takes the link: `unrecorded_holders`, other
+   profiles' `flag` rows of the paper with a NULL `task_ref` whose profile
+   posts to `K`, oldest first. Each one's task is searched for with `find`,
+   as for any lost ref; a task found is recorded for that pair
+   (`posted.set_task_ref`) and then holds P. This covers a first profile
+   whose `create_task` succeeded but whose response was lost, and a run that
+   stopped halfway. They are searched also when every recorded holder's task
+   is gone and not yet recorded `missing` (test
+   `a_gone_holder_does_not_hide_a_lost_create`).
+3. If none is found, P is on its first attempt (`Action::Create`), and one
+   of those rows was tried less than `RETRY_AFTER` (30 minutes) ago, its
+   `create_task` may have timed out at the client and still commit on the
+   server (`crates/researcher/docs/design-realtime.md`, "The 30-minute wait
+   is there because"). P creates nothing: its row stays kind `flag` with a
+   NULL `task_ref`, `Created::Waiting` is counted in `PostReport::waiting`
+   and logged, and `null_refs` picks the row up as a retry 30 minutes later,
+   which searches again and may create (tests
+   `a_create_that_commits_late_is_waited_for`,
+   `a_wait_for_a_create_that_never_commits_gives_one_task`). The wait is for
+   P's first attempt only, so a row that never settles cannot block it for
+   ever.
 
 For the holder found, `create` adds a progress note naming P (`link_note`).
 A holder whose note gets `not found` in a project the actor can see is passed
-over and the next one is tried. Then P's row, already inserted with a NULL
+over and the next one is tried; in a project the actor cannot see, the pair
+fails and nothing is created (test
+`a_holder_not_found_in_a_hidden_project_fails_the_pair`). Then P's row, already inserted with a NULL
 `task_ref`, becomes kind `link:<holder profile>` (`posted.link`, a new write
 op in `crates/researcher/src/write.rs`) with P's verdict and prompt hash. With
 no holder, P's task is created as before; `posted.prepare` now also sets the
@@ -53,7 +70,11 @@ query's raise branch, which reads the holder's ref for a link row
 marks both rows strong. `PostReport::linked` counts every link, also when its
 raise fails; that failure is counted in `raise_failed`, and an already-high or
 missing task at the link in `already_high` and `missing`. `--dry-run` counts a
-pair that has a recorded holder in `would_link`, not `would_create`.
+pair in `would_link`, not `would_create`, when it has a recorded holder or an
+earlier pair of the dry run would create or search for a task for the same
+paper and project; in `would_wait` when an unrecorded holder is under 30
+minutes old (the real run waits, or links if its search finds the task); and
+otherwise in `would_create`.
 
 A recovery candidate whose row another pair's link recorded earlier in the
 same run is skipped (`run_post` reads the row again), so the stale candidate
@@ -104,15 +125,16 @@ one answer is a label for each.
 ## Ruled out
 
 - Migrating `posted_task` and `feedback_task` off global `task_ref`
-  uniqueness: a schema 13, a table rebuild on a large database, and a
+  uniqueness: a schema bump, a table rebuild on a large database, and a
   per-pair reading of every `task_ref` join in `api.rs`, `papers.rs` and
   `portal.rs`. Reopen if a profile needs its own feedback row for a shared
   task.
 - A separate link table: a join in the candidate query for what one column
   already says.
-- Deferring the second profile while the holder's row has a NULL `task_ref`:
-  a row that is never settled would block it for ever. Searching for the
-  holder's task instead settles it in the same call.
+- Deferring the second profile while the holder's row has a NULL `task_ref`,
+  without a bound: a row that is never settled would block it for ever. The
+  search settles most cases in the same call, and the wait in step 3 is
+  bounded to P's first attempt.
 
 ## Limits
 
@@ -124,6 +146,11 @@ one answer is a label for each.
 - A profile moved in the plan from project `X` to `K` keeps its old rows with
   `X` refs. Since a row counts as in `K` when its profile posts to `K`, a
   second profile flagging such a paper into `K` links to the old task in `X`.
+  The log line says that task "stands for it", not that it is in `K`, and
+  the README says so.
+- A create that commits on the server more than 30 minutes after its
+  client gave up is not waited for, and gives a second task if the second
+  profile's retry creates first.
 - A renamed or merged key is matched only through the holder profile's
   project in the plan. A holder profile that is no longer in the plan, with a
   ref under a new key, is not found, and a second task is made.

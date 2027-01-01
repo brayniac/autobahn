@@ -4604,6 +4604,16 @@ fn two_profiles_flagging_one_paper_into_one_project_share_a_task() {
         s.task_ref("2612.00001", "scheduler").as_deref(),
         Some("SCHED-1")
     );
+    // The link row keeps the prompt hash of the flag it stands for.
+    let prompt: String = s
+        .conn()
+        .query_row(
+            "SELECT prompt FROM posted WHERE profile = 'gpukern'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prompt, "hash1");
 
     // The link is not tried again, and creates nothing.
     let r = post_with(&s, &fake, &both);
@@ -4981,13 +4991,23 @@ fn a_dry_run_counts_a_link_apart_from_a_create() {
     assert_eq!(post_with(&s, &fake, &both).created, 1);
     s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
     s.flag("2612.00002", "gpukern", "weak", "2026-12-16");
+    // Two new flags for one paper in one project: one create, one link.
+    s.flag("2612.00003", "scheduler", "weak", "2026-12-16");
+    s.flag("2612.00003", "gpukern", "weak", "2026-12-16");
     let dry = PostPlan {
         dry_run: true,
         ..plan_to("SCHED", "SCHED")
     };
     let r = post_with(&s, &fake, &dry);
-    assert_eq!((r.would_create, r.would_link), (1, 1), "{r:?}");
+    assert_eq!(
+        (r.would_create, r.would_link, r.would_wait),
+        (2, 2, 0),
+        "{r:?}"
+    );
     assert!(fake.calls("log_progress").is_empty());
+    // The real run agrees.
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked, r.waiting), (2, 2, 0), "{r:?}");
 }
 
 /// A project whose key was renamed: refs come back under the new key, and
@@ -5015,4 +5035,289 @@ fn a_renamed_project_key_gives_one_task() {
         fake.calls("log_progress"),
         vec![json!({"task": "NEW-1", "note": post::link_note("gpukern")})]
     );
+}
+
+/// Both flags strong: the link raises nothing and asks for nothing.
+#[test]
+fn two_strong_flags_link_without_a_raise() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "strong", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "strong", "2026-12-16");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!(
+        (r.created, r.linked, r.raised, r.already_high),
+        (1, 1, 0, 0),
+        "{r:?}"
+    );
+    assert!(fake.calls("get_task").is_empty());
+    assert!(fake.calls("update_task").is_empty());
+    assert_eq!(posted_verdict(&s, "2612.00001", "gpukern"), "strong");
+}
+
+/// Three profiles with a task each recorded before links, then a link: the
+/// linked pair raises its own holder's task, not the other one, and a
+/// `missing` answer on the other task does not reopen the link.
+#[test]
+fn a_link_raises_its_holder_among_three_profiles() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let three = plan_three();
+    server_task(&fake, "SCHED-1", "scheduler", "2612.00001");
+    server_task(&fake, "SCHED-2", "telemetry", "2612.00001");
+    posted_row(
+        &s,
+        "2612.00001",
+        "scheduler",
+        Some("SCHED-1"),
+        "2026-12-15T01:00:00Z",
+    );
+    posted_row(
+        &s,
+        "2612.00001",
+        "telemetry",
+        Some("SCHED-2"),
+        "2026-12-15T02:00:00Z",
+    );
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let r = post_with(&s, &fake, &three);
+    assert_eq!((r.created, r.linked), (0, 1), "{r:?}");
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:scheduler".to_string(), None)
+    );
+    s.flag("2612.00001", "gpukern", "strong", "2026-12-17");
+    let r = post_with(&s, &fake, &three);
+    assert_eq!((r.created, r.raised), (0, 1), "{r:?}");
+    assert_eq!(
+        fake.calls("update_task"),
+        vec![json!({"task": "SCHED-1", "priority": 2})]
+    );
+    // telemetry's task is gone; gpukern's holder is not.
+    answered(&s, "2612.00001", "telemetry", "SCHED-2", "missing", "none");
+    let r = post_with(&s, &fake, &three);
+    assert_eq!((r.created, r.linked, r.failed), (0, 0, 0), "{r:?}");
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:scheduler".to_string(), None)
+    );
+}
+
+/// A holder whose profile is no longer in the plan is matched by the key
+/// of its task's ref.
+#[test]
+fn a_holder_of_a_profile_left_out_of_the_plan_is_matched_by_its_key() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    server_task(&fake, "SCHED-1", "oldprof", "2612.00001");
+    posted_row(
+        &s,
+        "2612.00001",
+        "oldprof",
+        Some("SCHED-1"),
+        "2026-12-15T01:00:00Z",
+    );
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-16");
+    let r = post_with(&s, &fake, &plan_to("SCHED", "GPU"));
+    assert_eq!((r.created, r.linked), (0, 1), "{r:?}");
+    assert_eq!(
+        posted_link(&s, "2612.00001", "scheduler"),
+        ("link:oldprof".to_string(), None)
+    );
+}
+
+/// A holder's task `not found` in a project the actor cannot see may be
+/// there for another actor: the pair fails and nothing is created.
+#[test]
+fn a_holder_not_found_in_a_hidden_project_fails_the_pair() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    assert_eq!(post_with(&s, &fake, &both).created, 1);
+    {
+        let mut f = fake.state.lock().unwrap();
+        f.gone.insert("SCHED-1".into());
+        f.hidden_projects.insert("SCHED".into());
+    }
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let r = post_with(&s, &fake, &both);
+    assert_eq!((r.created, r.linked, r.failed), (0, 0, 1), "{r:?}");
+    assert_eq!(fake.calls("create_task").len(), 1);
+}
+
+/// The first profile's weak create was lost; a strong second flag finds
+/// that task, links to it and raises it.
+#[test]
+fn a_lost_weak_create_found_by_a_strong_flag_is_raised() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "strong", "2026-12-16");
+    fake.state.lock().unwrap().lose_create_response = true;
+    let r = post_with(&s, &fake, &both);
+    assert_eq!(
+        (r.created, r.failed, r.recovered, r.linked, r.raised),
+        (0, 1, 1, 1, 1),
+        "{r:?}"
+    );
+    assert_eq!(
+        fake.calls("update_task"),
+        vec![json!({"task": "SCHED-1", "priority": 2})]
+    );
+    assert_eq!(posted_verdict(&s, "2612.00001", "scheduler"), "strong");
+    assert_eq!(posted_verdict(&s, "2612.00001", "gpukern"), "strong");
+}
+
+/// Two other profiles' rows with no ref, tried minutes ago: the first has
+/// no task, the second has one. The pair links to the second's.
+#[test]
+fn the_second_of_two_unrecorded_holders_takes_the_link() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let three = plan_three();
+    server_task(&fake, "SCHED-1", "telemetry", "2612.00001");
+    posted_row(&s, "2612.00001", "scheduler", None, "2026-12-16T05:50:00Z");
+    posted_row(&s, "2612.00001", "telemetry", None, "2026-12-16T05:55:00Z");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let r = post_at(&s, &fake, &three, t0());
+    assert_eq!(
+        (r.created, r.linked, r.recovered, r.waiting),
+        (0, 1, 1, 0),
+        "{r:?}"
+    );
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:telemetry".to_string(), None)
+    );
+    assert_eq!(
+        s.task_ref("2612.00001", "telemetry").as_deref(),
+        Some("SCHED-1")
+    );
+}
+
+/// A holder whose task is gone, not yet recorded `missing`, does not hide
+/// another profile's task whose create response was lost: a third profile
+/// links to that task and creates none.
+#[test]
+fn a_gone_holder_does_not_hide_a_lost_create() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let three = plan_three();
+    server_task(&fake, "SCHED-1", "scheduler", "2612.00001");
+    fake.state.lock().unwrap().gone.insert("SCHED-1".into());
+    posted_row(
+        &s,
+        "2612.00001",
+        "scheduler",
+        Some("SCHED-1"),
+        "2026-12-15T01:00:00Z",
+    );
+    // gpukern's task was created and its ref lost; its retry is not due.
+    server_task(&fake, "SCHED-2", "gpukern", "2612.00001");
+    posted_row(&s, "2612.00001", "gpukern", None, "2026-12-16T05:50:00Z");
+    s.flag("2612.00001", "telemetry", "weak", "2026-12-16");
+    let r = post_at(&s, &fake, &three, t0());
+    assert_eq!(
+        (r.created, r.linked, r.recovered, r.failed),
+        (0, 1, 1, 0),
+        "{r:?}"
+    );
+    assert!(fake.calls("create_task").is_empty());
+    assert_eq!(
+        posted_link(&s, "2612.00001", "telemetry"),
+        ("link:gpukern".to_string(), None)
+    );
+    assert_eq!(
+        s.task_ref("2612.00001", "gpukern").as_deref(),
+        Some("SCHED-2")
+    );
+}
+
+/// The first profile's create_task failed at the client and commits on the
+/// server later. The second profile, on its first attempt, finds no task
+/// and does not create one: it waits for its own retry 30 minutes later,
+/// which links to the first's task once it shows.
+#[test]
+fn a_create_that_commits_late_is_waited_for() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    fake.state.lock().unwrap().fail_create = true;
+    let r = post_at(&s, &fake, &both, t0());
+    assert_eq!(
+        (r.created, r.failed, r.linked, r.waiting),
+        (0, 1, 0, 1),
+        "{r:?}"
+    );
+    assert!(
+        r.summary("m").contains("1 pairs wait 30 minutes"),
+        "{}",
+        r.summary("m")
+    );
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("flag".to_string(), None)
+    );
+    // A dry run agrees for a third profile's new flag; the two rows are
+    // not due.
+    s.flag("2612.00001", "telemetry", "weak", "2026-12-16");
+    let dry = PostPlan {
+        dry_run: true,
+        ..plan_three()
+    };
+    let r = post_at(&s, &fake, &dry, minutes(5));
+    assert_eq!(
+        (r.would_create, r.would_link, r.would_wait, r.would_recover),
+        (0, 0, 1, 0),
+        "{r:?}"
+    );
+    // Within the 30 minutes nothing is tried again.
+    let r = post_at(&s, &fake, &both, minutes(10));
+    assert_eq!((r.created, r.linked, r.waiting), (0, 0, 0), "{r:?}");
+    // The first create commits; both rows are retried and one task holds
+    // both flags.
+    fake.state.lock().unwrap().fail_create = false;
+    server_task(&fake, "SCHED-1", "scheduler", "2612.00001");
+    let r = post_at(&s, &fake, &both, minutes(60));
+    assert_eq!(
+        (r.created, r.recovered, r.linked, r.waiting, r.failed),
+        (0, 1, 1, 0, 0),
+        "{r:?}"
+    );
+    assert_eq!(fake.tasks().len(), 1);
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:scheduler".to_string(), None)
+    );
+}
+
+/// As [`a_create_that_commits_late_is_waited_for`], but the first create
+/// never commits: the retries create one task, and the waiting pair links
+/// to it.
+#[test]
+fn a_wait_for_a_create_that_never_commits_gives_one_task() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    fake.state.lock().unwrap().fail_create = true;
+    let r = post_at(&s, &fake, &both, t0());
+    assert_eq!((r.failed, r.waiting), (1, 1), "{r:?}");
+    fake.state.lock().unwrap().fail_create = false;
+    let r = post_at(&s, &fake, &both, minutes(60));
+    assert_eq!(
+        (r.created, r.linked, r.waiting, r.failed),
+        (1, 1, 0, 0),
+        "{r:?}"
+    );
+    assert_eq!(fake.tasks().len(), 1);
+    let r = post_at(&s, &fake, &both, minutes(120));
+    assert_eq!((r.created, r.linked, r.failed), (0, 0, 0), "{r:?}");
 }
