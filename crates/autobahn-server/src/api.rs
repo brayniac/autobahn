@@ -105,6 +105,8 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
         .route("/tasks/{reference}/questions", post(ask_owner))
+        .route("/tasks/{reference}/accept", post(web_accept_task))
+        .route("/tasks/{reference}/decline", post(web_decline_task))
         .route("/questions/{id}", get(get_question))
         .route("/questions/{id}/answer", post(answer_question))
         .route("/questions/{id}/apply", post(apply_answer))
@@ -196,7 +198,19 @@ async fn authenticate(
     // a question.
     let path = req.uri().path();
     let mcp_or_me = matches!(path, "/api/me" | "/mcp" | "/mcp/");
-    if !mcp_or_me {
+    if intake_route(req.method(), path) {
+        // Accepting or declining from the web UI (AB-5906) takes a web
+        // sign-in session and nothing else: not an answer token, and not
+        // an agent's, a role's or a job's token, which have accept_task
+        // and update_task over MCP where their actor may use them.
+        if !actor.web_session {
+            return Err(Error::Forbidden(
+                "accepting or declining a task here takes a web sign-in session; \
+                 with a token, use accept_task or update_task"
+                    .into(),
+            ));
+        }
+    } else if !mcp_or_me {
         actor.refuse_only_mints()?;
         if !answer_token_route(req.method(), path) {
             actor.refuse_answer_only()?;
@@ -232,7 +246,18 @@ async fn session_actor(
         .await
         .map_err(|_| Error::Unauthorized)?;
     actor.answer_only = true;
+    actor.web_session = true;
     Ok(actor)
+}
+
+/// Whether `method path` is the web UI's accept or decline of a task,
+/// `POST /api/tasks/{reference}/accept` or `/decline`.
+fn intake_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/tasks/") else {
+        return false;
+    };
+    method == axum::http::Method::POST
+        && matches!(rest.split_once('/'), Some((r, "accept" | "decline")) if !r.is_empty())
 }
 
 /// Whether an answer token may call `method path`, besides `/api/me` and
@@ -559,6 +584,108 @@ async fn answer_question(
     Json(body): Json<NewAnswer>,
 ) -> Result<Json<OwnerQuestion>> {
     Ok(Json(svc.answer_question(&a, &id, &body).await?))
+}
+
+/// `POST /api/tasks/{reference}/accept`: the web UI's Accept (AB-5906).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebAcceptBody {
+    /// The task's updated_at as the page showed it (RFC 3339).
+    updated_at: String,
+    #[serde(default)]
+    state: Option<TaskState>,
+    #[serde(default)]
+    priority: Option<i64>,
+}
+
+/// `POST /api/tasks/{reference}/decline`: the web UI's Decline (AB-5906).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebDeclineBody {
+    updated_at: String,
+    /// One line on why, recorded as a progress note.
+    reason: String,
+}
+
+/// What the web UI's accept and decline answer: the task as it is now.
+/// On a refusal because the task changed since the page read it (409),
+/// the body is `{"error": ..., "task": ...}`, so the page can show the
+/// current task.
+#[derive(serde::Serialize)]
+struct IntakeTask {
+    reference: String,
+    title: String,
+    state: String,
+    priority: i64,
+    proposed: bool,
+    #[serde(serialize_with = "crate::model::ts::ser")]
+    updated_at: i64,
+    /// The body's first characters.
+    excerpt: String,
+}
+
+impl From<Task> for IntakeTask {
+    fn from(t: Task) -> Self {
+        IntakeTask {
+            excerpt: t.body.trim().chars().take(300).collect(),
+            reference: t.reference,
+            title: t.title,
+            state: t.state,
+            priority: t.priority,
+            proposed: t.proposed,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
+/// The answer to a web accept or decline: the task, or the error, with the
+/// current task on a conflict.
+async fn intake_answer(
+    svc: &Service,
+    a: &Actor,
+    reference: &str,
+    r: Result<Task>,
+) -> Response {
+    match r {
+        Ok(t) => Json(IntakeTask::from(t)).into_response(),
+        Err(Error::Conflict(msg)) => {
+            let current = svc.get_task(a, reference).await.ok().map(|d| IntakeTask::from(d.task));
+            (
+                axum::http::StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": msg, "task": current })),
+            )
+                .into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The same `Service::accept_task` as the MCP tool, so the gate, the
+/// `updated_at` check and the `task_accepted` event are one.
+async fn web_accept_task(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(reference): Path<String>,
+    Json(body): Json<WebAcceptBody>,
+) -> Response {
+    let r = svc
+        .accept_task(&a, &reference, &body.updated_at, body.state, body.priority)
+        .await;
+    intake_answer(&svc, &a, &reference, r).await
+}
+
+/// The same `Service::update_task` as the MCP tool, with state canceled:
+/// a decline, its reason recorded as the progress note a lead writes
+/// before declining ([`crate::service::TaskPatch::decline`]).
+async fn web_decline_task(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(reference): Path<String>,
+    Json(body): Json<WebDeclineBody>,
+) -> Response {
+    let patch = crate::service::TaskPatch::decline(&body.updated_at, &body.reason);
+    let r = svc.update_task(&a, &reference, patch).await;
+    intake_answer(&svc, &a, &reference, r).await
 }
 
 #[derive(Deserialize)]

@@ -132,6 +132,7 @@ fn actor_from_row(r: ActorRow) -> Result<Actor> {
         job: None,
         token_id: None,
         answer_only: false,
+        web_session: false,
     })
 }
 
