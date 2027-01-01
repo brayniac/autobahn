@@ -973,11 +973,12 @@ done (no theme picker) and, unless you turned them on, browser tools off
 credentials file is there and has not expired: if it has, no lead launches
 and a task asks you to sign in again (`claude auth login`), and it closes
 once the login is valid; 48 hours before the expiry (`[leads]
-credentials_warn_hours`) a task warns you once. It launches the CLI with
-`DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
-update the lead CLI yourself (`claude update`). It checks that the login
-has the MCP servers `autobahn` and `autobahn-client` (at user scope, for
-the repo, or in its `.mcp.json`) and the skills plugin
+credentials_warn_hours`) a task warns you once. On macOS such a file is only
+reported as not checked, since the login may be in the keychain. It launches
+the CLI with `DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an
+update prompt: update the lead CLI yourself (`claude update`). It checks that
+the login has the MCP servers `autobahn` and `autobahn-client` (at user
+scope, for the repo, or in its `.mcp.json`) and the skills plugin
 (`autobahn-skills@autobahn`) enabled, reading their names only; without
 them a lead could not claim its lease, so none launches and a notice
 names the file and what is missing. `leads check` shows each

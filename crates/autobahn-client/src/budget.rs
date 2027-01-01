@@ -671,13 +671,17 @@ fn lookup_recovered(service: &str) {
 }
 
 /// How long one keychain lookup may take. `security` can wait on a dialog
-/// (a locked keychain, an access prompt), which must not hold up the leads
-/// loop or the Stop hook; a live file still serves when it runs out.
+/// (a locked keychain, an access prompt), and the caller of the budget read
+/// waits with it: a round of the leads loop, `leads` and `leads check`, or
+/// the dispatch of a job billed to a subscription. This is the most one
+/// lookup holds them up; a live file still serves when it runs out.
 pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Runs `cmd` with stdin closed and its output captured, and kills and
 /// reaps it when it has not exited within `limit`, which is then an error.
-/// Blocking: call it off the async runtime.
+/// So is output still open at `limit` after it exited: a process it left
+/// behind holds the pipe, and is not waited for. Blocking: call it off the
+/// async runtime.
 // Used by the macOS keychain lookup and by the tests elsewhere.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn output_within(
@@ -694,14 +698,19 @@ pub(crate) fn output_within(
         .spawn()
         .with_context(|| format!("running {program}"))?;
     // Read both pipes on threads, so a child that fills one does not stall.
+    // Each sends its bytes at the end of the pipe rather than being joined,
+    // so a pipe that something else holds open is waited for only to the
+    // limit; its thread ends when the pipe closes.
     let pipe = |r: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut r) = r {
                 let _ = r.read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     };
     let out = pipe(
         child
@@ -733,10 +742,19 @@ pub(crate) fn output_within(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let rest = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .with_context(|| {
+                format!(
+                    "{program} exited, but its output was not closed within {}s",
+                    limit.as_secs()
+                )
+            })
+    };
     Ok(std::process::Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: rest(out)?,
+        stderr: rest(err)?,
     })
 }
 
@@ -2089,5 +2107,145 @@ mod file_and_keychain {
         assert_eq!(o.stdout, b"out");
         assert_eq!(o.stderr, b"err");
         assert_eq!(o.status.code(), Some(3));
+    }
+
+    /// A program that exits but leaves a process holding its output open
+    /// does not keep the runner past its limit.
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_after_the_exit_is_waited_for_only_to_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & echo $! > \"$0\""])
+            .arg(&pid_file);
+        let t = std::time::Instant::now();
+        let r = output_within(cmd, Duration::from_secs(1));
+        let took = t.elapsed();
+        // Stop the process left behind before any assertion can fail.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: kill has no memory-safety preconditions; the pid is
+            // the `sleep` started above, which outlives the 1 s limit.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        let e = r.unwrap_err().to_string();
+        // On a loaded machine `sh` itself can overrun the limit.
+        assert!(
+            e.contains("its output was not closed within 1s")
+                || e.contains("did not finish within 1s"),
+            "{e}"
+        );
+    }
+
+    /// A 401 through [`Budget`]: a file's advice follows whether there is a
+    /// keychain, so `fetch` must say which it had.
+    #[tokio::test]
+    async fn a_refused_file_token_gives_the_platforms_advice() {
+        let app = axum::Router::new().route(
+            "/usage",
+            axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let w = world(Some(login("fake-file-token", now + 60 * MIN)), None);
+        let s: SubscriptionConfig = toml::from_str(&format!(
+            "automatic_share = 0.5\ncredentials = {:?}\nusage_url = \"http://{addr}/usage\"\n",
+            w.file()
+        ))
+        .unwrap();
+        let refused = format!("returned 401 Unauthorized; the token in {}", {
+            Source::File(w.file())
+        });
+        for (keychain, advice) in [
+            (
+                Some(w.keychain.clone()),
+                "was refused (an interactive session in the profile refreshes its login, which \
+                 on macOS the CLI may keep in the keychain item instead; if so the file is \
+                 stale and can be removed)",
+            ),
+            (None, "was refused (an interactive session refreshes it)"),
+        ] {
+            let b = Budget::with_keychain(keychain);
+            match b.standing("anthropic", &s, now).await {
+                Standing::Unknown { message } => {
+                    assert!(
+                        message.ends_with(&format!("{refused} {advice}")),
+                        "{message}"
+                    );
+                    assert!(!message.contains("fake-"), "{message}");
+                }
+                other => panic!("expected a refused read, got {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A lookup that keeps failing beside a live file is logged once; a
+    /// lookup that works, with an item or without one, clears that, so the
+    /// next failure is logged again.
+    #[test]
+    fn a_failing_lookup_is_logged_once_until_one_works() {
+        // With a single dispatcher alive, tracing asks the current thread's
+        // about a new call site, so another test reaching the warning first
+        // would turn it off for this one. A second dispatcher avoids that.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let buf = LogBuf::default();
+        let log = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(buf.clone())
+                .finish(),
+        );
+        let failing = failing_keychain();
+        let s = SubscriptionConfig::default();
+        for item in [None, Some(login("fake-kc-token", NOW + 90 * MIN))] {
+            let w = world(Some(login("fake-file-token", NOW + MIN)), item.clone());
+            // The service is of this test's own directory, so no other
+            // test's lookups count.
+            let logged = || {
+                let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+                assert!(!text.contains("fake-file") && !text.contains("fake-kc"));
+                text.matches(&format!("the keychain lookup of {:?} failed", w.service))
+                    .count()
+            };
+            tracing::dispatcher::with_default(&log, || {
+                for _ in 0..3 {
+                    read_with(&w, &s, &failing).unwrap();
+                }
+                assert_eq!(logged(), 1, "{item:?}");
+                read_with(&w, &s, &w.keychain).unwrap();
+                assert_eq!(logged(), 1, "{item:?}");
+                for _ in 0..3 {
+                    read_with(&w, &s, &failing).unwrap();
+                }
+                assert_eq!(logged(), 2, "{item:?}");
+            });
+        }
     }
 }

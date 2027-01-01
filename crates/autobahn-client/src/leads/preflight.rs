@@ -6,7 +6,8 @@
 //!   record for. The preflight seeds the record.
 //! - Credentials: a lead whose login has expired sits at a login prompt.
 //!   The preflight reads only the expiry fields of the login's credentials
-//!   file, and blocks the launch when the login has expired.
+//!   file, and blocks the launch when the login has expired; on macOS it
+//!   does not block, since the login may be in the keychain (AB-5862).
 //! - Update prompts: the launch environment pins the auto-updater off
 //!   ([`launch_env`]).
 //! - First-run prompts (AB-3709): a profile no one has started the CLI in

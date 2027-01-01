@@ -19,8 +19,8 @@ expired 23 hours earlier. `token_for` in
 `crates/autobahn-client/src/budget.rs` read the file because it existed,
 so every project on the subscription got "weekly usage could not be read:
 the token in the credentials file ... expired ... (an interactive session
-refreshes it)", and with the usage unknown the leads loop and the Stop hook
-launched no unattended lead. No session refreshed the file, since the CLI
+refreshes it)", and with the usage unknown the leads loop launched no
+unattended lead. No session refreshed the file, since the CLI
 keeps its login in the keychain on macOS. Renaming the file fixed it at
 once. What wrote the file is not known (from the task report: it appeared
 at a `/login` on that profile).
@@ -47,8 +47,12 @@ at a `/login` on that profile).
   over such a file).
 - The keychain lookup: `fetch` runs `token_for` on `spawn_blocking`, and
   `macos_keychain` runs `security` through `output_within`, which kills
-  and reaps it after `KEYCHAIN_TIMEOUT` (8 s) and returns an error. A
-  failed lookup beside a live file serves the file and is logged at warn
+  and reaps it after `KEYCHAIN_TIMEOUT` (8 s) and returns an error, also
+  when the program exited but something it started holds its output open.
+  Until then it holds up what waits for the read: a round of the leads
+  loop, `leads`, `leads check`, or the dispatch of a job billed to a
+  subscription. The Stop hook (`autobahn-client notices`) reads no budget.
+  A failed lookup beside a live file serves the file and is logged at warn
   once per service until a lookup works again (`LOOKUP_WARNED`). A failed
   lookup's error says the item "could not be read", not that it holds no
   unexpired token, and gives no refresh advice.
@@ -71,7 +75,10 @@ at a `/login` on that profile).
 - Tests in `budget.rs` (`mod file_and_keychain`) for every branch of the
   choice (incident, reverse, both live, tie, no expiry, boundary, both
   expired, unreadable file, garbled file, failed lookup, another name,
-  Linux strings whole, 401 advice, the bounded runner with a slow `sleep`);
+  Linux strings whole, 401 advice in the helper and through `Budget` with
+  a loopback server, a failing lookup logged once until one works, the
+  bounded runner with a slow `sleep` and with one that holds the output
+  open);
   in `preflight.rs` the three failing files and the warning, each with
   `keychain` true and false, and the note on the Ok lines.
 
@@ -103,11 +110,21 @@ at a `/login` on that profile).
   read, and the budget line names its source (`leads/cli.rs`
   `budget_text`). Since the check cannot know whether a present file is
   in use on macOS, a file that would fail or warn is reported as not
-  checked, so a stale file blocks no launch and raises no owner task. The
-  cost, accepted by the lead: a Mac whose only login is an expired file is
-  not blocked by the preflight; the budget read still blocks it, unless
-  `automatic_share` is 1, where the budget reads nothing and the lead
-  launches and fails to sign in. Reopen if that case is seen.
+  checked, so a stale file blocks no launch and raises no owner task.
+- **The cost of not blocking, accepted by the lead.** A Mac whose only
+  login is an expired file is no longer stopped by the preflight. The
+  budget read stops it only when a `[leads]` subscription with
+  `automatic_share` below 1 is set and the service holds no reading of the
+  current weekly window; otherwise the lead launches and fails to sign in,
+  and the death backoff and owner question apply. (`Budget::reading` keeps
+  serving the last reading of the window when a read fails, and
+  `route_for` in `leads/mod.rs` launches with no budget read when no
+  subscription is configured.) Accepted because blocking on a stale file
+  stopped every automatic lead on a Mac with a valid login, and the client
+  cannot tell the two apart reliably: the file looks the same in both, and
+  a keychain lookup can fail or look under another item's name. Reopen if
+  a Mac is seen launching leads on an expired login, or if the CLI gains a
+  way to report its login state without its credentials being read.
 
 ## Ruled out
 
@@ -132,6 +149,15 @@ preflight line), ten tests failed: every one aimed at a rule but
 `the_expiry_boundary`, which the other source masked; it was strengthened
 and then failed alone with `exp < now`. Not run on a Mac: the keychain is
 a fake in every test.
+
+Round 4, after the second review, each fix undone alone: with
+`refused_advice(&source, false)` in `fetch`,
+`a_refused_file_token_gives_the_platforms_advice` failed; with the output
+waited for without a limit,
+`output_held_open_after_the_exit_is_waited_for_only_to_the_limit` failed;
+with the warning removed, with it logged every time, and with
+`lookup_recovered` doing nothing,
+`a_failing_lookup_is_logged_once_until_one_works` failed.
 
 ## Left to do
 

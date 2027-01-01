@@ -10709,9 +10709,13 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   warn (expired, no token, not parsable, within the warning) is "not
   checked" too, and raises no owner task, since it may be a stale copy
   beside the keychain item the CLI uses (AB-5862); its line says so and
-  that the file can then be removed. Every line about a present file on
-  macOS says the keychain is not read; the budget line names the source
-  the budget read used.
+  that the file can then be removed. So a Mac whose only login is an expired
+  file is no longer stopped by the preflight. The budget read stops it only when
+  a `[leads]` subscription with `automatic_share` below 1 is set and the service
+  holds no reading of the current weekly window; otherwise the lead launches and
+  fails to sign in, and the death backoff and owner question apply. Every line
+  about a present file on macOS says the keychain is not read; the budget line
+  names the source the budget read used.
 - Lead tools (AB-4113, AB-4148, AB-5290). A lead claims its lease with
   the MCP servers `autobahn` and `autobahn-client` and works from the
   skills plugin; a profile without them starts a lead that cannot claim,
@@ -10914,8 +10918,10 @@ set), and the one with an unexpired access token is used, the later expiry
 when both have one, a tie to the item. A configured file of another name
 may be another account's login and alone decides. The lookup runs off the
 async runtime and is stopped after 8 seconds (`budget::KEYCHAIN_TIMEOUT`),
-so a keychain dialog holds up no read; a failed lookup beside a live file
-leaves the file serving, with one warning in the log. The service is `Claude
+so a keychain dialog holds up the read by at most that, and with it the
+leads round, `leads`, `leads check` or dispatch that waits for it; a failed
+lookup beside a live file leaves the file serving, with one warning in the
+log. The service is `Claude
 Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
