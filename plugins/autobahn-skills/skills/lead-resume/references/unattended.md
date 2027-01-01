@@ -125,8 +125,9 @@ releases in one of two ways (AB-5490):
   promoted to `ready` or gave its version: that lead says so in the task's
   body. So does one where you cannot tell who did these. An agent actor in
   the task's history does not tell you, because attended and unattended
-  leads share an actor; a person's actor does, and so does a note the lead
-  wrote then saying that its session was attended.
+  leads share an actor; a person's actor does, and so does a note that an
+  earlier session wrote then, saying that it was attended. A note of your
+  own session never does.
 
 **A yes** is the option whose label says to release that version now.
 Any other option is not: record it in the task body, do what its label
