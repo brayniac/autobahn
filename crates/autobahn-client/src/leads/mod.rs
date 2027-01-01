@@ -1395,11 +1395,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         tracing::warn!("leads {k}: recording the reserve: {e:#}");
                     }
                 }
-            } else if !decide::reserve_binds(
-                &sorted,
-                launches.today(now),
-                p.max_sessions_per_day(),
-            ) {
+            } else if !decide::reserve_binds(&sorted, launches.today(now), p.max_sessions_per_day())
+            {
                 // Another gate's wait (the debounce after a restart, the
                 // budget, the host gate) leaves the record, its `since` and
                 // the log counter as they are while the reserve still binds

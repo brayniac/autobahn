@@ -1345,7 +1345,11 @@ async fn the_reserve_row_is_shown_only_for_a_project_that_would_launch() {
     let unlisted = cfg("[leads]\nenabled = true\n[leads.projects.CD]\nrepo = \"/src/cd\"\n");
     let listed_off = cfg(&format!("{AB}enabled = false\n"));
     assert!(listed_off.leads.project("AB").is_some_and(|p| !p.enabled()));
-    for (what, c) in [("off", &off), ("unlisted", &unlisted), ("listed off", &listed_off)] {
+    for (what, c) in [
+        ("off", &off),
+        ("unlisted", &unlisted),
+        ("listed off", &listed_off),
+    ] {
         let s = super::cli::list(c, sd, now);
         assert!(!s.contains(RESERVE_ROW), "{what}: {s}");
     }
@@ -1418,13 +1422,18 @@ async fn the_reserve_line_keeps_its_hourly_count_across_other_waits() {
         w.clock.advance(MIN);
         let did = lp.round(&c).await;
         said += did.iter().filter(|l| l.contains(RESERVE_LINE)).count();
-        assert_eq!(w.pd("AB").reserve(w.clock.now()), Some(r.clone()), "pass {i}");
+        assert_eq!(
+            w.pd("AB").reserve(w.clock.now()),
+            Some(r.clone()),
+            "pass {i}"
+        );
     }
     assert_eq!(said, 0, "said on the first pass only");
 
     // The demand goes: the reserve no longer binds.
     let mut reasons = vec![];
-    w.server.set("AB", |d| reasons = std::mem::take(&mut d.reasons));
+    w.server
+        .set("AB", |d| reasons = std::mem::take(&mut d.reasons));
     w.clock.advance(MIN);
     lp.round(&c).await;
     assert!(w.pd("AB").reserve(w.clock.now()).is_none());
@@ -4768,7 +4777,11 @@ async fn a_credentials_notice_is_cleared_by_the_round_after_leads_go_off() {
     assert!(!has("credentials"), "{:?}", read_notices(w.tmp.path()));
     assert!(!has("credentials-expiring"));
     assert_eq!(state::credentials_task(w.tmp.path()), task);
-    assert!(!w.server.called("close_owner_task"), "{:?}", w.server.calls());
+    assert!(
+        !w.server.called("close_owner_task"),
+        "{:?}",
+        w.server.calls()
+    );
     assert!(!w.server.called("withdraw_question"));
 }
 
