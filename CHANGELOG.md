@@ -56,6 +56,12 @@ package when that version is new.
   limit, so a lead that only prints the line still reaches the halt.
   `autobahn-client leads` prints why and until when a launch is backed off,
   while it is.
+- client tests: `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN`, `AUTOBAHN_TEST_SYSTEMD`
+  and `AUTOBAHN_TEST_LAUNCHSERVICES` now reach the tests that read them;
+  the test hygiene scrub removed them, so a sandbox or systemd test could
+  skip with the variable set and pass (AB-5451). A skipped sandbox or
+  systemd test prints `test skipped: <test>: <reason>`, also in a plain
+  `cargo test` run.
 - skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
   reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
   docs/design.md name every outcome of a ready-aged task's triage that
@@ -91,6 +97,27 @@ package when that version is new.
   job's end took over 60 s at a load of about 100, almost all of it in
   starting each sandboxed git command with a ruleset of one rule per
   `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+- autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
+  and `token-list --holders`, to finish a token rotation (AB-4965;
+  docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,
+  `--label` or the token) revokes only a token whose last use, or creation
+  if never used, is at least the duration old (default 30 minutes, at least
+  5), in one write transaction; otherwise it revokes nothing, prints when
+  the token was last used and what holds it, and exits with status 3.
+  `--holders` lists each active token with how long it has been idle and
+  the lead sessions and jobs whose lease it took or extended in the last 30
+  minutes and that still hold it, or `none`. Neither prints a token.
+  Migration 0038 adds `token_leases`, written in each transaction that sets
+  or extends a lead lease or a task lease. To go back, stop the service,
+  then run on the database as root with sqlite3 and install the previous
+  version:
+
+  ```sql
+  BEGIN;
+  DROP TABLE token_leases;
+  DELETE FROM _sqlx_migrations WHERE version = 38;
+  COMMIT;
+  ```
 
 ## 0.1.39 - 2027-01-01
 

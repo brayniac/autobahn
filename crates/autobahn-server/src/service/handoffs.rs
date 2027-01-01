@@ -377,6 +377,7 @@ impl Service {
             .execute(&mut *tx)
             .await?;
             extend_job_tokens(&mut tx, &id).await?;
+            super::token_holders::note_task_lease(&mut tx, actor, &id, now).await?;
         } else if !last_claimant_without_successor(&mut tx, &task, actor, session, now).await? {
             return Err(Error::Conflict(format!(
                 "you do not hold the lease on {} and were not its last holder (a dispatched \

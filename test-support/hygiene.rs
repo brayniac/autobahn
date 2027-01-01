@@ -12,9 +12,10 @@
 //!
 //! - removes the variables that change what a git command does
 //!   (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`,
-//!   `GIT_CONFIG_PARAMETERS`, `GIT_DIR`, ...) and `AUTOBAHN_*`, so the code
-//!   under test sees the same environment whether or not the dispatcher that
-//!   started the run set them;
+//!   `GIT_CONFIG_PARAMETERS`, `GIT_DIR`, ...) and `AUTOBAHN_*` except the
+//!   names in [`KEPT_VARS`], so the code under test sees the same
+//!   environment whether or not the dispatcher that started the run set
+//!   them;
 //! - points `TMPDIR`, `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` at
 //!   directories inside one sandbox directory, so a test that writes to
 //!   `~/.config`, `~/.local/state` or the system temp dir lands in the
@@ -120,6 +121,22 @@ const GIT_VARS: &[&str] = &[
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 ];
 
+/// `AUTOBAHN_*` names the scrub keeps: each makes a test that would skip
+/// fail, or turns a test on, so a run on a machine meant to run them says
+/// so (AB-5451). Only these names: other `AUTOBAHN_TEST_*` variables are
+/// test hooks a stray environment must not set. `test-support/skip.rs`
+/// reads the first two.
+pub const KEPT_VARS: &[&str] = &[
+    "AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN",
+    "AUTOBAHN_TEST_SYSTEMD",
+    "AUTOBAHN_TEST_LAUNCHSERVICES",
+];
+
+/// Whether the scrub before `main` removes `k`.
+fn is_scrubbed(k: &str) -> bool {
+    is_git_var(k) || (k.starts_with("AUTOBAHN_") && !KEPT_VARS.contains(&k)) || k == "HYGIENE_SKIP"
+}
+
 fn is_git_var(k: &str) -> bool {
     GIT_VARS.contains(&k) || k.starts_with("GIT_CONFIG_KEY_") || k.starts_with("GIT_CONFIG_VALUE_")
 }
@@ -180,7 +197,7 @@ extern "C" fn init() {
     let scrub: Vec<OsString> = std::env::vars_os()
         .filter_map(|(k, _)| {
             let s = k.to_str()?;
-            (is_git_var(s) || s.starts_with("AUTOBAHN_") || s == "HYGIENE_SKIP").then_some(k)
+            is_scrubbed(s).then_some(k)
         })
         .collect();
     for k in scrub {
