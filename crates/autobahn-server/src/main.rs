@@ -205,6 +205,13 @@ enum Cmd {
         /// unmounted and hide the Research nav tab.
         #[arg(long = "researcher-url", env = "AUTOBAHN_RESEARCHER_URL")]
         researcher_url: Option<String>,
+        /// File holding the bearer token sent to the researcher of
+        /// --researcher-url, for a researcher started with `serve
+        /// --token-file`. Read once at start; it must be mode 0600 and hold
+        /// one value. Needs --researcher-url. An empty value counts as
+        /// unset; unset, requests carry no token.
+        #[arg(long = "researcher-token-file", env = "AUTOBAHN_RESEARCHER_TOKEN_FILE")]
+        researcher_token_file: Option<PathBuf>,
         /// Program run, with no shell and no arguments, for each push
         /// notification (owner questions, lead alerts): the payload as JSON
         /// on stdin, a 10 s timeout, output logged; exit 0 means sent.
@@ -767,6 +774,7 @@ async fn main() -> anyhow::Result<()> {
             metrics_exclude_projects,
             ui_exclude_projects,
             researcher_url,
+            researcher_token_file,
             notify_command,
             notify_url,
             public_url,
@@ -870,6 +878,10 @@ async fn main() -> anyhow::Result<()> {
                 .as_deref(),
                 researcher_url.as_deref(),
             )?;
+            config.researcher_token = researcher_token(
+                config.researcher_url.as_deref(),
+                researcher_token_file.as_deref(),
+            )?;
             // An empty AUTOBAHN_SERVER_CONFIG counts as unset.
             let signin_config = signin_config.filter(|p| !p.as_os_str().is_empty());
             config.web_auth = match &signin_config {
@@ -916,7 +928,11 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
             tracing::info!(excluded = ?config.ui_exclude_projects, "projects hidden by the web UI");
             if let Some(url) = &config.researcher_url {
-                tracing::info!(url = %url, "research portal enabled");
+                tracing::info!(
+                    url = %url,
+                    token = config.researcher_token.is_some(),
+                    "research portal enabled"
+                );
             }
             if let Some(w) = researcher_url_warning(&config) {
                 tracing::warn!(url = ?config.researcher_url, "{w}");
@@ -1549,8 +1565,27 @@ fn serve_config(
         metrics_exclude_projects,
         ui_exclude_projects,
         researcher_url,
+        researcher_token: None,
         web_auth: None,
     })
+}
+
+/// The researcher's bearer token from `--researcher-token-file`, read as
+/// the OIDC client secret is (mode 0600, one value). An empty path counts as
+/// unset. The value never appears in an error.
+fn researcher_token(
+    researcher_url: Option<&str>,
+    file: Option<&std::path::Path>,
+) -> anyhow::Result<Option<String>> {
+    let Some(file) = file.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    if researcher_url.is_none() {
+        anyhow::bail!("--researcher-token-file needs --researcher-url");
+    }
+    autobahn_server::signin::read_client_secret(file)
+        .map(Some)
+        .map_err(|e| e.context("--researcher-token-file"))
 }
 
 fn parse_notify_payload(s: &str) -> Result<PayloadMode, String> {
@@ -2168,6 +2203,32 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn researcher_token_file_is_read_only_with_a_url() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("researcher-token");
+        // A fixture value, not a deployed token.
+        std::fs::write(&file, "fixture-researcher-token\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let url = Some("http://127.0.0.1:7440");
+        assert_eq!(
+            researcher_token(url, Some(&file)).unwrap().as_deref(),
+            Some("fixture-researcher-token")
+        );
+        assert_eq!(researcher_token(url, None).unwrap(), None);
+        assert_eq!(
+            researcher_token(url, Some(std::path::Path::new(""))).unwrap(),
+            None
+        );
+        let e = researcher_token(None, Some(&file)).unwrap_err();
+        assert!(format!("{e:#}").contains("--researcher-url"), "{e:#}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = format!("{:#}", researcher_token(url, Some(&file)).unwrap_err());
+        assert!(e.contains("0600"), "{e}");
+        assert!(!e.contains("fixture-researcher-token"), "{e}");
     }
 
     #[test]

@@ -263,6 +263,7 @@ async fn start_server(
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude,
             researcher_url,
+            researcher_token: None,
             web_auth: None,
         },
     );

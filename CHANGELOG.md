@@ -7,6 +7,14 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.36): a worker on a task that comes from research is
+  pointed at `search_papers` and `get_paper` (AB-5972), now that the server
+  release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
+  "A task that comes from research" gains a third step, `search_papers` with
+  the mechanism terms for sibling papers and `get_paper` for the cited
+  paper's full text when the doc's summary is not enough, and both tools
+  join its tool table. The reading-task template's `## Research` section
+  gains a bullet naming them.
 - autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
   and `token-list --holders`, to finish a token rotation (AB-4965;
   docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,
@@ -47,6 +55,20 @@ package when that version is new.
   `reject`) from the same reviews. A prompt with no rejected attempt is
   unchanged, and so is one built from a server that does not send `review`;
   the prompt template version changes.
+- researcher 0.9.12: `serve --token-file <path>` (env
+  `RESEARCHER_API_TOKEN_FILE`) requires a bearer token on the JSON API
+  (AB-6235). Every `/api/v1` route but `/api/v1/health` answers `401` with
+  the code `unauthorized` unless the request sends
+  `Authorization: Bearer <token>`, before the method or route is checked.
+  `/stream` and the HTML pages stay open. Without the flag the API is open
+  as before.
+- autobahn-server: `serve --researcher-token-file <path>` (env
+  `AUTOBAHN_RESEARCHER_TOKEN_FILE`) sends the token in that file to the
+  researcher of `--researcher-url`, for `search_papers`, `get_paper` and the
+  `/research` pages (AB-6235). The file must be mode 0600 and hold one
+  value. A researcher that answers `401` makes the tools fail with
+  `researcher_unauthorized`; no tool output or error holds the token. Set
+  the server's token before the researcher's.
 
 ## 0.1.38 - 2027-01-01
 
