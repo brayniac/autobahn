@@ -2884,13 +2884,10 @@ mod tests {
         let (_shared, _wt, decoy, _common) = layout(d.path());
         let mark = d.path().join("upload-pack-ran");
         let prog = d.path().join("upload-pack.sh");
-        std::fs::write(
+        crate::write_exe::write_exe(
             &prog,
-            format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+        );
         // A missing object, and a promisor remote to fetch it from.
         let missing = "1".repeat(40);
         for (k, v) in [

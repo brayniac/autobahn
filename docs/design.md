@@ -1874,12 +1874,19 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-Task reads carry `in_progress_from` while the task is `in_progress`: the
-state its claim took it from. The client's `dispatch` passes
-`over_failed_job` when `get_task` shows the lease's session id is a job id
-and `list_attempts` shows that job's newest attempt failed, and then gives
-the task back to `in_progress_from` (not `in_progress`) if the new job does
-not succeed; any other lease still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is `in_progress`:
+the state its claim took it from. `get_task` and the REST API return that row,
+as do `search_tasks` and `project_brief` with `detail: "full"`; their default
+brief shape (`TaskBrief`) and the `TaskAck` that `create_task`, `update_task`,
+`accept_task` and `complete_task` return leave it out. `claim_task`,
+`log_progress` and `release_task` return the full row. The client's `dispatch`
+passes `over_failed_job` when `get_task` shows the lease's session id is a job
+id and `list_attempts` shows that job's newest attempt failed, and then keeps
+`in_progress_from` (not `in_progress`) as the state the new job gives the task
+back to. A job whose worker started and did not succeed sends a task dispatched
+from `review` or `blocked` back to that state and any other to `ready`, as the
+break did; only a job that never started returns a task claimed from `backlog`
+to `backlog`. Any other lease still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
@@ -2043,15 +2050,18 @@ Notes on the reasons:
   Demand says only that there is work: the launched lead triages it. The owner
   decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
   may dispatch an aged ready task its triage finds fit although no handoff names
-  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's `references/unattended.md`,
-  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
-  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
-  not one. A task named in "Next dispatches" is reported under both kinds,
-  because the client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
-  written before the release, it would never start a lead. A proposed task (a
-  research flag included) is never one, so flags still wake a lead only through
+  it. The triage has five outcomes, in the order of lead-resume's
+  `references/unattended.md`, "Ready-aged tasks": release a release task, only
+  as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
+  budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
+  when the worker budget is used up. The handoff says what the lead did with
+  each. Without the opt-in a lead still may not start a new line of work. A task
+  labelled `needs-owner` waits on the owner, not a lead, and is not one. A task
+  named in "Next dispatches" is reported under both kinds, because the client
+  filters them against different times after a clean end (see "Lead sessions in
+  tmux"): reported only as `ready_dispatch`, dated from a doc written before the
+  release, it would never start a lead. A proposed task (a research flag
+  included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
@@ -10451,7 +10461,8 @@ at the next launch and does not touch a running session.
 
 State, under `<state_dir>/leads/<KEY>/` (`leads::state`): `current` (the
 session's uuid, start, argv, the wind-down's progress), `launches` (two
-days of launch times), `deaths` (consecutive count, next allowed launch),
+days of launch times), `deaths` (consecutive count, consecutive sessions
+stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
 owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
 counter is in memory, so removing a project from the config and adding it
@@ -10615,7 +10626,8 @@ Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is
   saved, the session killed and counted as died (a prompt the preflight
-  did not foresee);
+  did not foresee), or not counted when the screen shows the usage-limit
+  banner ("First-run prompts", below);
 - a session that released its lease and sits idle at its prompt gets
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
@@ -10672,7 +10684,9 @@ which it compares with the end: the doc's listing of such a task again
 launches no lead until `stale_demand_minutes` after that end (AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
-holds it, and backs off 30 minutes, doubling to 4 hours. The server's
+holds it, and backs off 30 minutes, doubling to 4 hours. A session that
+stopped at its subscription's usage limit backs off the same way on a count
+of its own (AB-4996; "First-run prompts", below). The server's
 times are whole seconds, so comparisons with the session's start are made
 at second precision.
 
@@ -10897,6 +10911,33 @@ screen, to answer it once by hand in the lead's login and reset
 (recommended) or disable. A prompt drawn any other way is a death like any
 other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
+Before the dialog, the same screen is searched for Claude Code's
+usage-limit banner (`preflight::usage_limit_banner`, AB-4996,
+`docs/journal/2027-01-01-spent-share-one-subscription.md`): `⎿` and
+"You've hit your weekly limit · resets …" (also the session, usage and
+monthly spend limits), or `⚠` or `∷` and "Usage limit reached ·", at the
+CLI's own indent. With it, the death's reason names the subscription's
+limit, and the death is the subscription's state rather than the lead's:
+
+- `Deaths.limit_count` goes up instead of `count`, so it is no step toward
+  the keeps-dying halt. The backoff is that of `limit_count` (30 minutes, 1,
+  2, then 4 hours) and does not shorten a longer one. A clean end or a
+  death without the banner sets `limit_count` to 0.
+- From the second in a row, the project's `usage-limit` notice names the
+  subscription and the next launch. It goes with the count, is hidden while
+  a lead that claimed its lease runs, and gives way to the keeps-dying
+  notice.
+- The banner can be false: a lead may print the same line. So from the fifth
+  in a row (`LIMIT_DEATHS_UNCOUNTED` is 4, and the four backoffs are 7.5
+  hours, longer than the 5-hour window that the weekly reading does not show)
+  the death is counted as well, if the account reads under 90% of its weekly
+  limit. A broken lead with a false banner is halted after 7 launches in about
+  16 hours; a spent 5-hour window costs at most 4. An account that reads 90%
+  or more, or cannot be read then (a cached reading that stands in for a
+  failed read does not count), never has one counted, and neither does a lead
+  that runs under no subscription: the launches go on at the 4-hour backoff,
+  with the notice.
+
 #### The automatic-work budget (AB-2514)
 
 Owner decision (2026-12-27): automatic work gets a share, default half, of
@@ -10937,7 +10978,22 @@ launches no unattended lead on the subscription until a reading is in,
 while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
 on a client that can never read the usage (a macOS login in the keychain,
 before AB-3693) that left the share unenforced for every unattended
-launch. A budget notice carries the
+launch. A last reading with no `resets_at` serves failed reads for one hour
+only (`UNDATED_TTL`, AB-4996), since nothing says when its window ends.
+
+With `automatic_share = 1` (AB-4996) there is no pace and no burn window,
+and nothing below the account's own limit to enforce. Automatic work pauses
+when the reading is at 100% or more (`Over::Limit`), until the reset. An
+account that may go on past 100% on paid extra usage is paused too:
+automatic work does not start spending extra money by itself. When the
+usage cannot be read, the leads loop launches as before, and the notice,
+the budget line and a dispatch's warning give the reason and say that
+nothing is checked. A vendor with no usage reader is never paused. The
+budget reads the weekly limit only, so a spent 5-hour window is not seen
+before a launch; the usage-limit banner handling under "First-run prompts"
+bounds what that costs.
+
+A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -10945,7 +11001,7 @@ Configuration (`SubscriptionConfig`; unknown keys refused):
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 only when the account is spent
 pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
@@ -11033,11 +11089,13 @@ At or past the allowance (used percent at or above it × 100):
 
 The warning and the notice name which limit applies, each state its own
 notice kind: `budget-<name>-paced` (ahead of pace, the share not spent),
-`budget-<name>-spent` (the share spent), `budget-<name>-burn-spent` (the
+`budget-<name>-spent` (the share spent or, with a share of 1, the
+account's own weekly limit used up), `budget-<name>-burn-spent` (the
 burn window open and its allowance spent too). `budget-<name>-burn` is
 raised while the burn window is open and automatic work is under it, a
 pause lifted rather than imposed, and `budget-<name>-unknown` while the
-usage is unreadable or stale. Entering a state clears the others; within a
+usage is unreadable or stale (with a share of 1 its text says that
+automatic work is not paused). Entering a state clears the others; within a
 state the message moves with the percentage and the notice keeps its
 `since_ms`, so each transition notifies once.
 
@@ -14830,9 +14888,9 @@ tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
 `task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
 or the `task_updated` event of a state change, whichever comes first; a
-lease still held ends at its `lease_expires_at`. A task released to ready has no interval
-after the release, and a task reopened and claimed again has one interval per
-lease. A window that overlaps two tasks' intervals, or none, stays
+lease still held ends at its `lease_expires_at`. A task released to ready has
+no interval after the release, and a task reopened and claimed again has one
+interval per lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 

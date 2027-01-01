@@ -18,6 +18,43 @@ package when that version is new.
   names a variable adds that the installed service needs `service install`
   again, since it reads its variables from the env file that writes. No
   message holds a token.
+- autobahn-client: a spent subscription with `automatic_share = 1` no
+  longer churns lead launches (AB-4996). The budget reads the usage at a
+  share of 1 too, and pauses automatic work once the account's weekly
+  limit is used up (100%), until the reset, also for an account with paid
+  extra usage; the notice and the budget line name the account and its
+  reset, and a dispatch warns. Under 100% or for a vendor with no usage
+  reader, a share of 1 is not paused, as before. With the usage unreadable
+  it is not paused either, and the notice, the budget line and a dispatch's
+  warning now say why it could not be read. At every share, a cached
+  reading that names no reset serves failed reads for one hour, not for
+  good. A lead killed at the claim deadline whose pane shows Claude Code's
+  own usage-limit line records a death that names the subscription's limit
+  instead of the missing MCP tools. Such a death does not count toward the
+  keeps-dying halt but backs off on a count of its own, and from the second
+  in a row a `usage-limit` notice names the subscription. From the fifth in
+  a row it counts after all if the account reads under 90% of its weekly
+  limit, so a lead that only prints the line still reaches the halt.
+  `autobahn-client leads` prints why and until when a launch is backed off,
+  while it is.
+- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
+  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
+  docs/design.md name every outcome of a ready-aged task's triage that
+  `lead-resume/references/unattended.md` names, in its order: released,
+  dispatched, asked, moved to `backlog`, or left `ready` over the worker
+  budget; the 0.1.37 entry named only three. Only the full task row carries
+  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
+  job claimed from `backlog` goes to `ready` after the break and after a
+  failed worker; only a job that never started returns it to `backlog`.
+- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
+  job through one helper, `wait_job`, with one limit of 600 s instead of
+  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
+  job's end took over 60 s at a load of about 100, almost all of it in
+  starting each sandboxed git command with a ruleset of one rule per
+  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+
+## 0.1.39 - 2027-01-01
+
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's

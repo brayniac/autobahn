@@ -1748,6 +1748,363 @@ async fn a_lead_stopped_at_an_unknown_prompt_asks_the_owner_after_one_death() {
     assert_eq!(w.mux.launches().len(), 1, "no relaunch before the answer");
 }
 
+/// The bottom of the screen of a Claude Code session on a spent
+/// subscription: the CLI's limit lines as the incident of AB-4996 showed
+/// them. The prompt line and the rules around the input are made up.
+const LIMIT_BANNER: &str = "\
+> Read the lead handoff and carry on.
+  \u{23bf}  You've hit your weekly limit \u{b7} resets 8am (UTC)
+\u{2237} Usage limit reached \u{b7} set to continue automatically at 8am
+\u{2500}\u{2500}\u{2500}\u{2500}
+>
+\u{2500}\u{2500}\u{2500}\u{2500}
+  \u{26a0} Usage limit reached \u{b7} limit resets 8am
+    Continuing automatically at 8am \u{b7} esc to cancel \u{b7} /usage-credits to continue now
+";
+
+/// [`AB_BUDGET`] with `automatic_share` 1.
+fn whole_share() -> Config {
+    cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nautomatic_share = 1.0\n",
+    ))
+}
+
+/// Keep demand on AB and run rounds until its next lead is launched.
+async fn relaunched(w: &World, lp: &mut L<'_>, c: &Config) {
+    for _ in 0..24 * 12 {
+        w.demand("AB", 20 * MIN);
+        lp.round(c).await;
+        if w.mux.exists("AB") {
+            return;
+        }
+        w.clock.advance(5 * MIN);
+    }
+    panic!("no relaunch within a day: {:?}", w.pd("AB").deaths());
+}
+
+/// The running lead sits at `screen` until the claim deadline kills it.
+/// Returns the death's line.
+async fn killed_showing(w: &World, lp: &mut L<'_>, c: &Config, screen: &str) -> String {
+    w.mux.with("AB", |p| p.screen = screen.into());
+    w.clock.advance(3 * MIN);
+    let did = lp.round(c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    did.iter()
+        .find(|l| l.contains("died ("))
+        .unwrap_or_else(|| panic!("{did:?}"))
+        .clone()
+}
+
+fn limit_notices(w: &World) -> Vec<String> {
+    current_notices(w.tmp.path(), w.clock.now())
+        .into_iter()
+        .filter(|n| n.kind == LIMIT_NOTICE)
+        .map(|n| n.message)
+        .collect()
+}
+
+fn asked_keeps_dying(w: &World) -> bool {
+    w.server
+        .called("owner_task AB automatic lead for AB keeps dying")
+}
+
+/// AB-4996: a lead killed at the claim deadline with its subscription's
+/// usage-limit banner on its pane records a death that names the limit,
+/// not the MCP tools, and that does not count toward the keeps-dying halt:
+/// the cause is the subscription's state, not the lead's. `leads` says why
+/// the next launch waits, and until when.
+#[tokio::test]
+async fn a_lead_killed_at_its_usage_limit_names_it_and_is_not_counted() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, None);
+    let c = whole_share();
+    launched(&w, &mut lp, &c).await;
+    let died = killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+    assert!(
+        died.contains("subscription anthropic's usage limit was hit")
+            && died.contains("\"You've hit your weekly limit \u{b7} resets 8am (UTC)\"")
+            && died.contains("not counted toward the keeps-dying halt"),
+        "{died}"
+    );
+    assert!(
+        !died.contains("MCP tools") && !died.contains("model call"),
+        "{died}"
+    );
+    let reason = w.pd("AB").last_end().unwrap().reason.unwrap();
+    assert!(
+        reason.contains("subscription anthropic's usage limit was hit"),
+        "{reason}"
+    );
+    let d = w.pd("AB").deaths();
+    assert_eq!((d.count, d.limit_count), (0, 1), "{d:?}");
+    assert!(!d.at_prompt, "{d:?}");
+    let next = w.clock.now() + 30 * MIN;
+    assert_eq!(d.next_ms, Some(next));
+    assert_eq!(limit_notices(&w), Vec::<String>::new(), "one is no series");
+
+    let wait = format!(
+        "  backing off after 1 session(s) in a row stopped at the usage limit, next launch \
+         not before {}\n",
+        rfc3339(next)
+    );
+    let list = |at| super::cli::list(&c, w.tmp.path(), at);
+    assert!(list(next - 1).contains(&wait), "{wait}: {}", list(next - 1));
+    assert!(!list(next).contains("next launch not before"));
+}
+
+/// AB-4996: a broken lead whose pane only looks like the banner still
+/// reaches the halt and the owner, after 7 launches: 4 uncounted, which
+/// outlast a 5-hour window, and 3 counted, since the account reads as
+/// unspent. From the second a notice names the subscription.
+#[tokio::test]
+async fn a_lead_with_a_false_limit_banner_reaches_the_halt() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, None);
+    let c = whole_share();
+    let first = w.clock.now();
+    for (n, count) in [(1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (6, 2), (7, 3)] {
+        relaunched(&w, &mut lp, &c).await;
+        let died = killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+        let d = w.pd("AB").deaths();
+        assert_eq!((d.count, d.limit_count), (count, n), "{died}");
+        assert_eq!(died.contains("not counted"), count == 0, "{died}");
+        if count > 0 {
+            assert!(
+                died.contains("the account reads 10.0% of its weekly limit")
+                    && died.contains(&format!("death {count} in a row")),
+                "{died}"
+            );
+            assert!(w.clock.now() - first > 5 * 60 * MIN);
+        }
+        let notices = limit_notices(&w);
+        assert_eq!(notices.len(), usize::from((2..7).contains(&n)), "{n}");
+        for m in notices {
+            assert!(
+                m.contains(&format!("{n} automatic leads in a row for AB"))
+                    && m.contains("subscription anthropic's usage limit"),
+                "{m}"
+            );
+        }
+        // The round that kills the lead also asks.
+        assert_eq!(asked_keeps_dying(&w), n == 7, "{n}");
+    }
+    assert_eq!(w.mux.launches().len(), 7);
+    w.clock.advance(600 * MIN);
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 7, "halted");
+}
+
+/// AB-4996: a spent 5-hour window, which the weekly reading does not
+/// show, costs 4 launches and no counted death; the first lead after the
+/// window's reset works, and its clean end clears the series.
+#[tokio::test]
+async fn a_spent_five_hour_window_never_reaches_the_halt() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 60.0, None);
+    let c = whole_share();
+    relaunched(&w, &mut lp, &c).await;
+    let resets = w.clock.now() + 5 * 60 * MIN;
+    let screen = LIMIT_BANNER.replace("weekly", "session");
+    while w.clock.now() < resets {
+        let died = killed_showing(&w, &mut lp, &c, &screen).await;
+        assert!(died.contains("You've hit your session limit"), "{died}");
+        assert_eq!(w.pd("AB").deaths().count, 0);
+        relaunched(&w, &mut lp, &c).await;
+    }
+    assert_eq!(w.pd("AB").deaths().limit_count, 4);
+    assert_eq!(w.mux.launches().len(), 5, "4 stopped, and the one running");
+    assert_eq!(limit_notices(&w).len(), 1);
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    assert!(limit_notices(&w).is_empty(), "a lead claimed its lease");
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    assert!(read_notices(w.tmp.path()).is_empty());
+    assert!(!asked_keeps_dying(&w));
+}
+
+/// AB-4996: with the account unreadable, or read as spent, the limit
+/// deaths are never counted; the notice stays. An old reading that serves
+/// failed reads is not evidence that the account is unspent now.
+#[tokio::test]
+async fn limit_deaths_on_a_spent_or_unreadable_account_are_never_counted() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, Some(w.clock.now() + 6 * 24 * 60 * MIN));
+    let c = whole_share();
+    for n in 1..=9 {
+        relaunched(&w, &mut lp, &c).await;
+        *reading.lock().unwrap() = None; // Every later read fails.
+        killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+        let d = w.pd("AB").deaths();
+        assert_eq!((d.count, d.limit_count), (0, n));
+        assert_eq!(limit_notices(&w).len(), usize::from(n >= 2));
+    }
+    // The account reads as spent from the next launch on.
+    relaunched(&w, &mut lp, &c).await;
+    set_usage(&reading, 100.0, Some(w.clock.now() + 60 * MIN));
+    killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+    let d = w.pd("AB").deaths();
+    assert_eq!((d.count, d.limit_count), (0, 10));
+    // 90% is not plainly unspent; just under it is, and counts.
+    for (used, count) in [(90.0, 0), (89.9, 1)] {
+        set_usage(&reading, used, Some(w.clock.now() + 6 * 24 * 60 * MIN));
+        relaunched(&w, &mut lp, &c).await;
+        killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+        assert_eq!(w.pd("AB").deaths().count, count, "{used}%");
+    }
+    assert!(!asked_keeps_dying(&w));
+}
+
+/// AB-4996: a death at the limit leaves the deaths counted before it and
+/// an earlier, longer backoff; a death of another kind counts and ends the
+/// series and its notice.
+#[tokio::test]
+async fn a_limit_death_keeps_the_count_and_a_longer_backoff() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, None);
+    let c = whole_share();
+    launched(&w, &mut lp, &c).await;
+    let later = w.clock.now() + 300 * MIN;
+    w.pd("AB")
+        .set_deaths(&Deaths {
+            count: 1,
+            limit_count: 1,
+            next_ms: Some(later),
+            ..Default::default()
+        })
+        .unwrap();
+    killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+    let d = w.pd("AB").deaths();
+    assert_eq!((d.count, d.limit_count), (1, 2));
+    assert_eq!(d.next_ms, Some(later));
+    assert_eq!(limit_notices(&w).len(), 1);
+    let list = super::cli::list(&c, w.tmp.path(), w.clock.now());
+    assert!(
+        list.contains(
+            "backing off after 1 death(s), 2 session(s) in a row stopped at the usage limit, \
+             next launch not before"
+        ),
+        "{list}"
+    );
+
+    relaunched(&w, &mut lp, &c).await;
+    killed_showing(&w, &mut lp, &c, "no banner").await;
+    let d = w.pd("AB").deaths();
+    assert_eq!((d.count, d.limit_count), (2, 0));
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .all(|n| n.kind != LIMIT_NOTICE)
+    );
+}
+
+/// AB-4996: the banner is looked for before a dialog, which would stop the
+/// launches at once.
+#[tokio::test]
+async fn a_limit_banner_beside_a_dialog_is_a_limit_death() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    let screen = format!("{LIMIT_BANNER}{CHROME_DIALOG}");
+    let died = killed_showing(&w, &mut lp, &c, &screen).await;
+    assert!(
+        died.contains("the lead login's usage limit was hit"),
+        "{died}"
+    );
+    let d = w.pd("AB").deaths();
+    assert_eq!((d.count, d.limit_count, d.at_prompt), (0, 1, false));
+}
+
+/// AB-4996: the banner is one of Claude Code's own lines: its mark, at the
+/// CLI's indent, and then the limit's text.
+#[test]
+fn the_usage_limit_banner_is_read_from_the_clis_own_lines() {
+    use super::preflight::{Cli, usage_limit_banner};
+    let read = |s: &str| usage_limit_banner(&Cli::Claude, s);
+    let weekly = "You've hit your weekly limit \u{b7} resets 8am (UTC)";
+    // The reply line is preferred to the footer below it.
+    assert_eq!(read(LIMIT_BANNER).as_deref(), Some(weekly));
+    for (screen, want) in [
+        (format!("  \u{23bf}  {weekly}"), weekly),
+        // The mark followed by a no-break space, and a curly apostrophe.
+        (
+            "  \u{23bf}\u{a0} You\u{2019}ve hit your session limit \u{b7} resets 3pm".into(),
+            "You\u{2019}ve hit your session limit \u{b7} resets 3pm",
+        ),
+        (
+            "  \u{23bf}  You've hit your monthly spend limit \u{b7} /usage-credits to raise it"
+                .into(),
+            "You've hit your monthly spend limit \u{b7} /usage-credits to raise it",
+        ),
+        // No reset part, but the CLI's own footer.
+        (
+            "  \u{23bf}  You've hit your limit\n  \u{26a0} Usage limit reached \u{b7} limit \
+             resets 8am"
+                .into(),
+            "You've hit your limit",
+        ),
+        (
+            "\u{2237} Usage limit reached \u{b7} set to continue automatically at 8am".into(),
+            "Usage limit reached \u{b7} set to continue automatically at 8am",
+        ),
+        (
+            "  \u{26a0} Usage limit reached \u{b7} limit resets 8am".into(),
+            "Usage limit reached \u{b7} limit resets 8am",
+        ),
+    ] {
+        assert_eq!(read(&screen).as_deref(), Some(want), "{screen}");
+    }
+    for other in [
+        CHROME_DIALOG.to_string(),
+        "done\n\u{2502} > \n".into(),
+        // The lead's own sentence.
+        format!("\u{25cf} The pane said \"{weekly}\", so I stopped."),
+        format!("  {weekly}"),
+        // A tool's own rate limit.
+        "  \u{23bf}  API rate limit reached, resets at 14:00".into(),
+        "  \u{23bf}  Error: usage limit reached. Your limit will reset at 3pm".into(),
+        // A diff, a numbered source line and a doc's line.
+        format!("     1755 +  \u{23bf}  {weekly}"),
+        format!("  + \u{23bf}  {weekly}"),
+        format!("- `\u{23bf} {weekly}`: the banner"),
+        // A later line of a tool result that prints the banner.
+        format!("  \u{23bf}  const LIMIT_BANNER\n     \u{23bf}  {weekly}"),
+        "     \u{26a0} Usage limit reached \u{b7} limit resets 8am".into(),
+        // A tool result that quotes the sentence, and no more.
+        "  \u{23bf}  You've hit your weekly limit, says the pane".into(),
+        "  \u{23bf}  You've hit your weekly limit".into(),
+        // A warning before the limit, and a limit that stops no session.
+        "  \u{23bf}  You've used 90% of your weekly limit \u{b7} resets 8am (UTC)".into(),
+        "  \u{26a0} You've used 90% of your weekly limit \u{b7} resets 8am (UTC)".into(),
+        "  \u{23bf}  You've hit your fast limit \u{b7} resets 3pm".into(),
+    ] {
+        assert_eq!(read(&other), None, "{other}");
+    }
+    assert_eq!(
+        usage_limit_banner(&Cli::Other("codex".into()), LIMIT_BANNER),
+        None
+    );
+}
+
 #[tokio::test]
 async fn an_idle_lead_is_wound_down_and_a_released_one_is_exited() {
     let w = World::new();
@@ -3390,7 +3747,7 @@ async fn leads_check_prints_the_route() {
 }
 
 #[tokio::test]
-async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
+async fn share_zero_pauses_without_a_reading() {
     let w = World::new();
     let mut lp = w.lp();
     serve_usage(&mut lp); // The read always fails.
@@ -3404,20 +3761,97 @@ async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
         w.clock.advance(MIN);
     }
     assert!(!w.mux.exists("AB"));
+}
 
+/// AB-4996: `automatic_share = 1` means "use all of it", not "launch into
+/// a wall". The account's usage is read at a share of 1 too; at 100% no
+/// automatic lead is launched, and the notice and the budget line name the
+/// spent account and its reset, as for a fractional share. Under 100%, or
+/// with the usage unreadable, share 1 launches as before; the unreadable
+/// one says so, in a notice and in the budget line.
+#[tokio::test]
+async fn share_one_pauses_only_when_the_account_is_spent() {
+    let one = whole_share();
     let w = World::new();
     let mut lp = w.lp();
     let reading = serve_usage(&mut lp);
-    set_usage(&reading, 100.0, None);
-    let one = cfg(&AB_BUDGET.replace(
-        "[subscriptions.anthropic]\n",
-        "[subscriptions.anthropic]\nautomatic_share = 1.0\n",
-    ));
+    let resets = w.clock.now() + 10 * 60 * MIN;
+    set_usage(&reading, 100.0, Some(resets));
     w.demand("AB", 20 * MIN);
+    let mut did = Vec::new();
+    for _ in 0..3 {
+        did.extend(lp.round(&one).await);
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(w.mux.launches().is_empty(), "{did:?}");
+    let reset = super::rfc3339(resets);
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(|n| n.kind == "budget-anthropic-spent"
+            && n.message
+                .contains("subscription anthropic's account has hit its weekly limit")
+            && n.message.contains("100.0%")
+            && n.message.contains(&format!("resets {reset}"))),
+        "{n:?}"
+    );
+    let standing = lp
+        .budget
+        .standing("anthropic", &one.subscriptions["anthropic"], w.clock.now())
+        .await;
+    let line = super::cli::budget_text("anthropic", &standing);
+    assert!(
+        line.contains("subscription anthropic's account has hit its weekly limit")
+            && line.contains(&format!("resets {reset}"))
+            && line.contains("no automatic launches")
+            && !line.contains("model call"),
+        "{line}"
+    );
+
+    // Under the account's limit, share 1 is not paced or paused.
+    set_usage(&reading, 99.0, Some(resets));
+    w.clock.advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    let did = lp.round(&one).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert!(read_notices(w.tmp.path()).is_empty());
+
+    // Unreadable: share 1 fails open, as it did before it read the usage.
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    launched(&w, &mut lp, &one).await;
+    let says = "subscription anthropic's weekly usage could not be read: no reading; its \
+                automatic_share is 1, so automatic work is not paused";
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(
+        (n[0].kind.as_str(), n[0].message.as_str()),
+        ("budget-anthropic-unknown", says)
+    );
+    let sub = &one.subscriptions["anthropic"];
+    let standing = lp.budget.standing("anthropic", sub, w.clock.now()).await;
+    assert_eq!(
+        super::cli::budget_text("anthropic", &standing),
+        format!("budget: {says}\n")
+    );
+    // A reading clears the notice, and the line says when it would pause.
+    set_usage(&reading, 99.0, None);
     lp.round(&one).await;
-    w.clock.advance(MIN);
-    lp.round(&one).await;
-    assert!(w.mux.exists("AB"));
+    assert!(read_notices(w.tmp.path()).is_empty());
+    let standing = lp.budget.standing("anthropic", sub, w.clock.now()).await;
+    let line = super::cli::budget_text("anthropic", &standing);
+    assert!(line.contains("pauses only when"), "{line}");
+
+    // A vendor with no usage reader is never paused, and no notice says so.
+    let agy = crate::config::SubscriptionConfig {
+        vendor: Some("agy".into()),
+        automatic_share: Some(1.0),
+        ..Default::default()
+    };
+    let standing = lp.budget.standing("g", &agy, w.clock.now()).await;
+    assert_eq!(budget_notice_of(&standing), None);
+    let line = super::cli::budget_text("g", &standing);
+    assert!(line.contains("automatic work is never paused"), "{line}");
 }
 
 /// `leads list`/`leads check` name the headless subscription-billed
