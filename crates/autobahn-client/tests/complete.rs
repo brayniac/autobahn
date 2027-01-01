@@ -515,6 +515,166 @@ async fn a_submodule_naming_another_repository_keeps_its_index() {
     assert_ne!(std::fs::read(decoy.join(".git/index")).unwrap(), index);
 }
 
+/// A clean job worktree on `task/web-1-<name>` under the jobs directory,
+/// made from `main` once WEB-1's work is merged there. Returns it and its
+/// registered git directory.
+async fn clean_job_worktree(s: &Setup, name: &str) -> (PathBuf, PathBuf) {
+    work(s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let wt = s._tmp.path().join(format!("state/jobs/{name}/worktree"));
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            &format!("task/web-1-{name}"),
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let gd = git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    (wt, PathBuf::from(gd))
+}
+
+/// An fsmonitor program that leaves `mark` when git starts it.
+fn fsmonitor(s: &Setup, mark: &Path) -> PathBuf {
+    let prog = s._tmp.path().join("fsmonitor.sh");
+    std::fs::write(
+        &prog,
+        format!("#!/bin/sh\necho ran >> {}\nexit 1\n", mark.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prog
+}
+
+/// `complete`'s clean check of a job worktree is its own status, with the
+/// checked directories and the job-tree config, and not `git worktree
+/// remove`'s, which starts from the tree's `.git` with neither (AB-5865):
+/// an fsmonitor the registered directory's `config.worktree` names is not
+/// started, and the clean tree is still removed.
+#[tokio::test]
+async fn the_clean_check_runs_no_fsmonitor_of_the_registered_directory() {
+    let s = setup().await;
+    let (wt, gd) = clean_job_worktree(&s, "fsm").await;
+    let mark = s._tmp.path().join("fsmonitor-ran");
+    let prog = fsmonitor(&s, &mark);
+    git(
+        &s.alice_dir,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    std::fs::write(
+        gd.join("config.worktree"),
+        format!("[core]\n\tfsmonitor = {}\n", prog.display()),
+    )
+    .unwrap();
+    let g = complete(&s).await.git.unwrap();
+    assert!(!mark.exists(), "complete started the fsmonitor");
+    assert!(!wt.exists(), "{:?}", g.warnings);
+    assert!(g.removed_worktrees.iter().any(|p| p.ends_with("fsm/worktree")));
+}
+
+/// A job worktree whose registered directory's `commondir` names another
+/// repository, with the job's branch at the same commit (AB-5865), is kept
+/// and no git runs there: the other repository's fsmonitor does not start.
+/// `git worktree remove`'s own status followed the `commondir` there.
+#[tokio::test]
+async fn a_registered_directory_naming_another_repository_is_kept() {
+    let s = setup().await;
+    let (wt, gd) = clean_job_worktree(&s, "cd").await;
+    let decoy = s._tmp.path().join("decoy");
+    git(
+        s._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            s.alice_dir.to_str().unwrap(),
+            decoy.to_str().unwrap(),
+        ],
+    );
+    git(&decoy, &["branch", "task/web-1-cd", "origin/task/web-1-cd"]);
+    let mark = s._tmp.path().join("fsmonitor-ran");
+    let prog = fsmonitor(&s, &mark);
+    git(&decoy, &["config", "core.fsmonitor", prog.to_str().unwrap()]);
+    std::fs::write(
+        gd.join("commondir"),
+        format!("{}\n", decoy.join(".git").display()),
+    )
+    .unwrap();
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(!mark.exists(), "complete started the other repository's fsmonitor");
+    assert!(wt.exists(), "{w}");
+    assert!(w.contains("does not name"), "{w}");
+}
+
+/// A clean job worktree with a submodule checked out is kept, with its
+/// submodule's repository, as `git worktree remove` without `--force`
+/// kept it (AB-5865).
+#[tokio::test]
+async fn a_clean_job_worktree_with_a_submodule_is_kept() {
+    let s = setup().await;
+    let (wt, gd) = clean_job_worktree(&s, "sm").await;
+    let sub = s._tmp.path().join("subrepo");
+    git(
+        s._tmp.path(),
+        &["init", "--quiet", "-b", "main", sub.to_str().unwrap()],
+    );
+    git(
+        &sub,
+        &[
+            "-c",
+            "user.name=d",
+            "-c",
+            "user.email=d@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "s",
+        ],
+    );
+    git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            sub.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(
+        &wt,
+        &[
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "sub",
+        ],
+    );
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(wt.exists(), "{w}");
+    assert!(gd.join("modules/sub/HEAD").is_file(), "{w}");
+    assert!(w.contains("submodule"), "{w}");
+}
+
 #[tokio::test]
 async fn a_local_branch_with_an_unpushed_commit_is_kept() {
     let s = setup().await;

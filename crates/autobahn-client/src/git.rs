@@ -256,6 +256,12 @@ impl Repo {
         .for_job(sandbox))
     }
 
+    /// The directories of this checked job tree
+    /// ([`Repo::open_checked_job_tree`]), or None for another repository.
+    pub fn job_tree_dirs(&self) -> Option<&JobTreeDirs> {
+        self.pinned.as_deref()
+    }
+
     /// Fail unless every loose branch, tag and stash ref of this checked
     /// job tree's repository can be read ([`check_loose_refs`]).
     pub async fn check_loose_refs(&self) -> Result<()> {
@@ -1843,7 +1849,8 @@ pub struct JobTreeDirs {
 ///   holding one `gitdir:` line, read as git reads it, that names a
 ///   directory directly in `<common_dir>/worktrees`, and that directory's
 ///   `gitdir` file names this `.git` back, as `git worktree add` leaves
-///   them.
+///   them; what git follows from that directory is checked too
+///   ([`check_registered_dir`]).
 ///
 /// The paths are canonicalized.
 pub fn job_tree_git_dir(
@@ -1930,11 +1937,83 @@ pub fn job_tree_git_dir(
             gd.display()
         );
     }
+    check_registered_dir(&gd, &common)?;
     Ok(JobTreeDirs {
         work_tree: wt,
         git_dir: gd,
         common_dir: Some(common),
     })
+}
+
+/// The most entries [`check_registered_dir`] looks at before it refuses.
+const REGISTERED_DIR_CAP: usize = 100_000;
+
+/// Fail unless git, given the registered git directory `gd` of a linked
+/// worktree of the repository whose common git directory is `common`,
+/// reaches only `gd` and `common` through it (AB-5865):
+///
+/// - `gd/commondir` is a regular file naming `common`, read as git reads
+///   it. git's files ref backend reads it even with `GIT_COMMON_DIR` set,
+///   so the pinned directories alone do not stop it: a `commondir` naming
+///   another repository has the job's branch read, and the finish commit's
+///   ref written, there.
+/// - Nothing in `gd` is a symlink, a hard link (a regular file with more
+///   than one link) or other than a file or a directory. git writes
+///   through a symlinked `index` (its lock follows the link) and appends
+///   to a symlinked or hard-linked reflog (`logs/HEAD`, or `logs` itself).
+///   `git worktree add` makes none of them.
+///
+/// A name ending in `.lock` is not checked: git creates a lock with
+/// `O_EXCL`, so one already there, of any kind, holds git off and is not
+/// written through; S9 recovery removes a leftover `index.lock` without
+/// following it. `gd/modules`, where a submodule's git directory lives, is
+/// checked itself and not walked: git reaches it only through a
+/// submodule's `.git` file in the work tree, which the worker writes
+/// anyway, and its objects can be many.
+fn check_registered_dir(gd: &Path, common: &Path) -> Result<()> {
+    let cd = gd.join("commondir");
+    let text = read_gitdir_file(&cd)?;
+    if resolve_in(gd, &text).ok().as_deref() != Some(common) {
+        bail!(
+            "{} does not name {}, the repository that registered the worktree",
+            cd.display(),
+            common.display()
+        );
+    }
+    let modules = gd.join("modules");
+    let mut todo = vec![gd.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = todo.pop() {
+        let ctx = || format!("reading {}", dir.display());
+        for e in std::fs::read_dir(&dir).with_context(ctx)? {
+            let p = e.with_context(ctx)?.path();
+            seen += 1;
+            if seen > REGISTERED_DIR_CAP {
+                bail!(
+                    "{} holds more than {REGISTERED_DIR_CAP} entries",
+                    gd.display()
+                );
+            }
+            if p.extension().is_some_and(|x| x == "lock") {
+                continue;
+            }
+            let m = std::fs::symlink_metadata(&p)
+                .with_context(|| format!("reading {}", p.display()))?;
+            let t = m.file_type();
+            if t.is_symlink() {
+                bail!("{} is a symlink", p.display());
+            } else if t.is_dir() {
+                if p != modules {
+                    todo.push(p);
+                }
+            } else if !t.is_file() {
+                bail!("{} is neither a file nor a directory", p.display());
+            } else if std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
+                bail!("{} is a hard link", p.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The job tree at `worktree` of the shared repository at `repo_root`,
@@ -2239,6 +2318,147 @@ mod tests {
         assert_eq!(own.common_dir, None);
         std::fs::write(clone.join(".git/commondir"), common.display().to_string()).unwrap();
         assert!(super::job_tree_git_dir(&clone, None, true).is_err());
+    }
+
+    /// What git follows from a linked worktree's registered git directory
+    /// (AB-5865): each rewrite there, made to a tree that passed the check
+    /// before it, sends git with the checked directories set into the decoy,
+    /// which the test shows first; the check then refuses the tree.
+    #[tokio::test]
+    async fn the_registered_git_dir_reaches_no_other_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, decoy, common) = layout(d.path());
+        let dirs = super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        let gd = dirs.git_dir.clone();
+        let dg = decoy.join(".git");
+        let decoy_tip = sh_git(&decoy, &["rev-parse", "task/a"]);
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        for kind in [
+            "commondir",
+            "index symlink",
+            "logs symlink",
+            "reflog symlink",
+            "reflog hard link",
+        ] {
+            let saved = d.path().join("saved");
+            std::fs::create_dir(&saved).unwrap();
+            for f in ["commondir", "index", "logs"] {
+                std::fs::rename(gd.join(f), saved.join(f)).unwrap();
+            }
+            let copy = |f: &str| {
+                let st = std::process::Command::new("cp")
+                    .arg("-a")
+                    .arg(saved.join(f))
+                    .arg(gd.join(f))
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            };
+            let before = |f: &str| std::fs::read(dg.join(f)).unwrap();
+            let (watch, old) = match kind {
+                "commondir" => {
+                    copy("index");
+                    copy("logs");
+                    std::fs::write(gd.join("commondir"), format!("{}\n", dg.display()))
+                        .unwrap();
+                    ("", Vec::new())
+                }
+                "index symlink" => {
+                    copy("commondir");
+                    copy("logs");
+                    std::os::unix::fs::symlink(dg.join("index"), gd.join("index")).unwrap();
+                    ("index", before("index"))
+                }
+                "logs symlink" => {
+                    copy("commondir");
+                    copy("index");
+                    std::os::unix::fs::symlink(dg.join("logs"), gd.join("logs")).unwrap();
+                    ("logs/HEAD", before("logs/HEAD"))
+                }
+                _ => {
+                    copy("commondir");
+                    copy("index");
+                    std::fs::create_dir(gd.join("logs")).unwrap();
+                    if kind == "reflog symlink" {
+                        std::os::unix::fs::symlink(dg.join("logs/HEAD"), gd.join("logs/HEAD"))
+                            .unwrap();
+                    } else {
+                        std::fs::hard_link(dg.join("logs/HEAD"), gd.join("logs/HEAD")).unwrap();
+                    }
+                    ("logs/HEAD", before("logs/HEAD"))
+                }
+            };
+            // git with the directories the old check passed reaches the
+            // decoy.
+            let repo = super::Repo::open_checked_job_tree(dirs.clone(), None)
+                .await
+                .unwrap();
+            if kind == "commondir" {
+                let head = repo.git(&["rev-parse", "HEAD"]).await.unwrap();
+                assert_eq!(head, decoy_tip, "{kind}: the branch was read in the decoy");
+            } else {
+                std::fs::write(wt.join(format!("{}.txt", kind.replace(' ', "-"))), "x").unwrap();
+                repo.git(&["add", "-A"]).await.unwrap();
+                let mut args = commit.to_vec();
+                args.extend(["commit", "-qm", "wip"]);
+                repo.git(&args).await.unwrap();
+                assert_ne!(before(watch), old, "{kind}: git did not write the decoy");
+            }
+            let r = super::job_tree_git_dir(&wt, Some(&common), false);
+            assert!(r.is_err(), "{kind}: {r:?}");
+            for f in ["commondir", "index", "logs"] {
+                let p = gd.join(f);
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p).unwrap(),
+                    Ok(_) => std::fs::remove_file(&p).unwrap(),
+                    Err(_) => {}
+                }
+                std::fs::rename(saved.join(f), &p).unwrap();
+            }
+            std::fs::remove_dir(&saved).unwrap();
+            assert_eq!(
+                super::job_tree_git_dir(&wt, Some(&common), false).unwrap(),
+                dirs,
+                "{kind}: undone"
+            );
+        }
+        // A `commondir` missing, or naming the repository by another path
+        // that resolves to it, as git resolves it.
+        let cd = gd.join("commondir");
+        let original = std::fs::read_to_string(&cd).unwrap();
+        std::fs::remove_file(&cd).unwrap();
+        assert!(super::job_tree_git_dir(&wt, Some(&common), false).is_err());
+        std::fs::write(&cd, format!("{}\n", common.display())).unwrap();
+        super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        std::fs::write(&cd, original).unwrap();
+        // A leftover lock of any kind is not refused: git creates its locks
+        // with `O_EXCL`, and recovery removes `index.lock` itself.
+        std::os::unix::fs::symlink(dg.join("index"), gd.join("index.lock")).unwrap();
+        super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+    }
+
+    /// A linked worktree with a submodule checked out, whose git directory
+    /// git keeps in the registered directory's `modules`, passes the check
+    /// (AB-5865).
+    #[test]
+    fn a_worktree_with_a_submodule_passes_the_check() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, decoy, common) = layout(d.path());
+        sh_git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                decoy.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        let dirs = super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        assert!(dirs.git_dir.join("modules/sub/HEAD").is_file());
+        assert!(wt.join("sub/g").is_file());
     }
 
     /// The four rewrites of a job's tree, made only inside the job
