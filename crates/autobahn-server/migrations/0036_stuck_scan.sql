@@ -6,12 +6,15 @@
 -- shape holds; at most one open row each (cleared_at NULL). subject is the
 -- task id, group id or project id the finding is about. since is when the
 -- shape began, as near as the tables say; found_at when the scan first saw
--- it, seen_at the last scan that still saw it. notification_id is the
+-- it (a demand_unserved finding filed again quietly keeps the time of the
+-- filing the owner was told of), seen_at the last scan that still saw it.
+-- notification_id is the
 -- lead_alert notification that pushed it, once one is queued. quiet is 1
 -- for a finding filed without a push: one filed by the project's first
 -- scan, or one whose (detector, subject) was cleared before with the same
 -- since and was pushed or quiet then (the same stuck shape seen again, as
--- after a project merge).
+-- after a project merge). For demand_unserved it is wider: told_before in
+-- service/stuck.rs.
 CREATE TABLE stuck_findings (
     id               TEXT PRIMARY KEY,
     project_id       TEXT NOT NULL REFERENCES projects(id),
