@@ -875,8 +875,9 @@ async fn commits_not_on_remote(
 /// For a job whose spec has a push target: check with the remote itself
 /// that it holds the worktree's HEAD (when `worktree` is given) and the
 /// tip of the job's local branch. `Err` says why the work counts as not
-/// pushed.
-async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
+/// pushed. Public for the tests, which check it apart from
+/// [`unpushed_work`] ([`check_work`] runs it only after that passes).
+pub async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
     let unknown = |e: anyhow::Error| Work::Unknown(format!("{e:#}"));
     let shared = Repo::open(&spec.repo_root).await.map_err(unknown)?;
     let mut repo = shared.clone();

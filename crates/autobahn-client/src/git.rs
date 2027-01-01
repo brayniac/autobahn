@@ -1786,26 +1786,39 @@ fn read_gitdir_file(path: &Path) -> Result<String> {
 /// naming a ref it cannot read: it warns about a truncated ref file and
 /// says nothing about a directory it cannot open, so a caller that must
 /// not miss a ref checks the files first. A file in `packed-refs` needs no
-/// check: git fails on one it cannot read. git ignores a `.lock` file, and
-/// so does this. A repository with reftable refs is refused, as its
-/// `refs/heads` is a file with other text.
+/// check: git fails on one it cannot read.
+///
+/// git also skips, with a warning or without one, a file whose ref name it
+/// refuses (`a..b`, a name with a part that starts with a dot), so the
+/// commit it names is not counted; such a file is refused, and so is
+/// anything that is neither a directory nor a regular file. Two names git
+/// skips are let through, as git leaves the one there itself and the
+/// macOS Finder the other: a name that ends in `.lock`, and `.DS_Store`. A repository with reftable refs is refused, as its
+/// `refs/heads` is a file with other text; a job's own clone is made with
+/// the files format (AB-5491).
 fn check_loose_refs(git_dir: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let refs = git_dir.join("refs");
     let mut todo = vec![refs.join("heads"), refs.join("tags"), refs.join("stash")];
     while let Some(p) = todo.pop() {
         let ctx = || format!("a ref of the clone cannot be read: {}", p.display());
+        let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+        if name.ends_with(b".lock") || name == b".DS_Store" {
+            continue;
+        }
         let meta = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(ctx),
         };
+        let rel = p.strip_prefix(git_dir).unwrap_or(&p);
+        if !is_ref_name(rel.as_os_str().as_bytes()) {
+            bail!("{}: git refuses its name", ctx());
+        }
         if meta.is_dir() {
             for e in std::fs::read_dir(&p).with_context(ctx)? {
                 todo.push(e.with_context(ctx)?.path());
             }
-            continue;
-        }
-        if p.extension().is_some_and(|x| x == "lock") {
             continue;
         }
         let text = read_gitdir_file(&p).with_context(ctx)?;
@@ -1817,6 +1830,23 @@ fn check_loose_refs(git_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `name`, a full ref name such as `refs/heads/main`, passes the
+/// rules of `git check-ref-format`: no part is empty, starts with a dot or
+/// ends in `.lock`; the name has no `..`, no `@{`, no control character,
+/// space or any of `~^:?*[\`, and does not end in a dot.
+fn is_ref_name(name: &[u8]) -> bool {
+    let has = |pair: &[u8]| name.windows(2).any(|w| w == pair);
+    !has(b"..")
+        && !has(b"@{")
+        && !name.ends_with(b".")
+        && !name
+            .iter()
+            .any(|b| *b <= b' ' || *b == 0x7f || b"~^:?*[\\".contains(b))
+        && name
+            .split(|b| *b == b'/')
+            .all(|c| !c.is_empty() && !c.starts_with(b".") && !c.ends_with(b".lock"))
 }
 
 /// `p` resolved against `base` when it is relative, then canonicalized.
@@ -2084,19 +2114,7 @@ fn is_branch_link(p: &Path) -> bool {
         return false;
     };
     let text = text.as_os_str().as_bytes();
-    let Some(name) = text.strip_prefix(b"refs/heads/") else {
-        return false;
-    };
-    let has = |pair: &[u8]| name.windows(2).any(|w| w == pair);
-    !has(b"..")
-        && !has(b"@{")
-        && !name.ends_with(b".")
-        && !name
-            .iter()
-            .any(|b| *b <= b' ' || *b == 0x7f || b"~^:?*[\\".contains(b))
-        && name
-            .split(|b| *b == b'/')
-            .all(|c| !c.is_empty() && !c.starts_with(b".") && !c.ends_with(b".lock"))
+    text.starts_with(b"refs/heads/") && is_ref_name(text)
 }
 
 /// The job tree at `worktree` of the shared repository at `repo_root`,
@@ -2678,6 +2696,69 @@ mod tests {
         check().unwrap();
         symlink("refs/heads/task/a", gd.join("OTHER_HEAD")).unwrap();
         assert!(check().is_err());
+    }
+
+    /// A loose ref file that git skips because it refuses its name is
+    /// refused, as the commit it names would not be counted; a `.DS_Store`
+    /// and a `.lock`, which git skips too, are let through (AB-5491). git
+    /// lists none of them and exits 0.
+    #[test]
+    fn loose_refs_git_skips_are_refused_but_ds_store_and_locks() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        sh_git(r, &["-c", "init.defaultRefFormat=files", "init", "-q"]);
+        sh_git(r, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let head = sh_git(r, &["rev-parse", "HEAD"]);
+        let gd = r.join(".git");
+        let listed = || sh_git(r, &["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(listed(), "refs/heads/main");
+        super::check_loose_refs(&gd).unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = gd.join("refs").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        };
+        let clear = || {
+            for dir in ["heads", "tags"] {
+                std::fs::remove_dir_all(gd.join("refs").join(dir)).unwrap();
+            }
+            std::fs::create_dir_all(gd.join("refs/tags")).unwrap();
+            write("heads/main", format!("{head}\n").as_bytes());
+        };
+        // What the Finder writes, and locks, in a file or a directory name.
+        for rel in [
+            "heads/.DS_Store",
+            "tags/.DS_Store",
+            "heads/sub/.DS_Store",
+            "heads/x.lock",
+            "heads/sub.lock/y",
+        ] {
+            write(rel, b"\0\0\0\x01Bud1\0not a ref");
+            assert_eq!(listed(), "refs/heads/main", "{rel}");
+            super::check_loose_refs(&gd).unwrap_or_else(|e| panic!("{rel}: {e:#}"));
+            clear();
+        }
+        // Names git refuses, each naming the commit.
+        for rel in [
+            "heads/a..b",
+            "heads/.hidden",
+            "heads/.hidden-dir/b",
+            "tags/x.",
+            "heads/a b",
+            "heads/a@{b",
+            "heads/a~1",
+            "heads/.DS_Store.x",
+        ] {
+            write(rel, format!("{head}\n").as_bytes());
+            assert_eq!(listed(), "refs/heads/main", "{rel}");
+            let e = super::check_loose_refs(&gd).expect_err(rel);
+            assert!(format!("{e:#}").contains("git refuses its name"), "{e:#}");
+            clear();
+        }
+        // A name git takes is still read.
+        write("heads/ok/b", format!("{head}\n").as_bytes());
+        assert_eq!(listed(), "refs/heads/main\nrefs/heads/ok/b");
+        super::check_loose_refs(&gd).unwrap();
     }
 
     /// A linked worktree of a repository with the reftable format passes,
