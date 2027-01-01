@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-5349
@@ -18,7 +18,7 @@ server learned nothing about subscriptions: `NewClientRegistration`
 tags, facts and lead projects only. The owner toggles shares by hand during
 burn windows and wants the current values at a glance.
 
-## What was built
+## What shipped
 
 - `crates/autobahn-types/src/budget.rs`: `BudgetReport` and
   `SubscriptionBudget`, the wire type both sides share, with enums for the
@@ -89,7 +89,14 @@ burn windows and wants the current values at a glance.
 
 ## Verification
 
-Outcome open. To run: `cargo test -p autobahn-types --lib budget`,
-`cargo test -p autobahn-client --lib leads::accounts`,
-`cargo test -p autobahn-server --test clients --test mcp --test web
---test web_login --test memory_schema`, and `npm run ci` in `web/`.
+On the branch, 2027-01-01 (main at 63afbb90):
+
+- `cargo test -p autobahn-types --lib budget`: 2 passed.
+- `cargo test -p autobahn-client --lib -- budget leads`: 276 passed,
+  among them the five of `leads::accounts`, one of which asserts the
+  serialized form carries no path, email, token or error text.
+- `cargo test -p autobahn-server --test clients --test mcp --test web
+  --test web_login --test memory_schema`: 17, 13, 109 (1 ignored), 27 and
+  14 passed.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean.
+- `npm run ci` in `web/`: exit 0, web-dist matches the source.
