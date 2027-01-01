@@ -6,7 +6,7 @@ task: AB-4334
 branch: task/ab-4334
 prs: []
 ---
-# A lead that suspended after losing its lease is reaped on the next poll
+# A lead that suspended after its lease expired is reaped on the next poll
 
 ## Goal
 
@@ -41,18 +41,26 @@ task saw.
 ## What shipped
 
 - `watch`: a session that is idle at its prompt, converted its
-  reservation, no longer holds its lease and did not release it
-  (`lease_lost`: expired or taken over) is checked for a `handoffs/lead-*`
-  doc version written at or after its start (`handoff_written`, the
-  AB-3818 check). With one, the client types `/exit` on that poll and
-  records `Current.lost_lease_exit_ms`
+  reservation and did not release its lease, and whose lease expired with
+  nobody holding it since (`lease_expired_at`: `lead_lease` is empty and
+  `last_end` is an expiry of this session), is checked for a
+  `handoffs/lead-*` doc version written during the session
+  (`handoff_written`, the AB-3818 check). With one written at or after the
+  expiry (both server times, whole seconds), the client types `/exit` on
+  that poll and records `Current.lost_lease_exit_ms`
   (`crates/autobahn-client/src/leads/state.rs`, serde-default). From then
   on the released branch follows it: the pane's end is reaped on the next
   poll, and a session still running `suspend_grace_minutes` after the
-  `/exit` is killed.
+  `/exit` is killed. A lease past its expiry that the server's sweep has
+  not cleared yet has no expiry end yet, so the check waits for the sweep.
+- `watch`: if `lead_lease` names the session again after that `/exit`,
+  `lost_lease_exit_ms` and `exit_sent_ms` are cleared and it is watched
+  as a lead again.
 - `finish`: such a session is classified as a release is. It is clean
   when its exit status is 0 (or it was killed), the doc was written and
-  its usage recorded. Its end is dated the second after the doc, its last
+  its usage recorded. So is a converted session whose lease expired and
+  that wrote its doc at or after the expiry but whose CLI ended before a
+  poll typed `/exit`. Its end is dated the second after the doc, its last
   act, as for a lead that suspended only when nudged, so `min_gap_minutes`
   and the `ready_dispatch` filter count from there.
 - `docs/design.md`, "Lead sessions in tmux": the watch bullet and the
@@ -78,6 +86,27 @@ Tests in `crates/autobahn-client/src/leads/tests.rs`:
   idle prompt with the lease held is left to the idle rule.
 - `a_lost_lease_lead_still_running_after_exit_is_killed_after_the_grace`:
   `/exit` typed once, a kill 15 minutes later, still clean.
+
+Round 2 (a review found that round 1 typed `/exit` into a lead still at
+work, after a takeover or on a doc written early in the day):
+
+- `a_doc_written_before_the_expiry_does_not_exit_the_lead`: a doc, an
+  hour of work, the lease expires, an idle prompt with a background agent:
+  nothing typed.
+- `a_lead_taken_over_is_not_exited_on_the_other_sessions_doc`: another
+  session holds the lease and writes a doc: nothing typed, and the CLI's
+  later exit with status 0 is a death.
+- `a_failed_demand_read_does_not_exit_a_lead_with_a_doc` and
+  `a_failed_doc_list_does_not_exit_a_lead_whose_lease_expired`: a failed
+  read is not taken as an expiry or as a doc.
+- `an_unconverted_session_is_not_exited_on_a_doc`: an expired reservation
+  and a doc: nothing typed, and the convert kill is a death.
+- `a_lead_that_reclaims_after_exit_is_watched_again`: 20 busy minutes after
+  the reclaim, the session is still there.
+- `an_exit_before_the_poll_with_a_doc_after_the_expiry_is_clean` and
+  `..._before_the_expiry_is_a_death`: the CLI exits 0 before any poll.
+- `a_restart_between_exit_and_reap_still_ends_clean`: a new loop after the
+  `/exit`, with the server down for one round.
 
 Verification:
 
@@ -115,26 +144,41 @@ Verification:
   was left out. Reopen if a lead loses its lease while its transcripts
   show work inside the recorder's bound, or if the service launches a lead
   CLI that does not run the client's recorder.
-- **The lost-lease end needs the doc, the idle prompt and a lease not
-  held.** The doc is the AB-3818 ground truth for a suspend. An idle prompt
-  is where a suspended lead ends up, and it is what `/exit` needs. A
-  session that holds its lease is not exited on the doc alone: a lead
+- **The expired-lease end needs the doc, the idle prompt, an expiry of
+  this session's lease that nobody holds since, and a doc not older than
+  the expiry.** The doc is the AB-3818 ground truth for a suspend. An idle
+  prompt is where a suspended lead ends up, and it is what `/exit` needs.
+  A session that holds its lease is not exited on the doc alone: a lead
   waiting on a background subagent sits at its prompt, and its lease is
-  what says it is still at work. Reopen if a lead is seen holding its lease
-  at its prompt after writing its suspend doc.
+  what says it is still at work. AB-3818 assumes the running lead is the
+  only writer of lead handoff docs during its session; that does not hold
+  after a takeover, when the other session writes them too, so a lead
+  taken over falls back to the idle rule. A doc from before the expiry
+  says nothing about a suspend: a lead may write the day's doc early and
+  work on. Round 1 used "lost" (expired or taken over) and any doc of the
+  session; the review reproduced both faults. Reopen if a lead is seen
+  holding its lease at its prompt after writing its suspend doc, or if a
+  taken-over lead is seen holding its slot after it suspended.
+- **Recorded usage is not a sign of a suspend.** Since AB-4294 the
+  recorder writes a usage mark for any lead that runs about 10 minutes, so
+  the mark is required for a clean end but says nothing about whether the
+  lead suspended. Reopen if the recorder stops marking running sessions.
 - **Clean, not a death.** The lead did suspend: it wrote the doc and
   recorded its usage, and only the release failed, because of the lease.
   Counting a death would move a working lead towards the keeps-dying
-  question.
+  question. Reopen if a lead classified clean this way is found not to
+  have suspended (its doc lists no state for the next lead).
 
 ## Ruled out
 
 - A longer lease: it only moves the threshold, since reviews run past an
-  hour (the task).
+  hour (the task). Reopen if the recorder's renewal is removed.
 - Telling leads to renew between review chunks: it relies on prompt
-  compliance and fails on the longest reviews (the task).
+  compliance and fails on the longest reviews (the task). Reopen if the
+  recorder cannot run in some lead CLI.
 - Reaping an idle session on the doc alone, whatever the lease says: see
-  Decisions.
+  Decisions. Reopen if the server gains a signal that a lead ended its
+  last turn on a suspend (for example a release accepted after expiry).
 
 ## Left to do
 

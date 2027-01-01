@@ -85,9 +85,9 @@ pub struct Current {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_nudge_ms: Option<i64>,
     /// When the client typed `/exit` into a session that wrote its
-    /// suspend handoff doc and sat at its prompt after its lease was lost
-    /// (expired or taken over), so its `release_lead` was refused
-    /// (AB-4334). Such a session ends clean like a released one.
+    /// suspend handoff doc after its lease expired and sat at its prompt,
+    /// so its `release_lead` was refused (AB-4334). Such a session ends
+    /// clean like a released one. Cleared if it claims the lease again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_lease_exit_ms: Option<i64>,
     /// The systemd unit the pane runs in, as the last round read it: the

@@ -63,11 +63,14 @@ package when that version is new.
   `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
   the leads service took it for a lead that had not suspended and held
   its slot for up to 45 minutes. Now a session that sits idle at its
-  prompt, no longer holds its lease and wrote a `handoffs/lead-*` doc
-  during the session gets `/exit`, and its end is clean, dated the second
-  after the doc. A session that holds its lease is still left to the idle
-  rule. The service does not renew the lease itself: the lead-usage
-  recorder does (AB-4294).
+  prompt, whose lease expired with nobody holding it since, and that
+  wrote a `handoffs/lead-*` doc at or after the expiry gets `/exit`, and
+  its end is clean, dated the second after the doc; so is such a session
+  whose CLI exits with status 0 before a poll sees it idle. A session that
+  holds its lease, was taken over or wrote its only doc before the expiry
+  is still left to the idle rule, and one that claims its lease again
+  after the `/exit` is watched as a lead again. The service does not
+  renew the lease itself: the lead-usage recorder does (AB-4294).
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
