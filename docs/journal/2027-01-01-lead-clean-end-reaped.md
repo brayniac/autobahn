@@ -79,8 +79,23 @@ Tests in `crates/autobahn-client/src/leads/tests.rs`:
 - `a_lost_lease_lead_still_running_after_exit_is_killed_after_the_grace`:
   `/exit` typed once, a kill 15 minutes later, still clean.
 
-Verification: `cargo test --locked -p autobahn-client --lib leads::`, and
-`cargo test --locked --workspace`; results in the handoff of this branch.
+Verification:
+
+- `cargo test --locked -p autobahn-client --lib leads::`: 200 passed. With
+  the new branch of `watch` disabled, three of the new tests fail (the
+  lost-lease reap, the wound-down lead exited on its doc, the kill after
+  `/exit`).
+- `cargo test --locked --workspace --no-fail-fast`, on a machine at load
+  average about 100: the leads tests and the rest passed, and 18 tests
+  outside the leads code failed in `tests/dispatch.rs`,
+  `tests/sandbox_run.rs`, `tests/supervisor.rs` and researcher's
+  `tests/write.rs`. Run again alone, 15 passed. Three failed again:
+  `exit_status_and_signals_pass_through` (exit 143 where 9 was expected),
+  `a_serve_that_never_answers_fails_the_write_after_retry_for` (a time
+  bound, 2.36 s) and `a_supervisor_stuck_in_finishing_is_killed_at_its_limit`.
+  This change does not touch their code. They were not run on the base
+  commit.
+- `.autobahn/pre-handoff`: ok.
 
 ## Decisions
 
