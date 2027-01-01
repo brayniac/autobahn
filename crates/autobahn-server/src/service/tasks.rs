@@ -103,19 +103,68 @@ pub struct Decline {
     pub updated_at: String,
     /// One line on why; recorded as a progress note.
     pub reason: String,
+    /// The web UI's own checks ([`WebIntake`]).
+    pub web: WebIntake,
+}
+
+/// The most characters a decline's reason from the web UI may have; the
+/// form's field has the same `maxlength`.
+pub const DECLINE_REASON_MAX: usize = 500;
+
+/// The web UI's own checks on an accept or a decline (AB-5906), on top of
+/// the tool's. A task in a project the UI hides is answered exactly as a
+/// missing one, at the point where the task is looked up, so the order of
+/// the other checks stays that of a missing task. A research flag (the
+/// label [`super::RESEARCH_FLAG_LABEL`]) is refused: a lead answers it with
+/// the `research` skill. So is a task already done or canceled; reopening a
+/// declined task stays with `accept_task` over MCP.
+#[derive(Debug, Clone, Default)]
+pub struct WebIntake {
+    /// The keys and aliases of the projects the UI hides, upper-case.
+    pub hidden: HashSet<String>,
+}
+
+impl WebIntake {
+    /// The same error as [`find_task`]'s for a task that does not exist,
+    /// if `t` is in a hidden project.
+    fn check_visible(&self, t: &Task, reference: &str) -> Result<()> {
+        if self.hidden.contains(&t.project.to_ascii_uppercase()) {
+            return Err(Error::NotFound(format!("task {reference:?}")));
+        }
+        Ok(())
+    }
+
+    /// Refuse a research flag and a task that is done or canceled.
+    fn check_open(&self, t: &Task) -> Result<()> {
+        if t.labels.iter().any(|l| l == super::RESEARCH_FLAG_LABEL) {
+            return Err(Error::Conflict(format!(
+                "{} is a research flag; a lead answers it with the research skill",
+                t.reference
+            )));
+        }
+        if matches!(t.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is already {}; nothing to accept or decline here",
+                t.reference, t.state
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl TaskPatch {
     /// Decline a proposed task: state `canceled`, refused if the task is not
     /// proposed or changed since `updated_at`, with `reason` recorded as a
-    /// progress note. Every other check of `update_task` applies as for any
-    /// decline (can_accept, a held actor, a lease).
-    pub fn decline(updated_at: &str, reason: &str) -> Self {
+    /// progress note, and with the web UI's checks `web`. Every other check
+    /// of `update_task` applies as for any decline (can_accept, a held
+    /// actor, a lease).
+    pub fn decline(updated_at: &str, reason: &str, web: WebIntake) -> Self {
         TaskPatch {
             state: Some(TaskState::Canceled),
             decline: Some(Decline {
                 updated_at: updated_at.to_string(),
                 reason: reason.to_string(),
+                web,
             }),
             ..TaskPatch::default()
         }
@@ -378,7 +427,7 @@ fn check_read(before: &Task, read: i64, verb: &str) -> Result<()> {
     }
     Err(Error::Conflict(format!(
         "{} changed since you read it (updated_at is {}, you read {}); \
-         read it again with get_task and {verb} what it says now",
+         read it again and {verb} what it says now",
         before.reference,
         ts::fmt(before.updated_at),
         ts::fmt(read)
@@ -688,6 +737,21 @@ impl Service {
                         "the reason for a decline is one line".into(),
                     ));
                 }
+                if reason.chars().count() > DECLINE_REASON_MAX {
+                    return Err(Error::Invalid(format!(
+                        "the reason for a decline is at most {DECLINE_REASON_MAX} characters"
+                    )));
+                }
+                if reason
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                {
+                    return Err(Error::Invalid(
+                        "the reason for a decline has no control characters or line \
+                         separators"
+                            .into(),
+                    ));
+                }
                 Some((read_updated_at(&d.updated_at)?, reason.to_string()))
             }
         };
@@ -701,7 +765,11 @@ impl Service {
                 )));
             }
         };
-        let id = self.resolve_task(actor, reference).await?.id;
+        let found = self.resolve_task(actor, reference).await?;
+        if let Some(d) = &patch.decline {
+            d.web.check_visible(&found, reference)?;
+        }
+        let id = found.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
         // `external` takes a task out of the attention feed, so a held actor
@@ -763,16 +831,11 @@ impl Service {
                 overridden.as_deref().unwrap_or_default()
             )));
         }
-        if let Some((read, _)) = &decline {
+        if let (Some((read, _)), Some(d)) = (&decline, &patch.decline) {
+            d.web.check_open(&before)?;
             if !before.proposed {
                 return Err(Error::Conflict(format!(
                     "{} is not proposed; nothing to decline",
-                    before.reference
-                )));
-            }
-            if before.state == TaskState::Canceled.as_str() {
-                return Err(Error::Conflict(format!(
-                    "{} is already declined",
                     before.reference
                 )));
             }
@@ -1025,6 +1088,22 @@ impl Service {
         state: Option<TaskState>,
         priority: Option<i64>,
     ) -> Result<Task> {
+        self.accept_task_checked(actor, reference, updated_at, state, priority, None)
+            .await
+    }
+
+    /// [`Service::accept_task`] with the web UI's own checks, `web`
+    /// ([`WebIntake`]), when it is `Some` (AB-5906). Everything else,
+    /// including the event, is the tool's.
+    pub async fn accept_task_checked(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        updated_at: &str,
+        state: Option<TaskState>,
+        priority: Option<i64>,
+        web: Option<&WebIntake>,
+    ) -> Result<Task> {
         let read = read_updated_at(updated_at)?;
         check_priority(priority)?;
         let state = state.unwrap_or(TaskState::Backlog);
@@ -1044,9 +1123,16 @@ impl Service {
                 actor.display
             )));
         }
-        let id = self.resolve_task(actor, reference).await?.id;
+        let found = self.resolve_task(actor, reference).await?;
+        if let Some(w) = web {
+            w.check_visible(&found, reference)?;
+        }
+        let id = found.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if let Some(w) = web {
+            w.check_open(&before)?;
+        }
         if !before.proposed {
             return Err(Error::Conflict(format!(
                 "{} is not proposed; nothing to accept",

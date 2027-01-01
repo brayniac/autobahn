@@ -35,6 +35,11 @@ struct World {
 /// allowlist entries owner@example.test -> alice and ghost@example.test ->
 /// ghost (a handle that names no user).
 async fn world(state_file: bool) -> World {
+    world_excluding(state_file, &[]).await
+}
+
+/// [`world`], with the web UI hiding the projects `exclude` names.
+async fn world_excluding(state_file: bool, exclude: &[&str]) -> World {
     let dir = tempfile::tempdir().unwrap();
     let idp = fake_idp::Idp::start().await;
 
@@ -130,7 +135,7 @@ actor = "ghost"
         .await
         .unwrap();
 
-    let base = serve(&svc, Some(web_auth(&config_path))).await;
+    let base = serve_excluding(&svc, Some(web_auth(&config_path)), exclude).await;
     World {
         base,
         svc,
@@ -159,12 +164,20 @@ fn web_auth(config_path: &std::path::Path) -> Arc<signin::WebAuth> {
 }
 
 async fn serve(svc: &Service, web_auth: Option<Arc<signin::WebAuth>>) -> String {
+    serve_excluding(svc, web_auth, &[]).await
+}
+
+async fn serve_excluding(
+    svc: &Service,
+    web_auth: Option<Arc<signin::WebAuth>>,
+    exclude: &[&str],
+) -> String {
     let app = api::router(
         svc.clone(),
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
-            ui_exclude_projects: vec![],
+            ui_exclude_projects: exclude.iter().map(|k| k.to_string()).collect(),
             researcher_url: None,
             web_auth,
         },
@@ -802,14 +815,26 @@ async fn finder(w: &World) -> autobahn_server::model::Actor {
 
 /// A proposed task by `by`: its reference and the updated_at a page shows.
 async fn propose(w: &World, by: &autobahn_server::model::Actor, title: &str) -> (String, String) {
+    propose_in(w, by, "WEB", title, &[]).await
+}
+
+/// [`propose`] in `project`, with `labels`.
+async fn propose_in(
+    w: &World,
+    by: &autobahn_server::model::Actor,
+    project: &str,
+    title: &str,
+    labels: &[&str],
+) -> (String, String) {
     let t = w
         .svc
         .create_task(
             by,
             NewTask {
-                project: "WEB".into(),
+                project: project.into(),
                 title: title.into(),
                 body: format!("the body of {title}"),
+                labels: labels.iter().map(|l| l.to_string()).collect(),
                 ..Default::default()
             },
         )
@@ -928,7 +953,7 @@ async fn a_signed_in_owner_accepts_and_declines_from_the_web() {
         .await;
     assert_eq!(s, 409, "{b}");
     assert!(
-        b["error"].as_str().unwrap().contains("already declined"),
+        b["error"].as_str().unwrap().contains("already canceled"),
         "{b}"
     );
     assert_eq!(events_after_creation(&w, &decline).await.len(), 2);
@@ -942,7 +967,17 @@ async fn a_signed_in_owner_accepts_and_declines_from_the_web() {
 
     // A decline needs a one-line reason.
     let (other, other_read) = propose(&w, &finder, "no reason").await;
-    for reason in ["", "  ", "two\nlines"] {
+    let long = "x".repeat(501);
+    for reason in [
+        "",
+        "  ",
+        "two\nlines",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\tb",
+        "a\u{7}b",
+        long.as_str(),
+    ] {
         let (s, b) = w
             .post(
                 &intake_path(&other, "decline"),
@@ -1341,4 +1376,250 @@ async fn the_mcp_and_web_paths_record_identical_events() {
     let mcp_events = events_after_creation(&w, &by_mcp).await;
     assert_eq!(mcp_events.len(), 2);
     assert_eq!(mcp_events, events_after_creation(&w, &by_web).await);
+}
+
+/// POST an accept or decline and return the status and the body as text,
+/// with `reference` replaced by `REF`, so the answers for two references
+/// can be compared.
+async fn intake_answer_text(
+    w: &World,
+    session: &str,
+    reference: &str,
+    action: &str,
+    body: Value,
+) -> (u16, String) {
+    let (s, b) = w
+        .post(
+            &intake_path(reference, action),
+            session,
+            Some(PUBLIC_ORIGIN),
+            Some(body),
+        )
+        .await;
+    (s, b.to_string().replace(reference, "REF"))
+}
+
+/// A task in a project the UI hides is answered exactly as a missing one,
+/// whatever else would refuse the request first, on both routes: the
+/// hidden project is found at the point the task is looked up.
+#[tokio::test]
+async fn a_hidden_projects_task_is_answered_as_a_missing_one() {
+    // The config names the project by its old key; it was renamed since.
+    let w = world_excluding(false, &["OLDKEY"]).await;
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    w.svc
+        .create_project(&alice, "acme", "OLDKEY", "Secret", "", None)
+        .await
+        .unwrap();
+    let finder = finder(&w).await;
+    let (hidden, read) = propose_in(&w, &finder, "OLDKEY", "hidden", &[]).await;
+    assert_eq!(hidden, "OLDKEY-1");
+    w.svc
+        .rename_project("OLDKEY", "SECRET", false)
+        .await
+        .unwrap();
+    let session = w.session("owner@example.test").await;
+
+    // Its page is a 404, and it is not in the inbox.
+    let (s, _) = w.get("/t/SECRET-1", Some(&session)).await;
+    assert_eq!(s, 404);
+    assert!(inbox_refs(&w, Some(&session)).await.is_empty());
+
+    let stale = "2020-01-01T00:00:00Z";
+    let bodies = |updated_at: &str| {
+        [
+            ("accept", json!({ "updated_at": updated_at })),
+            (
+                "decline",
+                json!({ "updated_at": updated_at, "reason": "no" }),
+            ),
+        ]
+    };
+    let pairs = [
+        ("SECRET-1", "SECRET-99"),
+        ("secret-1", "secret-99"),
+        ("oldkey-1", "oldkey-99"),
+        ("OLDKEY-1", "OLDKEY-99"),
+    ];
+    let check = |label: &'static str| {
+        let w = &w;
+        let session = session.clone();
+        let read = read.clone();
+        async move {
+            for (hidden, missing) in pairs {
+                for updated_at in [read.as_str(), stale, "not a time"] {
+                    for (action, body) in bodies(updated_at) {
+                        let h =
+                            intake_answer_text(w, &session, hidden, action, body.clone()).await;
+                        let m = intake_answer_text(w, &session, missing, action, body).await;
+                        assert_eq!(h, m, "{label} {hidden} {action} {updated_at}");
+                        assert_ne!(h.0, 200, "{label} {hidden} {action} {updated_at}");
+                    }
+                }
+            }
+        }
+    };
+    check("can_accept on").await;
+    w.svc
+        .set_actor_can_accept("alice", None, false)
+        .await
+        .unwrap();
+    check("can_accept off").await;
+    w.svc
+        .set_actor_can_accept("alice", None, true)
+        .await
+        .unwrap();
+
+    // Nothing was written, and the task is still proposed.
+    let t = w.svc.resolve_task(&alice, "SECRET-1").await.unwrap();
+    assert!(t.proposed);
+    assert_eq!(t.state, "backlog");
+    let kinds: Vec<String> = events_after_creation(&w, "SECRET-1")
+        .await
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert!(!kinds.iter().any(|k| k != "project_renamed"), "{kinds:?}");
+}
+
+/// A research flag is answered by a lead with the research skill: its page
+/// and its inbox row have no controls, and both routes refuse it, also once
+/// another actor has edited it (which takes it out of the flags count and
+/// into the proposed list).
+#[tokio::test]
+async fn a_research_flag_gets_no_controls_and_is_refused() {
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    w.svc
+        .set_actor_files_flags("alice", Some("finder"), true)
+        .await
+        .unwrap();
+    let (flag, read) = propose_in(&w, &finder, "WEB", "a paper", &["research-flag"]).await;
+    let session = w.session("owner@example.test").await;
+
+    let refused = |read: String| {
+        let w = &w;
+        let session = session.clone();
+        let flag = flag.clone();
+        async move {
+            for (action, body) in [
+                ("accept", json!({ "updated_at": read })),
+                ("decline", json!({ "updated_at": read, "reason": "no" })),
+            ] {
+                let (s, b) = w
+                    .post(
+                        &intake_path(&flag, action),
+                        &session,
+                        Some(PUBLIC_ORIGIN),
+                        Some(body),
+                    )
+                    .await;
+                assert_eq!(s, 409, "{action}: {b}");
+                assert!(
+                    b["error"].as_str().unwrap().contains("research flag"),
+                    "{action}: {b}"
+                );
+                assert_eq!(b["task"]["research_flag"], true, "{action}: {b}");
+            }
+            let (_, page) = w.get(&format!("/t/{flag}"), Some(&session)).await;
+            assert!(!page.as_str().unwrap().contains("intake-app"));
+        }
+    };
+    // An open flag: counted, not listed.
+    let (_, inbox) = w.get("/inbox.json", Some(&session)).await;
+    assert_eq!(inbox["flags"][0]["count"], 1, "{inbox}");
+    assert!(inbox_refs(&w, Some(&session)).await.is_empty());
+    refused(read).await;
+
+    // Edited by alice: no longer an open flag, so listed, marked as a flag.
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    let t = w
+        .svc
+        .update_task(
+            &alice,
+            &flag,
+            autobahn_server::service::TaskPatch {
+                title: Some("a paper, retitled".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, inbox) = w.get("/inbox.json", Some(&session)).await;
+    let item = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["reference"] == flag.as_str())
+        .unwrap_or_else(|| panic!("{inbox}"));
+    assert_eq!(item["research_flag"], true, "{inbox}");
+    refused(autobahn_server::model::ts::fmt(t.updated_at)).await;
+
+    // Nothing but the edit was written; the flag is still proposed.
+    let kinds: Vec<String> = events_after_creation(&w, &flag)
+        .await
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(kinds, ["task_updated"]);
+}
+
+/// A second tab, or another owner, declined the task after the page was
+/// rendered: the web accept is refused with the current task, and the
+/// declined task's own page has no controls. Reopening it stays with
+/// accept_task over MCP.
+#[tokio::test]
+async fn a_declined_task_is_refused_and_its_page_has_no_controls() {
+    let w = world(false).await;
+    let finder = finder(&w).await;
+    let (reference, read) = propose(&w, &finder, "declined elsewhere").await;
+    let session = w.session("owner@example.test").await;
+    let (s, declined) = w
+        .post(
+            &intake_path(&reference, "decline"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": read, "reason": "no" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{declined}");
+    assert_eq!(declined["proposed"], true);
+    assert_eq!(declined["state"], "canceled");
+
+    // Also with the updated_at the decline returned: it is closed.
+    for updated_at in [read.as_str(), declined["updated_at"].as_str().unwrap()] {
+        let (s, b) = w
+            .post(
+                &intake_path(&reference, "accept"),
+                &session,
+                Some(PUBLIC_ORIGIN),
+                Some(json!({ "updated_at": updated_at })),
+            )
+            .await;
+        assert_eq!(s, 409, "{b}");
+        assert!(
+            b["error"].as_str().unwrap().contains("already canceled"),
+            "{b}"
+        );
+        assert_eq!(b["task"]["state"], "canceled", "{b}");
+    }
+    let (s, page) = w.get(&format!("/t/{reference}"), Some(&session)).await;
+    assert_eq!(s, 200);
+    assert!(!page.as_str().unwrap().contains("intake-app"), "{page}");
+
+    // MCP's accept_task still reopens it.
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    let t = w
+        .svc
+        .accept_task(
+            &alice,
+            &reference,
+            declined["updated_at"].as_str().unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!t.proposed);
+    assert_eq!(t.state, "backlog");
 }

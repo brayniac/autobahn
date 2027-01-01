@@ -249,6 +249,12 @@ created_age: string,
  */
 updated_at: string, 
 /**
+ * Whether the task carries the research-flag label: an open flag is
+ * not listed here, but one someone edited is. It gets no Accept and
+ * Decline; a lead answers it with the research skill (AB-5906).
+ */
+research_flag: boolean, 
+/**
  * The body's first characters, trimmed (`EXCERPT_CHARS`).
  */
 excerpt: string, };

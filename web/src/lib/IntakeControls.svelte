@@ -3,7 +3,12 @@
   // whose actor may accept. The page renders this only for such an owner;
   // the server checks again on every request.
   import { SIGNIN_PATH } from "./answer";
-  import { postAccept, postDecline, type IntakeTask } from "./intake";
+  import {
+    intakeClosed,
+    postAccept,
+    postDecline,
+    type IntakeTask,
+  } from "./intake";
 
   let {
     reference,
@@ -31,7 +36,8 @@
   );
   let reread = $state<string | null>(null);
   let readAt = $derived(reread ?? updatedAt);
-  let closed = $derived(changed?.task != null && !changed.task.proposed);
+  // Another tab, or someone else, may have accepted or declined it since.
+  let closed = $derived(changed?.task != null && intakeClosed(changed.task));
 
   async function send(action: "accept" | "decline") {
     error = null;
@@ -92,7 +98,7 @@
           {#if changed.task.excerpt !== ""}
             <p class="muted excerpt">{changed.task.excerpt}</p>
           {/if}
-          {#if changed.task.proposed}
+          {#if !closed}
             <p class="muted">
               Read it, then accept or decline what it says now.
             </p>

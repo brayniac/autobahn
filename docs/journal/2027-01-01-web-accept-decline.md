@@ -27,29 +27,44 @@ CSRF and session handling of the owner-question answer path (AB-3948,
   `authenticate`, `intake_route` lets these two routes through only for an
   actor with the new `Actor::web_session`, which `session_actor` sets; any
   bearer token gets 403 ("takes a web sign-in session"). A `Conflict`
-  answers 409 with `{"error", "task"}`, the task as it is now.
+  answers 409 with `{"error", "task"}`, the task as it is now, whose
+  `research_flag` says whether it carries the label.
 - `crates/autobahn-server/src/service/tasks.rs`: `TaskPatch::decline` and
   `Decline`. Inside `update_task`'s transaction, after the existing gate
-  checks, it refuses a task that is not proposed, one already declined,
-  and one whose `updated_at` second differs from the one read (`check_read`, now shared with
-  `accept_task`, as is `read_updated_at`), and records the reason as a
-  `progress` event (`{"note": reason}`) just before the update and its
-  `task_updated` event. The reason must be one non-empty line.
+  checks, it refuses a task that is not proposed and one whose
+  `updated_at` second differs from the one read (`check_read`, now shared
+  with `accept_task`, as is `read_updated_at`), and records the reason as
+  a `progress` event (`{"note": reason}`) just before the update and its
+  `task_updated` event. The reason must be one non-empty line of at most
+  500 characters (`DECLINE_REASON_MAX`), with no control characters and
+  no U+2028 or U+2029; MCP notes are unchanged.
+- The web UI's own checks, `WebIntake` in `service/tasks.rs`, reach the
+  service through `Decline::web` and `Service::accept_task_checked`
+  (`accept_task` calls it with none). A task in a hidden project is
+  answered with the missing task's 404 at the point where the service
+  looks the task up; `api.rs` builds the hidden set with
+  `web::hidden_keys`, which `Hidden::load` now uses too. A task with the
+  label `research-flag`, and one already `done` or `canceled`, is refused
+  with 409 and the current task.
 - `crates/autobahn-server/src/web/mod.rs`: `auth_view` is async and sets
   `SignedIn::can_accept` from `may_accept` (the human actor's `can_accept`
-  and not held); `InboxItem` gains `updated_at`. The task page gets
-  `intake` (the `updated_at` to send) only for a proposed, open task and a
-  signed-in actor that may accept; `templates/web/task.html` then renders
+  and not held); `InboxItem` gains `updated_at` and `research_flag`. The
+  task page gets `intake` (the `updated_at` to send) only for a proposed,
+  open task that is not a research flag and a signed-in actor that may
+  accept; `templates/web/task.html` then renders
   `#intake-app` and links `TASK_INTAKE_JS_PATH`.
 - `crates/autobahn-server/build.rs`: finds `assets/task-intake-*.js` and
   writes `TASK_INTAKE_JS_PATH`, as it does the theme.
 - `web/src/lib/intake.ts`, `web/src/lib/IntakeControls.svelte` (state,
   priority, Accept; reason, Decline; the refusal with the current task, whose
   `updated_at` the next try sends; buttons gone once the task is no longer
-  proposed; the session-ended line), `web/src/task-intake.ts` (a vite entry
+  proposed, is done or canceled (a declined task stays proposed, so a
+  second tab's decline must close it too) or is a research flag; the
+  session-ended line), `web/src/task-intake.ts` (a vite entry
   that mounts the controls on the askama task page), `Inbox.svelte` (a
-  closed "Accept or decline" box in a last cell when `auth.can_accept`; the
-  tool line stays for everyone else), `.intake` rules in `theme.css`, since
+  closed "Accept or decline" box in a last cell when `auth.can_accept`,
+  and "a lead answers research flags" instead on a flag's row; the tool
+  line stays for everyone else), `.intake` rules in `theme.css`, since
   the askama page links only the theme.
 - Tests: `crates/autobahn-server/tests/web_login.rs`
   `a_signed_in_owner_accepts_and_declines_from_the_web`,
@@ -63,7 +78,13 @@ CSRF and session handling of the owner-question answer path (AB-3948,
   `the_mcp_and_web_paths_record_identical_events` (a real MCP client calls
   `accept_task`, and `log_progress` then `update_task` canceled; the web
   routes do the same to twin tasks; the event kinds, actors and data are
-  equal). `web/test/intake.test.ts`. The `auth` expectations of two
+  equal), `a_hidden_projects_task_is_answered_as_a_missing_one` (valid,
+  stale and malformed `updated_at`, `can_accept` on and off, upper- and
+  lower-case references, the current and the renamed key, both routes),
+  `a_research_flag_gets_no_controls_and_is_refused` (an open flag and one
+  edited by another actor: page, inbox row, both routes) and
+  `a_declined_task_is_refused_and_its_page_has_no_controls`.
+  `web/test/intake.test.ts`. The `auth` expectations of two
   existing sign-in tests gained `can_accept`.
 - Docs: `docs/design.md` "Intake gate" (new bullet, closing paragraph),
   "Web sign-in sessions", the web UI security bullets and the `/inbox` and
@@ -73,8 +94,10 @@ CSRF and session handling of the owner-question answer path (AB-3948,
 
 `cargo test -p autobahn-server --no-fail-fast`: every test binary passed,
 0 failed (`web_login` 23 passed, the 5 new ones among them).
-`npm run ci` in `web/`: eslint, prettier and svelte-check clean, vitest 336
-passed, "web-dist matches the source". `cargo test --workspace --exclude
+`npm run ci` in `web/`: this entry first said eslint, prettier and
+svelte-check were clean; svelte-check was not (10 errors, fixed in
+f65d403a: a `state` variable renamed `target` in `IntakeControls.svelte`,
+`can_accept` in three fixtures). The second round's run is below. `cargo test --workspace --exclude
 researcher --no-fail-fast`: every autobahn-server and autobahn-types test
 passed; three autobahn-client tests failed at a load average of about 82
 (`a_launch_at_the_floor_holds_the_next_for_the_settle_time`,
@@ -102,7 +125,23 @@ Disabling the session-only check in `authenticate` made
 - The note is a `progress` event just before `task_updated`, because that
   is where a lead's decline records its reason today, and the research tool
   reads the newest progress note at or before the decline. The web decline
-  adds no `not-relevant` label: research flags are not on these controls.
+  adds no `not-relevant` label, because it refuses research flags.
+- A research flag is recognized by the label `research-flag`
+  (`RESEARCH_FLAG_LABEL`) alone, not by `OPEN_FLAG`: that condition stops
+  matching once another actor edits the flag, which then shows in the
+  inbox's proposed list. Leads answer flags with the `research` skill; a
+  web accept or decline would be read as a verdict. Reopen if the owner
+  wants to answer flags from the web, with the flag answer the research
+  tool reads.
+- A task in a hidden project is answered as a missing one, also when the
+  caller would be refused for another reason. The check sits where the
+  service resolves the task, not in front of the handler: `accept_task`
+  checks its input, held and `can_accept` before it resolves the task, and
+  `update_task` resolves it first, so a 404 in front of everything would
+  itself differ from a missing task's answer.
+- The web routes refuse a task already `done` or `canceled` (409 with the
+  current task). Reopening a declined task stays possible over MCP
+  `accept_task`, whose behaviour is unchanged.
 - Only a session may use the routes. Every token has the MCP tools, with
   the same gate; letting a person's full bearer token in would widen the
   JSON API's write surface for no UI need, and an answer token must stay

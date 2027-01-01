@@ -20,9 +20,13 @@ package when that version is new.
   agent's, an answer token, a role's or a job's) gets 403 there. They call
   `Service::accept_task` and `Service::update_task`, the MCP tools' own
   functions; `update_task` gains `TaskPatch::decline`, which refuses a task
-  that is not proposed or changed since it was read. `inbox.json` gains
-  `auth.can_accept` and `items[].updated_at`. The task page links its first
-  script, `web/src/task-intake.ts`.
+  that is not proposed or changed since it was read. The reason is at most
+  500 characters, with no control characters or line separators. A task in
+  a project the UI hides is answered as a missing one; a research flag (the
+  `research-flag` label) and a task already done or canceled are refused,
+  and their pages show no controls. `inbox.json` gains `auth.can_accept`,
+  `items[].updated_at` and `items[].research_flag`. The task page links its
+  first script, `web/src/task-intake.ts`.
 
 ## 0.1.38 - 2027-01-01
 

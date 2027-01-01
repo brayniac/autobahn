@@ -4,7 +4,7 @@ import { fireEvent, render, screen } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
 import IntakeControls from "../src/lib/IntakeControls.svelte";
-import { intakePath } from "../src/lib/intake";
+import { intakeClosed, intakePath } from "../src/lib/intake";
 import type { InboxData } from "../src/lib/types/api";
 
 const READ = "2026-12-10T09:00:00Z";
@@ -28,6 +28,7 @@ function data(auth: InboxData["auth"]): InboxData {
         created: READ,
         created_age: "2 h ago",
         updated_at: READ,
+        research_flag: false,
         excerpt: "",
       },
     ],
@@ -58,6 +59,7 @@ function task(over: Record<string, unknown> = {}) {
     proposed: false,
     updated_at: "2026-12-10T09:05:00Z",
     excerpt: "",
+    research_flag: false,
     ...over,
   };
 }
@@ -94,6 +96,19 @@ describe("The inbox's Accept and Decline", () => {
       ).toBe(!shown);
       unmount();
     }
+  });
+});
+
+describe("The inbox's row for a research flag", () => {
+  it("has no controls, even for an owner who may accept", () => {
+    const d = data({ actor: "alice", can_accept: true });
+    d.items[0].research_flag = true;
+    const { container } = render(Inbox, { data: d, store: memoryStore() });
+    const buttons = [...container.querySelectorAll("button")].map((b) =>
+      b.textContent!.trim(),
+    );
+    expect(buttons.includes("Accept")).toBe(false);
+    expect(container.textContent).toContain("a lead answers research flags");
   });
 });
 
@@ -198,6 +213,50 @@ describe("IntakeControls", () => {
     await screen.findByText("WEB-2 is not proposed; nothing to accept");
     expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+  });
+
+  it("hides the controls when another tab declined it, though it is still proposed", async () => {
+    const fetchImpl = vi.fn(async () =>
+      reply(409, {
+        error: "WEB-2 is already canceled; nothing to accept or decline here",
+        task: task({ state: "canceled", proposed: true }),
+      }),
+    );
+    render(IntakeControls, { reference: "WEB-2", updatedAt: READ, fetchImpl });
+    await fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByText(
+      "WEB-2 is already canceled; nothing to accept or decline here",
+    );
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+    expect(screen.queryByText(/accept or decline what it says now/)).toBeNull();
+  });
+
+  it("closes on a done task and on a research flag as well", () => {
+    expect(intakeClosed(task({ proposed: true, state: "done" }))).toBe(true);
+    expect(intakeClosed(task({ proposed: true, research_flag: true }))).toBe(
+      true,
+    );
+    expect(intakeClosed(task({ proposed: true }))).toBe(false);
+  });
+
+  it("re-enables the controls when the connection drops in the answer's body", async () => {
+    const broken = {
+      ok: false,
+      status: 500,
+      statusText: "",
+      text: () => Promise.reject(new TypeError("network error")),
+    } as unknown as Response;
+    const fetchImpl = vi.fn(async () => broken);
+    const { container } = render(IntakeControls, {
+      reference: "WEB-2",
+      updatedAt: READ,
+      fetchImpl,
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByText("TypeError: network error");
+    for (const f of container.querySelectorAll("fieldset"))
+      expect(f.disabled).toBe(false);
   });
 
   it("says the session ended on a 401, and shows any other refusal", async () => {

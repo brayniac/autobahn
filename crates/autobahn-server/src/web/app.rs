@@ -443,6 +443,10 @@ pub(super) struct InboxItem {
     /// The task's updated_at (RFC 3339), which Accept and Decline send
     /// back so the server refuses them if the task changed since.
     pub updated_at: String,
+    /// Whether the task carries the research-flag label: an open flag is
+    /// not listed here, but one someone edited is. It gets no Accept and
+    /// Decline; a lead answers it with the research skill (AB-5906).
+    pub research_flag: bool,
     /// The body's first characters, trimmed (`EXCERPT_CHARS`).
     pub excerpt: String,
 }
@@ -1755,6 +1759,7 @@ mod tests {
                 created: "2026-12-10 00:00".into(),
                 created_age: "1 d ago".into(),
                 updated_at: "2026-12-10T00:00:00Z".into(),
+                research_flag: false,
                 excerpt: String::new(),
             }],
             flags: vec![],

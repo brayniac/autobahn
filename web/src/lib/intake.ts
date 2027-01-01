@@ -16,6 +16,17 @@ export interface IntakeTask {
   /** RFC 3339, to the second. */
   updated_at: string;
   excerpt: string;
+  /** The task carries the research-flag label; a lead answers it. */
+  research_flag: boolean;
+}
+
+/** Whether Accept and Decline no longer apply to `t`: it is no longer
+ * proposed, it is done or canceled (a declined task stays proposed), or it
+ * is a research flag. */
+export function intakeClosed(t: IntakeTask): boolean {
+  return (
+    !t.proposed || t.state === "done" || t.state === "canceled" || t.research_flag
+  );
 }
 
 export type IntakeResult =
@@ -47,16 +58,19 @@ async function post(
   fetchImpl: typeof fetch,
 ): Promise<IntakeResult> {
   let resp: Response;
+  let text: string;
   try {
     resp = await fetchImpl(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    // Inside the try: a connection lost while the body arrives is an error
+    // too, and must not leave the controls disabled.
+    text = await resp.text();
   } catch (e) {
     return { kind: "error", message: String(e) };
   }
-  const text = await resp.text();
   let json: unknown = null;
   try {
     json = JSON.parse(text);

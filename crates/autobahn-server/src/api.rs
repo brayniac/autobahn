@@ -59,7 +59,9 @@ pub struct Config {
     pub researcher_url: Option<String>,
     /// Web sign-in, from `serve --config` (AB-3948). When `Some`, the
     /// sign-in routes are mounted and a session cookie authenticates
-    /// wherever an answer token does. When `None`, nothing changes.
+    /// wherever an answer token does, and on the web UI's accept and
+    /// decline of a proposed task, which take nothing else (AB-5906). When
+    /// `None`, nothing changes.
     pub web_auth: Option<Arc<crate::signin::WebAuth>>,
 }
 
@@ -82,6 +84,9 @@ pub fn router(svc: Service, config: Config) -> Router {
 
     let exclude = Arc::new(config.metrics_exclude_projects);
     let metrics_hosts = Arc::new(metrics_hosts);
+    // The web accept and decline answer a task the UI hides as a missing
+    // one, as its pages do.
+    let ui_exclude = UiExclude(Arc::new(config.ui_exclude_projects.clone()));
     let ui = crate::web::router(
         metrics_hosts.clone(),
         config.ui_exclude_projects,
@@ -106,8 +111,14 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
         .route("/tasks/{reference}/questions", post(ask_owner))
-        .route("/tasks/{reference}/accept", post(web_accept_task))
-        .route("/tasks/{reference}/decline", post(web_decline_task))
+        .route(
+            "/tasks/{reference}/accept",
+            post(web_accept_task).layer(axum::Extension(ui_exclude.clone())),
+        )
+        .route(
+            "/tasks/{reference}/decline",
+            post(web_decline_task).layer(axum::Extension(ui_exclude)),
+        )
         .route("/questions/{id}", get(get_question))
         .route("/questions/{id}/answer", post(answer_question))
         .route("/questions/{id}/apply", post(apply_answer))
@@ -194,9 +205,10 @@ async fn authenticate(
         None => session_actor(&st, req.method().clone(), req.headers()).await?,
     };
     // The long-lived token of a role that runs jobs may call three MCP tools,
-    // which `Mcp::call_tool` checks, and `/api/me`. An answer token may call
-    // the MCP tools `Mcp::call_tool` lets it, `/api/me`, and read and answer
-    // a question.
+    // which `Mcp::call_tool` checks, and `/api/me`. An answer token, and a
+    // web sign-in session, may call the MCP tools `Mcp::call_tool` lets it,
+    // `/api/me`, and read and answer a question. The web UI's accept and
+    // decline take a web sign-in session only.
     let path = req.uri().path();
     let mcp_or_me = matches!(path, "/api/me" | "/mcp" | "/mcp/");
     if intake_route(req.method(), path) {
@@ -623,12 +635,19 @@ struct IntakeTask {
     updated_at: i64,
     /// The body's first characters.
     excerpt: String,
+    /// Whether it carries the research-flag label, which the web UI's
+    /// accept and decline refuse: a lead answers a flag.
+    research_flag: bool,
 }
 
 impl From<Task> for IntakeTask {
     fn from(t: Task) -> Self {
         IntakeTask {
             excerpt: t.body.trim().chars().take(300).collect(),
+            research_flag: t
+                .labels
+                .iter()
+                .any(|l| l == crate::service::RESEARCH_FLAG_LABEL),
             reference: t.reference,
             title: t.title,
             state: t.state,
@@ -660,16 +679,42 @@ async fn intake_answer(svc: &Service, a: &Actor, reference: &str, r: Result<Task
     }
 }
 
+/// The project keys the web UI hides, as configured
+/// (`Config::ui_exclude_projects`).
+#[derive(Clone)]
+struct UiExclude(Arc<Vec<String>>);
+
+/// The web UI's own checks on an accept or decline: the hidden projects,
+/// expanded with their aliases and merged projects as the UI's pages do.
+async fn web_intake(svc: &Service, exclude: &UiExclude) -> Result<crate::service::WebIntake> {
+    Ok(crate::service::WebIntake {
+        hidden: crate::web::hidden_keys(svc, &exclude.0).await?,
+    })
+}
+
 /// The same `Service::accept_task` as the MCP tool, so the gate, the
-/// `updated_at` check and the `task_accepted` event are one.
+/// `updated_at` check and the `task_accepted` event are one; with the web
+/// UI's own checks ([`crate::service::WebIntake`]).
 async fn web_accept_task(
     State(svc): State<Service>,
     axum::Extension(a): Me,
+    axum::Extension(exclude): axum::Extension<UiExclude>,
     Path(reference): Path<String>,
     Json(body): Json<WebAcceptBody>,
 ) -> Response {
+    let web = match web_intake(&svc, &exclude).await {
+        Ok(w) => w,
+        Err(e) => return e.into_response(),
+    };
     let r = svc
-        .accept_task(&a, &reference, &body.updated_at, body.state, body.priority)
+        .accept_task_checked(
+            &a,
+            &reference,
+            &body.updated_at,
+            body.state,
+            body.priority,
+            Some(&web),
+        )
         .await;
     intake_answer(&svc, &a, &reference, r).await
 }
@@ -680,10 +725,15 @@ async fn web_accept_task(
 async fn web_decline_task(
     State(svc): State<Service>,
     axum::Extension(a): Me,
+    axum::Extension(exclude): axum::Extension<UiExclude>,
     Path(reference): Path<String>,
     Json(body): Json<WebDeclineBody>,
 ) -> Response {
-    let patch = crate::service::TaskPatch::decline(&body.updated_at, &body.reason);
+    let web = match web_intake(&svc, &exclude).await {
+        Ok(w) => w,
+        Err(e) => return e.into_response(),
+    };
+    let patch = crate::service::TaskPatch::decline(&body.updated_at, &body.reason, web);
     let r = svc.update_task(&a, &reference, patch).await;
     intake_answer(&svc, &a, &reference, r).await
 }

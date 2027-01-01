@@ -213,7 +213,9 @@
                 <td>{i.creator}</td>
                 <td><Age at={i.created} age={i.created_age} /></td>
                 <td><a href={taskHref(i.reference)}>view</a></td>
-                {#if canAccept}
+                {#if canAccept && i.research_flag}
+                  <td class="muted">a lead answers research flags</td>
+                {:else if canAccept}
                   <td>
                     <details class="intake-row">
                       <summary>Accept or decline</summary>

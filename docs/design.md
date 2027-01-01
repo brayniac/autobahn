@@ -870,7 +870,9 @@ as described here, with these details settled in the code:
   `web/app.rs`, which `ts_rs` generates into `web/src/lib/types/api.ts`,
   rendered by `Overview.svelte`, `Project.svelte` and `Inbox.svelte`.
 
-The web UI stays read-only; accepting and declining are MCP calls.
+The web UI offers no control on a research flag: a lead answers it with the
+`research` skill, over MCP. It accepts and declines other proposed tasks
+since AB-5906 ("Intake gate").
 
 What a caller can no longer do: read open proposed tasks from
 `project_brief`'s `open_tasks` or `by_workstream`, or count them in
@@ -3606,11 +3608,25 @@ it.
   `priority`) and `POST /api/tasks/{ref}/decline` (`updated_at`, a one-line
   `reason`). The first calls `Service::accept_task`, as the MCP tool does.
   The second calls `Service::update_task` with state `canceled` and
-  `TaskPatch::decline`, which adds two checks and one write inside the
+  `TaskPatch::decline`, which adds its checks and one write inside the
   same transaction: it refuses a task that is not proposed (rather than
-  cancel an accepted one), one already declined, or one whose `updated_at`
-  differs from the one the page read, as `accept_task` does, and it records the reason as a
-  `progress` event by the same actor just before the `task_updated` event.
+  cancel an accepted one) or one whose `updated_at` differs from the one
+  the page read, as `accept_task` does, and it records the reason (one
+  line of at most 500 characters, with no control characters or line
+  separators) as a `progress` event by the same actor just before the
+  `task_updated` event. Both routes add the web UI's own checks
+  (`WebIntake`; the accept calls `Service::accept_task_checked`, which
+  `accept_task` calls with none). A task in a project the UI hides
+  (`--ui-exclude-project`, with its aliases and merged projects, as the
+  pages hide it) is answered as a missing task, at the point where the
+  service looks the task up, so the refusals before that point stay those
+  of a missing task. A research flag, recognized by the label
+  `research-flag` alone (not by `OPEN_FLAG`, which stops matching a flag
+  once someone edits it), is refused with 409: a lead answers it with the
+  `research` skill, and a web accept or decline would read as a verdict.
+  So is a task already `done` or `canceled`; reopening a declined task
+  stays with `accept_task` over MCP. The pages show no controls in those
+  cases either.
   So a web decline leaves the events a lead's `log_progress` and
   `update_task` leave ("Answering a flag"), and the gate, the held and
   `can_accept` checks and the events are the ones above. The routes take
@@ -18108,7 +18124,8 @@ Access:
   that exists only in memory, so it sees every customer. The activity page
   passes an explicit window to `catch_up`, so the viewer never reads or
   writes a catch-up mark. Web sign-in (AB-3948; "Web sign-in sessions"
-  above) authenticates only the inbox's answers; it does not scope reads.
+  above) authenticates only the inbox's answers and the accept and decline
+  of a proposed task (AB-5906); it does not scope reads.
 - Only GET (and HEAD) is routed; other methods get 405. A path that is
   neither a UI route nor `/healthz` or `/metrics` answers 401 without a
   valid token and 404 with one, so an unauthenticated caller cannot tell

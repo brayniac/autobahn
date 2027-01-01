@@ -55,6 +55,7 @@ pub use selections::{MAX_LISTED_GROUPS, NewSelection};
 pub use tasks::{
     ClaimOptions, GroupClaim, LiveTaskStatus, LiveTaskTriage, NewTask, ProposeProjectReport,
     ProposeTasksReport, SkippedLeasedTask, TASK_STATES_CHUNK_SIZE, TaskFilter, TaskPatch,
+    DECLINE_REASON_MAX, WebIntake,
 };
 pub use training::{
     BackfillEntry, BackfillItem, BackfillReport, BackfillStatus, MAX_DIFF_BYTES, MAX_PROMPT_BYTES,

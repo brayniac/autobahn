@@ -411,13 +411,14 @@ page" notice links to page 1. Not filed as a task.
   fine and keep CSP strict (no `connect-src` widening beyond the
   overview's poll). Reopen only if a page needs interaction that
   server-round-trip GET forms cannot express (none in §4 does).
-- **Write actions in the UI beyond answering** (accept/decline proposed
-  tasks, task edits). The UI is read-only with one authenticated
-  exception: answering, by answer token (AB-2529) or by the signed-in
-  session (AB-3948). More writes mean auth, CSRF and audit decisions out
-  of scope for a presentation redesign. Q3 asks the owner whether
-  accept/decline is wanted; until then the affordance is the one-line
-  instruction (§4.3). Reopen when the owner answers Q3 with `buttons`.
+- **Write actions in the UI beyond answering** (task edits). When this was
+  written, the UI was read-only with one authenticated exception:
+  answering, by answer token (AB-2529) or by the signed-in session
+  (AB-3948). More writes mean auth, CSRF and audit decisions out of scope
+  for a presentation redesign. Q3 asked the owner whether accept/decline
+  was wanted; the owner asked for it, and AB-5906 added Accept and Decline
+  for a signed-in session (`docs/design.md`, "Intake gate"). Other writes
+  stay out.
 - **Client-side tables (sort/filter in JS).** Sorting/filtering stays in
   the URL (L7) so views are shareable and the server stays the one source
   of ordering. Reopen for a table that demonstrably needs re-sorting

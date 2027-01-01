@@ -412,16 +412,22 @@ type Page = std::result::Result<Html<String>, WebError>;
 /// merged into them and any configured keys that match no project yet.
 struct Hidden(HashSet<String>);
 
+/// The keys [`Hidden`] holds for the configured `exclude` list, upper-case.
+/// The web UI's accept and decline (`crate::api`) use the same set.
+pub(crate) async fn hidden_keys(svc: &Service, exclude: &[String]) -> Result<HashSet<String>, Error> {
+    let mut keys: HashSet<String> = exclude.iter().map(|k| k.to_ascii_uppercase()).collect();
+    if !keys.is_empty() {
+        let seed: Vec<String> = keys.iter().cloned().collect();
+        for k in svc.hidden_project_keys_and_aliases(&seed).await? {
+            keys.insert(k.to_ascii_uppercase());
+        }
+    }
+    Ok(keys)
+}
+
 impl Hidden {
     async fn load(svc: &Service, _v: &Actor, ui: &Ui) -> Result<Self, Error> {
-        let mut keys: HashSet<String> = ui.exclude.iter().map(|k| k.to_ascii_uppercase()).collect();
-        if !keys.is_empty() {
-            let seed: Vec<String> = keys.iter().cloned().collect();
-            for k in svc.hidden_project_keys_and_aliases(&seed).await? {
-                keys.insert(k.to_ascii_uppercase());
-            }
-        }
-        Ok(Hidden(keys))
+        Ok(Hidden(hidden_keys(svc, &ui.exclude).await?))
     }
 
     fn has(&self, key: &str) -> bool {
@@ -2037,6 +2043,7 @@ async fn inbox_data(
             created: ts::fmt(t.created_at),
             created_age: rel_age(now, t.created_at),
             updated_at: ts::fmt(t.updated_at),
+            research_flag: is_research_flag(&t),
             reference: t.reference,
             project: t.project,
             title: t.title,
@@ -2416,6 +2423,16 @@ async fn auth_view(
     Some(app::SignedIn { actor, can_accept })
 }
 
+/// Whether `t` carries the research-flag label. The label alone decides,
+/// not `OPEN_FLAG`, which stops matching a flag once someone edits it; the
+/// web accept and decline refuse the same tasks
+/// ([`crate::service::WebIntake`]).
+fn is_research_flag(t: &crate::model::Task) -> bool {
+    t.labels
+        .iter()
+        .any(|l| l == crate::service::RESEARCH_FLAG_LABEL)
+}
+
 /// Whether the signed-in `handle`'s human actor may accept and decline
 /// proposed tasks, so a page shows it the controls: `can_accept` on, and
 /// not held. `Service::accept_task` and `update_task` check the same
@@ -2789,9 +2806,11 @@ async fn task(
         .await
         .map_err(|e| ui.fail(e))?;
     // Accept and Decline (AB-5906), for a signed-in owner whose actor may
-    // accept, on a proposed task that is still open.
+    // accept, on a proposed task that is still open and not a research
+    // flag (a lead answers those with the research skill).
     if page.task.proposed
         && !matches!(page.task.state.as_str(), "done" | "canceled")
+        && !is_research_flag(&page.task)
         && let Some(handle) = ui.auth.as_ref().and_then(|a| login::signed_in(a, &headers))
         && may_accept(&svc, &handle).await
     {
