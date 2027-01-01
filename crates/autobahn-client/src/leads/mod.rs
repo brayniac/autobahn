@@ -31,7 +31,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LeadProject};
-use decide::{Input, MAX_DEATHS, Verdict, backoff, next_count, scaled};
+use decide::{
+    Input, LIMIT_DEATHS_UNCOUNTED, LIMIT_READS_UNSPENT, MAX_DEATHS, Verdict, backoff, next_count,
+    scaled,
+};
 use server::{Demand, DemandAsk, LeadServer, OwnerQuestion, Registration};
 use state::{Current, Deaths, Ended, LastEnd, ProjectDir, WindDown};
 use tmux::{Mux, Pane};
@@ -184,17 +187,62 @@ const LAUNCH_NOTICES: [&str; 5] = [
     "launch",
 ];
 
+/// The kind of the per-project notice that lead after lead stops at its
+/// subscription's usage limit (AB-4996), raised from the second in a row
+/// by [`limit_notice`].
+pub(crate) const LIMIT_NOTICE: &str = "usage-limit";
+
+/// Whether [`LIMIT_NOTICE`] holds with these deaths: two or more in a row
+/// at the limit, and launches not stopped by the keeps-dying halt, which
+/// has a notice of its own.
+fn limit_notice_holds(d: &Deaths) -> bool {
+    d.limit_count >= 2 && d.count < MAX_DEATHS
+}
+
+/// Set or clear project `key`'s [`LIMIT_NOTICE`] after an end that left
+/// `deaths`. `who`: the login whose limit the last session showed.
+fn limit_notice(state_dir: &Path, key: &str, who: &str, deaths: &Deaths, now: i64) {
+    let message = limit_notice_holds(deaths).then(|| {
+        format!(
+            "{} automatic leads in a row for {key} stopped at {who} usage limit and were killed \
+             unclaimed; the next launch is not before {}. If the account is not at its limit, \
+             read the newest log: the pane may only quote the limit's text",
+            deaths.limit_count,
+            rfc3339(deaths.next_ms.unwrap_or(now))
+        )
+    });
+    // The count and the time move while the condition holds.
+    set_notice_inner(
+        state_dir,
+        key,
+        LIMIT_NOTICE,
+        message.as_deref(),
+        now,
+        true,
+        None,
+    );
+}
+
+/// Whose usage limit a session ran under, for a reason or a notice.
+fn limit_owner(subscription: Option<&str>) -> String {
+    match subscription {
+        Some(s) => format!("subscription {s}'s"),
+        None => "the lead login's".into(),
+    }
+}
+
 /// Clear the launch notices of every project that is not in `enabled`
 /// (removed from the config, `enabled = false`, or `[leads]` off): no
 /// launch pass evaluates it again, so its notice would otherwise stay for
-/// good (AB-3983). A project's other notices are left: `keeps-dying` is
-/// left out here and is AB-4263's subject, and the credentials notices are
-/// about a login, not a project. With `[leads]` off and nothing on record
-/// no round runs at all, and [`clear_idle_notices`] clears them instead.
+/// good (AB-3983). Its [`LIMIT_NOTICE`] goes too: it names a next launch.
+/// A project's other notices are left: `keeps-dying` is left out here and is
+/// AB-4263's subject, and the credentials notices are about a login, not a
+/// project. With `[leads]` off and nothing on record no round runs at all,
+/// and [`clear_idle_notices`] clears them instead.
 fn clear_unlisted_launch_notices(state_dir: &Path, enabled: &[(String, &LeadProject)], now: i64) {
     for n in read_notices(state_dir) {
         if !n.project.is_empty()
-            && LAUNCH_NOTICES.contains(&n.kind.as_str())
+            && (LAUNCH_NOTICES.contains(&n.kind.as_str()) || n.kind == LIMIT_NOTICE)
             && !enabled.iter().any(|(k, _)| *k == n.project)
         {
             set_notice(state_dir, &n.project, &n.kind, None, now);
@@ -228,12 +276,16 @@ pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
 /// [`MAX_DEATHS`] (`leads reset`, or a reset written by an older client),
 /// and it is hidden while a session of the project's own runs, so a death
 /// of that session still finds it. Otherwise it stays until the owner's
-/// answer is applied.
+/// answer is applied. The [`LIMIT_NOTICE`] is treated the same way, but is
+/// hidden only by a session that claimed its lease, which one at its limit
+/// cannot do.
 pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> {
     let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir).into_iter().partition(|n| {
         n.expires_ms.is_some_and(|t| now_ms >= t)
             || (n.kind == "keeps-dying"
                 && ProjectDir::new(state_dir, &n.project).deaths().count < MAX_DEATHS)
+            || (n.kind == LIMIT_NOTICE
+                && !limit_notice_holds(&ProjectDir::new(state_dir, &n.project).deaths()))
     });
     for n in expired {
         set_notice(state_dir, &n.project, &n.kind, None, now_ms);
@@ -241,7 +293,12 @@ pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> 
     current
         .into_iter()
         .filter(|n| {
-            n.kind != "keeps-dying" || ProjectDir::new(state_dir, &n.project).current().is_none()
+            let current = || ProjectDir::new(state_dir, &n.project).current();
+            match n.kind.as_str() {
+                "keeps-dying" => current().is_none(),
+                LIMIT_NOTICE => current().is_none_or(|c| !c.converted),
+                _ => true,
+            }
         })
         .collect()
 }
@@ -369,7 +426,8 @@ pub(crate) enum BudgetState {
     Burn,
     /// The burn window is open and its allowance is used too.
     BurnSpent,
-    /// The usage is unreadable or stale.
+    /// The usage is unreadable or stale. With `automatic_share` 1 that
+    /// pauses nothing, and the message says so (AB-4996).
     Unknown,
 }
 
@@ -398,13 +456,25 @@ impl BudgetState {
 pub(crate) const UNKNOWN_RULE: &str = "no unattended lead is launched on it while its usage \
     is unknown, and a dispatch on it warns and proceeds (AB-3693)";
 
+/// What an unreadable usage does with `automatic_share` 1 (AB-4996), as
+/// the notice and the budget line state it: a spent account is not seen.
+pub(crate) const UNREAD_WHOLE_SHARE_RULE: &str =
+    "its automatic_share is 1, so automatic work is not paused";
+
 /// The notice a budget standing raises, if any.
 pub(crate) fn budget_notice_of(
     standing: &crate::budget::Standing,
 ) -> Option<(BudgetState, String, Option<i64>)> {
     use crate::budget::{Over, Phase, Standing};
     match standing {
-        Standing::Unlimited => None,
+        Standing::Ungated | Standing::Unlimited { unread: None } => None,
+        Standing::Unlimited {
+            unread: Some(message),
+        } => Some((
+            BudgetState::Unknown,
+            format!("{message}; {UNREAD_WHOLE_SHARE_RULE}"),
+            None,
+        )),
         Standing::Over {
             case,
             message,
@@ -832,6 +902,9 @@ pub struct Loop<S, M, C> {
     /// The automatic-work budget (AB-2514); the service passes the
     /// dispatcher's, so the two share usage readings.
     pub budget: crate::budget::Budget,
+    /// This round's `[subscriptions]`, for the account reading of a session
+    /// that ends at its usage limit (AB-4996).
+    subscriptions: BTreeMap<String, crate::config::SubscriptionConfig>,
     pub state_dir: PathBuf,
     /// The client's registry id.
     pub client: String,
@@ -906,6 +979,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             mux,
             clock,
             budget: crate::budget::Budget::new(),
+            subscriptions: BTreeMap::new(),
             state_dir,
             client,
             display,
@@ -940,6 +1014,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let mut did = Vec::new();
         let now = self.clock.now_ms();
         let leads = &cfg.leads;
+        self.subscriptions.clone_from(&cfg.subscriptions);
 
         // tmux and the socket path, checked at start and when [leads] turns
         // on.
@@ -973,7 +1048,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // it; the idle rule ends it. An unknown budget launches nothing
         // either (AB-3693): a lead launched here is unattended, and failing
         // open would leave the share unenforced for as long as the usage
-        // cannot be read.
+        // cannot be read. A share of 1 has nothing to enforce below the
+        // account's own limit, so it launches with a notice (AB-4996).
         // With several subscriptions, the launch runs under the one whose
         // window resets soonest, preferring an open burn window; a spent
         // one falls through (AB-3041, [`route_for`]).
@@ -1802,9 +1878,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 "The autobahn-client service on {} (client {}) stopped launching automatic leads \
                  for {key} after {MAX_DEATHS} sessions in a row ended without a clean suspend. The \
                  scrollback logs are in {} on that machine. A session that did not claim the \
-                 lead lease most likely started without the autobahn MCP tools: `autobahn-client \
-                 leads check {key}` checks the lead's login for them. The owner question on this \
-                 task says what the client does next.",
+                 lead lease, and whose log ends at no usage-limit banner, most likely started \
+                 without the autobahn MCP tools: `autobahn-client leads check {key}` checks the \
+                 lead's login for them. The owner question on this task says what the client \
+                 does next.",
                 self.display,
                 self.client,
                 pd.dir.display()
@@ -1985,22 +2062,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 let screen = self.mux.screen(&name).unwrap_or_default();
                 let cli = preflight::Cli::of(&cur.argv);
                 // AB-4996: a spent subscription's banner is checked first.
-                // Such a session can make no model call, so it cannot
-                // claim its lease; the banner, not a missing tool, is the
-                // cause, and the subscription's state is not the lead's, so
-                // its death does not count toward the keeps-dying halt.
+                // Such a session stopped before it could claim its lease;
+                // the banner, not a missing tool or an unknown dialog, is
+                // the cause, and the subscription's state is not the
+                // lead's, so `finish` does not count its death at once.
                 let banner = preflight::usage_limit_banner(&cli, &screen);
                 let prompt = banner.is_none() && preflight::stopped_at_prompt(&cli, &screen);
                 let why = if let Some(banner) = &banner {
-                    let sub = cur
-                        .subscription
-                        .as_deref()
-                        .map(|s| format!("subscription {s}'s"))
-                        .unwrap_or_else(|| "the lead login's".into());
                     format!(
-                        "{sub} usage limit was hit: the session's pane shows {banner:?}, so it \
-                         could make no model call and did not claim the lead lease within \
-                         {mins} minutes of its launch"
+                        "{} usage limit was hit: the session's pane shows {banner:?}, and it did \
+                         not claim the lead lease within {mins} minutes of its launch",
+                        limit_owner(cur.subscription.as_deref())
                     )
                 } else if prompt {
                     format!(
@@ -2328,8 +2400,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             .await;
     }
 
-    /// Kill a session and classify its end; `prompt`: it was at a prompt
-    /// the preflight does not know.
+    /// Kill a session and classify its end; `at`: what its pane showed.
     async fn kill_and_end_at(
         &mut self,
         key: &str,
@@ -2445,8 +2516,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         } else {
             false
         };
+        let who = limit_owner(cur.subscription.as_deref());
         if clean {
             let _ = pd.set_deaths(&Deaths::default());
+            limit_notice(&self.state_dir, key, &who, &Deaths::default(), ended.at_ms);
             // The end is the release's own time, or the second after a
             // handoff doc written later (a lead that suspended when
             // nudged): min_gap_minutes counts from the session's last act.
@@ -2503,15 +2576,33 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 tracing::warn!("leads {key}: releasing the dead session's lease: {e:#}");
             }
             let mut deaths = pd.deaths();
+            let mut why = death_reason(&ended, handed_off);
             if ended.limit {
                 // AB-4996: a session stopped at its subscription's usage
-                // limit is not counted toward the keeps-dying halt; the
-                // launch only backs off as after a first death, so a
-                // subscription the budget cannot read is not relaunched
-                // into the same wall at once.
-                let next = ended.at_ms + scaled(backoff(1), self.timing.minute_ms);
+                // limit is not counted toward the keeps-dying halt, but it
+                // backs off on a count of its own, so a subscription the
+                // budget cannot read is not relaunched into the same wall
+                // at once. The banner can be false (text the lead printed),
+                // so past the uncounted ones, which outlast a 5-hour
+                // window, it is counted if the account reads as unspent.
+                deaths.limit_count = deaths.limit_count.saturating_add(1);
+                let wait = backoff(deaths.limit_count);
+                let next = ended.at_ms + scaled(wait, self.timing.minute_ms);
                 deaths.next_ms = Some(deaths.next_ms.map_or(next, |n| n.max(next)));
+                if deaths.limit_count > LIMIT_DEATHS_UNCOUNTED
+                    && let Some(used) = self.unspent(&cur, ended.at_ms).await
+                {
+                    deaths.count += 1;
+                    deaths.at_prompt = false;
+                    deaths.profile = cur.profile.clone();
+                    why = format!(
+                        "{why}; counted, since {} sessions in a row did so, for longer than a \
+                         5-hour window, and the account reads {used:.1}% of its weekly limit",
+                        deaths.limit_count
+                    );
+                }
             } else {
+                deaths.limit_count = 0;
                 deaths.count += 1;
                 // A prompt the preflight does not know goes to the owner
                 // now: a relaunch would stop at it again.
@@ -2523,8 +2614,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 deaths.next_ms =
                     Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             }
+            let counted = deaths.count > pd.deaths().count;
             let _ = pd.set_deaths(&deaths);
-            let why = death_reason(&ended, handed_off);
+            limit_notice(&self.state_dir, key, &who, &deaths, ended.at_ms);
             let _ = pd.set_last_end(&LastEnd {
                 at_ms: ended.at_ms,
                 clean: false,
@@ -2533,7 +2625,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 started_ms: Some(cur.started_ms),
                 launched_for: cur.launched_for.clone(),
             });
-            if ended.limit {
+            if !counted {
                 did.push(format!(
                     "{key}: session {} died ({why}); not counted toward the keeps-dying halt, \
                      {} death(s) in a row",
@@ -2549,6 +2641,22 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let _ = pd.set_current(None);
         let _ = pd.set_stop(false);
         self.debounce.insert(key.to_string(), 0);
+    }
+
+    /// The used percentage of the weekly limit of the account `cur` ran
+    /// under, when it reads as plainly not spent
+    /// ([`LIMIT_READS_UNSPENT`]). `None` when it reads as spent or nearly,
+    /// cannot be read, or the session ran under no subscription.
+    async fn unspent(&self, cur: &Current, now: i64) -> Option<f64> {
+        let name = cur.subscription.as_deref()?;
+        let sub = self.subscriptions.get(name)?;
+        match self.budget.used_percent(name, sub, now).await {
+            Ok(used) => (used < LIMIT_READS_UNSPENT).then_some(used),
+            Err(e) => {
+                tracing::info!("leads {}: reading subscription {name}: {e:#}", cur.session);
+                None
+            }
+        }
     }
 
     /// The host gate for one launch (AB-4231): `locks/host.lock`, to hold
@@ -2697,13 +2805,6 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
     }
 }
 
-/// Why a session that is not clean died, for the death's log line and
-/// `leads list` (AB-3891). An OOM kill is named only where it ended the
-/// lead: the kernel's victim was the lead itself (SIGKILL, in its own scope
-/// with `OOMPolicy=continue`), or systemd stopped the whole scope for it
-/// (`OOMPolicy=stop`, tmux's own scope), which a pane reads as SIGTERM. An
-/// OOM kill of a child the lead survived is mentioned after the real
-/// reason.
 /// What the pane of a session the client kills showed, for its [`Ended`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KilledAt {
@@ -2715,6 +2816,13 @@ enum KilledAt {
     Other,
 }
 
+/// Why a session that is not clean died, for the death's log line and
+/// `leads list` (AB-3891). An OOM kill is named only where it ended the
+/// lead: the kernel's victim was the lead itself (SIGKILL, in its own scope
+/// with `OOMPolicy=continue`), or systemd stopped the whole scope for it
+/// (`OOMPolicy=stop`, tmux's own scope), which a pane reads as SIGTERM. An
+/// OOM kill of a child the lead survived is mentioned after the real
+/// reason.
 fn death_reason(ended: &Ended, handed_off: bool) -> String {
     if let Some(k) = &ended.killed {
         return k.clone();

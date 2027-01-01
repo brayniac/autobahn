@@ -135,6 +135,7 @@ pub fn run(a: Args) -> Result<(String, i32)> {
             // The gate no longer binds, so neither does its notice
             // (AB-4263).
             super::set_notice(&sd, &pd.key, "keeps-dying", None, 0);
+            super::set_notice(&sd, &pd.key, super::LIMIT_NOTICE, None, 0);
             let mut s = format!(
                 "{}: death count, keeps-dying question and disable answer cleared\n",
                 pd.key
@@ -240,15 +241,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                 let _ = writeln!(s, "  no session");
             }
         }
+        // A session stopped at its usage limit backs off with no death
+        // counted (AB-4996).
         let d = pd.deaths();
         if d.count > 0 {
+            let _ = writeln!(s, "  {} death(s) in a row", d.count);
+        }
+        if let Some(t) = d.next_ms.filter(|t| now_ms < *t) {
             let _ = writeln!(
                 s,
-                "  {} death(s) in a row{}",
-                d.count,
-                d.next_ms
-                    .map(|t| format!(", next launch not before {}", rfc3339(t)))
-                    .unwrap_or_default()
+                "  backing off after {}, next launch not before {}",
+                d.backed_off_for(),
+                rfc3339(t)
             );
         }
         if let Some(e) = pd.last_end() {
@@ -396,10 +400,17 @@ pub(crate) async fn budget_lines(cfg: &Config, budget: &crate::budget::Budget) -
 pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> String {
     use crate::budget::{Phase, Standing};
     match standing {
-        Standing::Unlimited => format!(
-            "budget: subscription {name}: automatic_share is 1; automatic work pauses only when \
-             the account's weekly limit is spent\n"
+        Standing::Ungated => format!(
+            "budget: subscription {name}: automatic_share is 1 and its vendor has no usage \
+             reader; automatic work is never paused\n"
         ),
+        Standing::Unlimited { unread: None } => format!(
+            "budget: subscription {name}: automatic_share is 1; automatic work pauses only when \
+             the account's weekly limit is used up\n"
+        ),
+        Standing::Unlimited {
+            unread: Some(message),
+        } => format!("budget: {message}; {}\n", super::UNREAD_WHOLE_SHARE_RULE),
         Standing::Under {
             used_percent,
             allowance: a,

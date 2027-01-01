@@ -30,14 +30,22 @@ package when that version is new.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
-  limit is spent (100%); the notice and the budget line name the account
-  and its reset. Under 100%, with the usage unreadable, or for a vendor
-  with no usage reader, a share of 1 is not paused, as before. A dispatch
-  to such a subscription warns that the job is likely to make no model
-  call. A lead killed at the claim deadline whose pane shows Claude Code's
-  usage-limit banner records a death that names the subscription's limit
-  instead of the missing MCP tools, and it does not count toward the
-  keeps-dying halt; the project backs off as after a first death.
+  limit is used up (100%), until the reset, also for an account with paid
+  extra usage; the notice and the budget line name the account and its
+  reset, and a dispatch warns. Under 100% or for a vendor with no usage
+  reader, a share of 1 is not paused, as before. With the usage unreadable
+  it is not paused either, and the notice, the budget line and a dispatch's
+  warning now say why it could not be read. At every share, a cached
+  reading that names no reset serves failed reads for one hour, not for
+  good. A lead killed at the claim deadline whose pane shows Claude Code's
+  own usage-limit line records a death that names the subscription's limit
+  instead of the missing MCP tools. Such a death does not count toward the
+  keeps-dying halt but backs off on a count of its own, and from the second
+  in a row a `usage-limit` notice names the subscription. From the fifth in
+  a row it counts after all if the account reads under 90% of its weekly
+  limit, so a lead that only prints the line still reaches the halt.
+  `autobahn-client leads` prints why and until when a launch is backed off,
+  while it is.
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;

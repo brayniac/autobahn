@@ -253,8 +253,10 @@ pub struct SubscriptionConfig {
     /// variable.
     pub profile_env: Option<String>,
     /// The share of the weekly quota automatic work may spend, 0 to 1.
-    /// Default 0.5. 0 pauses automatic work on this subscription; 1 never
-    /// pauses it.
+    /// Default 0.5. 0 pauses automatic work on this subscription. 1 pauses
+    /// it only once the account's own weekly limit is used up (AB-4996), and
+    /// not while the usage cannot be read; for a vendor with no usage reader
+    /// 1 never pauses it.
     pub automatic_share: Option<f64>,
     /// How the share accrues over the weekly window (AB-3628). Default
     /// `"linear"`: at time t the allowed share is `automatic_share` × the

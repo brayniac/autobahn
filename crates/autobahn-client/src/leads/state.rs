@@ -139,7 +139,7 @@ pub struct Ended {
     /// It was killed at the claim deadline with its subscription's
     /// usage-limit banner on its pane (AB-4996): the subscription's state,
     /// not the lead's, so the death does not count toward the keeps-dying
-    /// halt.
+    /// halt, up to a bound (see [`Deaths::limit_count`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limit: bool,
 }
@@ -179,6 +179,15 @@ impl Launches {
 pub struct Deaths {
     /// Deaths in a row.
     pub count: u32,
+    /// Sessions in a row killed at the usage-limit banner (AB-4996). They
+    /// set the backoff and are not in `count`, except past
+    /// [`LIMIT_DEATHS_UNCOUNTED`] while the account reads as unspent, when
+    /// the banner is likely false. A clean end or a death without the
+    /// banner resets it.
+    ///
+    /// [`LIMIT_DEATHS_UNCOUNTED`]: super::decide::LIMIT_DEATHS_UNCOUNTED
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub limit_count: u32,
     /// No launch before this.
     #[serde(default)]
     pub next_ms: Option<i64>,
@@ -192,6 +201,25 @@ pub struct Deaths {
     /// question names the login the prompt is to be answered in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<PathBuf>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Deaths {
+    /// What a backoff follows, for the wait's text and `leads list`.
+    pub fn backed_off_for(&self) -> String {
+        let limit = format!(
+            "{} session(s) in a row stopped at the usage limit",
+            self.limit_count
+        );
+        match (self.count, self.limit_count) {
+            (n, 0) => format!("{n} death(s)"),
+            (0, _) => limit,
+            (n, _) => format!("{n} death(s), {limit}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +489,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        // A record written before AB-4996 has no limit count.
+        let text = std::fs::read_to_string(p.path("deaths")).unwrap();
+        assert!(!text.contains("limit_count"), "{text}");
+        assert_eq!(p.deaths().limit_count, 0);
         p.set_disabled(Some("owner")).unwrap();
         p.reset().unwrap();
         assert_eq!(p.deaths(), Deaths::default());

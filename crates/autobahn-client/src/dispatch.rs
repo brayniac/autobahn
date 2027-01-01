@@ -1789,27 +1789,7 @@ impl Dispatcher {
             let now = chrono::Utc::now().timestamp_millis();
             let standing = self.budget.standing(sub_name, sub, now).await;
             crate::leads::record_budget(&self.state_dir, sub_name, &standing, now);
-            if let crate::budget::Standing::Over { case, message, .. } = standing {
-                let how = match case {
-                    crate::budget::Over::Paced => {
-                        "this job runs anyway and spends the automatic share ahead of its pace"
-                    }
-                    crate::budget::Over::Spent | crate::budget::Over::Burn => {
-                        "this job runs anyway and draws on the share reserved for interactive use"
-                    }
-                    crate::budget::Over::Limit => {
-                        "this job runs anyway, but it is likely to make no model call until \
-                         the reset"
-                    }
-                };
-                prepared.warnings.push(format!("{message}; {how}"));
-            } else if let crate::budget::Standing::Unknown { message } = standing {
-                // AB-3693: an unknown budget refuses the leads loop's
-                // unattended launches; a dispatch warns and proceeds.
-                prepared.warnings.push(format!(
-                    "{message}; this job runs anyway, unchecked against the automatic share"
-                ));
-            }
+            prepared.warnings.extend(budget_warning(&standing));
         }
         let (prompt_template, prompt_template_version) = match &opts.group {
             Some(g) => (
@@ -5950,9 +5930,79 @@ pub(crate) fn new_job_id() -> String {
     )
 }
 
+/// The warning a dispatch puts on a job billed to a subscription with this
+/// standing, if any.
+fn budget_warning(standing: &crate::budget::Standing) -> Option<String> {
+    use crate::budget::{Over, Standing};
+    match standing {
+        Standing::Over { case, message, .. } => {
+            let how = match case {
+                Over::Paced => {
+                    "this job runs anyway and spends the automatic share ahead of its pace"
+                }
+                Over::Spent | Over::Burn => {
+                    "this job runs anyway and draws on the share reserved for interactive use"
+                }
+                // AB-4996: an account with paid extra usage may go on, so
+                // the text does not say that the job cannot.
+                Over::Limit => {
+                    "this job runs anyway, and may stop at the account's usage limit until \
+                     the reset"
+                }
+            };
+            Some(format!("{message}; {how}"))
+        }
+        // AB-3693: an unknown budget refuses the leads loop's unattended
+        // launches; a dispatch warns and proceeds.
+        Standing::Unknown { message } => Some(format!(
+            "{message}; this job runs anyway, unchecked against the automatic share"
+        )),
+        Standing::Unlimited {
+            unread: Some(message),
+        } => Some(format!(
+            "{message}; this job runs anyway, unchecked against the account's weekly limit"
+        )),
+        Standing::Unlimited { unread: None } | Standing::Ungated | Standing::Under { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AB-4996: a dispatch on an account whose weekly limit is used up, or
+    /// whose usage cannot be read at share 1, warns in words of its own,
+    /// not those of a fractional share.
+    #[test]
+    fn the_budget_warning_names_a_spent_and_an_unread_account() {
+        use crate::budget::{Over, Standing};
+        let w = budget_warning(&Standing::Over {
+            case: Over::Limit,
+            message: "the account is spent".into(),
+            resets_at_ms: None,
+            source: None,
+        })
+        .unwrap();
+        assert!(
+            w.starts_with("the account is spent; this job runs anyway")
+                && w.contains("may stop at the account's usage limit until the reset")
+                && !w.contains("reserved for interactive use"),
+            "{w}"
+        );
+        let w = budget_warning(&Standing::Unlimited {
+            unread: Some("could not be read: down".into()),
+        })
+        .unwrap();
+        assert!(
+            w.starts_with("could not be read: down; this job runs anyway")
+                && w.contains("unchecked against the account's weekly limit")
+                && !w.contains("automatic share"),
+            "{w}"
+        );
+        for quiet in [Standing::Unlimited { unread: None }, Standing::Ungated] {
+            assert_eq!(budget_warning(&quiet), None);
+        }
+    }
 
     /// Each name once: a fixed value replaces a passed one, and dispatch's
     /// own replaces both, even for names `WorkerConfig::check` refuses.
