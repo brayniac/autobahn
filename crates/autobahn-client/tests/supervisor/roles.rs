@@ -282,8 +282,7 @@ async fn a_role_jobs_refused_token_names_the_roles_variable() {
     let advice = "the server refused the token before the push (HTTP 401); correct the variable \
                   that [roles.integrator].token_env names in client.toml, and restart the client \
                   (for the installed service, run `autobahn-client service install` again, \
-                  which rewrites its env file, then reload the service with the commands it \
-                  prints); the next recovery retries";
+                  then the commands it prints); the next recovery retries";
     assert!(w.starts_with(advice), "{w}");
     assert!(notice.contains(advice), "{notice}");
     let (sup, wt) = r.stored(&id);

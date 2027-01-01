@@ -5215,8 +5215,8 @@ fn gone_notice(s: &Setup) -> String {
 /// What client.toml's worker pi-local with `token_env = "WORKER_TOKEN"` is
 /// told to correct.
 const ENV_ADVICE: &str = "correct the variable WORKER_TOKEN that client.toml names for worker pi-local, and restart \
-     the client (for the installed service, run `autobahn-client service install` again, which \
-     rewrites its env file, then reload the service with the commands it prints)";
+     the client (for the installed service, run `autobahn-client service install` again, then \
+     the commands it prints)";
 
 /// Dispatch a gated job with `w`, revoke its token while the worker runs,
 /// and return the warning and notice of the supervisor left to recovery.
@@ -5630,9 +5630,13 @@ async fn a_token_refused_at_the_stop_paths_side_handoffs_is_named() {
     revoke_pi_local(&s).await;
     std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &job.id, 30).await;
-    let check = |what: &str| {
+    let check = |what: &str, phase: &str| {
         let st = state(&s, &job.id);
-        assert_eq!(st["phase"], "stopping", "{st}");
+        assert_eq!(st["phase"], phase, "{st}");
+        assert!(
+            phase == "stopping" || st["recovering_from"] == "stopping",
+            "{st}"
+        );
         assert_eq!(st["side_branch"]["pushed"], true, "{st}");
         let ws = warnings_with(&s, &job.id, what);
         assert_eq!(ws.len(), 1, "{st}");
@@ -5648,7 +5652,7 @@ async fn a_token_refused_at_the_stop_paths_side_handoffs_is_named() {
         assert!(ws[0].starts_with(tr), "{} / {tr}", ws[0]);
         assert!(!st.to_string().contains(&s.token), "a token in the state");
     };
-    check("the stop path finished");
+    check("the stop path finished", "stopping");
     // A recovery from `stopping` gets an answer to whoami, then a 401 at
     // its own side-branch handoff.
     restore_pi_local(&s).await;
@@ -5662,7 +5666,7 @@ async fn a_token_refused_at_the_stop_paths_side_handoffs_is_named() {
     revoke_pi_local(&s).await;
     std::fs::write(&pause2, "").unwrap();
     wait_lock_free(&s, &job.id, 30).await;
-    check("recovery from stopping finished");
+    check("recovery from stopping finished", "recovering");
     let notice = gone_notice(&s);
     assert!(notice.contains(ENV_ADVICE), "{notice}");
 }

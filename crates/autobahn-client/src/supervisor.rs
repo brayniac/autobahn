@@ -1509,8 +1509,7 @@ impl WriteLog {
 /// which `service install` writes and which replaces the inherited value
 /// (AB-4852).
 const SERVICE_ADVICE: &str = " (for the installed service, run `autobahn-client service \
-                              install` again, which rewrites its env file, then reload the \
-                              service with the commands it prints)";
+                              install` again, then the commands it prints)";
 
 impl Sup {
     /// The watched git file (`info/attributes`, `info/exclude`) in the
