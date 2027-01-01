@@ -163,10 +163,20 @@ package when that version is new.
   live), and when neither is live names both in the error. That error no
   longer says an interactive session refreshes the file when a keychain
   item exists: it says the CLI keeps its login in the item and a file it
-  no longer writes can be removed. Linux reads the file alone, as before.
-  `leads check`'s credentials line still reads only the file, and on
-  macOS now says the keychain is not read by it; the budget line names
-  the source the token came from.
+  no longer writes can be removed. A configured `credentials` file of
+  another name alone decides unless `keychain_service` is set, since it
+  may be another account's login. The keychain lookup runs off the async
+  runtime and is stopped after 8 seconds, so a keychain dialog no longer
+  holds up the leads loop or the Stop hook; a live file then still serves,
+  with one warning in the log. A 401 and a failed lookup give advice that
+  fits the source. On macOS the launch preflight no longer blocks every
+  lead on a present file that is expired, has no token or does not parse,
+  and raises no "expires soon" owner task for one: it reports the file as
+  not checked and says it may be stale and can be removed. Linux reads the
+  file alone, and its messages and preflight are unchanged. `leads
+  check`'s credentials line still reads only the file, and on macOS says
+  the keychain is not read by it; the budget line names the source the
+  token came from.
 - A role-parked task is no longer resumed or dispatched with no role after a
   later handoff (AB-4670). A handoff with no role that repeats or changes the
   park lines, written by a lead or by a worker running under its own token, no

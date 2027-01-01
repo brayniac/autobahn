@@ -1162,10 +1162,12 @@ struct OauthExpiry {
 }
 
 /// The lead login's credentials at `now_ms`: failed when missing or
-/// expired, a warning within `warn_ms` of the expiry. With a refresh token
-/// the login lasts until the refresh token's expiry, since the CLI renews
-/// the access token itself; without one, until the access token's. Only
-/// the path and the expiry time are ever reported.
+/// expired, a warning within `warn_ms` of the expiry. On macOS
+/// (`env.keychain`) a present file that would fail or warn is not checked
+/// instead, since the CLI may use its keychain item (AB-5862). With a
+/// refresh token the login lasts until the refresh token's expiry, since
+/// the CLI renews the access token itself; without one, until the access
+/// token's. Only the path and the expiry time are ever reported.
 pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64) -> Check {
     if env.oauth_token {
         return Check::new(
@@ -1183,7 +1185,33 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
             ),
         );
     };
+    // AB-5862: on macOS the file may be a stale copy beside the keychain
+    // item the CLI uses, which this check does not read, so a file that
+    // would fail or warn here blocks nothing and raises no owner task: it
+    // is reported as not checked. The budget read reads both and names the
+    // one it used. Off macOS the file is the login.
+    const NOTE: &str = "on macOS the CLI may keep its login in the keychain instead, which \
+                        this check does not read";
+    let stale = |what: String| {
+        Check::new(
+            State::Unchecked,
+            format!("{what}; {NOTE}; if so the file is stale and can be removed"),
+        )
+    };
+    let ok = |what: String| {
+        if env.keychain {
+            Check::new(
+                State::Ok,
+                format!("{what}; {NOTE} (the budget line names the source its token came from)"),
+            )
+        } else {
+            Check::new(State::Ok, what)
+        }
+    };
     let missing = |why: &str| {
+        if env.keychain {
+            return stale(format!("{} {why} for {}", path.display(), env.login()));
+        }
         Check::new(
             State::Fail,
             format!(
@@ -1219,64 +1247,52 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
         match o.refresh_expires_at {
             Some(t) => t,
             None => {
-                return Check::new(
-                    State::Ok,
-                    format!(
-                        "{} has a refresh token with no expiry on file",
-                        path.display()
-                    ),
-                );
+                return ok(format!(
+                    "{} has a refresh token with no expiry on file",
+                    path.display()
+                ));
             }
         }
     } else if o.access_token.is_some() {
         match o.expires_at {
             Some(t) => t,
             None => {
-                return Check::new(
-                    State::Ok,
-                    format!("{} has a token with no expiry on file", path.display()),
-                );
+                return ok(format!(
+                    "{} has a token with no expiry on file",
+                    path.display()
+                ));
             }
         }
     } else {
         return missing("has no token");
     };
     let at = super::rfc3339(expiry);
-    // AB-5862: on macOS the file may be a stale copy beside the keychain
-    // item the CLI uses, which this check does not read; the budget read
-    // reads both and names the one it used.
-    let note = if env.keychain {
-        "; on macOS the CLI may keep its login in the keychain instead, which this check \
-         does not read (the budget line names the source its token came from)"
-    } else {
-        ""
-    };
     if expiry <= now_ms {
-        return Check::new(
-            State::Fail,
-            format!(
-                "the login in {} ({}) expired at {at}; {}{note}",
-                path.display(),
-                env.login(),
-                env.relogin()
-            ),
+        let what = format!(
+            "the login in {} ({}) expired at {at}",
+            path.display(),
+            env.login()
         );
+        if env.keychain {
+            return stale(what);
+        }
+        return Check::new(State::Fail, format!("{what}; {}", env.relogin()));
     }
     if expiry - now_ms <= warn_ms {
+        let what = format!(
+            "the login in {} ({}) expires at {at}",
+            path.display(),
+            env.login()
+        );
+        if env.keychain {
+            return stale(what);
+        }
         return Check::new(
             State::Warn,
-            format!(
-                "the login in {} ({}) expires at {at}; {} before then{note}",
-                path.display(),
-                env.login(),
-                env.relogin()
-            ),
+            format!("{what}; {} before then", env.relogin()),
         );
     }
-    Check::new(
-        State::Ok,
-        format!("the login in {} is valid until {at}{note}", path.display()),
-    )
+    ok(format!("the login in {} is valid until {at}", path.display()))
 }
 
 #[cfg(test)]
@@ -1698,6 +1714,96 @@ mod tests {
         env.keychain = false;
         env.oauth_token = true;
         assert_eq!(creds(&env, NOW).state, State::Unchecked);
+    }
+
+    /// AB-5862: a present file that fails or warns off macOS (refresh token
+    /// expired, no refresh token and an expired access token, garbled,
+    /// within the warning) blocks nothing on macOS: it is not checked, and
+    /// the line says the keychain was not read and the file may be stale.
+    /// Off macOS the same files fail or warn with the relogin advice and
+    /// no keychain text.
+    #[test]
+    fn a_failing_file_on_macos_is_not_checked_and_says_it_may_be_stale() {
+        let (_tmp, mut env, _repo) = world();
+        let file = env.credentials(None).unwrap();
+        let garble = |env: &LeadEnv| {
+            let p = env.config_dir.as_ref().unwrap().join(".credentials.json");
+            std::fs::write(&p, "not json").unwrap();
+        };
+        type Setup = Box<dyn Fn(&LeadEnv)>;
+        let cases: Vec<(&str, Setup, State)> = vec![
+            (
+                "refresh expired",
+                Box::new(|e| drop(write_creds(e, NOW + HOUR, Some(NOW - 1)))),
+                State::Fail,
+            ),
+            (
+                "access expired, no refresh",
+                Box::new(|e| drop(write_creds(e, NOW - 1, None))),
+                State::Fail,
+            ),
+            ("garbled", Box::new(garble), State::Fail),
+            (
+                "within the warning",
+                Box::new(|e| drop(write_creds(e, NOW + HOUR, Some(NOW + 24 * HOUR)))),
+                State::Warn,
+            ),
+        ];
+        for (name, setup, off_macos) in &cases {
+            setup(&env);
+            env.keychain = false;
+            let c = creds(&env, NOW);
+            assert_eq!(c.state, *off_macos, "{name}: {c:?}");
+            assert!(c.detail.contains("claude auth login"), "{name}: {c:?}");
+            assert!(!c.detail.contains("keychain"), "{name}: {c:?}");
+
+            env.keychain = true;
+            let c = creds(&env, NOW);
+            assert_eq!(c.state, State::Unchecked, "{name}: {c:?}");
+            assert!(
+                c.detail.contains(&file.display().to_string()),
+                "{name}: {c:?}"
+            );
+            assert!(
+                c.detail.contains(
+                    "on macOS the CLI may keep its login in the keychain instead, which \
+                     this check does not read; if so the file is stale and can be removed"
+                ),
+                "{name}: {c:?}"
+            );
+            assert!(!c.detail.contains("secret"), "{name}: {c:?}");
+        }
+        // The expired line keeps its expiry; the warning's keeps its.
+        write_creds(&env, NOW - HOUR, None);
+        let c = creds(&env, NOW);
+        assert!(
+            c.detail
+                .contains(&format!("expired at {}", crate::leads::rfc3339(NOW - HOUR))),
+            "{c:?}"
+        );
+    }
+
+    /// AB-5862: every line about a present file on macOS carries the
+    /// keychain note, the Ok ones included.
+    #[test]
+    fn every_line_about_a_present_file_on_macos_names_the_keychain() {
+        let (_tmp, mut env, _repo) = world();
+        env.keychain = true;
+        let p = env.config_dir.as_ref().unwrap().join(".credentials.json");
+        for body in [
+            serde_json::json!({"claudeAiOauth": {"accessToken": "secret-a"}}),
+            serde_json::json!({"claudeAiOauth": {"refreshToken": "secret-r"}}),
+            serde_json::json!({"claudeAiOauth": {}}),
+            serde_json::json!({}),
+        ] {
+            std::fs::write(&p, body.to_string()).unwrap();
+            let c = creds(&env, NOW);
+            assert_ne!(c.state, State::Fail, "{body}: {c:?}");
+            assert!(
+                c.detail.contains("this check does not read"),
+                "{body}: {c:?}"
+            );
+        }
     }
 
     #[test]

@@ -35,24 +35,45 @@ at a `/login` on that profile).
   counts as the earliest live one; a tie goes to the item. A file that
   exists but cannot be read is still an error. When neither is live the
   error names both sources and their expiries. With no keychain (Linux) the
-  file alone decides, and its expired error keeps "(an interactive session
-  refreshes it)". `token_in` returns the expiry with the token and no
-  longer carries the refresh advice itself; `token_for` adds the advice
-  that fits the sources it read. An expired file beside a live item is
-  logged at info ("the file is stale and can be removed").
-- `leads/preflight.rs`: `credentials`, on macOS with a file present, ends
-  its line with "on macOS the CLI may keep its login in the keychain
-  instead, which this check does not read (the budget line names the
-  source its token came from)".
-- Tests in `budget.rs` (`mod file_and_keychain`): expired file and live
-  item gives the item's token and `Source::Keychain`; a live file beside
-  an expired, garbled or missing item gives the file; both live, the later
-  expiry; both expired, an error naming both without "an interactive
-  session refreshes it"; an expired file with no item; no keychain. The
-  existing `a_live_file_serves_and_a_missing_item_says_where_it_looked`
-  (renamed from `the_file_wins_...`) now expects the keychain to be asked.
-  `an_env_token_or_the_keychain_is_not_checked` in `preflight.rs` checks
-  the note.
+  file alone decides, and its messages are those of before the change,
+  whole: `the token in the credentials file F expired at T (an interactive
+  session refreshes it)`, and the plain error for a garbled file or one
+  with no token. `token_in` reports an expired token as the `Expired`
+  error type, so `token_for` can add the advice that fits the sources.
+- The item is read beside an existing file only when the file is named
+  `.credentials.json` or `keychain_service` is set; a configured file of
+  another name may be another account's login, so it alone decides, with
+  the Linux messages (round 2's review reproduced the default item winning
+  over such a file).
+- The keychain lookup: `fetch` runs `token_for` on `spawn_blocking`, and
+  `macos_keychain` runs `security` through `output_within`, which kills
+  and reaps it after `KEYCHAIN_TIMEOUT` (8 s) and returns an error. A
+  failed lookup beside a live file serves the file and is logged at warn
+  once per service until a lookup works again (`LOOKUP_WARNED`). A failed
+  lookup's error says the item "could not be read", not that it holds no
+  unexpired token, and gives no refresh advice.
+- A 401's advice (`refused_advice`) follows the source: the Linux text for
+  a file with no keychain; for a file on macOS, that the CLI may keep its
+  login in the keychain item and the file is then stale; for the item,
+  that an interactive session in the profile refreshes it.
+- `leads/preflight.rs`: `credentials` with `env.keychain` (macOS) reports
+  a present file that would fail (expired, no token, garbled, no
+  `claudeAiOauth`, unreadable) or warn (within `credentials_warn_hours`)
+  as `Unchecked`, with "on macOS the CLI may keep its login in the
+  keychain instead, which this check does not read; if so the file is
+  stale and can be removed". `Unchecked` blocks no launch and raises no
+  owner task (`leads/mod.rs` builds the tasks from `Fail` and `Warn`
+  only). Every line about a present file on macOS carries the note; off
+  macOS every state and text is unchanged.
+- Docs: README.md (budget section and its example), `docs/design.md` (the
+  preflight's credentials item and the budget's credentials paragraph),
+  `config.rs` (`credentials`, `keychain_service`).
+- Tests in `budget.rs` (`mod file_and_keychain`) for every branch of the
+  choice (incident, reverse, both live, tie, no expiry, boundary, both
+  expired, unreadable file, garbled file, failed lookup, another name,
+  Linux strings whole, 401 advice, the bounded runner with a slow `sleep`);
+  in `preflight.rs` the three failing files and the warning, each with
+  `keychain` true and false, and the note on the Ok lines.
 
 ## Decisions
 
@@ -66,17 +87,27 @@ at a `/login` on that profile).
   fix, as AB-3693 decided. A garbled or expired file beside a live item is
   exactly the stale case, and AB-3693's concern (a broken file hidden by a
   stale item) does not arise when the item is chosen only while live.
-- **`leads check`'s credentials line keeps reading only the file.** It
-  answers a different question from the budget: whether the login lasts
-  (the refresh token's expiry), as a launch gate, while the budget needs a
-  live access token now. Reading the keychain there was ruled out in
-  `2026-12-28-lead-launch-preflight.md` (it reads the credential item,
-  more than expiry metadata). So the two can name different sources; the
-  line now says on macOS that the keychain is not read, and the budget
-  line names its source (`leads/cli.rs` `budget_text`). Reopen if a stale
-  file's expired refresh token blocks launches on a Mac whose keychain
-  login is live: the check's `Fail` on macOS would then need the item, or
-  a downgrade to a warning.
+- **Bound the lookup rather than read the item only when the file is
+  stale.** Reading both every time is what "the later expiry" needs, but
+  it puts a `security` call on every uncached read, and a keychain dialog
+  would block it. The lookup is stopped at 8 s (between the 5 and 10 s the
+  lead asked for) and runs off the async runtime; a live file still
+  serves. Reopen if a Mac shows `security` prompting on every read.
+- **`leads check`'s credentials line keeps reading only the file, and on
+  macOS does not block on it.** It answers a different question from the
+  budget: whether the login lasts (the refresh token's expiry), as a
+  launch gate, while the budget needs a live access token now. Reading the
+  keychain there was ruled out in `2026-12-28-lead-launch-preflight.md`
+  (it reads the credential item, more than expiry metadata). So the two
+  can name different sources; on macOS the line says the keychain is not
+  read, and the budget line names its source (`leads/cli.rs`
+  `budget_text`). Since the check cannot know whether a present file is
+  in use on macOS, a file that would fail or warn is reported as not
+  checked, so a stale file blocks no launch and raises no owner task. The
+  cost, accepted by the lead: a Mac whose only login is an expired file is
+  not blocked by the preflight; the budget read still blocks it, unless
+  `automatic_share` is 1, where the budget reads nothing and the lead
+  launches and fails to sign in. Reopen if that case is seen.
 
 ## Ruled out
 
@@ -87,26 +118,23 @@ at a `/login` on that profile).
 
 ## Verification
 
-On Linux, `cargo test -p autobahn-client --lib file_and_keychain` on the
-old `token_for` with the new tests: 4 of 6 failed (expired file beside a
-live item, both live, both expired, expired file with no item); the
-reverse case and the no-keychain case passed, as they should. With the
-change, `cargo test -p autobahn-client`: the library's 707 passed and
-`tests/complete.rs` 26; in `tests/dispatch.rs` 3 of 217 failed under the
-machine's load (`an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
-`extend_job_moves_the_deadline_up_to_the_cap`,
-`gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox`) and passed
-when rerun on their own. The other integration suites, run with
-`--no-fail-fast` at a load average near 150, all passed except
-`memory_delivery` (1, passed on rerun), `sandbox_run`
-`exit_status_and_signals_pass_through` and 6 `supervisor` tests (5 of
-them failed again alone). None of those tests reaches the budget or the
-preflight. On the base commit 37180309 (same machine, same load), the
-sandbox test and 4 of the 5 supervisor tests failed too, the fifth
-passed, so those failures are the machine's. Not run on a Mac: the
-keychain is a fake in every test.
+Round 1 (commit eab38b5e): on the old `token_for` the new tests failed 4
+of 6 (expired file beside a live item, both live, both expired, expired
+file with no item).
+
+Round 3: each new test in `budget.rs` and `preflight.rs` was run against
+the code with its rule undone (see the handoff of the round for which
+failed). `cargo test --locked -p autobahn-client --lib` passes; the
+integration suites' timing tests fail under the machine's load as in
+round 1 and none reaches the budget or the preflight. Not run on a Mac:
+the keychain is a fake in every test.
 
 ## Left to do
 
-- Find what writes `.credentials.json` on a macOS profile whose login is in
-  the keychain (the task report ties it to a `/login`).
+Checkable only on a Mac:
+
+- What writes `.credentials.json` on a macOS profile whose login is in the
+  keychain (the task report ties it to a `/login`), and whether `claude
+  auth login` rewrites or removes a stale one.
+- Whether `security find-generic-password` prompts or hangs with a locked
+  keychain; if it does, every read beside a live file waits the 8 s.
