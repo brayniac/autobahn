@@ -15,17 +15,24 @@ package when that version is new.
   window, the reset and the reading's age, and the workers and lead
   projects that route to it. A row whose client has not been seen for 5
   minutes, whose window has reset since the reading, or whose reading is
-  over 15 minutes old is marked stale. The client's leads round sends the
-  summary in `register_client` as `budget`, built from the budget reading
-  the round already made and the dispatcher's cache, and registers again
-  when it changes; it reads no usage for it. It carries config keys,
-  shares and percentages only, never a token, a credentials or profile
-  path, an account email or an error's text: why a usage is not read is a
-  fixed reason (`not_signed_in`, `expired`, `unreadable`, `no_answer`,
-  `no_reader`, `not_read`). The server validates it (at most 32
-  subscriptions, 32 KiB) and `list_clients` returns it only to the
-  client's owner and to an admin; for anyone else the field is absent.
-  With web sign-in, `/accounts` shows only the signed-in person's clients,
+  over 15 minutes old is marked stale, with the reason beside the badge
+  and why the last read failed ("reading older than 15 min: login
+  expired"). The client's leads round sends the summary in
+  `register_client` as `budget`, built from the budget reading the round
+  already made and the service's own cache, and registers again when it
+  changes; it reads no usage for it. A `dispatch` from an agent session
+  runs in another process with its own cache, so a subscription that only
+  such workers use often reads "not read yet" (AB-6305). It carries config
+  keys, shares and percentages only, never a token, a credentials or
+  profile path, an account email or an error's text: why a usage is not
+  read is a fixed reason (`not_signed_in`, `expired`, `unreadable`,
+  `no_answer`, `no_reader`, `not_read`). A name out of bounds leaves out
+  that route or entry, not the summary, and `left_out` counts what was
+  left out. The server validates it (at most 32 subscriptions, 32 KiB)
+  and `list_clients` returns it only to the client's owner and to an
+  admin, not to a job's worker token or a held actor; for anyone else the
+  field is absent. A stored summary the server cannot read is logged and
+  shown as "budget unreadable". With web sign-in, `/accounts` shows only the signed-in person's clients,
   or all to an admin. An older server ignores the field and an older
   client sends none. Migration 0040 adds `clients.budget`. To go back,
   stop the service, then run on the database as root with sqlite3 and

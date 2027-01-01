@@ -26,17 +26,21 @@ burn windows and wants the current values at a glance.
   as `other`, and `validate`, the bounds the server enforces and the client
   checks before it sends.
 - `crates/autobahn-client/src/budget.rs`: `Budget::standing_cached`,
-  `cached` and `last_failure`. A failed fetch records a fixed `Unread`
-  reason, carried by a `Tagged` error that prints as the error it wraps, so
-  notice text is unchanged.
+  `cached` and `failure`. A failed fetch records a fixed `Unread` reason,
+  carried by a `Tagged` error that prints as the error it wraps with its
+  chain, so `{e:#}` notice text is unchanged (`{e}` of a `Tagged` error
+  prints the chain where the plain error printed only its top).
 - `crates/autobahn-client/src/leads/accounts.rs`: `report` builds the
   summary from the round's `[leads]` standings and the cache for every
-  other subscription, with the routing from client.toml. The round
-  (`leads/mod.rs`) now registers after the budget read and registers again
-  when the summary changes.
+  other subscription, with the routing from client.toml and the lead
+  projects the client registers (not those turned off on the machine).
+  The round (`leads/mod.rs`) now registers after the budget read and
+  registers again when the summary changes.
 - Server: migration `0040_client_budget.sql` adds `clients.budget`;
   `register_client` validates and stores it; `ClientInfo.budget` is set
-  only for the client's owner and an admin.
+  only for the client's owner and an admin, not for a job's worker token
+  or a held actor; a stored summary it cannot read is logged and flagged
+  `budget_unreadable`.
 - Web: `/accounts` and `/accounts.json` (`web/mod.rs`, `app.rs`,
   `web/src/pages/Accounts.svelte`), linked from `/leads`.
 
@@ -54,25 +58,37 @@ burn windows and wants the current values at a glance.
   hold a path, a command or a vendor's answer; the summary sends `Unread`
   (not signed in, expired, unreadable, no answer, no usage reader, not read
   yet). A fake's error in tests reads as `no_answer`.
-- **Nothing is read for the summary.** The dispatcher and the leads loop
-  share one `Budget`; a subscription the round did not read is taken from
-  the cache with `standing_cached`, or reported `not_read`. Reopen if the
-  owner wants worker-only subscriptions read on a schedule.
+- **Nothing is read for the summary.** A subscription the round did not
+  read is taken from the service's cache with `standing_cached`, or
+  reported `not_read`. Only the service's own dispatcher shares that
+  cache (see Known limits). Reopen if the owner wants worker-only
+  subscriptions read on a schedule.
+- **The unread reason is the last fetch's failure, else `not_read`.** A
+  cached reading of a window that has reset used to read `no_answer`, so
+  an expired login read "no answer" (second review round). While an older
+  reading still serves, `unread` names a later fetch's failure, and the
+  page adds it to the stale reason.
 - **Re-register on change, percentages rounded to 0.1.** The summary goes
   with `register_client`, which otherwise runs every 6 hours; the round
   re-registers when the summary (its `at` aside) differs. Rounding keeps a
   linearly paced allowance from changing every round.
 - **Owner and admin only.** `list_clients` is open to anyone who sees a
   project the client leads, which can be another customer's member; the
-  budget is absent for them, with no hint. The web UI reads as an admin
+  budget is absent for them, with no hint. The lead narrowed it in the
+  second review: a job's worker token (`refuse_job_worker` in `model.rs`)
+  and a held actor do not get it, even the owner's own. The web UI reads as an admin
   viewer without sign-in, like every page; with sign-in, `/accounts` reads
   as the signed-in person.
 - **Stale is marked, not hidden**: client unseen 5+ minutes, window reset
   since the reading, or the reading older than 15 minutes
   (`READING_STALE_MINUTES`, three cache windows).
 - **A bad summary refuses the registration** rather than being dropped, as
-  oversized `facts` already is; the client validates first and leaves out
-  an entry that is out of bounds, with a log line.
+  oversized `facts` already is. The client validates first: a worker or
+  project name out of bounds is left out of its entry's routes, and an
+  entry whose own name is, or past 32, is left out whole; `left_out`
+  counts both, the page shows the counts, and the client logs what it
+  left out once per change. The first round dropped the whole entry for
+  one long worker name, with a log line every round.
 
 ## Ruled out
 
@@ -86,6 +102,17 @@ burn windows and wants the current values at a glance.
   `list_clients`, per project, as `/leads` does, and the round registers
   only with `[leads]` enabled; a machine that runs only workers is not
   listed. Reopen if the owner wants those machines on the page.
+
+## Known limits
+
+- **The cache is the service's own.** A `dispatch` from an agent session
+  runs in the stdio MCP client, another process with its own `Budget`, so
+  its readings never reach the service's summary: a subscription that
+  only such workers use usually reads "not read yet". AB-6305 is filed to
+  share the readings.
+- **Machines that run only workers are not listed.** The round registers
+  only with `[leads]` enabled (see Ruled out).
+- **No navigation tab.** The link on `/leads` is what the owner asked for.
 
 ## Verification
 
