@@ -2708,10 +2708,12 @@ fn released_by(d: &Demand, cur: &Current) -> bool {
 
 /// The server time the session's lead lease expired, when the last end of
 /// the lease is that expiry and nobody holds the lease now (AB-4334). A
-/// lease taken over is held by another session; one past its expiry that
-/// the sweep has not cleared yet is not held, but has no expiry end yet.
+/// lease taken over is held by another session. One past its expiry that
+/// the sweep has not cleared yet (`expired_lease`) is not held, but
+/// `last_end` still names the end before it, perhaps an older expiry of
+/// this session, so nothing is concluded until the sweep has run.
 fn lease_expired_at(d: &Demand, cur: &Current) -> Option<i64> {
-    if d.lead_lease.is_some() {
+    if d.lead_lease.is_some() || d.expired_lease.is_some() {
         return None;
     }
     d.last_end

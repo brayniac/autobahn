@@ -51,8 +51,10 @@ task saw.
   (`crates/autobahn-client/src/leads/state.rs`, serde-default). From then
   on the released branch follows it: the pane's end is reaped on the next
   poll, and a session still running `suspend_grace_minutes` after the
-  `/exit` is killed. A lease past its expiry that the server's sweep has
-  not cleared yet has no expiry end yet, so the check waits for the sweep.
+  `/exit` is killed. While the server reports a lease past its expiry that
+  its sweep has not cleared (`expired_lease`), nothing is concluded:
+  `last_end` is then still the end before it, which can be an older expiry
+  of this session.
 - `watch`: if `lead_lease` names the session again after that `/exit`,
   `lost_lease_exit_ms` and `exit_sent_ms` are cleared and it is watched
   as a lead again.
@@ -108,6 +110,16 @@ work, after a takeover or on a doc written early in the day):
 - `a_restart_between_exit_and_reap_still_ends_clean`: a new loop after the
   `/exit`, with the server down for one round.
 
+Round 3 (the review of round 2 typed `/exit` into a working lead in the up
+to 60 seconds before the sweep records an expiry, when `last_end` was an
+older expiry of the same session):
+
+- `a_second_expiry_not_swept_yet_does_not_exit_the_lead`: an expiry, a
+  reclaim, a doc written while the lease is held, a second expiry.
+- `another_sessions_expiry_not_swept_yet_does_not_exit_the_lead`: another
+  session claimed after the expiry, wrote its doc and let its lease run
+  out.
+
 Verification:
 
 - `cargo test --locked -p autobahn-client --lib leads::`: 200 passed. With
@@ -136,6 +148,11 @@ Round 2 verification:
   reclaim rule removed; the `finish` expiry rule removed; the doc's
   expiry bound removed, in `watch` and in `finish`; a lease held by
   another session taken as not held.
+
+Round 3 verification:
+
+- `cargo test --locked -p autobahn-client --lib leads::`: 211 passed. With
+  the `expired_lease` condition removed, both new tests fail.
 
 ## Decisions
 
@@ -170,6 +187,11 @@ Round 2 verification:
   session; the review reproduced both faults. Reopen if a lead is seen
   holding its lease at its prompt after writing its suspend doc, or if a
   taken-over lead is seen holding its slot after it suspended.
+  One limit stays: a lead that writes a doc after the expiry and then waits
+  at its prompt for a background agent is exited, and that agent's
+  unreported findings are lost. A released session is treated the same way,
+  and no signal tells the two apart; a lead that lost its lease is told to
+  write its handoff and stop.
 - **Recorded usage is not a sign of a suspend.** Since AB-4294 the
   recorder writes a usage mark for any lead that runs about 10 minutes, so
   the mark is required for a clean end but says nothing about whether the

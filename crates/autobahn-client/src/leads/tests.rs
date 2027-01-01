@@ -5302,3 +5302,51 @@ async fn a_stop_during_the_journal_read_keeps_the_oom_reason() {
     let reason = w.pd("AB").last_end().unwrap().reason.unwrap();
     assert!(reason.contains("OOM kill in it, signal 15"), "{reason}");
 }
+
+/// The session's lease expired, it claimed again and wrote a doc while it
+/// held the lease, and the lease then ran out a second time. Until the
+/// sweep records that, `last_end` is the first expiry, which the doc is
+/// newer than: the lead, waiting for a background agent, is not exited.
+#[tokio::test]
+async fn a_second_expiry_not_swept_yet_does_not_exit_the_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    claimed(&w, &mut lp, &c).await;
+    w.lease_expires("AB");
+    w.clock.advance(MIN);
+    w.lead_claims("AB");
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.mux
+        .with("AB", |p| p.screen = "1 background agent\n│ > \n".into());
+    nothing_typed(&w, &mut lp, &c, 2).await;
+    w.server
+        .set("AB", |d| d.expired_lease = d.lead_lease.take());
+    nothing_typed(&w, &mut lp, &c, 3).await;
+}
+
+/// The same with another session's lease: it claimed after this session's
+/// expiry, wrote its doc, and its lease ran out and is not swept yet.
+#[tokio::test]
+async fn another_sessions_expiry_not_swept_yet_does_not_exit_the_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    claimed(&w, &mut lp, &c).await;
+    w.lease_expires("AB");
+    w.server.set("AB", |d| {
+        d.lead_lease = Some(Lease {
+            session: "other".into(),
+            holder: "x".into(),
+            client: None,
+            reserved: false,
+        })
+    });
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.mux
+        .with("AB", |p| p.screen = "1 background agent\n│ > \n".into());
+    nothing_typed(&w, &mut lp, &c, 2).await;
+    w.server
+        .set("AB", |d| d.expired_lease = d.lead_lease.take());
+    nothing_typed(&w, &mut lp, &c, 3).await;
+}
