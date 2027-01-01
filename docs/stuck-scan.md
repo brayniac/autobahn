@@ -42,15 +42,15 @@ detector queries
 (`ready_undemanded`, `attempt_untouched`, `group_idle`) on indexed columns.
 `demand_unserved` adds the capable-client check only when it is past its
 threshold. Then it opens one write transaction for the project: it reads
-the silences and the lead lease again, the project's open findings, inserts the new ones, moves `seen_at` of the
-rest with one `UPDATE`, clears the gone ones (one `UPDATE` each) and writes
-at most one `stuck_found` and one `stuck_cleared` event. A project with
-nothing open and nothing found commits an empty transaction. Last, one more
-write transaction looks for findings not pushed yet and, if there are any,
-queues their push. `check_lead_alerts` already calls
-`lead_demand` for every project every minute, so the reads of a scan every
-5 minutes are less than that loop's; the writes are one short transaction
-per project per scan.
+the silences and the lead lease again and the project's open findings,
+inserts the new ones, moves `seen_at` of the rest with one `UPDATE`, clears
+the gone ones (one `UPDATE` each) and writes at most one `stuck_found` and
+one `stuck_cleared` event. A project with nothing open and nothing found
+commits an empty transaction. Last, one more write transaction looks for
+findings not pushed yet and, if there are any, queues their push.
+`check_lead_alerts` already calls `lead_demand` for every project every
+minute, so the reads of a scan every 5 minutes are less than that loop's;
+the writes are two short transactions per project per scan.
 
 ## Detectors
 
