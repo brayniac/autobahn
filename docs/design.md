@@ -2148,6 +2148,62 @@ call. A client is **alive** while `last_seen` is at most 5 minutes old
 The 60 s background loop deletes clients unseen for more than 30 days
 (`sweep_stale_clients`).
 
+### Budget summary and the Accounts page (AB-5349)
+
+`register_client` also takes `budget`, the client's automatic-work budget
+summary (`autobahn_types::budget::BudgetReport`): `at`, when the client
+built it, and one entry per `[subscriptions.<name>]` of client.toml with
+the config key, `vendor`, `automatic_share`, `pacing`, `burn_window_hours`,
+`burn_share`, the standing (`state`: `under`, `over_paced`, `over_spent`,
+`over_burn`, `over_limit`, `unlimited`, `ungated` or `unknown`; `phase`;
+`used_percent`; `allowed_percent`; `resets_at`; `read_at`), why the usage
+is not read when it is not (`unread`: `not_signed_in`, `expired`,
+`unreadable`, `no_answer`, `no_reader` or `not_read`), and its routing
+(`workers` that bill it, `leads`, and the enabled `lead_projects` whose
+command it may serve). It carries config keys, shares and percentages
+only: never a token, a credentials or profile path, an account email or
+the text of an error, which can hold a path, a command or the provider's
+answer. Each enum reads an unknown value as `other`.
+
+The server validates it (`BudgetReport::validate`, shared with the
+client): at most 32 subscriptions with unique names of 1-64 characters, at
+most 64 workers and 64 lead projects each, finite shares from 0 to 1,
+percentages in range, RFC 3339 times, and at most 32 KiB as JSON; a
+summary out of bounds refuses the call. It is stored as JSON in
+`clients.budget` (migration 0040) and replaced by every registration; one
+without `budget` clears it. Versions: neither route denies unknown fields,
+so a server before AB-5349 ignores `budget`, and a client before it sends
+none (`tests/mcp.rs`,
+`register_client_takes_a_budget_and_ignores_unknown_fields`).
+
+`list_clients` returns `budget` only to the client's owner (any actor of
+the same person) and to an admin; for anyone else, a member of a project
+the client leads included, the field is absent. A subscription's name and
+usage are its owner's business.
+
+The client builds the summary in `leads/accounts.rs` after the round's
+budget read and reads nothing for it: a `[leads]` subscription's standing
+is the round's, any other's comes from the budget's cache
+(`Budget::standing_cached`), which the dispatcher shares; with nothing
+cached it is `unknown` with `not_read`. A failed fetch records a fixed
+reason (`budget::unread_of`), which the summary sends instead of the
+message. The round registers again when the summary (its `at` aside)
+differs from the one last registered; percentages are rounded to 0.1, so a
+paced allowance does not make every round a new one.
+
+`/accounts` and `/accounts.json` list, per client that leads one of the
+UI's projects, its subscriptions: a state badge (`running`, `paused`,
+`unlimited`, `unknown`) with its reason, a bar of used against allowed
+against 100%, the share, pacing and phase, the burn window, the reset and
+the reading's age, and the routing, without the UI's hidden projects. A
+row is marked stale, not hidden, when its client has not been seen for 5
+minutes, its window has reset since the reading, or the reading is more
+than 15 minutes old (`READING_STALE_MINUTES`, three of the client's cache
+windows). Without web sign-in the page reads as the UI's admin viewer, as
+every page does; with it, it shows only the signed-in person's clients, or
+every client to an admin, and asks to sign in when nobody is. `/leads`
+links it.
+
 ### Project lead settings
 
 `update_project` takes `lead: {enabled?, requires?, allow_merge?,

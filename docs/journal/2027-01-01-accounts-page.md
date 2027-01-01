@@ -1,0 +1,95 @@
+---
+status: open
+opened: 2027-01-01
+updated: 2027-01-01
+task: AB-5349
+branch: task/ab-5349
+prs: []
+---
+# An Accounts page: each client's subscriptions and quota standing
+
+## Goal
+
+The owner asked on 2026-12-31 to see the configured accounts with their
+thresholds and quota on a page (AB-5349). Until now budget state was only
+in `autobahn-client leads` and `leads check` on each machine, and the
+server learned nothing about subscriptions: `NewClientRegistration`
+(`crates/autobahn-server/src/service/clients.rs`) carried display, version,
+tags, facts and lead projects only. The owner toggles shares by hand during
+burn windows and wants the current values at a glance.
+
+## What was built
+
+- `crates/autobahn-types/src/budget.rs`: `BudgetReport` and
+  `SubscriptionBudget`, the wire type both sides share, with enums for the
+  state, phase, pacing and the unread reason, each reading an unknown value
+  as `other`, and `validate`, the bounds the server enforces and the client
+  checks before it sends.
+- `crates/autobahn-client/src/budget.rs`: `Budget::standing_cached`,
+  `cached` and `last_failure`. A failed fetch records a fixed `Unread`
+  reason, carried by a `Tagged` error that prints as the error it wraps, so
+  notice text is unchanged.
+- `crates/autobahn-client/src/leads/accounts.rs`: `report` builds the
+  summary from the round's `[leads]` standings and the cache for every
+  other subscription, with the routing from client.toml. The round
+  (`leads/mod.rs`) now registers after the budget read and registers again
+  when the summary changes.
+- Server: migration `0040_client_budget.sql` adds `clients.budget`;
+  `register_client` validates and stores it; `ClientInfo.budget` is set
+  only for the client's owner and an admin.
+- Web: `/accounts` and `/accounts.json` (`web/mod.rs`, `app.rs`,
+  `web/src/pages/Accounts.svelte`), linked from `/leads`.
+
+## Decisions
+
+- **The wire type lives in `autobahn-types`.** One definition and one
+  `validate` for client and server, so the client never sends what the
+  server refuses. Reopen if the server needs a shape the client cannot
+  build.
+- **Enums read unknown values as `other`; no `deny_unknown_fields`.** A
+  server older than a new state or field still accepts the registration;
+  `register_client` on both routes already ignored unknown fields, which
+  the new test in `crates/autobahn-server/tests/mcp.rs` pins.
+- **A fixed reason, never the error.** `Standing::Unknown { message }` can
+  hold a path, a command or a vendor's answer; the summary sends `Unread`
+  (not signed in, expired, unreadable, no answer, no usage reader, not read
+  yet). A fake's error in tests reads as `no_answer`.
+- **Nothing is read for the summary.** The dispatcher and the leads loop
+  share one `Budget`; a subscription the round did not read is taken from
+  the cache with `standing_cached`, or reported `not_read`. Reopen if the
+  owner wants worker-only subscriptions read on a schedule.
+- **Re-register on change, percentages rounded to 0.1.** The summary goes
+  with `register_client`, which otherwise runs every 6 hours; the round
+  re-registers when the summary (its `at` aside) differs. Rounding keeps a
+  linearly paced allowance from changing every round.
+- **Owner and admin only.** `list_clients` is open to anyone who sees a
+  project the client leads, which can be another customer's member; the
+  budget is absent for them, with no hint. The web UI reads as an admin
+  viewer without sign-in, like every page; with sign-in, `/accounts` reads
+  as the signed-in person.
+- **Stale is marked, not hidden**: client unseen 5+ minutes, window reset
+  since the reading, or the reading older than 15 minutes
+  (`READING_STALE_MINUTES`, three cache windows).
+- **A bad summary refuses the registration** rather than being dropped, as
+  oversized `facts` already is; the client validates first and leaves out
+  an entry that is out of bounds, with a log line.
+
+## Ruled out
+
+- **Classifying the error by its text.** Fragile against wording changes;
+  the reason is tagged where the error is made instead.
+- **A separate `report_budget` tool.** It would need its own auth and
+  liveness rules; `register_client` already carries per-client state and
+  is what `list_clients` reads. Reopen if the summary needs a cadence the
+  registration cannot give.
+- **Clients with no lead projects.** `/accounts` lists clients through
+  `list_clients`, per project, as `/leads` does, and the round registers
+  only with `[leads]` enabled; a machine that runs only workers is not
+  listed. Reopen if the owner wants those machines on the page.
+
+## Verification
+
+Outcome open. To run: `cargo test -p autobahn-types --lib budget`,
+`cargo test -p autobahn-client --lib leads::accounts`,
+`cargo test -p autobahn-server --test clients --test mcp --test web
+--test web_login --test memory_schema`, and `npm run ci` in `web/`.

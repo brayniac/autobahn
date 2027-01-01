@@ -5,6 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod budget;
 pub mod experiment;
 pub mod journal;
 pub mod lead;

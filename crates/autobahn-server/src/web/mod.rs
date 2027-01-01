@@ -259,6 +259,8 @@ pub fn router(
         .route("/inbox/token", get(inbox_token))
         .route("/leads", get(leads))
         .route("/leads.json", get(leads_json))
+        .route("/accounts", get(accounts))
+        .route("/accounts.json", get(accounts_json))
         .route("/activity", get(activity))
         .route("/activity.json", get(activity_json))
         .route("/pipeline", get(fleet_pipeline))
@@ -2257,6 +2259,211 @@ async fn leads_json(
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
         &leads_data(&svc, &ui).await.map_err(|e| ui.fail(e))?,
+    ))
+}
+
+// ---- Accounts (AB-5349) ---------------------------------------------------
+//
+// `web/src/pages/Accounts.svelte` renders `app::AccountsData`: each client's
+// budget summary per subscription, from `list_clients`, which returns a
+// summary only to the client's owner and to an admin.
+
+/// A reading older than this reads as stale on `/accounts`: three of the
+/// client's five-minute cache windows, so one missed refresh is not marked.
+pub(crate) const READING_STALE_MINUTES: i64 = 15;
+
+/// Who `/accounts` reads as: the admin viewer without web sign-in, as
+/// every page; with it, the signed-in person, or `None` when nobody is.
+async fn accounts_reader(
+    svc: &Service,
+    ui: &Ui,
+    headers: &axum::http::HeaderMap,
+) -> Option<Actor> {
+    let Some(auth) = ui.auth.as_ref() else {
+        return Some(viewer());
+    };
+    let handle = login::signed_in(auth, headers)?;
+    svc.human_actor(&handle).await.ok()
+}
+
+fn parse_ms(t: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(t?)
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+
+/// The words for why a usage is not read.
+fn unread_words(u: autobahn_types::budget::Unread) -> &'static str {
+    use autobahn_types::budget::Unread;
+    match u {
+        Unread::NotSignedIn => "not signed in",
+        Unread::Expired => "login expired",
+        Unread::Unreadable => "login unreadable",
+        Unread::NoAnswer => "no answer",
+        Unread::NoReader => "no usage reader",
+        Unread::NotRead => "not read yet",
+        Unread::Other => "unknown reason",
+    }
+}
+
+fn wire_name<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// One subscription's row: the badge and its reason, and whether the
+/// reading or the client is stale.
+fn account_row(
+    s: &autobahn_types::budget::SubscriptionBudget,
+    alive: bool,
+    hidden: &Hidden,
+    now: i64,
+) -> app::AccountRow {
+    use autobahn_types::budget::State;
+    let unread = s.unread.map(unread_words);
+    let (badge, reason) = match s.state {
+        State::Under => (
+            "running",
+            match s.phase {
+                Some(autobahn_types::budget::Phase::Burn) => "burn window".to_string(),
+                Some(autobahn_types::budget::Phase::Paced) => "under pace".to_string(),
+                _ => "under share".to_string(),
+            },
+        ),
+        State::OverPaced => ("paused", "ahead of pace".to_string()),
+        State::OverSpent => ("paused", "share spent".to_string()),
+        State::OverBurn => ("paused", "burn allowance spent".to_string()),
+        State::OverLimit => ("paused", "weekly limit reached".to_string()),
+        State::Unlimited => (
+            "unlimited",
+            match unread {
+                Some(u) => format!("usage unread: {u}"),
+                None => "share 100%".to_string(),
+            },
+        ),
+        State::Ungated => ("unlimited", "no usage reader".to_string()),
+        State::Unknown => (
+            "unknown",
+            format!("usage unread: {}", unread.unwrap_or("unknown reason")),
+        ),
+        State::Other => ("unknown", "state unknown to this server".to_string()),
+    };
+    let resets = parse_ms(s.resets_at.as_deref());
+    let read = parse_ms(s.read_at.as_deref());
+    let stale_reason = if !alive {
+        Some(format!("client not seen in {CLIENT_ALIVE_MINUTES}+ min"))
+    } else if resets.is_some_and(|t| t <= now) {
+        Some("the window reset since the reading".to_string())
+    } else if read.is_some_and(|t| now - t > READING_STALE_MINUTES * MINUTE_MS) {
+        Some(format!("reading older than {READING_STALE_MINUTES} min"))
+    } else {
+        None
+    };
+    app::AccountRow {
+        name: s.name.clone(),
+        vendor: s.vendor.clone(),
+        badge: badge.to_string(),
+        reason,
+        stale: stale_reason.is_some(),
+        stale_reason,
+        state: wire_name(&s.state),
+        share_percent: (s.automatic_share * 1000.0).round() / 10.0,
+        pacing: wire_name(&s.pacing),
+        burn_window_hours: s.burn_window_hours,
+        burn_share_percent: (s.burn_share * 1000.0).round() / 10.0,
+        phase: s.phase.map(|p| wire_name(&p)),
+        used_percent: s.used_percent,
+        allowed_percent: s.allowed_percent,
+        resets_at: resets.map(ts::fmt),
+        resets_in: resets.map(|t| rel_age(now, t)),
+        read_at: read.map(ts::fmt),
+        read_age: read.map(|t| rel_age(now, t)),
+        workers: s.workers.clone(),
+        leads: s.leads,
+        lead_projects: s
+            .lead_projects
+            .iter()
+            .filter(|p| !hidden.has_ignore_case(p))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// `/accounts`' data: every client that leads one of the UI's projects
+/// and whose budget summary the reader may read ([`accounts_reader`]).
+async fn accounts_data(
+    svc: &Service,
+    ui: &Ui,
+    headers: &axum::http::HeaderMap,
+) -> Result<app::AccountsData, Error> {
+    let hidden = Hidden::load(svc, &viewer(), ui).await?;
+    let now = svc.clock().now();
+    let Some(reader) = accounts_reader(svc, ui, headers).await else {
+        return Ok(app::AccountsData {
+            clients: Vec::new(),
+            alive_minutes: CLIENT_ALIVE_MINUTES,
+            reading_stale_minutes: READING_STALE_MINUTES,
+            sign_in_needed: true,
+        });
+    };
+    let mut clients: BTreeMap<String, app::AccountsClient> = BTreeMap::new();
+    for p in svc.list_projects(&reader, None, true).await? {
+        if hidden.has(&p.key) {
+            continue;
+        }
+        for c in svc.list_clients(&reader, &p.key).await? {
+            let Some(budget) = c.budget.as_ref() else {
+                continue;
+            };
+            clients
+                .entry(c.id.clone())
+                .or_insert_with(|| app::AccountsClient {
+                    subscriptions: budget
+                        .subscriptions
+                        .iter()
+                        .map(|s| account_row(s, c.alive, &hidden, now))
+                        .collect(),
+                    last_seen: ts::fmt(c.last_seen),
+                    last_seen_age: rel_age(now, c.last_seen),
+                    id: c.id.clone(),
+                    display: c.display.clone(),
+                    owner: c.owner.clone(),
+                    alive: c.alive,
+                });
+        }
+    }
+    let mut clients: Vec<app::AccountsClient> = clients.into_values().collect();
+    clients.sort_by(|a, b| (&a.display, &a.id).cmp(&(&b.display, &b.id)));
+    Ok(app::AccountsData {
+        clients,
+        alive_minutes: CLIENT_ALIVE_MINUTES,
+        reading_stale_minutes: READING_STALE_MINUTES,
+        sign_in_needed: false,
+    })
+}
+
+async fn accounts(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    headers: axum::http::HeaderMap,
+) -> Page {
+    let data = accounts_data(&svc, &ui, &headers)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("accounts.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
+}
+
+async fn accounts_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &accounts_data(&svc, &ui, &headers)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 

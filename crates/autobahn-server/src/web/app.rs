@@ -510,6 +510,85 @@ pub(super) struct LeadsClientProject {
     pub missing: Vec<String>,
 }
 
+/// `/accounts` and `/accounts.json` (AB-5349): each client's
+/// automatic-work budget per subscription, as it last registered it. Only
+/// the clients whose budget the viewer may read: with web sign-in, the
+/// signed-in person's own clients, or every client for an admin; without
+/// sign-in the UI reads as its admin viewer, as every page does.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct AccountsData {
+    /// By display.
+    pub clients: Vec<AccountsClient>,
+    /// A client is stale once unseen for this many minutes.
+    pub alive_minutes: i64,
+    /// A reading is stale once this many minutes old.
+    pub reading_stale_minutes: i64,
+    /// Web sign-in is configured and nobody is signed in: no budget shows.
+    pub sign_in_needed: bool,
+}
+
+/// One client on `/accounts`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct AccountsClient {
+    pub id: String,
+    /// The machine's name.
+    pub display: String,
+    /// The actor that registered it, `user/agent`.
+    pub owner: String,
+    /// Seen within `alive_minutes`.
+    pub alive: bool,
+    /// When it was last seen, formatted by `ts::fmt` (UTC).
+    pub last_seen: String,
+    /// `rel_age` of `last_seen`.
+    pub last_seen_age: String,
+    /// One per subscription, by name.
+    pub subscriptions: Vec<AccountRow>,
+}
+
+/// One subscription of a client on `/accounts`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct AccountRow {
+    /// The client.toml `[subscriptions.<name>]` key.
+    pub name: String,
+    pub vendor: String,
+    /// "running", "paused", "unlimited" or "unknown".
+    pub badge: String,
+    /// Why, in a few words: "ahead of pace", "share spent", "usage unread:
+    /// login expired".
+    pub reason: String,
+    /// The reading or the client is stale; `stale_reason` says which.
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+    /// The budget's state as the client sent it, e.g. "over_paced".
+    pub state: String,
+    /// `automatic_share` as a percentage.
+    pub share_percent: f64,
+    /// "linear" or "none".
+    pub pacing: String,
+    pub burn_window_hours: f64,
+    /// `burn_share` as a percentage.
+    pub burn_share_percent: f64,
+    /// "flat", "paced" or "burn", when a reading is in.
+    pub phase: Option<String>,
+    pub used_percent: Option<f64>,
+    pub allowed_percent: Option<f64>,
+    /// When the weekly window resets (RFC 3339), and `rel_age` of it.
+    pub resets_at: Option<String>,
+    pub resets_in: Option<String>,
+    /// When the reading was taken (RFC 3339), and `rel_age` of it.
+    pub read_at: Option<String>,
+    pub read_age: Option<String>,
+    /// The workers whose jobs bill it.
+    pub workers: Vec<String>,
+    /// Whether lead launches may run under it.
+    pub leads: bool,
+    /// The lead projects it may serve that the UI shows.
+    pub lead_projects: Vec<String>,
+}
+
 /// `/activity` and `/activity.json`: the catch-up feed for the last `hours`,
 /// newest first, over every project the UI shows or the one `?project=`
 /// names, then the recent memory activations.
@@ -1622,6 +1701,9 @@ mod tests {
             LeadsData::decl(&cfg),
             LeadsClient::decl(&cfg),
             LeadsClientProject::decl(&cfg),
+            AccountsData::decl(&cfg),
+            AccountsClient::decl(&cfg),
+            AccountRow::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
             WindowLink::decl(&cfg),

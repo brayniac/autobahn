@@ -4,7 +4,9 @@
 //! An autobahn-client service registers itself with `register_client`: its
 //! id (a uuid it keeps per state directory), display name, version,
 //! capability `tags`, display-only `facts` and the projects it may lead
-//! (`lead_projects`). A project's `lead.requires` lists tags; a client is
+//! (`lead_projects`), and optionally its automatic-work budget summary
+//! (`budget`, AB-5349), which only the client's owner and an admin read
+//! back. A project's `lead.requires` lists tags; a client is
 //! **capable** for the project when the project is in its `lead_projects`,
 //! it has every required tag and it is alive (seen within
 //! [`CLIENT_ALIVE_MINUTES`]). `lead_demand` with `client` moves the client's
@@ -29,6 +31,7 @@ use super::tasks::MINUTE_MS;
 use super::{EventScope, Service, new_id};
 use crate::error::{Error, Result};
 use crate::model::{Actor, INTAKE_TRUSTED, LeadSettings, ts};
+pub use autobahn_types::budget::BudgetReport;
 
 /// A client is alive while its `last_seen` is at most this old.
 pub const CLIENT_ALIVE_MINUTES: i64 = 5;
@@ -120,6 +123,13 @@ pub struct NewClientRegistration {
     /// Replaces the registered list.
     #[serde(default)]
     pub lead_projects: Vec<String>,
+    /// The automatic-work budget of each `[subscriptions]` entry of
+    /// client.toml (AB-5349): config keys, shares, percentages and the
+    /// standing, never a token, path or account name. Replaces the stored
+    /// one; omitted clears it. Returned by list_clients only to the
+    /// client's owner and to an admin.
+    #[serde(default)]
+    pub budget: Option<BudgetReport>,
 }
 
 /// A registered client.
@@ -147,6 +157,11 @@ pub struct ClientInfo {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub registered_at: i64,
+    /// Its budget summary as last registered (AB-5349). Only for the
+    /// client's owner (any actor of the same person) and an admin; absent
+    /// for everyone else, and when the client sent none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetReport>,
 }
 
 /// Whether a client can lead a project, for `lead_demand` and `claim_lead`.
@@ -204,6 +219,7 @@ struct ClientRow {
     tags: String,
     facts: String,
     lead_projects: String,
+    budget: Option<String>,
     first_seen: i64,
     last_seen: i64,
     registered_at: i64,
@@ -225,7 +241,7 @@ impl ClientRow {
 
 const CLIENT_SELECT: &str = "SELECT c.id, an.display AS owner, \
     a.user_id AS owner_user, c.display, c.version, c.tags, c.facts, c.lead_projects, \
-    c.first_seen, c.last_seen, c.registered_at \
+    c.budget, c.first_seen, c.last_seen, c.registered_at \
     FROM clients c JOIN actors a ON a.id = c.actor_id \
     JOIN actor_names an ON an.id = c.actor_id";
 
@@ -416,7 +432,7 @@ pub(crate) fn check_text(what: &str, s: &str, max: usize) -> Result<String> {
 
 impl Service {
     /// Register (or re-register) client `client` as `actor`: upsert its
-    /// display, version, tags, facts and lead projects, and move
+    /// display, version, tags, facts, lead projects and budget, and move
     /// `last_seen`. A client id registered by another actor is refused.
     pub async fn register_client(
         &self,
@@ -449,6 +465,13 @@ impl Service {
                 r.lead_projects.len()
             )));
         }
+        let budget = match &r.budget {
+            Some(b) => {
+                b.validate().map_err(Error::Invalid)?;
+                Some(serde_json::to_string(b).expect("a budget report serializes"))
+            }
+            None => None,
+        };
         let mut tx = self.write_tx().await?;
         let mut project_ids: Vec<String> = Vec::new();
         for key in &r.lead_projects {
@@ -470,10 +493,11 @@ impl Service {
         let now = self.clock.now();
         sqlx::query(
             "INSERT INTO clients (id, actor_id, display, version, tags, facts, lead_projects, \
-             first_seen, last_seen, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             budget, first_seen, last_seen, registered_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (id) DO UPDATE SET display = excluded.display, \
              version = excluded.version, tags = excluded.tags, facts = excluded.facts, \
-             lead_projects = excluded.lead_projects, \
+             lead_projects = excluded.lead_projects, budget = excluded.budget, \
              last_seen = MAX(clients.last_seen, excluded.last_seen), \
              registered_at = excluded.registered_at",
         )
@@ -484,6 +508,7 @@ impl Service {
         .bind(serde_json::to_string(&tags).expect("a list of strings serializes"))
         .bind(&facts)
         .bind(serde_json::to_string(&project_ids).expect("a list of strings serializes"))
+        .bind(&budget)
         .bind(now)
         .bind(now)
         .bind(now)
@@ -519,7 +544,15 @@ impl Service {
         }
         let alive = row.alive(now);
         let tags = row.tags();
+        // A subscription's name and usage are its owner's business: a
+        // reader who shares a project with the client sees the client, not
+        // its budget (AB-5349).
+        let budget = (reader.is_admin || reader.user_id == row.owner_user)
+            .then(|| row.budget.as_deref())
+            .flatten()
+            .and_then(|b| serde_json::from_str(b).ok());
         Ok(ClientInfo {
+            budget,
             facts: serde_json::from_str(&row.facts).unwrap_or_default(),
             id: row.id,
             owner: row.owner,
@@ -535,7 +568,8 @@ impl Service {
     }
 
     /// The clients that may lead `project`, by display: visible to anyone
-    /// who can see the project.
+    /// who can see the project, each with its budget summary only for the
+    /// client's owner and an admin.
     pub async fn list_clients(&self, actor: &Actor, project: &str) -> Result<Vec<ClientInfo>> {
         let p = self.resolve_project(actor, project).await?;
         let now = self.clock.now();

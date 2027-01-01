@@ -114,6 +114,7 @@
 
   <section class="clients">
     <h2>Clients</h2>
+    <p><a href="/accounts">Accounts</a>: budgets and quota per client</p>
     {#if data.clients.length === 0}
       <p class="muted">None.</p>
     {:else}

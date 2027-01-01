@@ -6504,6 +6504,7 @@ async fn leads_page_groups_projects_by_state_and_lists_clients() {
         tags: tags.iter().map(|t| t.to_string()).collect(),
         facts: serde_json::json!({"cores": 24}).as_object().cloned(),
         lead_projects: projects.iter().map(|p| p.to_string()).collect(),
+        budget: None,
     };
     w.svc
         .register_client(
@@ -6652,6 +6653,7 @@ async fn project_page_lists_clients_with_facts_and_inbox_lists_alerts() {
         tags: tags.iter().map(|t| t.to_string()).collect(),
         facts: facts.as_object().cloned(),
         lead_projects: vec!["WEB".into()],
+        budget: None,
     };
     w.svc
         .register_client(

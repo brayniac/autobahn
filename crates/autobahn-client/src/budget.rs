@@ -265,6 +265,10 @@ struct Cached {
 
 struct Inner {
     cache: Mutex<HashMap<String, Cached>>,
+    /// Why the last fetch of each subscription failed, while it did; a
+    /// fetch that works removes it. Read by the budget summary the client
+    /// registers (AB-5349), which sends the reason, never the error.
+    failures: Mutex<HashMap<String, Unread>>,
     fake: Option<FakeUsage>,
     /// The keychain [`token_for`] reads beside or instead of the
     /// credentials file: the macOS keychain on macOS, none elsewhere, or a
@@ -291,6 +295,7 @@ impl Budget {
     pub fn with_fake(fake: Option<FakeUsage>) -> Self {
         Budget(Arc::new(Inner {
             cache: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             fake,
             keychain: platform_keychain(),
         }))
@@ -301,6 +306,7 @@ impl Budget {
     pub fn with_keychain(keychain: Option<KeychainFn>) -> Self {
         Budget(Arc::new(Inner {
             cache: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             fake: None,
             keychain,
         }))
@@ -309,9 +315,49 @@ impl Budget {
     /// What the budget says about launching automatic work billed to
     /// subscription `name` at `now_ms`.
     pub async fn standing(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Standing {
+        self.standing_with(name, sub, now_ms, true).await
+    }
+
+    /// [`Self::standing`] from what is cached, never reading the provider:
+    /// for the budget summary of a subscription this round did not read
+    /// (AB-5349). With nothing cached it is [`Standing::Unknown`], and
+    /// [`Self::last_failure`] says [`Unread::NotRead`].
+    pub(crate) async fn standing_cached(
+        &self,
+        name: &str,
+        sub: &SubscriptionConfig,
+        now_ms: i64,
+    ) -> Standing {
+        self.standing_with(name, sub, now_ms, false).await
+    }
+
+    /// The last reading cached for `name` and when it was fetched, whether
+    /// or not it still serves. Reads nothing.
+    pub(crate) fn cached(&self, name: &str) -> Option<(Reading, i64)> {
+        let cache = self.0.cache.lock().unwrap();
+        cache.get(name).map(|c| (c.reading.clone(), c.fetched_ms))
+    }
+
+    /// Why the last fetch for `name` failed, when it did; `NotRead` when
+    /// nothing has fetched it yet and nothing is cached.
+    pub(crate) fn last_failure(&self, name: &str) -> Option<Unread> {
+        if let Some(u) = self.0.failures.lock().unwrap().get(name) {
+            return Some(*u);
+        }
+        let cached = self.0.cache.lock().unwrap().contains_key(name);
+        (!cached).then_some(Unread::NotRead)
+    }
+
+    async fn standing_with(
+        &self,
+        name: &str,
+        sub: &SubscriptionConfig,
+        now_ms: i64,
+        fetch: bool,
+    ) -> Standing {
         let share = sub.automatic_share();
         if share >= 1.0 {
-            return self.whole_share(name, sub, now_ms).await;
+            return self.whole_share(name, sub, now_ms, fetch).await;
         }
         if share <= 0.0 {
             return Standing::Over {
@@ -336,7 +382,7 @@ impl Budget {
                 ),
             };
         }
-        let r = match self.reading(name, sub, now_ms).await {
+        let r = match self.reading(name, sub, now_ms, fetch).await {
             Ok(r) => r,
             Err(e) => {
                 return Standing::Unknown {
@@ -413,11 +459,17 @@ impl Budget {
     /// as for any other share. A read that fails or a stale reading fails
     /// open, as a share of 1 did before, and says why; a vendor with no
     /// usage reader is never paused.
-    async fn whole_share(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Standing {
+    async fn whole_share(
+        &self,
+        name: &str,
+        sub: &SubscriptionConfig,
+        now_ms: i64,
+        fetch: bool,
+    ) -> Standing {
         if sub.vendor() != crate::config::DEFAULT_VENDOR {
             return Standing::Ungated;
         }
-        let r = match self.current_reading(name, sub, now_ms).await {
+        let r = match self.current_reading(name, sub, now_ms, fetch).await {
             Ok(r) => r,
             Err(e) => {
                 return Standing::Unlimited {
@@ -454,8 +506,9 @@ impl Budget {
         name: &str,
         sub: &SubscriptionConfig,
         now_ms: i64,
+        fetch: bool,
     ) -> Result<Reading> {
-        let r = self.reading(name, sub, now_ms).await?;
+        let r = self.reading(name, sub, now_ms, fetch).await?;
         // The same words as a fractional share's.
         allowance(sub, r.resets_at_ms, now_ms).map_err(anyhow::Error::msg)?;
         Ok(r)
@@ -475,7 +528,7 @@ impl Budget {
         if sub.vendor() != crate::config::DEFAULT_VENDOR {
             bail!("vendor {:?} has no usage reader", sub.vendor());
         }
-        let r = self.current_reading(name, sub, now_ms).await?;
+        let r = self.current_reading(name, sub, now_ms, true).await?;
         let cache = self.0.cache.lock().unwrap();
         let fresh = |c: &Cached| now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64;
         if !cache.get(name).is_some_and(fresh) {
@@ -487,8 +540,16 @@ impl Budget {
     /// A reading for `name`: the cache while it is fresh and its window has
     /// not reset, else a fetch. When a fetch fails, the last reading of the
     /// current window still serves: until its reset, or for [`UNDATED_TTL`]
-    /// when it names none.
-    async fn reading(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
+    /// when it names none. Without `fetch`, the last reading of the current
+    /// window serves however old, and with none it is an error: nothing is
+    /// read.
+    async fn reading(
+        &self,
+        name: &str,
+        sub: &SubscriptionConfig,
+        now_ms: i64,
+        fetch: bool,
+    ) -> Result<Reading> {
         let current = |c: &Cached| match c.reading.resets_at_ms {
             Some(t) => now_ms < t,
             None => now_ms - c.fetched_ms < UNDATED_TTL.as_millis() as i64,
@@ -496,16 +557,26 @@ impl Budget {
         {
             let cache = self.0.cache.lock().unwrap();
             if let Some(c) = cache.get(name)
-                && now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64
+                && (!fetch || now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64)
                 && current(c)
             {
                 return Ok(c.reading.clone());
             }
         }
+        if !fetch {
+            bail!("no current reading of subscription {name} is cached");
+        }
         let fetched = match &self.0.fake {
             Some(f) => (f.0)(name, sub),
             None => fetch(sub, self.0.keychain.as_ref(), now_ms).await,
         };
+        {
+            let mut failures = self.0.failures.lock().unwrap();
+            match &fetched {
+                Ok(_) => failures.remove(name),
+                Err(e) => failures.insert(name.to_string(), unread_of(e)),
+            };
+        }
         let mut cache = self.0.cache.lock().unwrap();
         match fetched {
             Ok(reading) => {
@@ -561,7 +632,8 @@ async fn fetch(
             )
         })
         .await
-        .context("the credentials lookup stopped")??
+        .context("the credentials lookup stopped")?
+        .map_err(login_error)?
     };
     let url = sub.usage_url.as_deref().unwrap_or(USAGE_URL);
     // The parse requires https (or loopback) for a custom usage_url; a
@@ -577,9 +649,14 @@ async fn fetch(
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
-        .with_context(|| format!("GET {url}"))?;
+        .with_context(|| format!("GET {url}"))
+        .map_err(|e| tag(Unread::NoAnswer, e))?;
     let status = resp.status();
-    let body = resp.text().await.with_context(|| format!("GET {url}"))?;
+    let body = resp
+        .text()
+        .await
+        .with_context(|| format!("GET {url}"))
+        .map_err(|e| tag(Unread::NoAnswer, e))?;
     if !status.is_success() {
         let refused = if status.as_u16() == 401 {
             format!(
@@ -589,7 +666,15 @@ async fn fetch(
         } else {
             String::new()
         };
-        bail!("GET {url} returned {status}{refused}");
+        let why = if status.as_u16() == 401 {
+            Unread::Expired
+        } else {
+            Unread::NoAnswer
+        };
+        return Err(tag(
+            why,
+            anyhow::anyhow!("GET {url} returned {status}{refused}"),
+        ));
     }
     let v: Value = serde_json::from_str(&body).with_context(|| format!("GET {url}: not JSON"))?;
     let mut r = parse_usage(&v).with_context(|| format!("GET {url}"))?;
@@ -653,9 +738,10 @@ fn token_for(
             let text = file_text.expect("a missing file without a keychain errors above");
             return match token_in(&text, &file_source, now_ms) {
                 Ok((token, _)) => Ok((token, file_source)),
-                Err(e) if e.is::<Expired>() => {
-                    Err(anyhow::anyhow!("{e} (an interactive session refreshes it)"))
-                }
+                Err(e) if e.is::<Expired>() => Err(tag(
+                    Unread::Expired,
+                    anyhow::anyhow!("{e} (an interactive session refreshes it)"),
+                )),
                 Err(e) => Err(e),
             };
         }
@@ -692,12 +778,15 @@ fn token_for(
                 "reading {}: no such file, and {item_source} could not be read",
                 path.display()
             ))),
-            Item::Missing => bail!(
-                "reading {}: no such file, and the macOS keychain has no item {service:?} \
-                 (set keychain_service on the subscription if Claude Code named it \
-                 otherwise)",
-                path.display()
-            ),
+            Item::Missing => Err(tag(
+                Unread::NotSignedIn,
+                anyhow::anyhow!(
+                    "reading {}: no such file, and the macOS keychain has no item \
+                     {service:?} (set keychain_service on the subscription if Claude Code \
+                     named it otherwise)",
+                    path.display()
+                ),
+            )),
         };
     };
     let from_file = token_in(&file_text, &file_source, now_ms);
@@ -723,21 +812,27 @@ fn token_for(
             );
             Ok((k, item_source))
         }
-        (Err(fe), Item::Bad(ke)) => bail!(
-            "neither {file_source} nor {item_source} holds an unexpired token: {fe:#}; \
-             {ke:#} (an interactive session in the profile refreshes its login, which on \
-             macOS the CLI keeps in the keychain item; a file it no longer writes is stale \
-             and can be removed)"
-        ),
+        (Err(fe), Item::Bad(ke)) => Err(tag(
+            expired_or_unreadable(&[&fe, &ke]),
+            anyhow::anyhow!(
+                "neither {file_source} nor {item_source} holds an unexpired token: {fe:#}; \
+                 {ke:#} (an interactive session in the profile refreshes its login, which \
+                 on macOS the CLI keeps in the keychain item; a file it no longer writes is \
+                 stale and can be removed)"
+            ),
+        )),
         (Err(fe), Item::Unreadable(ke)) => bail!(
             "{fe:#}, and {item_source} could not be read: {ke:#} (if the CLI keeps the \
              profile's login there, the file is stale and can be removed)"
         ),
-        (Err(fe), Item::Missing) => bail!(
-            "{fe:#}, and the macOS keychain has no item {service:?} (an interactive session \
-             in the profile refreshes the file; set keychain_service on the subscription if \
-             Claude Code named the item otherwise)"
-        ),
+        (Err(fe), Item::Missing) => Err(tag(
+            expired_or_unreadable(&[&fe]),
+            anyhow::anyhow!(
+                "{fe:#}, and the macOS keychain has no item {service:?} (an interactive \
+                 session in the profile refreshes the file; set keychain_service on the \
+                 subscription if Claude Code named the item otherwise)"
+            ),
+        )),
     }
 }
 
@@ -860,6 +955,69 @@ pub(crate) fn output_within(
         stdout: rest(out)?,
         stderr: rest(err)?,
     })
+}
+
+pub use autobahn_types::budget::Unread;
+
+/// An error that carries why a usage read failed, as a fixed [`Unread`]
+/// reason (AB-5349). It prints as the error it wraps, whole, so the notice
+/// text is unchanged.
+#[derive(Debug)]
+struct Tagged {
+    why: Unread,
+    inner: anyhow::Error,
+}
+
+impl std::fmt::Display for Tagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.inner)
+    }
+}
+
+impl std::error::Error for Tagged {}
+
+fn tag(why: Unread, inner: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Tagged { why, inner })
+}
+
+/// Why a usage read failed with `e`: the [`Tagged`] reason in its chain,
+/// else the provider gave no usable answer (a test's fake included).
+pub(crate) fn unread_of(e: &anyhow::Error) -> Unread {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<Tagged>())
+        .map(|t| t.why)
+        .unwrap_or(Unread::NoAnswer)
+}
+
+fn is_expired(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Expired>())
+}
+
+fn expired_or_unreadable(errs: &[&anyhow::Error]) -> Unread {
+    if errs.iter().any(|e| is_expired(e)) {
+        Unread::Expired
+    } else {
+        Unread::Unreadable
+    }
+}
+
+/// [`token_for`]'s error, tagged: a reason it already carries, an expired
+/// token, a missing file (no login), else an unreadable login.
+fn login_error(e: anyhow::Error) -> anyhow::Error {
+    if e.chain().any(|c| c.is::<Tagged>()) {
+        return e;
+    }
+    let why = if is_expired(&e) {
+        Unread::Expired
+    } else if e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        Unread::NotSignedIn
+    } else {
+        Unread::Unreadable
+    };
+    tag(why, e)
 }
 
 /// An expired access token, as [`token_in`] reports it.

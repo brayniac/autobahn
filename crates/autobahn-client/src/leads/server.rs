@@ -170,6 +170,10 @@ pub struct Registration {
     pub tags: Vec<String>,
     pub facts: serde_json::Map<String, Value>,
     pub lead_projects: Vec<String>,
+    /// The budget summary (AB-5349); left out when the client has no
+    /// `[subscriptions]`. A server from before it ignores the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<autobahn_types::budget::BudgetReport>,
 }
 
 /// The owner question the client asks when a project's lead keeps dying.

@@ -1515,7 +1515,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Register this autobahn-client (or re-register it) so automatic leads start only where they can run: client is its id, display its machine name, version its version, tags its capability tags (os:macos, os:linux, arch:aarch64, arch:x86_64, worker:<name>, isolated:<name>, label:<x>), facts a JSON object shown beside the tags and never matched (e.g. {\"cores\": 24, \"mem_gb\": 128}), lead_projects the keys of the projects it may lead. Upserts the row and moves last_seen; tags, facts and lead_projects replace the stored ones. Refused when another actor registered that client id, or a project key is unknown. lead_demand with client keeps the client alive (seen within 5 minutes); a client unseen for 30 days is deleted."
+        description = "Register this autobahn-client (or re-register it) so automatic leads start only where they can run: client is its id, display its machine name, version its version, tags its capability tags (os:macos, os:linux, arch:aarch64, arch:x86_64, worker:<name>, isolated:<name>, label:<x>), facts a JSON object shown beside the tags and never matched (e.g. {\"cores\": 24, \"mem_gb\": 128}), lead_projects the keys of the projects it may lead, budget (optional) the automatic-work budget of each client.toml subscription: config keys, shares, percentages and the standing, never a token, path or account name. Upserts the row and moves last_seen; tags, facts, lead_projects and budget replace the stored ones. Refused when another actor registered that client id, or a project key is unknown. lead_demand with client keeps the client alive (seen within 5 minutes); a client unseen for 30 days is deleted."
     )]
     async fn register_client(
         &self,
@@ -1530,7 +1530,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "The autobahn-clients that may lead a project (it is in their lead_projects): id, owner, display, version, tags, facts, lead_projects, alive (seen within 5 minutes), first_seen, last_seen, registered_at."
+        description = "The autobahn-clients that may lead a project (it is in their lead_projects): id, owner, display, version, tags, facts, lead_projects, alive (seen within 5 minutes), first_seen, last_seen, registered_at, and budget (the client's last reported automatic-work budget per subscription: share, pacing, burn window, state, phase, used and allowed percent, resets_at, read_at, unread reason, the workers and lead projects it serves) only for the client's owner and an admin."
     )]
     async fn list_clients(
         &self,

@@ -15,6 +15,7 @@
 //! predecessor launched, and after a reboot classifies the ones that are
 //! gone.
 
+pub mod accounts;
 pub mod cli;
 pub mod decide;
 pub mod preflight;
@@ -920,6 +921,9 @@ pub struct Loop<S, M, C> {
     reserved: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
+    /// The budget summary last registered (AB-5349), its `at` aside: a
+    /// summary that differs from it registers again.
+    registered_budget: Option<autobahn_types::budget::BudgetReport>,
     tmux_ok: Option<bool>,
     was_enabled: bool,
     warned_unknown: HashSet<String>,
@@ -989,6 +993,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             reserved: HashMap::new(),
             screens: HashMap::new(),
             registered: None,
+            registered_budget: None,
             tmux_ok: None,
             was_enabled: false,
             warned_unknown: HashSet::new(),
@@ -1039,8 +1044,6 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         set_notice(&self.state_dir, "", "socket", sock_msg.as_deref(), now);
         refusal = refusal.or(sock_msg);
 
-        self.register(cfg, now).await;
-
         // The automatic-work budget (AB-2514): at or past the allowance of
         // every `[leads]` subscription that applies to the lead command
         // (those of its vendor and those with no vendor), or with none
@@ -1057,6 +1060,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         for p in &standings {
             record_budget(&self.state_dir, &p.name, &p.standing, now);
         }
+        // Registered after the budget is read, so the summary it carries
+        // is this round's readings and reads nothing more (AB-5349).
+        let report = accounts::report(cfg, &self.budget, &standings, now).await;
+        self.register(cfg, report, now).await;
         let mut routes: HashMap<String, Route> = HashMap::new();
 
         // Demand: each enabled project, and each project with a session on
@@ -1668,7 +1675,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         Some(logins)
     }
 
-    async fn register(&mut self, cfg: &Config, now: i64) {
+    /// `register_client` when the tags, the lead projects or the budget
+    /// summary changed, or [`REGISTER_EVERY`] passed.
+    async fn register(
+        &mut self,
+        cfg: &Config,
+        budget: Option<autobahn_types::budget::BudgetReport>,
+        now: i64,
+    ) {
         let tags = registry::tags(cfg);
         let projects: Vec<String> = cfg
             .leads
@@ -1682,10 +1696,16 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 .registered
                 .as_ref()
                 .is_some_and(|(_, p, _)| !p.is_empty());
+        let same_budget = |a: Option<&autobahn_types::budget::BudgetReport>| {
+            a.map(|r| &r.subscriptions) == budget.as_ref().map(|r| &r.subscriptions)
+        };
         let due = match &self.registered {
             None => true,
             Some((t, p, at)) => {
-                *t != tags || *p != projects || now - at >= REGISTER_EVERY.as_millis() as i64
+                *t != tags
+                    || *p != projects
+                    || !same_budget(self.registered_budget.as_ref())
+                    || now - at >= REGISTER_EVERY.as_millis() as i64
             }
         };
         if !wanted || !due {
@@ -1698,9 +1718,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             tags: tags.clone(),
             facts: registry::facts(),
             lead_projects: projects.clone(),
+            budget: budget.clone(),
         };
         match self.server.register(&r).await {
-            Ok(()) => self.registered = Some((tags, projects, now)),
+            Ok(()) => {
+                self.registered = Some((tags, projects, now));
+                self.registered_budget = budget;
+            }
             Err(e) => tracing::warn!("leads: register_client failed: {e:#}"),
         }
     }

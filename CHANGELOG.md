@@ -7,6 +7,36 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server, autobahn-client: an Accounts page, `/accounts` (and
+  `/accounts.json`), linked from `/leads`, shows each client's
+  subscriptions with their thresholds and quota standing (AB-5349): a state
+  badge (running, paused, unlimited, unknown) and its reason, a bar of used
+  against allowed against 100%, the share, pacing and phase, the burn
+  window, the reset and the reading's age, and the workers and lead
+  projects that route to it. A row whose client has not been seen for 5
+  minutes, whose window has reset since the reading, or whose reading is
+  over 15 minutes old is marked stale. The client's leads round sends the
+  summary in `register_client` as `budget`, built from the budget reading
+  the round already made and the dispatcher's cache, and registers again
+  when it changes; it reads no usage for it. It carries config keys,
+  shares and percentages only, never a token, a credentials or profile
+  path, an account email or an error's text: why a usage is not read is a
+  fixed reason (`not_signed_in`, `expired`, `unreadable`, `no_answer`,
+  `no_reader`, `not_read`). The server validates it (at most 32
+  subscriptions, 32 KiB) and `list_clients` returns it only to the
+  client's owner and to an admin; for anyone else the field is absent.
+  With web sign-in, `/accounts` shows only the signed-in person's clients,
+  or all to an admin. An older server ignores the field and an older
+  client sends none. Migration 0040 adds `clients.budget`. To go back,
+  stop the service, then run on the database as root with sqlite3 and
+  install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE clients DROP COLUMN budget;
+  DELETE FROM _sqlx_migrations WHERE version = 40;
+  COMMIT;
+  ```
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
