@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-4046
@@ -50,7 +50,11 @@ Linked from the nav; hides what `/` hides (`--ui-exclude-project`).
   canceled task, a label-only task, a blocked-on-person and a blocked task,
   and 22 tasks in review for the cap), `the_fleet_pipeline_leaves_out_hidden_projects`
   and `the_fleet_pipeline_reads_days_leniently_and_is_in_the_nav`;
-  `web/test/pipeline.test.ts`.
+  `web/test/pipeline.test.ts`. `tests/web.rs` adds `/pipeline` to
+  `PAGES` (Host check, CSP, no writes, theme link) and `/pipeline` and
+  `/pipeline.json` to `an_exclusion_survives_a_project_rename`. Two view
+  switch tests of `web/test/project.test.ts` read `<main>`, since the nav
+  now has a "Pipeline" link too.
 - `docs/pipeline.md` section 4, the route tables of `docs/design.md` and
   `README.md`.
 
@@ -79,8 +83,9 @@ Linked from the nav; hides what `/` hides (`--ui-exclude-project`).
 - **Calling `pipeline_section` per project.** It pages through
   `search_tasks_page` (with `body` and `acceptance`) and reads the open
   questions once per project: N projects, N times the reads, which the
-  task asks to replace with one query. Reopen never; the project page
-  could instead move onto `pipeline_tasks` (see "Left to do").
+  task asks to replace with one query. Reopen if the two pages' counts
+  ever need logic `in_stage` cannot share; the project page can instead
+  move onto `pipeline_tasks` (see "Left to do").
 
 ## Left to do
 
@@ -89,6 +94,14 @@ Linked from the nav; hides what `/` hides (`--ui-exclude-project`).
   `?ws=` filter there; not done here to keep this change to the new page.
 
 ## How to verify
+
+Results on the branch (2027-01-01): `cargo test --locked -p autobahn-server`
+passed, 957 tests in 44 binaries with 0 failed; `bash scripts/ci-web.sh`
+passed after the `project.test.ts` fix, with 326 vitest tests and web-dist
+matching the source. Mutation check: with the closed-task clause of
+`pipeline_tasks` disabled (`OR 0 AND EXISTS ...`),
+`the_fleet_pipeline_counts_match_the_project_pipelines` fails (WEB's
+needs-you is 2 on `/pipeline` and 3 on `/p/WEB`).
 
 ```sh
 cargo test --locked -p autobahn-server --test web_pipeline
