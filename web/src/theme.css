@@ -255,6 +255,19 @@ th.n {
 .muted {
   color: var(--muted);
 }
+/* Accept and Decline of a proposed task (AB-5906), on the inbox and on the
+   askama task page, which links only this stylesheet. */
+.intake fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0 0 var(--space-2);
+}
+.intake label {
+  margin-right: var(--space-2);
+}
+.intake .excerpt {
+  overflow-wrap: anywhere;
+}
 /* The board's state columns: five side by side when there is room, fewer
    per row as the page narrows, one per row on a phone. With five columns
    and room for five, auto-fit gives the same layout as a fixed five. */

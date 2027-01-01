@@ -7,13 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: the credentials task's action (AB-4449). When the
-  server refuses the ask, for example on a task someone closed by hand, the
-  client drops the task and opens another, or reuses the open task of the
-  same title, the next round; a refused token keeps it. When the login
-  passes and withdrawing the action gets no answer, the task stays open
-  until a later round withdraws it, so no action is left open on a done
-  task; a withdrawal the server refuses still lets the task close.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
@@ -42,6 +35,33 @@ package when that version is new.
   `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
   job claimed from `backlog` goes to `ready` after the break and after a
   failed worker; only a job that never started returns it to `backlog`.
+- autobahn-server: Accept and Decline of a proposed task from the web UI
+  (AB-5906), on each proposed task of `/inbox` and on the task's own page,
+  for a signed-in person whose actor has `can_accept` and is not held.
+  Accept takes a target state (`backlog` or `ready`) and an optional
+  priority; Decline takes a one-line reason, recorded as a `progress` note
+  just before the decline, as a lead's `log_progress` and `update_task`
+  record it. Both send the `updated_at` the page read; a task that changed
+  since is refused with a 409 that carries the task as it is now, which the
+  page shows. New routes `POST /api/tasks/{ref}/accept` and `/decline`
+  take only a web sign-in session; every bearer token (a person's, an
+  agent's, an answer token, a role's or a job's) gets 403 there. They call
+  `Service::accept_task` and `Service::update_task`, the MCP tools' own
+  functions; `update_task` gains `TaskPatch::decline`, which refuses a task
+  that is not proposed or changed since it was read. The reason is at most
+  500 characters, with no control characters or line separators. A task in
+  a project the UI hides is answered as a missing one; a research flag (the
+  `research-flag` label) and a task already done or canceled are refused,
+  and their pages show no controls. `inbox.json` gains `auth.can_accept`,
+  `items[].updated_at` and `items[].research_flag`. The task page links its
+  first script, `web/src/task-intake.ts`.
+- autobahn-client: the credentials task's action (AB-4449). When the
+  server refuses the ask, for example on a task someone closed by hand, the
+  client drops the task and opens another, or reuses the open task of the
+  same title, the next round; a refused token keeps it. When the login
+  passes and withdrawing the action gets no answer, the task stays open
+  until a later round withdraws it, so no action is left open on a done
+  task; a withdrawal the server refuses still lets the task close.
 - autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
   job through one helper, `wait_job`, with one limit of 600 s instead of
   30 to 300 s per test; it returns as soon as the job ends. A sandboxed
