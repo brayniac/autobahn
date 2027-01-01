@@ -64,6 +64,19 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 37;
   COMMIT;
   ```
+- autobahn-client: the job-tree check covers what git follows from a linked
+  worktree's registered git directory (AB-5865). `git::job_tree_git_dir`
+  requires its `commondir` to name the shared repository and refuses a
+  symlink, a hard link, a FIFO or a device in it (`.lock` names aside;
+  `modules` is not walked), and a reftable `tables.list` that names a table
+  outside its directory. A `HEAD` symlink that `core.preferSymlinkRefs` made
+  and the socket of git's fsmonitor daemon pass. Every site that runs git in
+  an unsandboxed job's tree gets it. `complete` runs `git worktree remove
+  --force` after its own status in the checked directories, so git runs no
+  second, unpinned status in the tree. A clean tree with a submodule checked
+  out is still kept, also when the submodule's path is not UTF-8, with the
+  warning "... which removing the worktree would remove". gc finds changes in
+  a submodule at such a path too.
 - autobahn-server, autobahn-client: the dispatch prompt says when an
   earlier attempt was rejected, and `search_knowledge` hits carry the
   attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,

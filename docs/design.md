@@ -3771,9 +3771,11 @@ models.
 - Job worktrees: a worktree under `<state_dir>/jobs/` whose branch is
   `task/<ref>` or `task/<ref>-<suffix>` (dispatch names a job's branch
   `task/<ref>` unless that name is taken) is removed with
-  `git worktree remove` (no `--force`) when `git status` shows no
-  uncommitted or untracked files. Ignored files are not checked and go with
-  the worktree. Otherwise the worktree is kept and a warning names it.
+  `git worktree remove --force` when the client's own `git status`, in the
+  checked directories ("Git outside the sandbox"), shows no uncommitted or
+  untracked files and no submodule is checked out in it. Ignored files are
+  not checked and go with the worktree. Otherwise the worktree is kept and a
+  warning names it.
   `complete_task` refuses a task leased by another holder and `claim_task`
   refuses a done task, so a running job cannot be working on the task. The
   remaining window is a supervisor that has released the task and is still
@@ -4936,14 +4938,21 @@ The worktree path must not be a symlink. `.git` must be either a sandboxed
 job's own clone (a directory with no `commondir`, accepted only when the job's
 spec has a sandbox) or a linked worktree of the shared repository whose
 `gitdir:` line, read as git reads it, names a directory in
-`<common>/worktrees` that names it back. git then runs with `GIT_DIR`,
-`GIT_WORK_TREE` and `GIT_COMMON_DIR` set to the checked directories
-(`Repo::open_checked_job_tree`), so it does not read `.git` or `core.worktree`
-again, and, for a sandboxed job, every local command (the open's own
-`core.sshCommand` read too) runs under the job's sandbox. The supervisor's
-sites go through `git::open_job_tree_of`, which takes the shared repository's
-common directory from `repo_root` in the spec: the finish commit, the
-side-branch commit, the attempt diff, and the progress watcher's and
+`<common>/worktrees` that names it back. That registered directory's
+`commondir` must name the shared repository, and the directory must hold no
+symlink, hard link, FIFO or device. The exceptions: a `HEAD` symlink whose
+text is a branch's full name, as `core.preferSymlinkRefs` makes it, passes;
+so does a Unix socket, as git's fsmonitor daemon binds one there, and
+job-tree git does not connect to it; names ending in `.lock` are not
+checked; and `modules` is not walked. With the reftable format, its
+`reftable/tables.list` must name only files beside it (AB-5865). git then
+runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to the checked
+directories (`Repo::open_checked_job_tree`), so it does not read `.git` or
+`core.worktree` again, and, for a sandboxed job, every local command (the
+open's own `core.sshCommand` read too) runs under the job's sandbox. The
+supervisor's sites go through `git::open_job_tree_of`, which takes the shared
+repository's common directory from `repo_root` in the spec: the finish commit,
+the side-branch commit, the attempt diff, and the progress watcher's and
 recovery's `HEAD` reads (AB-4850). gc (`gc::open_worktree`), `complete`
 (`registered_job_tree`) and branch cleanup (`git::detach_job_head`) make the
 same check through their own entry points. S9 removes `index.lock` from the
