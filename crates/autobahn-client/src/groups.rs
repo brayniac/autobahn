@@ -178,6 +178,11 @@ pub struct GroupFile {
     /// that slot since: they do not clear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_add: Option<PendingAdd>,
+    /// The warning that the handoff's commit, the group's base, is on no
+    /// branch of its repository (AB-4705), shown by `group_view` and on
+    /// each of its jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed: Option<String>,
     /// Fields a newer client wrote, kept across an update by this one.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -738,7 +743,22 @@ impl Dispatcher {
             ])
             .await
         };
-        let default_base = full(&chosen.rev).await?;
+        // A handoff commit that is not in the checkout does not resolve. A
+        // group that would start from it is refused first, with the reason;
+        // one with its own `base` does not need it, so it is just not that
+        // base (AB-4705).
+        if args.base.is_none()
+            && let Some(r) = &chosen.unpushed_refusal
+        {
+            bail!("{r}");
+        }
+        let default_base = match full(&chosen.rev).await {
+            Ok(c) => c,
+            Err(_) if args.base.is_some() && chosen.unpushed_refusal.is_some() => {
+                chosen.rev.clone()
+            }
+            Err(e) => return Err(e),
+        };
         let base = match &args.base {
             None => default_base.clone(),
             Some(b) => {
@@ -754,6 +774,12 @@ impl Dispatcher {
                 "base {base} differs from the commit of {task}'s latest handoff ({default_base}), \
                  and the prompt would carry that handoff; pass handoff: \"none\""
             );
+        }
+        // Only a group that starts from the handoff's commit pushes its
+        // history; one whose `base` is another commit does not (AB-4705).
+        let from_handoff = base == default_base;
+        if from_handoff && let Some(r) = &chosen.unpushed_refusal {
+            bail!("{r}");
         }
         let carried = match args.handoff {
             HandoffChoice::Latest => handoff.as_ref(),
@@ -881,6 +907,15 @@ impl Dispatcher {
                 crate::shared_state::MAX_JOB_BRANCH_LEN
             );
         }
+        // Kept in the group file, so that `group_view` (and so this result)
+        // and each of its jobs show it.
+        let unpushed = chosen.unpushed.as_ref().filter(|_| from_handoff).map(|u| {
+            format!(
+                "{u}. If so, abandon the group with cancel_job {id}, then {}, and make a new \
+                 group",
+                crate::dispatch::handoff_fix(&task)
+            )
+        });
         if let Some(f) = &chosen.foreign {
             // The server refuses the claim while the group is open, so the
             // correction comes after it is abandoned (AB-188).
@@ -914,6 +949,7 @@ impl Dispatcher {
             stopped: None,
             errors: Vec::new(),
             pending_add: None,
+            unpushed,
             extra: Map::new(),
         };
         create(&layout, &file).await?;
@@ -1424,6 +1460,7 @@ impl Dispatcher {
             }
             other => other,
         };
+        warnings.extend(file.as_ref().and_then(|f| f.unpushed.clone()));
         // Before the server is read; see `stalled`.
         let settled: Vec<String> = local_jobs(&layout, group)
             .into_iter()

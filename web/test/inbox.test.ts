@@ -21,7 +21,8 @@ const DATA: InboxData = {
       project: "WEB",
       title: "Read the caching paper <u>t-proposed</u>",
       creator: "alice/finder",
-      created: "2026-12-10 09:00",
+      created: "2026-12-10T09:00:00Z",
+      created_age: "2 h ago",
       excerpt: "A paper <script>alert(1)</script> on caching.",
     },
   ],
@@ -29,16 +30,33 @@ const DATA: InboxData = {
 };
 
 describe("Inbox", () => {
-  it("lists each proposed task with links, creator and excerpt", () => {
+  it("lists each proposed task as Task, Title, Project, By, Age, view", () => {
     const { container } = render(Inbox, { data: DATA });
-    const link = screen.getByRole("link", { name: "WEB-2" });
-    expect(link.getAttribute("href")).toBe("/t/WEB-2");
+    const heads = [...container.querySelectorAll("table.proposed th")].map(
+      (h) => h.textContent!.trim(),
+    );
+    expect(heads).toEqual(["Task", "Title", "Project", "By", "Age", ""]);
+    const rows = container.querySelectorAll("table.proposed tbody tr");
+    expect(rows).toHaveLength(1);
+    const cells = [...rows[0].querySelectorAll("td")];
+    expect(cells[0].textContent).toBe("WEB-2");
+    expect(
+      screen.getByRole("link", { name: "view" }).getAttribute("href"),
+    ).toBe("/t/WEB-2");
     expect(screen.getByRole("link", { name: "WEB" }).getAttribute("href")).toBe(
       "/p/WEB",
     );
     expect(screen.getByText("alice/finder")).toBeTruthy();
-    expect(screen.getByText("2026-12-10 09:00")).toBeTruthy();
-    expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+    // The age per L5, the excerpt in the row's title.
+    const age = cells[4].querySelector("time")!;
+    expect(age.textContent).toBe("2 h ago");
+    expect(age.getAttribute("datetime")).toBe("2026-12-10T09:00:00Z");
+    expect(age.getAttribute("title")).toBe("2026-12-10T09:00:00Z");
+    expect(rows[0].getAttribute("title")).toContain("A paper");
+    // The one accept/decline line.
+    expect(
+      screen.getByText("Accept or decline with accept_task / update_task."),
+    ).toBeTruthy();
   });
 
   it("renders HTML in titles and bodies as text", () => {
@@ -50,7 +68,7 @@ describe("Inbox", () => {
     expect(container.querySelector("main script")).toBeNull();
   });
 
-  it("lists open lead alerts, and says when there are none", () => {
+  it("lists open lead alerts under Problems, absent when there are none", () => {
     const { container } = render(Inbox, {
       data: {
         ...DATA,
@@ -69,23 +87,31 @@ describe("Inbox", () => {
     expect(items).toHaveLength(1);
     expect(items[0].textContent).toContain("needs os:macos");
     expect(items[0].querySelector("a")!.getAttribute("href")).toBe("/p/WEB");
-    const empty = render(Inbox, { data: DATA });
-    expect(empty.getAllByText("No alerts.")).toBeTruthy();
+    expect(items[0].closest("section.problems")).toBeTruthy();
+    // No intro: the row is the instruction.
+    expect(container.textContent).not.toContain("An alert clears itself");
+  });
+
+  it("has no Problems section when there are no alerts or failures", () => {
+    const { container } = render(Inbox, { data: DATA });
+    expect(container.querySelector("section.problems")).toBeNull();
+    expect(container.textContent).not.toContain("Problems");
   });
 
   it("says when there are no proposed tasks", () => {
     const { container } = render(Inbox, {
       data: { ...EMPTY, items: [], flags: [] },
     });
-    expect(screen.getByText("No proposed tasks.")).toBeTruthy();
+    expect(screen.getAllByText("None.")).toHaveLength(3);
     expect(container.querySelector("table")).toBeNull();
+    expect(container.textContent).not.toContain("accept_task");
   });
 
   it("lists research flags per project, linking to the board's inbox", () => {
     const { container } = render(Inbox, {
       data: {
         ...EMPTY,
-        items: [],
+        items: DATA.items,
         flags: [
           {
             project: "WEB",
@@ -97,32 +123,40 @@ describe("Inbox", () => {
         ],
       },
     });
-    expect(screen.getByText("No proposed tasks.")).toBeTruthy();
     const rows = container.querySelectorAll("table.flags tbody tr");
     expect(rows).toHaveLength(1);
-    const link = screen.getByRole("link", { name: "WEB" });
-    expect(link.getAttribute("href")).toBe("/p/WEB?proposed=true");
-    expect(rows[0].textContent).toContain("300");
+    const count = rows[0].querySelector("td.n a")!;
+    expect(count.textContent).toBe("300");
+    expect(count.getAttribute("href")).toBe("/p/WEB?proposed=true");
+    // The board lists the flags with the project's proposed task.
+    expect(count.getAttribute("title")).toBe("300 of the 301 listed there");
+    expect(rows[0].querySelector("td a")!.getAttribute("href")).toBe("/p/WEB");
     const age = screen.getByText("13 days ago");
     expect(age.getAttribute("title")).toBe("2026-12-01 08:00");
   });
 
   it("says when there are no research flags", () => {
-    render(Inbox, { data: { ...EMPTY, items: [], flags: [] } });
-    expect(screen.getByText("No open research flags.")).toBeTruthy();
+    const { container } = render(Inbox, {
+      data: { ...EMPTY, items: [], flags: [] },
+    });
+    expect(container.querySelector("table.flags")).toBeNull();
+    expect(container.textContent).not.toContain("search_tasks");
   });
 
   it("carries the shared header", () => {
     render(Inbox, { data: { ...EMPTY, items: [], flags: [] } });
-    for (const name of ["Projects", "Inbox", "Activity", "Usage"]) {
+    for (const name of ["Projects", "Inbox", "Leads", "Activity", "Usage"]) {
       expect(screen.getByRole("link", { name })).toBeTruthy();
     }
+    expect(
+      screen.getByRole("link", { name: "Leads" }).getAttribute("href"),
+    ).toBe("/leads");
   });
   it("lists failed notifications only when there are some", () => {
     const { container, unmount } = render(Inbox, {
       data: { ...EMPTY, items: [], flags: [] },
     });
-    expect(screen.queryByText("Failed notifications")).toBeNull();
+    expect(screen.queryByText("Problems")).toBeNull();
     unmount();
     render(Inbox, {
       data: {
@@ -144,10 +178,18 @@ describe("Inbox", () => {
         ],
       },
     });
-    expect(screen.getByText("Failed notifications")).toBeTruthy();
+    expect(screen.getByText("Problems")).toBeTruthy();
+    const heads = [...document.querySelectorAll("table.notifications th")].map(
+      (h) => h.textContent!.trim(),
+    );
+    expect(heads).toEqual(["Project", "Task", "Failed", "Error"]);
     const rows = document.querySelectorAll("table.notifications tbody tr");
     expect(rows).toHaveLength(1);
-    expect(rows[0].textContent).toContain("WEB-3#q1, WEB-4#q1");
+    // Kind and About move to the row's title.
+    expect(rows[0].textContent).not.toContain("WEB-3#q1, WEB-4#q1");
+    expect(rows[0].getAttribute("title")).toBe(
+      "owner_question · WEB-3#q1, WEB-4#q1 · 4 attempts",
+    );
     expect(rows[0].textContent).toContain("exit status: 3");
     expect(
       screen.getByRole("link", { name: "WEB-3" }).getAttribute("href"),
@@ -227,119 +269,29 @@ describe("Inbox owner to-dos", () => {
   });
 });
 
-const QUIET: LeadRow = {
-  project: "OPS",
-  href: "/p/OPS",
-  status: "quiet",
-  lease: null,
-  expired_lease: null,
-  last_end: null,
-  demand: [],
-  demand_text: "",
-  oldest: null,
-  oldest_age: null,
-};
-
-describe("Inbox leads", () => {
-  it("highlights a project that needs a lead and shows its demand", () => {
+describe("Inbox without leads", () => {
+  it("renders no Leads section, whatever the leads field holds", () => {
     const { container } = render(Inbox, {
       data: {
-        ...EMPTY,
-        items: [],
-        flags: [],
+        ...DATA,
         leads: [
           {
-            ...QUIET,
             project: "WEB",
             href: "/p/WEB",
             status: "needed",
-            last_end: {
-              kind: "expired",
-              by: "alice/claude-code",
-              session: "lead-1",
-              at: "2026-12-10T08:00:00Z",
-              at_age: "2 h ago",
-            },
-            demand: [
-              { kind: "review", count: 2, label: "2 reviews" },
-              {
-                kind: "owner_answered",
-                count: 1,
-                label: "1 answered question",
-              },
-            ],
-            demand_text: "2 reviews, 1 answered question",
-            oldest: "2026-12-10T07:00:00Z",
-            oldest_age: "3 h ago",
-          },
-          QUIET,
-        ],
-      },
-    });
-    const rows = container.querySelectorAll("section.leads .lead-row");
-    expect(rows).toHaveLength(2);
-    expect(rows[0].classList.contains("lead-needed")).toBe(true);
-    expect(rows[0].textContent).toContain("Needs a lead");
-    expect(rows[0].textContent).toContain("2 reviews, 1 answered question");
-    expect(rows[0].textContent).toContain("died (lease expired)");
-    expect(rows[1].classList.contains("lead-quiet")).toBe(true);
-    expect(rows[1].textContent).toContain("No lead and no demand.");
-  });
-
-  it("names lead.enabled = false when it suppresses demand", () => {
-    const { container } = render(Inbox, {
-      data: {
-        ...EMPTY,
-        items: [],
-        flags: [],
-        leads: [
-          {
-            ...QUIET,
-            status: "off",
+            lease: null,
+            expired_lease: null,
+            last_end: null,
             demand: [{ kind: "review", count: 2, label: "2 reviews" }],
             demand_text: "2 reviews",
-            oldest: "2026-12-10T07:00:00Z",
-            oldest_age: "3 h ago",
-          },
+            oldest: null,
+            oldest_age: null,
+          } satisfies LeadRow,
         ],
       },
     });
-    const row = container.querySelector("section.leads .lead-row")!;
-    expect(row.classList.contains("lead-off")).toBe(true);
-    expect(row.textContent).toContain("Off: lead.enabled = false");
-    expect(row.textContent).toContain("2 reviews");
-    expect(row.textContent).not.toContain("No lead and no demand.");
-  });
-
-  it("shows an expired, unswept lease as expired, not held", () => {
-    const { container } = render(Inbox, {
-      data: {
-        ...EMPTY,
-        items: [],
-        flags: [],
-        leads: [
-          {
-            ...QUIET,
-            status: "expired",
-            expired_lease: {
-              holder: "bob/claude-code",
-              session: "s9",
-              client: null,
-              reserved: false,
-              claimed: "2026-12-10T07:00:00Z",
-              claimed_age: "3 h ago",
-              renewed: "2026-12-10T08:00:00Z",
-              renewed_age: "2 h ago",
-              expires: "2026-12-10T08:30:00Z",
-              expires_in: "90 min ago",
-            },
-          },
-        ],
-      },
-    });
-    const row = container.querySelector("section.leads .lead-row")!;
-    expect(row.textContent).toContain("Lease expired");
-    expect(row.textContent).not.toContain("Lead held");
-    expect(row.textContent).toContain("bob/claude-code");
+    expect(container.querySelector(".lead-row")).toBeNull();
+    expect(container.textContent).not.toContain("Needs a lead");
+    expect(container.textContent).not.toContain("2 reviews");
   });
 });

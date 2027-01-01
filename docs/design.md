@@ -240,7 +240,7 @@ and would count NEW twice.
 
 The row is hidden from every listing: `list_projects` leaves out a project
 whose `merged_into` is set, even with `include_inactive`, and the overview,
-the usage page, the inbox's lead rows, the activity page and the scorecard
+the usage page, the lead rows of `/leads`, the activity page and the scorecard
 all list projects through it. `lead_alerts` with no project named and
 `catch_up` over every project leave out the row's alerts and events too, and
 `check_lead_alerts` skips a merged project and clears its open alert. `OLD`
@@ -543,10 +543,12 @@ The tool reads answers by calling `get_task` on each task ref it recorded. A
 task is answered only when `state` is `done` or `canceled`, compared as a
 string; any other state is open. A canceled task is recorded as no answer.
 Once an answer is recorded, including no answer, the task is not read again
-(`run_feedback` in its `src/post.rs`). If the ref of a task it created was
-lost, it recovers it with `search_tasks` given `query` (the paper id),
-`open_only: false`, `detail: "full"`, no label or state filter and `limit:
-500` (`find` in its `src/post.rs`). It also calls `search_tasks` with only
+(`run_feedback` in its `src/post.rs`), unless a lead revises it by adding
+the label `verdict-revised` (AB-4309, "Research-tool changes", change 2).
+If the ref of a task it created was lost, it recovers it with
+`search_tasks` given `query` (the paper id), `open_only: false`, `detail:
+"full"`, no label or state filter and `limit: 500` (`find` in its
+`src/post.rs`). It also calls `search_tasks` with only
 `project` and `limit: 1` to check the project is readable.
 
 ### Effect on the brief, the board, activity and maintain
@@ -954,19 +956,21 @@ so steps 1 and 2 apply on each server it posts to.
      before that event; with none, the answer is recorded with no reason.
    - A task that is `done` or `canceled` and has neither event is read as
      today, so the flags answered the old way keep their answers.
-   - An answer once read is final. `run_feedback` reads only tasks with no
-     `feedback` row, so a later change is not seen: a decline reversed by
-     `accept_task` after the read stays not relevant, and an accepted flag
-     canceled later stays relevant. Decided here as accepted: a reversal is
-     a lead correcting its own answer, and a re-read would add a
-     `search_tasks` per project per hour (paged, which needs task 8) to find
-     answered flags whose `updated_at` is newer than their `feedback` row,
-     then a `get_task` for each of those, since a search returns no event
-     history. Cost: the tool's records keep a wrong answer that autobahn
-     shows corrected, and the weekly audit under "Cadence" can measure such
-     errors but not correct them. Reopen if the audit or a lead reports
-     wrong answers in the tool's records; the change then is a re-read of
-     flags whose autobahn `updated_at` is newer than their `feedback` row.
+   - An answer once read was final at first: `run_feedback` read only
+     tasks with no `feedback` row, so a decline reversed by `accept_task`
+     after the read stayed not relevant. The reopen condition set here,
+     wrong answers reported in the tool's records, was met (AB-4309: leads
+     declined flags on the abstract that full readings found relevant), and
+     a recorded answer can now be revised. A lead adds a progress note with
+     the reason, then a label edit that swaps `relevant` and `not-relevant`
+     and adds `verdict-revised`. Each run, for each project with recorded
+     answers, the tool pages `search_tasks` for that label (`detail:
+     "full"`, for `updated_at`) and reads with `get_task` each such task
+     changed since its answer; the newest accept, decline or revision is
+     then the answer, and the `feedback` row is replaced. A plain second
+     accept or decline, with no `verdict-revised`, is still not read once
+     an answer is recorded. See
+     `docs/journal/2027-01-01-research-flag-verdict-revision.md`.
 
    Precedence in the two cases where answers and edits cross:
 
@@ -975,7 +979,7 @@ so steps 1 and 2 apply on each server it posts to.
      accepted. The edit re-proposes it (`update_task` re-proposes a task
      that is not proposed, has no live lease and is not in `review` or
      `blocked`, and moves it to `backlog`). If the tool read the
-     accept first, the accept is final; if not, the flag is waiting again,
+     accept first, the accept stands; if not, the flag is waiting again,
      the lead step lists it, and the lead's next accept or decline is the
      newest answer. Cost: one more lead read of that flag. The pass reads
      `proposed` before writing, so only a write inside that gap hits it.
@@ -1149,9 +1153,9 @@ question 3; the owner chose the first form (decision 8):
   gate exists to prevent. The research tool reads the model's answers as
   the leads' (`feedback.source` records the pass's actor, so they can be
   told apart and left out), so its feedback stops measuring its judge
-  against a lead. A wrong decline is final once the tool reads it
-  ("Research-tool changes", change 2); the audit measures such errors and
-  corrects none.
+  against a lead. A wrong decline stays once the tool reads it unless a
+  lead revises it with `verdict-revised` ("Research-tool changes", change
+  2); the audit measures such errors and corrects none.
 
 Measuring agreement before a sweep is trusted (implementation task 7, an
 ordinary AB task; not labelled `experiment`, which would dispatch it with
@@ -1233,8 +1237,9 @@ the SystemsLab experiment prompt, `LABEL` in
   "judges" the audit is the unanchored check on the model; the lead's
   own reading corrects each wrong verdict before the research tool reads
   it. Under "answers" the audit is the only check, and it measures wrong
-  answers without correcting them: an answer is final once the research
-  tool reads it, which is within the hour.
+  answers without correcting them: an answer stays once the research
+  tool reads it, which is within the hour, unless a lead revises it with
+  `verdict-revised`.
 
 ### Paging `search_tasks`
 
@@ -1693,8 +1698,9 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
   measured above), answer or decline every open flag it filed, then turn
   the setting off. Removing the column later is a migration and needs the
   same order.
-- Answers are final once the research tool reads them (research-tool
-  change 2): a lead's later correction stays in autobahn only.
+- Answers stay once the research tool reads them (research-tool change
+  2), unless a lead revises one with `verdict-revised` (AB-4309); any other
+  later correction stays in autobahn only.
 
 Easy to reverse: the server's own readers leaving proposed tasks out of the
 brief's lists, the board and the activity views; no caller passes anything
@@ -1746,8 +1752,9 @@ Answered on 2026-12-14 (owner decisions 6 to 8); kept as asked.
      trusted reader; the research tool's feedback becomes the model's
      output instead of a lead's (`feedback.source` names the pass's actor,
      so those rows can be left out of the tool's evaluation); a wrong
-     decline is final once the tool reads it, so the weekly audit measures
-     such errors but corrects none; and the token can accept any proposed
+     decline stays once the tool reads it unless a lead revises it with
+     `verdict-revised`, so the weekly audit measures such errors but
+     corrects none; and the token can accept any proposed
      task its user can see.
 
 ## Task leases
@@ -2199,7 +2206,7 @@ registered" or "... none alive, last seen 2026-12-25T10:00:00Z
 (mac-studio)", plus "; 2 other clients list AB but lack a required tag or
 access" when some do. Raising it records `lead_alert_raised` and queues a
 `lead_alert` notification through `Service::queue_lead_alert` ("Push
-notifications" below); the inbox's Alerts section lists the open ones. It
+notifications" below); the inbox's Problems section lists the open ones. It
 clears itself on the first pass where the condition stops holding,
 recording the time, the reason (`capable_client_alive`, `demand_ended`,
 `lease_held`, `lead_disabled` or `project_inactive`) and
@@ -2210,7 +2217,7 @@ call behind the inbox, `lead_alerts`, also lists cleared alerts.
 
 The web UI's project page shows the settings and the clients that list the
 project: display, tags, facts, last seen, alive or stale, and the required
-tags each lacks.
+tags each lacks. `/leads` lists the clients of every project the UI shows.
 
 ## Owner questions
 
@@ -2408,7 +2415,7 @@ delivered.
 Retries and states. A row is `pending` until delivered. A failed attempt is
 retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
 fourth attempt marks it `failed`, with the last error. The inbox lists
-failed notifications of the last 7 days in a "Failed notifications" section
+failed notifications of the last 7 days in its "Problems" section
 (`/inbox.json`: `notifications`); the questions themselves are unaffected.
 With neither `--notify-command` nor `--notify-url`, a due row becomes
 `unsent`: recorded only, and the inbox shows the question as always. An
@@ -2701,8 +2708,12 @@ a lead lease.
   A service down for longer fails its sessions' calls with 401 until it
   runs again; then an attended session's next request to the socket, or
   the first pass for an automatic lead's token file, renews the token or
-  replaces it. A longer expiry lengthens the life of a token printed by a
-  session that ended while the service was down.
+  replaces it. An attended session makes that request only if no helper
+  run failed or returned a rejected token meanwhile: after a 401 either
+  leaves the server disconnected until `/mcp` (section 3, AB-5981). An
+  automatic lead has nobody to type `/mcp`; section 3 says when that
+  happens to it and what recovers it. A longer expiry lengthens the life
+  of a token printed by a session that ended while the service was down.
 - An expired token that is not revoked can be renewed:
   `renew_session_token` takes it as it takes a live one. After a sleep or
   an outage of more than 2 hours the service's next pass renews the tokens
@@ -2815,40 +2826,151 @@ authentication"), read on 2027-01-01:
   needing authentication in `/mcp`. So an attended session whose token
   expired or was revoked gets a good one at its next call, with no `/mcp`
   by hand, as long as the service and the server answer: the socket renews
-  or replaces the token before it returns it (below).
+  or replaces the token before it returns it (below). AB-5981 saw this
+  with a 401.
+- A helper that fails and a header the server rejects are not the same
+  to Claude Code (AB-5981, Claude Code 2.1.358 on Linux):
+  - At session start, a helper that exits non-zero, prints nothing or runs
+    past 10 s makes Claude Code connect with no `Authorization` header and
+    run OAuth discovery against the server (the
+    `/.well-known/oauth-protected-resource`, `oauth-authorization-server`
+    and `openid-configuration` paths, then a POST to `/register`); the
+    server is failed and the helper is not run again (40 s in the probe,
+    75 s in the review), so the server stays failed until `/mcp`. Claude
+    Code also writes an `mcpOAuth` entry for the server to its credential
+    store.
+  - At session start, a header the server rejects makes Claude Code run
+    the helper again, three times at growing intervals (the MCP page,
+    "Failed first connections"; AB-5981 saw the last re-run start 8 to 13
+    s after the first with a fast helper, later with a slow one), and the
+    session connects by itself once a run returns a good token. No
+    discovery is made and nothing is written. When every run is rejected
+    the helper is not run again in the next 60 s, and the server stays
+    failed until `/mcp`.
+  - After a 401 from a tool call, the helper's re-run decides: a good
+    token and the call is retried and succeeds (the page); a failure, no
+    output, a run past 10 s or a header the server rejects again, and the
+    call returns an error that says to run `/mcp`. The server is then
+    disconnected: later calls fail at once ("is not connected") with no
+    helper run (none in the 25 s AB-5981 watched).
+  - `/mcp reconnect <name>` runs the helper again and, with a good token,
+    connects. AB-5981 probed it against a server that answers 401 on the
+    discovery paths and `/register`, as the autobahn server does (its
+    fallback sits inside the authentication layer,
+    `crates/autobahn-server/src/api.rs:130-143`).
+
+  So `mcp-header` always prints an `Authorization` header and exits 0:
+  the token the socket returns, which is the stored one when the server
+  does not answer (below), or a placeholder the server rejects when the
+  service does not answer or refuses the peer. At session start that
+  keeps the server in Claude Code's retries, so a session started while
+  the service restarts connects if the service answers within about 10 s;
+  a failure would need `/mcp` at once. After a 401 neither helps: a
+  session whose helper cannot get a good token at that moment is
+  disconnected until `/mcp`.
+  For an attended session the user sees the error and types `/mcp`.
 - It runs the command "in a shell and gives up on it after 10 seconds".
-  The helper's parent is that shell, whose parent is `claude`; the session
-  lookup below skips shells. `mcp-header` makes one call to the service,
-  which makes at most two to the server (a renewal, then a mint if the
-  token was revoked), each bounded so that the helper answers inside 10 s.
+  The shell is `/bin/sh` (with `SHELL=/bin/bash` too), whose parent is
+  `claude`; the session lookup below skips shells. AB-5981 found, on
+  Linux, process name `claude`, `argv[0]` ending in `claude`, and the
+  executable `versions/2.1.358`. On Linux `/bin/sh` (dash) stays the
+  helper's parent, and at the limit the shell ends while the helper runs
+  on to its end (AB-5981). On macOS, where `/bin/sh` may replace itself
+  with a single command, the helper may be the process that is killed;
+  this is not probed. Either way `mcp-header` bounds itself: one call to
+  the service, which makes at most two to the server (a renewal, then a
+  mint if the token was revoked), each bounded so that the helper answers
+  and exits inside 10 s.
 - It sets `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
   for the helper; for a user-scope server the working directory is the
   configuration directory. Variables whose name looks like a credential
   (with `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH` in it) are removed
   from the helper's environment for project `.mcp.json` and plugin
-  servers, not at user scope. The page does not say that the helper
-  inherits the rest of the session's environment; an automatic lead's
-  helper needs `AUTOBAHN_TOKEN_FILE` from it, so AB-5981 checks that.
+  servers, not at user scope. The helper inherits the rest of the
+  session's environment (AB-5981): `AUTOBAHN_TOKEN_FILE`, so an automatic
+  lead's helper finds its file, and `AUTOBAHN_TOKEN` too, so a session
+  started from a shell that exports it gets the long-lived token from
+  `mcp-header` by the token order above.
 - The trust dialog gates the helper of a project or local-scope server
-  only; the page names no rule for user scope.
+  only. A user-scope helper has no prompt of its own, with `-p` or
+  interactively (AB-5981). Interactively, in a folder not yet trusted, it
+  runs only after the folder trust dialog is answered yes; `claude -p` in
+  such a folder shows no dialog and runs it at once.
 - `${VAR}` in a remote server's `headers` is expanded, except for known
   credentials such as `ANTHROPIC_AUTH_TOKEN`, which read as empty; the
-  page says a name outside that set "expands as written". So a wrapper,
+  page says a name outside that set "expands as written", and AB-5981
+  found that `${AUTOBAHN_SESSION_TOKEN}` expands in a user-scope entry,
+  although the name contains `TOKEN`. So a wrapper,
   `autobahn-client session -- claude ...`, which starts `claude` with a
   session token in a variable of its own name, is the fallback if the
-  helper cannot be used. AB-5981 checks it in a user-scope entry. It is
-  second choice: a variable cannot change while the session runs, so a
-  session whose token was revoked has to be restarted, and the wrapper,
-  started from a shell, would need its own rule on the socket.
+  helper cannot be used. It is second choice: a variable cannot change
+  while the session runs, so a session whose token was revoked has to be
+  restarted, and the wrapper, started from a shell, would need its own
+  rule on the socket.
 
-AB-5981 checks, with the Claude Code in use on Linux and macOS, what the
-page leaves open: that a user-scope entry runs the helper without a trust
-prompt, the process chain from the helper to `claude` and the names in it,
-what a session does when the helper fails or the socket is down, whether
-the helper sees `AUTOBAHN_TOKEN_FILE`, and whether `${VAR}` with a name of
-our own expands in a user-scope entry's `headers`. If neither can be used,
-the HTTP entry of an attended profile keeps a long-lived token and the
-owner decides whether that is enough.
+AB-5981 checked, with Claude Code 2.1.358 on Linux, what the page leaves
+open (`scripts/probe-headers-helper`;
+`docs/journal/2027-01-01-headers-helper-probe.md`): the helper can be used
+at user scope, with the limits above; the fallback works too. The macOS
+run is open. If neither could be used, the HTTP entry of an attended
+profile would keep a long-lived token and the owner would decide whether
+that is enough.
+
+**An automatic lead after a 401.** An automatic lead's helper reads its
+token file, and nobody is at the pane to type `/mcp`. One tool call that
+gets a 401 while the file holds a token the server refuses disconnects the
+session's `autobahn` HTTP server for the rest of the session (above); its
+stdio `autobahn-client` re-reads the file on each 401 and recovers by
+itself. That happens when:
+
+- the service is down, or the machine asleep, past the token's 2 hour
+  life, and the lead makes a call before the service's first pass renews
+  the token. The renewal keeps the token's value, but the session stays
+  disconnected;
+- the owner revokes the lead's token, by id or with its parent in a
+  compromise rotation (`--with-children`, "Revoking a compromised
+  token"), and the lead makes a call before the pass that writes the new
+  token to its file, up to about 11 minutes.
+
+The session process lives on, so the service's watch still sees it. What
+can recover it:
+
+- a. The watch types `/mcp reconnect autobahn` into the lead's pane after
+  it renews a lead token that had expired, or writes a new one to its
+  file. The session keeps its context. At an idle prompt a reconnect of a
+  connected server is harmless: the helper runs, the server reconnects and
+  the next call works (AB-5981's review), so the watch need not know
+  whether a 401 came. The watch types it only when the pane is idle at its
+  prompt, the check it already makes before `/exit`: `tmux::at_prompt` and
+  a screen unchanged for `idle_check_ms` (30 s).
+  Typed during a turn, Claude Code runs it at once and aborts an autobahn
+  call in flight (AB-5981's review). Not tested: a reconnect at an idle
+  prompt while a background subagent has an autobahn call in flight, which
+  may abort that call; the task that builds this (AB-5984) tests it first.
+  Until the lead is idle its autobahn HTTP calls fail. A long wait does not by
+  itself cost the lead its 30-minute lease, which the stdio client's
+  background `record_lead_usage` renews every 10 minutes once the lead has
+  called that tool, but a `renew_lead` of its own fails, and a lead whose
+  renewal fails writes its handoff and stops ("Lead leases").
+- b. The watch restarts the lead: it ends the pane and relaunches, as for
+  a lead that exited. The session's context is lost; the lead lease and
+  the lead's handoff carry on as after a crash.
+- c. The lead's `mcp-header` asks the socket first, as an attended
+  session's does, with the file only when the service does not answer. The
+  helper run that follows the 401 then gets a good token at once, so a
+  revocation no longer disconnects the session: c prevents that case,
+  where a and b repair it. It does not help in an outage, when the service
+  is not there to answer. Its cost: the socket has to key a lead's
+  `claude` process to the token the launch minted, which is more to build
+  than a and b need.
+
+Recommended: a, with b when the reconnect does not bring the server back,
+and c in addition. The watch reads the reconnect's result from the pane:
+Claude Code 2.1.358 prints "Reconnected to <name>" or "Couldn't reconnect
+to <name>" under the command (AB-5981). Without the first within a minute
+or so, the watch does b. It needs nothing from the server for this, so
+AB-5982's answer to `renew_session_token` does not change. Nothing of this
+is built before the owner decides (question 1).
 
 **The socket.** The service answers a socket request from a peer of its
 own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
@@ -2862,7 +2984,11 @@ a token it refuses, and says why, when:
   element) of a `[leads.projects.<KEY>].command` in client.toml. It
   compares the process name or the file name of `argv[0]`, not the
   executable's file name, which for an installed `claude` can be its
-  version number. An MCP server left running after its CLI exited has
+  version number. A `claude` started by its versions path
+  (`~/.local/share/claude/versions/2.1.358`) has the version number as
+  its process name and `argv[0]` too, and is refused (AB-5981); the
+  installer's `claude` link, which `PATH` finds, gives `claude`. An MCP
+  server left running after its CLI exited has
   init, `systemd` or `launchd` as its nearest such ancestor, and
   `mcp-header` run in a plain terminal has the terminal or `sshd`; without
   this rule each would get a token the service renews for as long as that
@@ -3167,8 +3293,10 @@ What ends:
   session, and the session gets it at its next 401 (the token file for an
   automatic lead; the helper's re-run, or the stdio client's socket
   request, for an attended one). An automatic lead reads its token from a
-  file, so its calls fail until that pass has replaced it, and its
-  `autobahn` server may then need a reconnect in `/mcp`.
+  file, so its calls fail until that pass has replaced it, and a call
+  that got a 401 meanwhile leaves its `autobahn` server disconnected until
+  a reconnect (section 3, "An automatic lead after a 401"; option c there
+  prevents this).
 - The job tokens the old role token minted, for a role token. A running
   role job's supervisor gets the new role token from the socket, as its
   job's live `owner`, and re-mints with it; its worker's MCP configuration
@@ -3185,8 +3313,8 @@ A session token that was printed, with its parent safe, is revoked by id
 alone (`token-revoke --id <session token id>`); the service mints that
 session a new one, at an attended session's next request to the socket and
 otherwise at the token's next renewal, up to about 11 minutes later, and
-nothing else changes. Until then an automatic lead's calls fail, and it
-may need the same reconnect.
+nothing else changes. Until then an automatic lead's calls fail, and one
+that got a 401 needs the same reconnect.
 
 ### Compared with signal-and-restart
 
@@ -3275,10 +3403,39 @@ there (section 4a). AB-5987 can run at any time after acceptance.
 The lead asked the first with `ask_owner` once the design had passed
 review; the others wait until the owner accepts it.
 
-1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
-   it; run AB-5981 now and decide on the rest when its result is in
-   (recommended: the attended half depends on it); reject it, and build
-   signal-and-restart instead.
+1. The design: each agent session gets a short-lived token of its own, which
+   the service renews and revokes, in place of the machine's long-lived
+   token. Answered on 2027-01-01: run AB-5981 now, and decide on the rest
+   when its result is in. The result (section 3): Claude Code can get its
+   session token from a helper command, as the design needs. But when a call
+   is refused with a 401 and the helper has no good token at that moment,
+   Claude Code drops its connection to the autobahn server until someone
+   types `/mcp`. A person at an attended session can do that; an automatic
+   lead has nobody. It happens to a lead that makes a call after the service
+   was down, or the machine asleep, for more than 2 hours, or just after its
+   token was revoked. Three remedies ("An automatic lead after a 401"):
+   - a, reconnect: the service types `/mcp reconnect autobahn` into the
+     lead's pane, only when the pane is idle at its prompt, because typed
+     during a turn it aborts an autobahn call in flight. The lead keeps its
+     context; until it is idle its autobahn HTTP calls fail.
+   - b, restart: the service ends the lead and starts a new one, which
+     loses the session's context.
+   - c, prevent: the lead's helper asks the running service for the token
+     instead of reading it from a file, so a revoked token is replaced
+     before the connection drops. It does not help after an outage, and
+     the service needs extra code to match a lead's process to its token.
+
+   The lead asks the owner again. Options:
+   - accept the design with a, b when the reconnect fails, and c
+     (recommended: c prevents the revocation case instead of repairing it,
+     and a and b cover an outage);
+   - accept it with a, and b when the reconnect fails, without c: less to
+     build, and a lead whose token was revoked is repaired afterwards;
+   - accept it with b only: the simplest, and each such lead loses its
+     context;
+   - reject it, and build signal-and-restart instead: sessions keep the
+     long-lived token, and after each change of it every automatic lead is
+     stopped and relaunched ("Compared with signal-and-restart").
 2. The expiry. Options: 2 hours with renewal every 10 minutes
    (recommended: it covers a restart and a short outage, and bounds a
    token printed by a session that ended while the service was down); 8
@@ -4246,6 +4403,45 @@ so the remote is chosen by URL where dispatch has one (AB-192):
   repositories only for this warning: when the lookup fails, the job starts
   and its `warnings` say the check was left out, and a group made with
   `repo_url` makes no lookup.
+- The handoff's commit must have been pushed to the handoff's repository
+  (AB-4705), because the job pushes its history there; a handoff written by
+  hand can name a commit pushed only to another repository.
+  `Repo::pushed_to` (`git.rs`) fetches the handoff's branch, then every
+  branch of the remote with the refspec
+  `+refs/heads/*:refs/remotes/<remote>/*` (not the repository's, which can
+  write to local branches or fetch one branch only), without pruning, and
+  lists the live branches with `git ls-remote --heads`. Only the
+  remote-tracking ref of a live branch is proof that the commit was pushed.
+  It is matched by name, as the fetch has just set it, so a branch that
+  moves between the fetch and the list still counts. A ref of a branch the
+  remote no longer has, or an entry in the reflog of the handoff branch's
+  remote-tracking ref, is not: `origin` may have pointed at another repository
+  when it was fetched. A handoff branch deleted on the remote is not an error. A
+  fetch that fails is an error with git's message; when a stale ref is in the
+  way of a new branch (`t` and `t/sub`), it says to run
+  `git remote prune <remote>`. One that fails because another process moved
+  a ref meanwhile is run once more first.
+  A commit not in the checkout, or one whose history shares no commit with
+  any live branch (the remote has some, and the checkout is not shallow,
+  where that history can be cut off), is refused, naming the handoff, the
+  commit and the repository, with the fixes: push the commit to a branch of
+  the repository, or record a corrected handoff. A commit whose history
+  meets a live branch, one in a shallow clone, or one on a remote with no
+  branches gets a warning naming the same and how many of its commits are
+  on no live branch, with the fix that stops the job (or abandons the
+  group) first; the warning also names a stale ref or reflog entry that
+  has the commit. It is not refused, because a branch deleted after a
+  squash merge, or force-pushed, leaves the same state as a commit pushed
+  only to a fork, with or without such a ref: a squash-merged branch gets
+  the warning too. `git fetch <remote> <sha>` does not tell them apart: git
+  skips the request when the object is already local. A `no_push` job is
+  checked, but it pushes nothing, so the result is ignored. A sandboxed job
+  is checked as any other, before its sandbox exists. An attempt group is
+  checked when it is made, unless its `base` is another commit than the
+  handoff's, which then need not be in the checkout; its warning is kept in the
+  group file (`unpushed`) and shown by `job_status` of the group and on each of
+  its jobs. A group's `base` is checked by `Repo::fetch_containing`, which still
+  takes a stale ref as proof.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
@@ -10365,6 +10561,16 @@ Watching a running session, every round:
   of a session never idle counts from the nudge; a `list_docs` that keeps
   failing ends the session at that deadline, the reason saying the check
   failed;
+- a converted session whose lease expired without a release (`last_end`
+  is an expiry of this session and nobody holds the lease, so its own
+  `release_lead` was refused) and that sits idle at its prompt with a
+  `handoffs/lead-*` doc version written at or after the expiry gets
+  `/exit` typed into it on that poll, and is followed like a released one
+  from there (AB-4334). It is not exited on a doc while it holds its lease
+  (a lead waiting on a background subagent sits at its prompt too), after
+  another session took the lease over (that session writes lead docs
+  too), or on a doc from before the expiry. If it claims its lease again
+  after the `/exit`, it is watched as a lead again;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -10377,17 +10583,19 @@ An ended session (pane dead, session gone, or killed) has its scrollback
 saved to `<state_dir>/leads/<KEY>/<start>-<uuid>.log` (the last 16 MiB;
 removed by the job-directory sweep after `[gc] job_dir_retention_days`) and
 is classified from `lead_demand`: **clean** when its exit status was 0 (or
-it was killed), `last_release` names the session at or after its start
-with a handoff path — or, when the release named none, a
-`handoffs/lead-*` doc version was written during the session (AB-3818; a
-repeated `release_lead` keeps the stored release, so the doc is the
-ground truth for a lead that suspended only when nudged) — `last_end` is
-that release, and `lead_usage_mark` has
-a mark for the session; else **died**. Without the server's answer the
+it was killed), `lead_usage_mark` has a mark for it, and either it
+released its lease with a suspend doc (`last_end` is its release, and
+`last_release` names the session at or after its start with a handoff
+path, or, when the release named none, a `handoffs/lead-*` doc version
+was written during the session: AB-3818; a repeated `release_lead` keeps
+the stored release, so the doc is the ground truth for a lead that
+suspended only when nudged) or it wrote its doc after its lease expired
+(AB-4334); else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later
-(`min_gap_minutes` counts from the session's last act); the end records
+when the doc was found by `list_docs` and written later, or for a session
+with no release of its own (`min_gap_minutes` counts from the session's
+last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for a `ready_dispatch` for a task the session was launched for,
 which it compares with the end: the doc's listing of such a task again
@@ -17783,10 +17991,11 @@ The app:
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
-| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage line for the period (`?days=`, default 30): the project's notional spend and its attempts, reviews and lead windows, as one link to `/usage?project={KEY}&days=N`, with the coverage as its title; it covers the whole project and ignores `?ws=`. The period links sit under the pipeline's done count, which reads the same `?days=`, and keep the shown view and its known filters (`?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`); the board does not show them. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the `UsageLine` (no heatmaps), the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
+| `/p/{KEY}` | By default the pipeline view (`docs/pipeline.md` section 4, AB-4045): a Waiting band ("Needs you": tasks in the `needs-you` stage and every task with an open owner question, closed ones included, beside their own stage; then "Blocked"), with a count of the open `needs-owner` tasks with no open question ("needs conversion") instead of rows, above the strip of stages (inbox, backlog, research, ready, development, measuring, review, merge), each with its count linking to `?stage={stage}`, up to 20 one-line rows (ref, title, workstream tag, `stage_detail`) by priority then last change, and "+N more"; then the tasks done in the period as a count. Every open task is read for the counts. `?stage=` shows one stage with up to 500 rows and says so when it has more; an unknown stage, `done` or `canceled` gives an empty section with a note. `?view=pipeline` names this view; `?view=board`, or `?state=` or `?proposed=` with no `?view=`, shows the board; another `?view=` shows neither, with a note; a parameter the shown view does not read gets a note. `?ws=` filters either view. The board: board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A card with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?view=board&ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered view; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the shown view filtered to it. Below the view and the legend, a usage line for the period (`?days=`, default 30): the project's notional spend and its attempts, reviews and lead windows, as one link to `/usage?project={KEY}&days=N`, with the coverage as its title; it covers the whole project and ignores `?ws=`. The period links sit under the pipeline's done count, which reads the same `?days=`, and keep the shown view and its known filters (`?ws=` and `?stage=`, or `?ws=`, `?state=` and `?proposed=`); the board does not show them. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the view, the pipeline section, the board's columns and cards with each workstream's palette index, the legend, the `UsageLine` (no heatmaps), the period links, the recent events and the docs, and `lead`, the project's lead row as on `/leads`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox/token` | Per answering mode (`docs/web-ui-redesign.md` section 4.3 item 6). Without web sign-in: `This browser has an answer token.` or `No answer token is set.`, then the form that keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it, then a closed `<details>` "How to issue a token" with the `autobahn-admin token-create <you> --answer` line. Sends nothing else. With web sign-in configured (AB-3948) the form is hidden and a stored token is deleted: signed in, `Signed in as NAME.` with a sign-out button and `No answer token is needed.`; signed out, `Not signed in.` and a link to `GET /api/oidc/login`. Every mode ends with a link back to the inbox. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
+| `/inbox` | The owner's queue (`docs/web-ui-redesign.md` section 4.3). First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. Above the first card (or above "Waiting on you" when there is no question) one state line per answering mode: signed in, `Signed in as NAME · Sign out`; sign-in configured and signed out, `Answering is off: not signed in. Sign in.` (linking `/api/oidc/login`); no sign-in and no token stored, `Answering is off: no answer token in this browser. Set one.` (linking `/inbox/token`); no sign-in with a token, no line. With neither a question nor an action, only the signed-in line shows, so its `Sign out` is always there. In the two "off" modes the cards' forms and the action rows' buttons are disabled; a signed-in owner's are enabled whatever the browser stores. The page reads the stored token again when another tab changes the local storage and when the browser restores the page from its back/forward cache. With web sign-in configured the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then, only when there are open no-capable-client alerts or push notifications that failed in the last week, "Problems": the alerts, one line each, and the failures as Project · Task · Failed (age) · Error, with the kind, what it was about and the attempts in the row's title. Then "Proposed tasks", the proposed tasks that are not research flags, newest first, across projects, as Task · Title · Project · By · Age · `view` (the body's first 300 characters in the row's title), under one line `Accept or decline with accept_task / update_task.`; then a "Research flags" table, one row per project with its open flags (linking `/p/{KEY}?proposed=true`; the title says how many of the tasks listed there they are) and the age of the oldest. An empty section reads `None.`. The lead rows moved to `/leads`; `inbox.json` keeps its `leads` field. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/leads` | Are the leads healthy (`docs/web-ui-redesign.md` section 4.4). The lead rows (AB-2543) grouped under "Needs a lead", "Held", "Expired", "Off" and "Quiet", in that order, one table each with Project · State (badge) · Holder (the session and client id in the title; with no lease, how the last session ended and when) · Expires (age; a passed expiry reads "expired 10 min ago") · Demand (`lead_demand` reasons counted by kind, "2 reviews, 1 answered question") · Oldest (age). One row per active project, and per inactive project with a lease or demand: the unscoped lead lease, or a lease past its expiry not yet swept, shown as expired and not held. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses; then the rest; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then "Clients": one row per registered client that lists a project the UI shows in its lead projects, by display, as Client (id, owner, version and facts in the title) · Leads (the projects, linked) · Tags · Seen (age) · State (`alive` when seen within 5 minutes, else `stale`; `missing TAG for KEY` per project whose `lead.requires` it does not meet; the rule, and the 30-day deletion, in the title). Served by the Svelte app (`web/src/pages/Leads.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage as one line (rounds, cost and coverage) with links to the attempts table and the project's spend and its per-kind table in a closed `<details>`, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -17802,7 +18011,8 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `waiting`, the open questions of kind `action`, each with `id`, `anchor`, `reference`, `project`, `title`, `action` (the one line, plain text), `context_html`, `options` (as for `questions`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `needs_conversion`, the count of open needs-owner tasks with no open question; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `waiting`, the open questions of kind `action`, each with `id`, `anchor`, `reference`, `project`, `title`, `action` (the one line, plain text), `context_html`, `options` (as for `questions`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `needs_conversion`, the count of open needs-owner tasks with no open question; `items`, each with `reference`, `project`, `title`, `creator`, `created`, `created_age` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/leads.json` | The `/leads` page's data: `leads` (the rows of `/inbox.json`'s `leads`, same shape and order), `clients` (each with `id`, `display`, `owner`, `version`, `tags`, `facts` as `key: value` strings, `projects` with `project`, `href` and `missing`, `alive`, `last_seen` and `last_seen_age`), `alive_minutes` (5) and `retention_days` (30). |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |

@@ -16,6 +16,42 @@ package when that version is new.
   blocking when it contradicts the task text, else a question to the
   worker. An edited or deleted test that existed at the base is checked
   against the task body, and the handoff should say why it changed.
+- autobahn-server: the inbox is the owner's queue, and leads have their own
+  page, `/leads` (AB-4429; `docs/web-ui-redesign.md` sections 4.3 and 4.4).
+  `/inbox` drops its intro paragraphs and the Leads section. Above the first
+  question it shows one line for how this browser answers: `Signed in as NAME ·
+  Sign out`, `Answering is off: not signed in. Sign in.`, or `Answering is off:
+  no answer token in this browser. Set one.`; in the two "off" modes the
+  question forms and the "Waiting on you" buttons are disabled. With nothing to
+  answer, only the signed-in line shows, so `Sign out` is always there. A token
+  set or forgotten in another tab takes effect without a reload. Alerts and
+  failed notifications become one "Problems" section, shown only when there is
+  one. Proposed tasks read Task, Title, Project, By, Age and a `view` link.
+  `/inbox/token` shows each sign-in mode on its own, with the token how-to in a
+  closed `<details>`. `/leads` and `/leads.json` list each project's lead
+  grouped by state (needs a lead, held, expired, off, quiet) with its holder,
+  expiry, demand and oldest demand as ages, and the registered clients with
+  their projects, tags, last seen and state. The navigation links it.
+  `/inbox.json` keeps its `leads` field and adds `items[].created_age`.
+- researcher: a lead can revise a research flag's recorded answer (AB-4309). A
+  progress note with the reason, then a label edit that swaps `relevant` and
+  `not-relevant` and adds `verdict-revised`. `match feedback` searches each
+  project with recorded answers for that label (full tasks, for `updated_at`),
+  reads each such task changed since its answer, and replaces the `feedback` row
+  with the new verdict, the note as its reason and the lead as its source (new
+  write op `feedback.revise`). A run costs one search per such project plus one
+  `get_task` per revised task changed since its answer; a revised task changed
+  again later is read every run, and once a merged project has a task with the
+  label, its recorded tasks are each read every run for their current refs. Once
+  a flag carries the label, a later accept or decline is read too. Rows recorded
+  under a renamed or merged project's old key are matched to their tasks. The
+  first answer stays in the task's history. The summary counts `answers
+  revised`. A shared task's revision changes only its holder's row; a linked
+  profile still has no row. Web answers and `missing` rows are not revised. No
+  autobahn-server change and no schema change. Deploy `match feedback` and
+  `serve` together: an older `serve` refuses `feedback.revise`, and that run
+  exits 1 and tries again next time. The `research` skill documents the revision
+  (autobahn-skills 0.4.33).
 - autobahn-server: two MCP tools read the researcher's arXiv corpus
   mid-task (AB-5856). `search_papers` searches titles and abstracts and
   returns ranked hits with id, title, abstract snippet, categories,
@@ -55,6 +91,23 @@ package when that version is new.
   under the write lock, which took 550 s for a 777 MB index on a
   synthetic corpus of 1.09M papers, so migrate with the timers stopped
   (crate README). researcher goes to 0.9.11.
+- autobahn-client: dispatch checks that the task's latest handoff's commit
+  was pushed to the handoff's repository before the job starts (AB-4705).
+  Only a branch the remote has now counts: a remote-tracking ref of a
+  deleted branch, or a reflog entry, may come from another repository the
+  remote pointed at. A commit that is not in the checkout, or whose history
+  shares nothing with the repository's live branches, is refused, and the
+  error names the handoff, the commit and the repository and says what to
+  do. A commit on no live branch whose history meets one (a branch deleted
+  after a squash merge, a force-pushed branch, or a commit pushed only to a
+  fork), one in a shallow clone, or one on a remote with no branches starts
+  with a warning. The fetch uses its own refspec, so a repository's custom
+  or single-branch refspec no longer matters, and a handoff whose branch
+  was deleted on the remote no longer fails at the fetch. A fetch that
+  fails because another one moved a ref is run once more. An attempt group
+  gets the same check when it is made, unless its `base` is another commit,
+  and keeps the warning for `job_status` and its jobs; a `no_push` job's
+  result is ignored.
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`
@@ -67,6 +120,19 @@ package when that version is new.
   `--no-mcp`) pastes the doc's "What to try" section. The `research`
   skill and its reading-task template: each filed task's body has a
   `## Research` section with the doc path and the arXiv id.
+- client: a lead session whose lead lease expired before it suspended is
+  exited and reaped on the next poll, not after the idle wind-down and
+  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
+  the leads service took it for a lead that had not suspended and held
+  its slot for up to 45 minutes. Now a session that sits idle at its
+  prompt, whose lease expired with nobody holding it since, and that
+  wrote a `handoffs/lead-*` doc at or after the expiry gets `/exit`, and
+  its end is clean, dated the second after the doc; so is such a session
+  whose CLI exits with status 0 before a poll sees it idle. A session that
+  holds its lease, was taken over or wrote its only doc before the expiry
+  is still left to the idle rule, and one that claims its lease again
+  after the `/exit` is watched as a lead again. The service does not
+  renew the lease itself: the lead-usage recorder does (AB-4294).
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is

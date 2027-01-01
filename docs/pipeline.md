@@ -302,7 +302,7 @@ stays in MCP and the state machine.
   `needs-you` and `blocked`, sit as a separate "Waiting" band above
   the strip — they are interruptions of the flow, not steps of it, and
   `needs-you` is the one the owner must act on, so it comes first and is
-  highlighted like the inbox's "needs a lead" rows. Its "Needs you" group
+  highlighted like the project page's "Needs a lead" row. Its "Needs you" group
   also lists every task with an open owner question (a decision or an
   action), beside its own stage, closed tasks included. It does not list a
   task whose only signal is the `needs-owner` label: `needs_owner` is true

@@ -2018,11 +2018,69 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let idle = idle_ms >= self.timing.idle_check_ms && tmux::at_prompt(&screen);
         let grace = self.mins(proj.suspend_grace());
 
+        // A lead that wrote its suspend doc after its lease expired: its
+        // `release_lead` was refused as not held, so `released` never turns
+        // true, and it would otherwise hold the slot until the idle
+        // wind-down and the grace after it (AB-4334). Once it sits at its
+        // prompt with a `handoffs/lead-*` doc written at or after the
+        // expiry, the client exits it as it exits a released one. A doc
+        // alone says nothing of a session that holds its lease (a lead
+        // waiting on a background subagent sits at its prompt too), of one
+        // taken over (the other session writes lead docs too), or from
+        // before the expiry (a lead that wrote the day's doc early and
+        // worked on).
+        if !released
+            && idle
+            && cur.converted
+            && cur.exit_sent_ms.is_none()
+            && let Some(lapsed) = demand.and_then(|d| lease_expired_at(d, &cur))
+        {
+            match self.handoff_written(key, &cur).await {
+                Ok(Some(h)) if h.written_ms < floor_s(lapsed) => {}
+                Ok(Some(_)) => {
+                    if self.mux.type_line(&name, EXIT_COMMAND).is_ok() {
+                        cur.exit_sent_ms = Some(now);
+                        cur.lost_lease_exit_ms = Some(now);
+                        let _ = pd.set_current(Some(&cur));
+                        did.push(format!(
+                            "{key}: typed {EXIT_COMMAND} after the lead wrote its suspend \
+                             handoff with its lease already expired"
+                        ));
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("leads {key}: checking the suspend handoff: {e:#}");
+                }
+            }
+        }
+
+        // A lead exited after its lease expired that claims it again did
+        // not end: the `/exit` did not take, and it is watched as a lead
+        // again rather than killed at the grace.
+        if cur.lost_lease_exit_ms.is_some()
+            && demand.is_some_and(|d| {
+                d.lead_lease
+                    .as_ref()
+                    .is_some_and(|l| l.session == cur.session && !l.reserved)
+            })
+        {
+            cur.lost_lease_exit_ms = None;
+            cur.exit_sent_ms = None;
+            let _ = pd.set_current(Some(&cur));
+            did.push(format!(
+                "{key}: the lead claimed its lease again after {EXIT_COMMAND}; watching it \
+                 as a lead"
+            ));
+        }
+
         // A lead that suspended (released its lease) and sits at its prompt:
         // the client exits it, since the agent cannot. One that releases and
         // never goes idle is killed after twice the grace, like a wind-down,
-        // so it cannot hold the project forever.
-        if released {
+        // so it cannot hold the project forever. One exited after its
+        // lease expired is followed the same way.
+        if released || cur.lost_lease_exit_ms.is_some() {
             let rel_at = demand.and_then(|d| released_at(d, &cur)).unwrap_or(now);
             // After a suspend nudge, the deadlines count from the nudge: a
             // lead nudged late and now writing its doc is not killed a
@@ -2321,12 +2379,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // When the doc was written, if it was found by `list_docs` rather
         // than named by the release.
         let mut doc_ms = None;
-        if exit_ok && !handed_off && released_by(d, &cur) {
+        let released = released_by(d, &cur);
+        // A suspend whose release the server refused because the lease had
+        // expired (AB-4334): exited on its doc, or ended before a poll saw
+        // it idle. Only a doc written at or after the expiry counts.
+        let lapsed = if released || cur.lost_lease_exit_ms.is_some() {
+            None
+        } else {
+            lease_expired_at(d, &cur).filter(|_| cur.converted)
+        };
+        let suspended = released || cur.lost_lease_exit_ms.is_some() || lapsed.is_some();
+        if exit_ok && !handed_off && suspended {
             // The release named no doc, but a lead nudged after releasing
             // (AB-3818), or one that forgot only the `handoff_path`
             // argument, did write it: the doc is the ground truth.
             match self.handoff_written(key, &cur).await {
                 Ok(found) => {
+                    let found = found.filter(|h| lapsed.is_none_or(|l| h.written_ms >= floor_s(l)));
                     doc_ms = found.as_ref().map(|h| h.written_ms);
                     handed_off = found.is_some();
                 }
@@ -2336,7 +2405,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 }
             }
         }
-        let clean = if exit_ok && handed_off && released_by(d, &cur) {
+        let clean = if exit_ok && handed_off && suspended {
             match self.server.usage_recorded(key, &cur.session).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -2359,7 +2428,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // rewrites. A record without `started_ms` (written before
             // AB-3981) falls back to this for every reason. Either filter
             // ends `[leads] stale_demand_minutes` after this (AB-4263).
-            let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            // A session exited after its lease was lost has no release of
+            // its own; its doc, read above, is its last act.
+            let mut at = if released {
+                d.last_release.as_ref().map_or(ended.at_ms, |r| r.at)
+            } else {
+                doc_ms.map_or(ended.at_ms, |w| floor_s(w) + 1000)
+            };
             if let Some(w) = doc_ms {
                 at = at.max(floor_s(w) + 1000);
             }
@@ -2509,6 +2584,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            lost_lease_exit_ms: None,
             unit: None,
             ended: None,
         };
@@ -2628,6 +2704,22 @@ fn floor_s(ms: i64) -> i64 {
 /// started.
 fn released_by(d: &Demand, cur: &Current) -> bool {
     released_at(d, cur).is_some()
+}
+
+/// The server time the session's lead lease expired, when the last end of
+/// the lease is that expiry and nobody holds the lease now (AB-4334). A
+/// lease taken over is held by another session. One past its expiry that
+/// the sweep has not cleared yet (`expired_lease`) is not held, but
+/// `last_end` still names the end before it, perhaps an older expiry of
+/// this session, so nothing is concluded until the sweep has run.
+fn lease_expired_at(d: &Demand, cur: &Current) -> Option<i64> {
+    if d.lead_lease.is_some() || d.expired_lease.is_some() {
+        return None;
+    }
+    d.last_end
+        .as_ref()
+        .filter(|e| e.kind == "expired" && e.session == cur.session)
+        .map(|e| e.at)
 }
 
 /// Whether the session's release named its suspend handoff doc
