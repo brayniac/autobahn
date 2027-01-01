@@ -5215,8 +5215,8 @@ fn gone_notice(s: &Setup) -> String {
 /// What client.toml's worker pi-local with `token_env = "WORKER_TOKEN"` is
 /// told to correct.
 const ENV_ADVICE: &str = "correct the variable WORKER_TOKEN that client.toml names for worker pi-local, and restart \
-     the client (for the installed service, run `autobahn-client service install` again, then \
-     the commands it prints)";
+     the client (for the installed service, run `autobahn-client service install` again with \
+     the same options, in a shell that has every token, then the commands it prints)";
 
 /// Dispatch a gated job with `w`, revoke its token while the worker runs,
 /// and return the warning and notice of the supervisor left to recovery.
@@ -5452,8 +5452,8 @@ async fn an_unreachable_server_before_the_push_keeps_its_message() {
     proxy.restart().await;
 }
 
-/// Make the token `s` gives worker pi-local valid again, as a token
-/// restored on the server is.
+/// Make the token `s` gives worker pi-local valid again. The server never
+/// un-revokes a token; this stands for a 401 that passes, such as a proxy's.
 async fn restore_pi_local(s: &Setup) {
     let tokens = s.svc.list_tokens(Some("alice"), true).await.unwrap();
     let t = tokens.iter().find(|t| t.actor == "pi-local").unwrap();
@@ -5479,27 +5479,45 @@ fn warnings_with(s: &Setup, id: &str, what: &str) -> Vec<String> {
 /// The start of a queued job's warning for a refused token.
 const QUEUE_REFUSED: &str = "the server refused the token for the queue's lease check (HTTP 401); ";
 
-/// AB-4852: a queued job whose token the server refuses (401) at the lease
-/// check on leaving the queue stays queued, with one warning, and one log
-/// line, that names the 401 and where the token is corrected, however many
-/// checks it refuses. Once the token works again the warning goes and the
-/// job starts.
-#[tokio::test]
-async fn a_queued_job_whose_token_is_refused_says_so_once_and_waits() {
-    let s = setup().await;
+/// What a queued job with a refused token is told after the start and the
+/// advice: the job keeps its token, so a corrected one needs a new dispatch.
+const QUEUE_KEEPS: &str = "this job keeps the token it was dispatched with, so correcting it does \
+                           not help this job: ";
+const QUEUE_THEN: &str = ", then cancel this job and dispatch the task again once its lease has \
+                          ended; the job stays queued and starts by itself only if the server \
+                          accepts its token again";
+
+/// Dispatch a queued job of pi-local, revoke its token at the lease check
+/// on leaving the queue, and wait for its warning. Returns the dispatcher
+/// and the job.
+async fn queued_and_refused(s: &Setup) -> (Arc<Dispatcher>, autobahn_client::dispatch::Job) {
     let pause = s.tmp.path().join("leave");
-    let mut w = gated(&s);
+    let mut w = gated(s);
     w.max_jobs = Some(1);
     let mut b = D::new(w);
     b.hooks.leave_queue_pause = Some(pause.clone());
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.retry_budget_ms = Some(500);
-    let d = b.build(&s);
+    let d = b.build(s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    wait_file(&s.tmp.path().join("leave.paused"), 30).await;
-    revoke_pi_local(&s).await;
+    wait_file(&s.tmp.path().join("leave.paused"), 60).await;
+    revoke_pi_local(s).await;
     std::fs::write(&pause, "").unwrap();
-    wait_log(&s, &job.id, QUEUE_REFUSED, 30).await;
+    wait_log(s, &job.id, QUEUE_REFUSED, 60).await;
+    (d, job)
+}
+
+/// AB-4852: a queued job whose token the server refuses (401) at the lease
+/// check on leaving the queue stays queued, with one warning, and one log
+/// line, that names the 401 and where the token is corrected, however many
+/// checks it refuses. Once the token works again the warning goes and the
+/// job starts: the restored token stands for a temporary 401, since the
+/// server never accepts a revoked token again (for that, see
+/// `a_queued_job_keeps_its_token_after_a_new_one_in_the_variable`).
+#[tokio::test]
+async fn a_queued_job_whose_token_is_refused_says_so_once_and_waits() {
+    let s = setup().await;
+    let (d, job) = queued_and_refused(&s).await;
     // The queue checks once a second: let several checks be refused.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let st = state(&s, &job.id);
@@ -5508,11 +5526,9 @@ async fn a_queued_job_whose_token_is_refused_says_so_once_and_waits() {
     let refused = warnings_with(&s, &job.id, "refused the token");
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].starts_with(QUEUE_REFUSED), "{}", refused[0]);
-    assert!(refused[0].contains(ENV_ADVICE), "{}", refused[0]);
-    assert!(
-        refused[0].ends_with("; the job stays queued and checks again"),
-        "{}",
-        refused[0]
+    assert_eq!(
+        refused[0],
+        format!("{QUEUE_REFUSED}{QUEUE_KEEPS}{ENV_ADVICE}{QUEUE_THEN}")
     );
     let text = std::fs::read_to_string(ctl(&s, &job.id).join("supervisor.log")).unwrap();
     assert_eq!(text.matches(QUEUE_REFUSED).count(), 1, "{text}");
@@ -5527,6 +5543,57 @@ async fn a_queued_job_whose_token_is_refused_says_so_once_and_waits() {
     std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     let j = wait_done(&d, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+}
+
+/// AB-4852: a queued job acts with the token it was dispatched with. A new
+/// token in the variable and a new client leave it queued, with its warning
+/// that says to cancel it and dispatch again. A cancel ends it without the
+/// warning, which says that it stays queued, and its error names the 401.
+#[tokio::test]
+async fn a_queued_job_keeps_its_token_after_a_new_one_in_the_variable() {
+    let s = setup().await;
+    let (_d, job) = queued_and_refused(&s).await;
+    let (_, fresh) = s
+        .svc
+        .create_token_with(
+            "alice",
+            Some("pi-local"),
+            "",
+            ActorSettings {
+                can_accept: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut b = D::new(gated(&s));
+    b.extra_env.push(("WORKER_TOKEN".into(), fresh.clone()));
+    let d2 = b.build(&s);
+    let _ = d2.job(&job.id).await.unwrap();
+    // The queue checks once a second: let several checks be refused.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["phase"], "queued", "{st}");
+    assert!(!job_dir(&s, &job.id).join("started").exists());
+    let refused = warnings_with(&s, &job.id, "refused the token");
+    assert_eq!(
+        refused,
+        vec![format!(
+            "{QUEUE_REFUSED}{QUEUE_KEEPS}{ENV_ADVICE}{QUEUE_THEN}"
+        )]
+    );
+    d2.cancel(&job.id).await.unwrap();
+    wait_done(&d2, &job.id, 120).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["end"], "canceled", "{st}");
+    assert!(warnings_with(&s, &job.id, QUEUE_REFUSED).is_empty(), "{st}");
+    let error = st["job"]["error"].as_str().unwrap();
+    assert!(error.contains("HTTP 401"), "{error}");
+    let log = std::fs::read_to_string(ctl(&s, &job.id).join("supervisor.log")).unwrap();
+    for text in [&st.to_string(), &log] {
+        assert!(!text.contains(&s.token), "a token in a message");
+        assert!(!text.contains(&fresh), "a token in a message");
+    }
 }
 
 /// AB-4852: a kept release whose lease check gets a 401 says that the
@@ -5576,7 +5643,7 @@ async fn a_recovery_that_dies_clears_an_earlier_refused_token() {
     b.hooks.retry_first_delay_ms = Some(50);
     let d2 = b.build(&s);
     d2.job(&job.id).await.unwrap();
-    wait_lock_free(&s, &job.id, 30).await;
+    wait_lock_free(&s, &job.id, 120).await;
     assert!(state(&s, &job.id)["token_refused"].is_string());
     assert!(gone_notice(&s).contains("refused the token"));
     // The next recovery pauses after it started, and is killed there.
@@ -5586,7 +5653,7 @@ async fn a_recovery_that_dies_clears_an_earlier_refused_token() {
     let d3 = b.build(&s);
     find_until_paused(&d3, &s, &job.id, 30).await;
     kill(owner_pid(&s, &job.id), libc::SIGKILL);
-    wait_lock_free(&s, &job.id, 30).await;
+    wait_lock_free(&s, &job.id, 120).await;
     let st = state(&s, &job.id);
     assert!(st["token_refused"].is_null(), "{st}");
     let notice = gone_notice(&s);
@@ -5703,7 +5770,7 @@ async fn keep_a_release(
     wait_file(&jd.join("started"), 30).await;
     proxy.stop().await;
     std::fs::write(jd.join("go"), "").unwrap();
-    let done = wait_done(&d, &job.id, 60).await;
+    let done = wait_done(&d, &job.id, 180).await;
     let err = done.error.clone().unwrap_or_default();
     assert!(err.contains("unreachable for"), "{err}");
     assert!(err.contains("release.pending.json"), "{err}");

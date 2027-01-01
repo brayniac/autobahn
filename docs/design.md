@@ -7375,9 +7375,16 @@ incremented under the file's `flock`), records it as `queue_ticket`, writes
    `get_task` or `log_progress` gets no response, it closes the slot and
    waits for the next round. A 401 for its token is handled the same way,
    but the job gets one warning, "the server refused the token for the
-   queue's lease check (HTTP 401); <where the token is corrected>; the job
-   stays queued and checks again", however many rounds are refused, and
-   the warning goes at the next round the server answers (AB-4852).
+   queue's lease check (HTTP 401); this job keeps the token it was
+   dispatched with, so correcting it does not help this job: <where the
+   token is corrected>, then cancel this job and dispatch the task again
+   once its lease has ended; the job stays queued and starts by itself only
+   if the server accepts its token again", however many rounds are
+   refused. The supervisor acts with the token of its start payload and
+   never reads it again, and the server does not accept a revoked token
+   again, so a corrected token reaches only a new dispatch. The warning
+   goes at the next round whose two calls the server answers, and when the
+   job ends, however it ends (AB-4852).
    Otherwise it writes `phase = starting` and
    `slot = n` and continues to `git worktree add`. Without a slot, it
    waits for the next round.
@@ -8970,8 +8977,9 @@ push to the task branch and again before each `release_task`:
    `token`, or the variable that `token_env` names and a restart of the
    client, or for a role job `[roles.<role>].token_env`; it never holds a
    token. For a variable it adds that the installed service needs
-   `service install` again, since the service reads its variables from the
-   env file that writes. A worker with both `token` and `token_env` acts
+   `service install` again, with the same options and in a shell that has
+   every token, since the service reads its variables from the env file
+   that writes and each run rewrites all of it. A worker with both `token` and `token_env` acts
    with `token`, and dispatch drops both from the spec, so the advice names
    `token` (AB-4852). Recovery's first call, `whoami`, words a 401 the
    same way ("the server refused the token for whoami (HTTP 401); ...").

@@ -30,12 +30,19 @@ lines have tests that fail when undone.
 
 ## What changed
 
-- `leave_queue`: a 401 on `get_task` or `log_progress` adds one warning,
-  "the server refused the token for the queue's lease check (HTTP 401);
-  <advice>; the job stays queued and checks again", and one log line, the
-  first time (`queue_no_answer`). The job still waits. The next check the
-  server answers removes it (`queue_answered`). No response changes
-  nothing, as before. `State::token_refused` is not set: it is for the
+- `leave_queue`: a 401 on `get_task` or `log_progress` adds one warning
+  and one log line, the first time (`queue_no_answer`): "the server refused
+  the token for the queue's lease check (HTTP 401); this job keeps the
+  token it was dispatched with, so correcting it does not help this job:
+  <advice>, then cancel this job and dispatch the task again once its lease
+  has ended; the job stays queued and starts by itself only if the server
+  accepts its token again". The job still waits. A check whose two calls
+  the server both answers removes it (`queue_answered`, called after the
+  `log_progress` answer, so a refused `log_progress` after an answered
+  `get_task` does not remove it and add it again), and so does any end of
+  the job (`finish_done`: a cancel, a lost lease, the exit without a
+  tracker, a stop by a signal, a recovery). No response changes nothing, as
+  before. `State::token_refused` is not set: it is for the
   `supervisor_gone` notice of an owner that exited, and a queued job's
   owner is alive.
 - `LeaseCheck::NoResponse` carries a `lease::NoAnswer`, so
@@ -43,13 +50,16 @@ lines have tests that fail when undone.
   refused the token (HTTP 401); kept: ..." on a 401 (`NoAnswer::of_call`),
   and with the old "the lease check got no response; kept: ..." otherwise.
 - Dispatch (`dispatch.rs`, the spec's `worker_config`) drops `token_env`
-  too when the worker has an inline `token`. Nothing else reads
-  `token_env` from the spec: `grep -rn token_env crates/*/src` finds only
-  `Sup::token_advice`; recovery and the roles code read client.toml.
+  too when the worker has an inline `token`. Only `Sup::token_advice`
+  reads `token_env` from the spec (`grep -rn worker_config.token_env
+  crates/*/src`); recovery and the roles code read client.toml.
 - `Sup::token_advice` adds, for a token from a variable (worker or role),
-  "(for the installed service, run `autobahn-client service install` again,
-  which rewrites its env file, then reload the service with the commands
-  it prints)" (`SERVICE_ADVICE`). `service install` loads nothing; it
+  "(for the installed service, run `autobahn-client service install` again
+  with the same options, in a shell that has every token, then the
+  commands it prints)" (`SERVICE_ADVICE`). `service install` rewrites the
+  whole env file and the unit from its shell and arguments
+  (`docs/design.md`, `service install`), so a run without them drops what
+  the earlier one wrote. `service install` loads nothing; it
   prints the commands that do (`InstallArgs`, `service.rs`).
 - `docs/design.md`: the queue's step 3 and S2 step 5.
 
@@ -58,8 +68,13 @@ Tests (`crates/autobahn-client/tests/supervisor.rs` unless named):
 - `a_queued_job_whose_token_is_refused_says_so_once_and_waits`: pauses the
   job at `leave_queue_pause`, revokes the token, lets about three checks
   be refused, checks one warning and one log line, no start, no token;
-  restores the token in the database (`restore_pi_local`), and the job
+  restores the token in the database (`restore_pi_local`, which stands
+  for a temporary 401: the server never un-revokes a token), and the job
   starts with the warning gone.
+- `a_queued_job_keeps_its_token_after_a_new_one_in_the_variable`: after
+  the 401, a new valid token for pi-local in `WORKER_TOKEN` and a new
+  dispatcher leave the job queued with the same warning; a cancel ends it
+  with the warning gone and an error that names the 401.
 - `a_kept_release_whose_token_is_refused_says_so`: calls
   `complete_pending_release` with a revoked token.
 - `a_worker_with_both_token_sources_is_told_about_the_inline_one`: the
@@ -90,11 +105,30 @@ Tests (`crates/autobahn-client/tests/supervisor.rs` unless named):
   the `PendingRelease`, not the worker's config. Reopen if a kept release
   left by a 401 is seen to stay unexplained.
 
+- The queued job's advice is its own, not `token_advice` alone. The
+  supervisor acts with the token of its start payload (`load`,
+  `payload.token`) and never reads it again, and the server never accepts
+  a revoked token again, so a corrected variable and a restarted client do
+  nothing for the queued job; a probe in the review of PR #390 showed it
+  staying queued. The cases of #340 keep `token_advice` as it is: there
+  the owner exits and a new client recovers the job with its own token.
+- The supervisor's behaviour on a 401 is unchanged: the job waits.
+  AB-6298 is filed for a job that recovers by itself and for the queue it
+  blocks. Reopen there.
+- No test reaches a 401 of `log_progress` in `leave_queue` after an
+  answered `get_task`. A revoked token refuses both calls, no hook sits
+  between them, and the test proxy (`tests/support/proxy.rs`) forwards
+  bytes without looking at the call. A test would need a hook in product
+  code or an HTTP fake that refuses one method. Reopen if such a hook is
+  added for another reason.
+
 ## Ruled out
 
 - Refusing `token` with `token_env` in `Config` validation: see above.
 
 ## Verification
+
+Second round (after the review of PR #390): see the end of this section.
 
 On 2027-01-01, on a heavily loaded host, filtered runs only (the full
 suite is left to CI):
