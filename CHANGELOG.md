@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a queued job whose token the server refuses (401) says
+  so (AB-4852). Its lease check on leaving the queue adds one warning,
+  "the server refused the token for the queue's lease check (HTTP 401)",
+  with where the token is corrected, however many checks are refused; the
+  job still waits, and the warning goes when the server answers again. A
+  kept release whose lease check gets a 401 says that the token was
+  refused, not that the server did not respond. A worker with both `token`
+  and `token_env` is told to correct `token`, the one it uses. Advice that
+  names a variable adds that the installed service needs `service install`
+  again, since it reads its variables from the env file that writes. No
+  message holds a token.
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
