@@ -66,8 +66,9 @@ found this by reading.
 
 ## Left to do
 
-- Decide whether `demand_unserved` (`crates/autobahn-server/src/service/stuck.rs`,
-  `demand_since`) should count from the group's end too.
+- Decide whether `demand_unserved`
+  (`crates/autobahn-server/src/service/stuck.rs`, `demand_since`) should
+  count from the group's end too.
 
 ## How it was verified
 
