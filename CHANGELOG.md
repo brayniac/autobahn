@@ -18,6 +18,17 @@ package when that version is new.
   full text. A failure is a tool error that starts with a code naming the
   cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
   `researcher_unavailable` or `not_configured`.
+- autobahn-server: the task page `/t/{ref}` shows its metadata as one
+  line and its usage as one line (AB-4427; `docs/web-ui-redesign.md`
+  section 4.5 items 2-3). The Created by / Updated / Workstream / Assignee
+  / Lease table becomes `created by alice 3 d ago · updated 26 h ago · ws
+  obs · assignee alice/pi · lease alice/pi, expires in 20 min`, each time
+  an age in a `<time datetime>`. Usage reads `2 rounds · $4.50 (1 of 2
+  records costed)` (", accepted" after the rounds once an attempt is
+  accepted; "no usage recorded" or "cost unknown" otherwise), with links
+  to the attempts and the project's spend; the per-kind table and the
+  counting note are in a closed `<details class="method">`, and the
+  Rounds / Accepted table is gone.
 - researcher: `serve` searches titles and abstracts and returns a paper's
   full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
   matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
