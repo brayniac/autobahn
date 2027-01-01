@@ -25,7 +25,8 @@ package when that version is new.
   `ready` kept a `since` from before the lead's clean end, and the client
   filtered it out. `lead-resume/references/unattended.md` says a task a lead
   left `ready` is demand again once it is updated or an attempt group of it
-  ends.
+  ends. It and `lead-suspend` also say that the client exits a lead that
+  wrote its handoff after its lease expired (AB-4334).
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;

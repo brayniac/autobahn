@@ -44,6 +44,10 @@ found this by reading.
 - `lead-resume/references/unattended.md` ("Ready-aged tasks") says a task a
   lead left `ready` is demand again once it is updated or an attempt group
   of it ends; autobahn-skills 0.4.35 in both `plugin.json` files.
+- `unattended.md` ("When to stop") and `lead-suspend/SKILL.md` (section 6)
+  say that the client also exits a session whose lease expired, if nobody
+  has held the lease since and the handoff was written after the expiry.
+  The client does so since AB-4334; the skills named the release only.
 - `docs/design.md`'s `ready_aged` note rewrapped at 80 (one line was 104).
 
 ## Decisions
