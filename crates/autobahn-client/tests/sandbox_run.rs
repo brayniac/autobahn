@@ -561,7 +561,9 @@ fn exit_status_and_signals_pass_through() {
     let spec = f.spec(|_, _| {});
     let out = f.run(&spec, "", &["/bin/sh", "-c", "exit 7"], &[]);
     assert_eq!(out.status.code(), Some(7));
-    // SIGTERM to sandbox-run reaches the program through the init.
+    // SIGTERM to sandbox-run reaches the program through the init. The
+    // program prints a line once its trap is set, and the signal goes only
+    // then: a fixed wait lost the race on a loaded machine (AB-5479).
     let sp = f.write_spec(&spec);
     let mut child = Command::new(CLIENT)
         .arg("sandbox-run")
@@ -571,14 +573,48 @@ fn exit_status_and_signals_pass_through() {
             "--",
             "/bin/sh",
             "-c",
-            "trap 'exit 9' TERM; while :; do sleep 0.05; done",
+            "trap 'exit 9' TERM; echo trap-set; while :; do sleep 0.05; done",
         ])
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let limit = std::time::Duration::from_secs(120);
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        let _ = stdout.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(limit);
+    if line.as_deref().map(str::trim) != Ok("trap-set") {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("no trap-set line from the program within {limit:?}: {line:?}");
+    }
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    let st = child.wait().unwrap();
+    let st = wait_within(&mut child, limit);
     assert_eq!(st.code(), Some(9));
+}
+
+/// Waits for `child` for up to `limit`; past it, kills it and panics.
+fn wait_within(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> std::process::ExitStatus {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program did not exit within {limit:?} of the signal");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
