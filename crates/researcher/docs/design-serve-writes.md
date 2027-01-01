@@ -138,6 +138,7 @@ Feedback (`post.rs`, `run_feedback`):
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
 | `feedback.record` | `paper_id`, `profile`, `source`, `answer`, `reason`, `task_ref`, `answered_at` | `inserted`: bool, `same`: bool, as for `posted.insert`; a different row for the `task_ref` is `conflict` | `record` |
+| `feedback.revise` | `task_ref`, `source`, `answer` (`relevant` or `not-relevant`), `reason`, `answered_at` | `changed`: the row read from the task gets these values; 0 if the task has none (a web answer or a `missing` row is not changed) | `revise`, from `read_revisions` |
 
 Each write operation is one function taking a `&mut Db` (or a transaction
 on it) and its arguments. `serve` calls it on its write connection and the
