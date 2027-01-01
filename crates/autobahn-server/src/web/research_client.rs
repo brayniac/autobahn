@@ -1113,6 +1113,97 @@ impl RunsQuery {
     }
 }
 
+// ---- Paper corpus (`search_papers`, `get_paper`) ----------------------------
+
+/// Overall request timeout for `GET /api/v1/papers/search`. A very common
+/// term took 3 to 5.5 s on a synthetic corpus of a million papers
+/// (`docs/journal/2026-12-31-researcher-paper-search-and-text.md`).
+pub const PAPER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Overall request timeout for `GET /api/v1/papers/<id>/text`. The first
+/// request for a paper downloads its PDF and runs pdftotext on it, which
+/// `researcher serve` allows 60 s.
+pub const PAPER_TEXT_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Why a call to the paper corpus failed, with the researcher's error code
+/// kept so the MCP tools can name the cause. Messages from the researcher
+/// are kept for the server log only: they can name its paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CorpusError {
+    /// No connection could be made.
+    Unreachable,
+    /// The request ran past its timeout.
+    Timeout,
+    /// A non-200 answer: its status and the envelope's code and message
+    /// (empty when the body was not an error envelope).
+    Status {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// A 200 answer that was not the JSON expected, or was too large.
+    Invalid,
+}
+
+/// `GET /api/v1/papers/search` parameters.
+#[derive(Debug, Clone, Default)]
+pub struct PaperSearchQuery {
+    pub q: String,
+    pub k: usize,
+    pub category: Option<String>,
+    pub since: Option<NaiveDate>,
+}
+
+impl PaperSearchQuery {
+    fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![("q", self.q.clone()), ("k", self.k.to_string())];
+        if let Some(c) = &self.category {
+            pairs.push(("category", c.clone()));
+        }
+        if let Some(d) = self.since {
+            pairs.push(("since", d.format("%Y-%m-%d").to_string()));
+        }
+        pairs
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PaperHitWire {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub submitted: Option<String>,
+    #[serde(default)]
+    pub link: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PaperSearchWire {
+    /// `all` or `any`.
+    #[serde(default)]
+    pub matched: String,
+    #[serde(default)]
+    pub hits: Vec<PaperHitWire>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PaperTextWire {
+    pub id: String,
+    #[serde(default)]
+    pub version: u32,
+    /// `ok`, or `empty` for a PDF with little text layer.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub pages: Vec<String>,
+    #[serde(default)]
+    pub link: String,
+}
+
 // ---- HTTP client -----------------------------------------------------------
 
 /// Reusable read-only HTTP client for `researcher serve`'s `/api/v1/*` API.
@@ -1123,6 +1214,8 @@ pub struct ResearchClient {
     overview_timeout: Duration,
     short_timeout: Duration,
     max_body_bytes: usize,
+    paper_search_timeout: Duration,
+    paper_text_timeout: Duration,
 }
 
 impl ResearchClient {
@@ -1142,7 +1235,17 @@ impl ResearchClient {
             overview_timeout: OVERVIEW_TIMEOUT,
             short_timeout: SHORT_TIMEOUT,
             max_body_bytes: MAX_BODY_BYTES,
+            paper_search_timeout: PAPER_SEARCH_TIMEOUT,
+            paper_text_timeout: PAPER_TEXT_TIMEOUT,
         })
+    }
+
+    /// Override the paper corpus timeouts (for tests).
+    #[doc(hidden)]
+    pub fn with_paper_timeouts(mut self, search: Duration, text: Duration) -> Self {
+        self.paper_search_timeout = search;
+        self.paper_text_timeout = text;
+        self
     }
 
     /// Override request timeouts (for tests).
@@ -1238,6 +1341,74 @@ impl ResearchClient {
         self.get_json(&url, &[], self.short_timeout).await
     }
 
+    /// Full-text search of the corpus's titles and abstracts.
+    pub async fn paper_search(
+        &self,
+        query: &PaperSearchQuery,
+    ) -> Result<PaperSearchWire, CorpusError> {
+        let url = format!("{}/api/v1/papers/search", self.base);
+        let pairs = query.to_pairs();
+        self.get_corpus(&url, &pairs, self.paper_search_timeout)
+            .await
+    }
+
+    /// A paper's extracted text, page by page. The researcher mirrors and
+    /// extracts the PDF the first time a paper is asked for.
+    pub async fn paper_text(&self, paper_id: &str) -> Result<PaperTextWire, CorpusError> {
+        validate_arxiv_id(paper_id).map_err(|message| CorpusError::Status {
+            status: 400,
+            code: "bad_request".into(),
+            message,
+        })?;
+        let url = format!("{}/api/v1/papers/{paper_id}/text", self.base);
+        self.get_corpus(&url, &[], self.paper_text_timeout).await
+    }
+
+    async fn get_corpus<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&'static str, String)],
+        timeout: Duration,
+    ) -> Result<T, CorpusError> {
+        let req = self.http.get(url).timeout(timeout).query(query);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| corpus_transport_error(url, e))?;
+        let status = resp.status();
+        if status == StatusCode::OK {
+            let bytes =
+                read_bounded(resp, self.max_body_bytes, url)
+                    .await
+                    .map_err(|e| match e {
+                        ResearchError::GatewayTimeout(_) => CorpusError::Timeout,
+                        ResearchError::ServiceUnavailable(_) => CorpusError::Unreachable,
+                        _ => CorpusError::Invalid,
+                    })?;
+            return serde_json::from_slice::<T>(&bytes).map_err(|e| {
+                tracing::warn!(url, error = %e, "invalid JSON from researcher serve");
+                CorpusError::Invalid
+            });
+        }
+        let body = read_error_body(resp).await;
+        let (code, message) = match serde_json::from_slice::<ErrorEnvelopeWire>(&body) {
+            Ok(env) => (env.error.code, env.error.message),
+            Err(_) => (String::new(), String::new()),
+        };
+        tracing::warn!(
+            url,
+            status = status.as_u16(),
+            code,
+            message,
+            "researcher serve refused a corpus request"
+        );
+        Err(CorpusError::Status {
+            status: status.as_u16(),
+            code,
+            message,
+        })
+    }
+
     async fn get_json<T: DeserializeOwned>(
         &self,
         url: &str,
@@ -1267,6 +1438,15 @@ fn map_transport_error(url: &str, err: reqwest::Error) -> ResearchError {
     } else {
         tracing::warn!(url, error = %err, "researcher request failed");
         ResearchError::ServiceUnavailable("Research service is unavailable.".into())
+    }
+}
+
+fn corpus_transport_error(url: &str, err: reqwest::Error) -> CorpusError {
+    tracing::warn!(url, error = %err, "researcher corpus request failed");
+    if err.is_timeout() {
+        CorpusError::Timeout
+    } else {
+        CorpusError::Unreachable
     }
 }
 
