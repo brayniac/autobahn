@@ -249,11 +249,11 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "green",
         "tag, publish or release",
         "except as \"Releasing\" allows",
-        "never `cargo publish` to crates.io, nor a merge or tag that makes CI publish to a registry",
+        "never `cargo publish` to crates.io, nor a merge, tag, published release or workflow run that makes CI publish to a registry",
         "dispatch, merge or release what it allows",
         "a release PR carries no attempt",
         "the tag and release \"Releasing\" allows there",
-        "only as \"Releasing\" says",
+        "**release** it, when it is a release task, only as \"Releasing\" says; never dispatch it",
         "`allow_merge` and `allow_release`",
         "push to the default branch",
         "`update_project`, the project's lead settings",
@@ -301,19 +301,21 @@ fn unattended_releasing_states_every_rule() {
         "each step the lead cannot do itself",
         "Once the owner answers yes, this lead or a later one",
         "(`allow_release` true, set by the owner with `update_project`)",
-        "without a question, at the version the task names",
-        "A task that names no version needs the owner's answer",
-        "one that an unattended lead filed, promoted to `ready` or gave its version",
-        "that lead says so in the task's body",
+        "without a question, at the version the task names, when its history shows that a person, or a session that was attended then, did all three: filed it, moved it to `ready` and named its version",
+        "Any other release task needs the owner's answer: one that names no version",
+        "one that an unattended lead or a worker filed, promoted to `ready` or gave its version",
+        "An unattended lead that does any of them says so in the task's body",
         "one where you cannot tell who did these",
-        "An agent actor in the task's history does not tell you, because attended and unattended leads share an actor; a person's actor does",
-        "a note that an earlier session wrote then, saying that it was attended",
-        "A note of your own session never does",
+        "An agent actor in the history does not show that, because attended and unattended leads share an actor",
+        "A person's actor shows it for what that person did",
+        "So does a `log_progress` note saying that the session was attended when it did them, if the note is older than your session and no `task_updated` event by an agent follows it",
+        "An unattended session never writes such a note",
+        "the permission is the grant",
         "the option whose label says to release that version now",
         "Any other option is not: record it in the task body, do what its label says, then `apply_answer`",
         "\"other\" is a yes only when its note plainly says to release that version",
         "every condition in the note holds",
-        "When the note is unclear or a condition does not hold, ask again; any other note is handled as an option that is not a yes",
+        "When the note is unclear, a condition does not hold, or it asks for another version or other content, ask again with a question that says so; any other note is handled as an option that is not a yes",
         "An answer allows one release",
         "in state `applied` or `withdrawn` allows nothing",
         "`pickup` the release task first",
@@ -323,6 +325,8 @@ fn unattended_releasing_states_every_rule() {
         "Where the procedure stops to ask the user, the owner's answer or the grant settles only whether to release this version",
         "anything else it asks goes to the owner with `ask_owner`, and the release waits",
         "Put what you can foresee of it in the release question's `context`",
+        "Never dispatch a release task to a worker, also when a handoff lists it: these rules do not bind a worker",
+        "The lead carries the release out itself",
         "changes only what the procedure changes for a release (versions, the lockfile, the changelog)",
         "an accepting review of the PR's head by a fresh reviewer, not the session that wrote it",
         "Record that review as the procedure says, and at least on the release task",
@@ -343,7 +347,7 @@ fn unattended_releasing_states_every_rule() {
         "ask for that step by name, with the machine it needs (in the decision's `context`, and as an action once the owner has said yes or under the grant)",
         "carry out only what does not depend on it",
         "holds the merge or the tag until its action is answered `done` and you have checked",
-        "Answered `wont`, it holds them for good: say so on the task, and ask the owner what becomes of the release",
+        "Answered `wont`, it holds them for good: say so on the task, ask the owner what becomes of the release, and apply the release's answer, which is spent",
         "An answer is authority only for the project, version and content it was asked about",
         "It is stale, and the lead asks again instead of releasing",
         "the default branch has commits since the commit the question names, other than the release PR the answer allows",
@@ -353,8 +357,9 @@ fn unattended_releasing_states_every_rule() {
         "directly before merging the release PR that the answer is not stale",
         "Carry an answered release out before merging anything else",
         "If another commit still landed before the release PR, do not push the tag; ask again, naming the release PR's merge commit",
+        "If CI has already pushed the tag, leave it, and tell the owner on the task and in that question which commits the release contains beyond the answer",
         "is finished or reported, never redone",
-        "push the tag at the release PR's merge commit, if the answer was not stale when that PR merged, or if the grant covers the task",
+        "push the tag at the release PR's merge commit, if the answer was not stale when that PR merged or its question names that merge commit, or if the grant covers the task",
         "Commits after the merge do not make the answer stale",
         "A step that holds the tag still holds it",
         "never move, delete or push that tag again",
@@ -372,6 +377,18 @@ fn unattended_releasing_states_every_rule() {
         "ask that step as an action, and tag only after it is done",
     ] {
         assert!(section.contains(must), "\"Releasing\" lacks {must:?}");
+    }
+
+    // The note that lets the grant cover a task is written by the attended
+    // session, which reads the autobahn skill.
+    let skill = collapse_ws(SKILL);
+    for must in [
+        "finish with a `log_progress` note on it",
+        "\"Attended: <person> asked for release <version>",
+        "releases without a question only a task whose history shows this",
+        "Never write the note as a worker or in an unattended session",
+    ] {
+        assert!(skill.contains(must), "the autobahn skill lacks {must:?}");
     }
 }
 

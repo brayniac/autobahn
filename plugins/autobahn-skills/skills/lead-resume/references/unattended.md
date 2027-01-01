@@ -120,20 +120,28 @@ releases in one of two ways (AB-5490):
   answer on the task carries the release out.
 - **The standing grant** (`allow_release` true, set by the owner with
   `update_project`). The lead may release a ready release task without a
-  question, at the version the task names. A task that names no version
-  needs the owner's answer. So does one that an unattended lead filed,
-  promoted to `ready` or gave its version: that lead says so in the task's
-  body. So does one where you cannot tell who did these. An agent actor in
-  the task's history does not tell you, because attended and unattended
-  leads share an actor; a person's actor does, and so does a note that an
-  earlier session wrote then, saying that it was attended. A note of your
-  own session never does.
+  question, at the version the task names, when its history shows that a
+  person, or a session that was attended then, did all three: filed it,
+  moved it to `ready` and named its version. Any other release task needs
+  the owner's answer: one that names no version, one that an unattended
+  lead or a worker filed, promoted to `ready` or gave its version, and one
+  where you cannot tell who did these. An unattended lead that does any of
+  them says so in the task's body.
+
+  An agent actor in the history does not show that, because attended and
+  unattended leads share an actor. A person's actor shows it for what that
+  person did. So does a `log_progress` note saying that the session was
+  attended when it did them, if the note is older than your session and no
+  `task_updated` event by an agent follows it. An unattended session never
+  writes such a note. The note shows where the task came from; the
+  permission is the grant.
 
 **A yes** is the option whose label says to release that version now.
 Any other option is not: record it in the task body, do what its label
 says, then `apply_answer`. "other" is a yes only when its note plainly says
 to release that version, and every condition in the note holds. When the
-note is unclear or a condition does not hold, ask again; any other note is
+note is unclear, a condition does not hold, or it asks for another version
+or other content, ask again with a question that says so; any other note is
 handled as an option that is not a yes. An answer allows one release: a
 question in state `applied` or `withdrawn` allows nothing.
 
@@ -146,6 +154,9 @@ settles only whether to release this version; anything else it asks goes
 to the owner with `ask_owner`, and the release waits. Put what you can
 foresee of it in the release question's `context`, so that one answer
 settles both.
+
+Never dispatch a release task to a worker, also when a handoff lists it:
+these rules do not bind a worker. The lead carries the release out itself.
 
 **The release PR** changes only what the procedure changes for a release
 (versions, the lockfile, the changelog). It carries no worker's attempt, so
@@ -179,8 +190,9 @@ What stays forbidden in both modes:
   yes or under the grant), and carry out only what does not depend on it. A
   step the procedure puts before the merge or the tag holds the merge or
   the tag until its action is answered `done` and you have checked the
-  result. Answered `wont`, it holds them for good: say so on the task, and
-  ask the owner what becomes of the release.
+  result. Answered `wont`, it holds them for good: say so on the task, ask
+  the owner what becomes of the release, and apply the release's answer,
+  which is spent.
 
 An answer is authority only for the project, version and content it was
 asked about. It is stale, and the lead asks again instead of releasing,
@@ -199,14 +211,16 @@ not stale. Carry an answered release out before merging anything else, so
 that your own merges do not make the answer stale. If another commit still
 landed before the release PR, do not push the tag; ask again, naming the
 release PR's merge commit as the commit asked at, and say so on the task.
+If CI has already pushed the tag, leave it, and tell the owner on the task
+and in that question which commits the release contains beyond the answer.
 
 **A release that stops half way** is finished or reported, never redone:
 
 - The release PR is merged and the tag is not pushed: push the tag at the
   release PR's merge commit, if the answer was not stale when that PR
-  merged, or if the grant covers the task. Commits after the merge do not
-  make the answer stale, because the tag does not contain them. A step
-  that holds the tag still holds it.
+  merged or its question names that merge commit, or if the grant covers
+  the task. Commits after the merge do not make the answer stale, because
+  the tag does not contain them. A step that holds the tag still holds it.
 - The tag is pushed and CI or the release run is red: never move, delete
   or push that tag again. Record the run on the task, ask the owner with an
   `ask_owner` decision what to do, and apply the release's answer, which is
@@ -280,7 +294,8 @@ It may not:
 - tag, publish or release anything, or bump versions for a release,
   except as "Releasing" allows (the owner's answer to a release question
   or `allow_release` true); never `cargo publish` to crates.io, nor a
-  merge or tag that makes CI publish to a registry;
+  merge, tag, published release or workflow run that makes CI publish to a
+  registry;
 - push to the default branch other than by merging a reviewed PR;
   force-push, rewrite history, or delete branches other than through the
   client's `complete`;
@@ -326,9 +341,10 @@ labelled `needs-owner`. Check, citing what you read:
 
 Then do one of these with each:
 
+- **release** it, when it is a release task, only as "Releasing" says;
+  never dispatch it;
 - **dispatch** it, when every check holds, within the worker budget, as
   `lead-resume` step 5 dispatches;
-- **release** it, when it is a release task, only as "Releasing" says;
 - **ask** the owner with `ask_owner`, when what it needs is the owner's
   call;
 - **move it to `backlog`** with `update_task` and a `log_progress` note

@@ -79,14 +79,26 @@ rule inside the "Releasing" section. The documented rollback in
 
 ## Decisions
 
-- **The grant does not cover a release task an unattended lead filed,
-  promoted to `ready` or gave its version.** Such a task needs the owner's
-  answer, and so does one where the lead cannot tell who did these. Without
-  this rule a lead with the grant could file a release task, pick any
-  version and release it in one session. The tracker cannot tell who filed
-  it, because attended and unattended leads share an actor
-  (`lead-resume/SKILL.md`, step 4), so the lead says so in the task's body.
-  Reopen when the owner says that the grant should cover such tasks.
+- **The grant does not cover a release task an unattended lead or a worker
+  filed, promoted to `ready` or gave its version.** Such a task needs the
+  owner's answer, and so does one where the lead cannot tell who did these.
+  Without this rule a lead with the grant could file a release task, pick
+  any version and release it in one session. The tracker cannot tell who
+  filed it, because attended and unattended leads share an actor
+  (`lead-resume/SKILL.md`, step 4), so an unattended lead says so in the
+  task's body. A `log_progress` note from an earlier attended session shows
+  where the task came from; `skills/autobahn/SKILL.md` has that session
+  write it. It counts only while no `task_updated` event by an agent follows
+  it, because that event does not show who asked for the change. Reopen when
+  the owner says that the grant should cover such tasks.
+- **A yes stays unapplied while an action it needs is open.** Applying it
+  would spend the authority before the tag. The cost: an unapplied answer is
+  `owner_answered` demand, which after a clean suspend is held back for
+  `[leads] stale_demand_minutes` (60 by default) and can then start another
+  lead, so a slow action can cost about one lead an hour, within
+  `max_sessions_per_day`. Accepted, because the alternative is a second
+  question for a release the owner already allowed. Reopen if such leads use
+  up a project's daily launches.
 - **Publishing is judged by its effect, not by the command.** A merge, a
   tag, a published release or a workflow run that makes CI publish to a
   registry is the owner's step, as `cargo publish` is: none of them can be

@@ -2142,7 +2142,7 @@ allow_release?}`; each field left out keeps its value. `get_project`,
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
-| `lead.allow_release` | false | whether an unattended lead may release (tag, publish a release, bump versions for it) by the repository's release procedure without a per-release owner question; with false it releases only on the owner's answer to a release question. A task that names no version, or that an unattended lead filed, promoted or gave its version, needs that answer with true too. Publishing to a registry, by command or by CI, stays the owner's either way (AB-5490; the lead-resume skill's `references/unattended.md`, "Releasing") |
+| `lead.allow_release` | false | whether an unattended lead may release (tag, publish a release, bump versions for it) by the repository's release procedure without a per-release owner question; with false it releases only on the owner's answer to a release question. A task that names no version, or that an unattended lead or a worker filed, promoted or gave its version, needs that answer with true too. Publishing to a registry, by command or by CI, stays the owner's either way (AB-5490; the lead-resume skill's `references/unattended.md`, "Releasing") |
 
 Only an actor that is not held can set the lead settings (an agent's token
 included): `update_project` refuses a held actor, and the unattended rules
