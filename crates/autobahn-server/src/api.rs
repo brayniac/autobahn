@@ -641,16 +641,15 @@ impl From<Task> for IntakeTask {
 
 /// The answer to a web accept or decline: the task, or the error, with the
 /// current task on a conflict.
-async fn intake_answer(
-    svc: &Service,
-    a: &Actor,
-    reference: &str,
-    r: Result<Task>,
-) -> Response {
+async fn intake_answer(svc: &Service, a: &Actor, reference: &str, r: Result<Task>) -> Response {
     match r {
         Ok(t) => Json(IntakeTask::from(t)).into_response(),
         Err(Error::Conflict(msg)) => {
-            let current = svc.get_task(a, reference).await.ok().map(|d| IntakeTask::from(d.task));
+            let current = svc
+                .get_task(a, reference)
+                .await
+                .ok()
+                .map(|d| IntakeTask::from(d.task));
             (
                 axum::http::StatusCode::CONFLICT,
                 Json(serde_json::json!({ "error": msg, "task": current })),

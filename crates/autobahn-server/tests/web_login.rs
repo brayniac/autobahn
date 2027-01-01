@@ -919,7 +919,10 @@ async fn a_signed_in_owner_accepts_and_declines_from_the_web() {
 
     // Neither is in the inbox any more.
     let refs = inbox_refs(&w, Some(&session)).await;
-    assert!(!refs.contains(&accept) && !refs.contains(&decline), "{refs:?}");
+    assert!(
+        !refs.contains(&accept) && !refs.contains(&decline),
+        "{refs:?}"
+    );
 
     // A decline needs a one-line reason.
     let (other, other_read) = propose(&w, &finder, "no reason").await;
@@ -981,7 +984,10 @@ async fn a_stale_updated_at_is_refused_with_the_current_task() {
             .await;
         assert_eq!(s, 409, "{action}: {b}");
         assert!(
-            b["error"].as_str().unwrap().contains("changed since you read it"),
+            b["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed since you read it"),
             "{action}: {b}"
         );
         // The current task comes back, for the page to show.
@@ -1085,7 +1091,8 @@ async fn only_a_signed_in_session_that_may_accept_uses_the_endpoint() {
         ("job token", &job),
     ] {
         for (action, body) in [("accept", &accept_body), ("decline", &decline_body)] {
-            let (s, b) = post_bearer(&w, &intake_path(&reference, action), token, body.clone()).await;
+            let (s, b) =
+                post_bearer(&w, &intake_path(&reference, action), token, body.clone()).await;
             assert_eq!(s, 403, "{who} {action}: {b}");
             assert!(
                 b["error"].as_str().unwrap().contains("web sign-in session"),
@@ -1141,10 +1148,16 @@ async fn only_a_signed_in_session_that_may_accept_uses_the_endpoint() {
     for (setting, expect) in [("can_accept", "cannot accept"), ("held", "held actor")] {
         match setting {
             "can_accept" => {
-                w.svc.set_actor_can_accept("alice", None, false).await.unwrap();
+                w.svc
+                    .set_actor_can_accept("alice", None, false)
+                    .await
+                    .unwrap();
             }
             _ => {
-                w.svc.set_actor_can_accept("alice", None, true).await.unwrap();
+                w.svc
+                    .set_actor_can_accept("alice", None, true)
+                    .await
+                    .unwrap();
                 w.svc.set_actor_intake("alice", None, "held").await.unwrap();
             }
         }
@@ -1161,7 +1174,10 @@ async fn only_a_signed_in_session_that_may_accept_uses_the_endpoint() {
             )
             .await;
         assert_eq!(s, 403, "{setting}: {b}");
-        assert!(b["error"].as_str().unwrap().contains(expect), "{setting}: {b}");
+        assert!(
+            b["error"].as_str().unwrap().contains(expect),
+            "{setting}: {b}"
+        );
         let (s, b) = w
             .post(
                 &intake_path(&reference, "decline"),
@@ -1192,7 +1208,10 @@ async fn the_task_page_shows_the_controls_only_to_an_owner_who_may_accept() {
     };
     // Signed out: no controls, no script.
     let p = page(None).await;
-    assert!(!p.contains("intake-app") && !p.contains("task-intake-"), "{p}");
+    assert!(
+        !p.contains("intake-app") && !p.contains("task-intake-"),
+        "{p}"
+    );
     // Signed in: the controls, with the updated_at to send, and the script.
     let session = w.session("owner@example.test").await;
     let p = page(Some(session.clone())).await;
@@ -1212,7 +1231,11 @@ async fn the_task_page_shows_the_controls_only_to_an_owner_who_may_accept() {
     // The script is served.
     let r = w
         .client
-        .get(format!("{}{}", w.base, autobahn_server::web::TASK_INTAKE_JS_PATH))
+        .get(format!(
+            "{}{}",
+            w.base,
+            autobahn_server::web::TASK_INTAKE_JS_PATH
+        ))
         .send()
         .await
         .unwrap();
@@ -1244,8 +1267,8 @@ async fn the_mcp_and_web_paths_record_identical_events() {
     let w = world(false).await;
     let finder = finder(&w).await;
     let (_, token) = w.svc.create_token("alice", None, "").await.unwrap();
-    let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", w.base))
-        .auth_header(token);
+    let cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", w.base)).auth_header(token);
     let mcp = ClientConfig::default()
         .serve(StreamableHttpClientTransport::from_config(cfg))
         .await
@@ -1285,7 +1308,11 @@ async fn the_mcp_and_web_paths_record_identical_events() {
     let (by_mcp, _) = propose(&w, &finder, "decline over MCP").await;
     let (by_web, web_read) = propose(&w, &finder, "decline on the web").await;
     call("log_progress", json!({ "task": by_mcp, "note": "not now" })).await;
-    call("update_task", json!({ "task": by_mcp, "state": "canceled" })).await;
+    call(
+        "update_task",
+        json!({ "task": by_mcp, "state": "canceled" }),
+    )
+    .await;
     let (s, b) = w
         .post(
             &intake_path(&by_web, "decline"),
