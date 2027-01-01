@@ -241,7 +241,8 @@ what=$(echo "$seq" | tr ',' '\n' | sed -n "${n}p")
 [ -n "$what" ] || what=$(echo "$seq" | tr ',' '\n' | tail -n 1)
 out="$dir/helper.log"
 {
-  echo "run n=$n pid=$$ what=$what start=$(date +%s) cwd=$(pwd)"
+  now=$(@PY@ -c 'import time; print("%.3f" % time.time())')
+  echo "run n=$n pid=$$ what=$what start=$now cwd=$(pwd)"
   pid=$$
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
     if [ -r "/proc/$pid/comm" ]; then
@@ -306,7 +307,8 @@ class Probe:
             os.makedirs(d)
         self.helper = os.path.join(self.dir, "helper.sh")
         with open(self.helper, "w") as f:
-            f.write(HELPER.replace("@DIR@", "'%s'" % self.dir))
+            f.write(HELPER.replace("@DIR@", "'%s'" % self.dir)
+                    .replace("@PY@", "'%s'" % sys.executable))
         os.chmod(self.helper, 0o755)
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.srv.server_address[1]
@@ -539,13 +541,13 @@ def auth_seen(res):
 
 
 def after_last_helper(res):
-    """Seconds from the last helper's start (1 s resolution) to the next
-    request to the MCP endpoint."""
+    """Seconds from the last helper's start to the next request to the MCP
+    endpoint."""
     if not res["helper"]:
         return "-"
-    t = int(res["helper"][-1]["head"].get("start", 0))
+    t = float(res["helper"][-1]["head"].get("start", 0))
     nxt = [r["t"] for r in res["log"] if r["kind"] == "mcp" and r["t"] >= t]
-    return "%.0f s" % (nxt[0] - t) if nxt else "none"
+    return "%.1f s" % (nxt[0] - t) if nxt else "none"
 
 
 def describe(res):
