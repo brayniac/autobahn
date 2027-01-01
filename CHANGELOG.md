@@ -230,6 +230,39 @@ package when that version is new.
   get the same refusal and a warning whose fix starts with abandoning the
   group; a group job that cannot look up the project's repositories starts
   without the check, with a note in its `warnings`.
+- autobahn-client: on a logged-in macOS profile, automatic leads no
+  longer stop with "subscription <name>'s weekly usage could not be read:
+  the token in the credentials file <profile>/.credentials.json expired"
+  when the profile also holds a stale `.credentials.json` (AB-5862). The
+  budget read used the file whenever it existed and looked at the keychain
+  only when it did not, so an expired file hid the keychain item the CLI
+  keeps its login in, and the leads loop launched no unattended lead on
+  that subscription. Affected: 0.1.37, and earlier builds with the
+  keychain read of AB-3693 (one such client reported 0.1.36). On macOS the
+  read now takes the file and the profile's keychain item, uses the one
+  whose access token has not expired (the later expiry when both are
+  live), and when neither is live names both in the error. That error no
+  longer says an interactive session refreshes the file when a keychain
+  item exists: it says the CLI keeps its login in the item and a file it
+  no longer writes can be removed. A configured `credentials` file of
+  another name alone decides unless `keychain_service` is set, since it
+  may be another account's login. The keychain lookup runs off the async
+  runtime and is stopped after 8 seconds, so a keychain dialog holds up a
+  round of the leads loop, `leads`, `leads check` or the dispatch of a job
+  billed to a subscription by at most that per lookup; a live file then
+  still serves, with one warning in the log. A 401 and a failed lookup give
+  advice that fits the source. On macOS the launch preflight no longer blocks
+  every lead on a present file that is expired, has no token or does not parse,
+  and raises no "expires soon" owner task for one: it reports the file as not
+  checked and says it may be stale and can be removed. A Mac whose only login is
+  an expired file is therefore no longer stopped by the preflight. The budget
+  read stops it only when a `[leads]` subscription with `automatic_share` below
+  1 is set and the service holds no reading of the current weekly window;
+  otherwise the lead launches and fails to sign in, and the death backoff and
+  owner question apply. Linux reads the file alone, and its messages and
+  preflight are unchanged. `leads check`'s credentials line still reads only the
+  file, and on macOS says the keychain is not read by it; the budget line names
+  the source the token came from.
 - A role-parked task is no longer resumed or dispatched with no role after a
   later handoff (AB-4670). A handoff with no role that repeats or changes the
   park lines, written by a lead or by a worker running under its own token, no

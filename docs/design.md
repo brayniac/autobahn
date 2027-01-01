@@ -10679,7 +10679,9 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   (below). A key that is not a boolean fails the preflight and nothing is
   written.
 - Credentials. The file the budget reads (the lead subscription's
-  `credentials`, else `<config dir>/.credentials.json`), of which only
+  `credentials`, else `<config dir>/.credentials.json`); on macOS the
+  budget reads the keychain item too, which this check does not (below).
+  Of the file only
   `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
   two tokens are present are parsed; the tokens are never held as strings
   and a parse error's text is not reported, since it can quote the file.
@@ -10703,7 +10705,17 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   to done (`update_task`).
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
-  checked" and blocks nothing.
+  checked" and blocks nothing. On macOS a present file that would fail or
+  warn (expired, no token, not parsable, within the warning) is "not
+  checked" too, and raises no owner task, since it may be a stale copy
+  beside the keychain item the CLI uses (AB-5862); its line says so and
+  that the file can then be removed. So a Mac whose only login is an expired
+  file is no longer stopped by the preflight. The budget read stops it only when
+  a `[leads]` subscription with `automatic_share` below 1 is set and the service
+  holds no reading of the current weekly window; otherwise the lead launches and
+  fails to sign in, and the death backoff and owner question apply. Every line
+  about a present file on macOS says the keychain is not read; the budget line
+  names the source the budget read used.
 - Lead tools (AB-4113, AB-4148, AB-5290). A lead claims its lease with
   the MCP servers `autobahn` and `autobahn-client` and works from the
   skills plugin; a profile without them starts a lead that cannot claim,
@@ -10896,10 +10908,20 @@ example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
 with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
-login in the login keychain and writes no file (AB-3693); when the file
-does not exist there, the token is read with `/usr/bin/security
-find-generic-password -s <service> -w`, whose output is used only as the
-request's bearer token and never logged. The service is `Claude
+login in the login keychain and writes no file (AB-3693); the token is
+read with `/usr/bin/security find-generic-password -s <service> -w`, whose
+output is used only as the request's bearer token and never logged. A
+profile may hold a stale `.credentials.json` beside the item (AB-5862), so
+on macOS the item is read when the file does not exist and also beside a
+file named `.credentials.json` (or any file when `keychain_service` is
+set), and the one with an unexpired access token is used, the later expiry
+when both have one, a tie to the item. A configured file of another name
+may be another account's login and alone decides. The lookup runs off the
+async runtime and is stopped after 8 seconds (`budget::KEYCHAIN_TIMEOUT`),
+so a keychain dialog holds up the read by at most that, and with it the
+leads round, `leads`, `leads check` or dispatch that waits for it; a failed
+lookup beside a live file leaves the file serving, with one warning in the
+log. The service is `Claude
 Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured

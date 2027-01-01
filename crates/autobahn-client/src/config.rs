@@ -272,13 +272,15 @@ pub struct SubscriptionConfig {
     /// The agent CLI's OAuth credentials file, whose access token reads the
     /// account's usage. A leading `~/` expands against HOME. Default
     /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set,
-    /// else `~/.claude/.credentials.json`. On macOS, when the file does not
-    /// exist, the token is read from the keychain item Claude Code keeps
-    /// its login in instead (AB-3693).
+    /// else `~/.claude/.credentials.json`. On macOS the token is also read
+    /// from the keychain item Claude Code keeps its login in: when the file
+    /// does not exist (AB-3693), and beside a file named
+    /// `.credentials.json`, where the live one is used, the later expiry
+    /// when both are live (AB-5862). A file of another name alone decides,
+    /// unless `keychain_service` is set.
     pub credentials: Option<PathBuf>,
-    /// macOS only: the keychain service name to read the login from when
-    /// the credentials file does not exist. Default `Claude
-    /// Code-credentials` for the default profile, and for a
+    /// macOS only: the keychain service name to read the login from.
+    /// Default `Claude Code-credentials` for the default profile, and for a
     /// `CLAUDE_CONFIG_DIR` profile the same with `-` and the first 8 hex
     /// digits of the SHA-256 of the profile directory appended, which is
     /// how Claude Code names it. `security dump-keychain` (without `-d`)
