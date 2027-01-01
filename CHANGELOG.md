@@ -120,6 +120,19 @@ package when that version is new.
   `--no-mcp`) pastes the doc's "What to try" section. The `research`
   skill and its reading-task template: each filed task's body has a
   `## Research` section with the doc path and the arXiv id.
+- client: a lead session whose lead lease expired before it suspended is
+  exited and reaped on the next poll, not after the idle wind-down and
+  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
+  the leads service took it for a lead that had not suspended and held
+  its slot for up to 45 minutes. Now a session that sits idle at its
+  prompt, whose lease expired with nobody holding it since, and that
+  wrote a `handoffs/lead-*` doc at or after the expiry gets `/exit`, and
+  its end is clean, dated the second after the doc; so is such a session
+  whose CLI exits with status 0 before a poll sees it idle. A session that
+  holds its lease, was taken over or wrote its only doc before the expiry
+  is still left to the idle rule, and one that claims its lease again
+  after the `/exit` is watched as a lead again. The service does not
+  renew the lease itself: the lead-usage recorder does (AB-4294).
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
