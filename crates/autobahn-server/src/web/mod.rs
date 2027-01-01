@@ -236,12 +236,14 @@ pub fn router(
     hosts: Arc<Vec<String>>,
     exclude: Vec<String>,
     researcher_url: Option<String>,
+    researcher_token: Option<String>,
     web_auth: Option<Arc<crate::signin::WebAuth>>,
 ) -> Router<Service> {
     let research = researcher_url.map(|u| {
         Arc::new(
             research_client::ResearchClient::new(&u)
-                .unwrap_or_else(|e| panic!("invalid researcher_url {u:?}: {e}")),
+                .unwrap_or_else(|e| panic!("invalid researcher_url {u:?}: {e}"))
+                .with_token(researcher_token),
         )
     });
     let mut r = Router::new()

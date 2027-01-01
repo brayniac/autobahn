@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-30
+updated: 2027-01-01
 task: AB-3694
 branch: task/ab-3694
 prs: []
@@ -66,6 +66,12 @@ stays on the may-not list.
   and the matching may and may-not lines; lead-resume's Unattended summary
   points at it and its grooming step says a promotion can start a later
   lead; lead-suspend's handoff gains a "Ready-aged" section.
+  Corrected 2027-01-01 (AB-4160): the triage shipped with a fourth
+  outcome, leave a fit task `ready` when the worker budget is used up
+  (its "leave it `ready`" item in `references/unattended.md`, from
+  ebeccf0b), and since AB-5490 (fb50d53e) a fifth, named first: release a
+  release task, only as "Releasing" allows. lead-suspend's "Ready-aged"
+  template names all five from au 0.4.37.
 
 Tests (`crates/autobahn-server/tests/lead_demand.rs`):
 `ready_aged_counts_a_ready_task_past_the_threshold` (44 min no, 45 yes,

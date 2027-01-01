@@ -210,9 +210,9 @@ pub use autobahn_types::memory::{
     MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
 };
 pub use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck, JobSide,
-    JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck,
-    SiblingRef, TaskState, TextSource, Verdict,
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
+    HandoffReview, JobSide, JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review,
+    ReviewAck, SelectionAck, SiblingRef, TaskState, TextSource, Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -678,6 +678,15 @@ pub struct DocHit {
     /// a split section is not marked as cut unless that piece itself exceeds
     /// the cap.
     pub section_truncated: bool,
+    /// For `handoff` and `review` hits: the verdict (`accept` or `reject`)
+    /// of the attempt the text belongs to, from its newest review recorded by
+    /// a trusted actor that can accept. Omitted when that attempt has no such
+    /// review, when the handoff is not an attempt's own (a lead's later
+    /// handoff, whose text the verdict is not about), and for the other
+    /// sources. Unlike `task_state`, it says whether the attempt was accepted
+    /// (AB-5332).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
     /// For `memory` hits only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHit>,

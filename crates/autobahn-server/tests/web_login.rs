@@ -179,6 +179,7 @@ async fn serve_excluding(
             metrics_exclude_projects: vec![],
             ui_exclude_projects: exclude.iter().map(|k| k.to_string()).collect(),
             researcher_url: None,
+            researcher_token: None,
             web_auth,
         },
     );

@@ -43,6 +43,7 @@ async fn world_with_clock(clock: Clock) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );

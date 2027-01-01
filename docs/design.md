@@ -1876,12 +1876,19 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-Task reads carry `in_progress_from` while the task is `in_progress`: the
-state its claim took it from. The client's `dispatch` passes
-`over_failed_job` when `get_task` shows the lease's session id is a job id
-and `list_attempts` shows that job's newest attempt failed, and then gives
-the task back to `in_progress_from` (not `in_progress`) if the new job does
-not succeed; any other lease still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is `in_progress`:
+the state its claim took it from. `get_task` and the REST API return that row,
+as do `search_tasks` and `project_brief` with `detail: "full"`; their default
+brief shape (`TaskBrief`) and the `TaskAck` that `create_task`, `update_task`,
+`accept_task` and `complete_task` return leave it out. `claim_task`,
+`log_progress` and `release_task` return the full row. The client's `dispatch`
+passes `over_failed_job` when `get_task` shows the lease's session id is a job
+id and `list_attempts` shows that job's newest attempt failed, and then keeps
+`in_progress_from` (not `in_progress`) as the state the new job gives the task
+back to. A job whose worker started and did not succeed sends a task dispatched
+from `review` or `blocked` back to that state and any other to `ready`, as the
+break did; only a job that never started returns a task claimed from `backlog`
+to `backlog`. Any other lease still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
@@ -2045,15 +2052,18 @@ Notes on the reasons:
   Demand says only that there is work: the launched lead triages it. The owner
   decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
   may dispatch an aged ready task its triage finds fit although no handoff names
-  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's `references/unattended.md`,
-  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
-  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
-  not one. A task named in "Next dispatches" is reported under both kinds,
-  because the client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
-  written before the release, it would never start a lead. A proposed task (a
-  research flag included) is never one, so flags still wake a lead only through
+  it. The triage has five outcomes, in the order of lead-resume's
+  `references/unattended.md`, "Ready-aged tasks": release a release task, only
+  as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
+  budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
+  when the worker budget is used up. The handoff says what the lead did with
+  each. Without the opt-in a lead still may not start a new line of work. A task
+  labelled `needs-owner` waits on the owner, not a lead, and is not one. A task
+  named in "Next dispatches" is reported under both kinds, because the client
+  filters them against different times after a clean end (see "Lead sessions in
+  tmux"): reported only as `ready_dispatch`, dated from a doc written before the
+  release, it would never start a lead. A proposed task (a research flag
+  included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
@@ -3589,6 +3599,17 @@ it.
   The `task_updated` event carries `declined: true`. The task keeps its
   marker, so reopening it takes `accept_task` and a held actor cannot
   reopen it.
+- A held actor with no role may record a review with `review_attempt`, and so
+  may an actor with `can_accept` false, but such a review does not reach the
+  next worker as the task's verdict (AB-5332). The `review` on a task's current
+  handoff, which the dispatch prompt quotes, and the `verdict` of a
+  `search_knowledge` hit count only reviews whose recording actor is trusted
+  and has `can_accept` on (`TRUSTED_REVIEW`, `service/training.rs`), the rule
+  for the merge hook in "Integrator". Other reviews are passed over, so they do
+  not hide an older one that counts. The settings are read as they are at the
+  read, not as they were when the review was recorded. A role decides them like
+  the rest: a `lead`'s reviews count, and no other role may record one.
+  `list_attempts` returns every review.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
   listed, nor is a research flag (AB-545, "Research flags").
@@ -3671,6 +3692,29 @@ as given when no single row matches it (AB-1393).
   256 bytes.
 - `claim_task` returns the task's newest handoff alongside the task, and
   `get_task` includes it as `latest_handoff`.
+- That handoff carries `review`, the newest review of the attempt it belongs
+  to (AB-5332), counting only reviews recorded by an actor that is trusted and
+  has `can_accept` on ("Intake gate"). It has the findings and the claims the
+  review found unsupported, at most 20 of each, each text cut at 2,000
+  characters, with the number left out; `list_attempts` has all of them.
+- The handoff belongs to the attempt tied to it by the rule
+  `index_review_in_tx` documents (`service/docs.rs`). Otherwise
+  `handoff_review` (`service/training.rs`) walks back through the task's
+  non-group handoffs, and `own` is false. It goes past a handoff tied to no
+  attempt, such as a lead's send-back handoff, and past an attempt with no such
+  review that failed or parked its task on experiments. It ends with no
+  `review` at any other attempt without one, at a job's handoff whose attempt
+  is not recorded yet, and at a selection of none in a group with no base
+  handoff; a selection of none with a base handoff counts as that handoff.
+- When that review is a reject, the dispatch prompt says so before the handoff
+  and lists the findings and the unsupported claims, in at most 16 KiB
+  (`render_rejected`, `dispatch.rs`). It says that the code in the worktree is
+  the attempt's only when the handoff names the attempt's commit (either id may
+  be abbreviated). For a handoff on another commit it says that the worktree
+  may contain that attempt's code or none of it, that the findings may already
+  be fixed, and how to check; for an attempt that recorded no commit it says
+  only that. A server before AB-5332 sends no `review`, and the prompt is as
+  before.
 
 Handoffs live in the server, not in the repository, so they are covered by
 the customer's access control even when the code is in a public repository.
@@ -14828,9 +14872,9 @@ tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
 `task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
 or the `task_updated` event of a state change, whichever comes first; a
-lease still held ends at its `lease_expires_at`. A task released to ready has no interval
-after the release, and a task reopened and claimed again has one interval per
-lease. A window that overlaps two tasks' intervals, or none, stays
+lease still held ends at its `lease_expires_at`. A task released to ready has
+no interval after the release, and a task reopened and claimed again has one
+interval per lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 
@@ -17705,7 +17749,11 @@ reviews so a task title does not make unrelated findings match), `heading` and
   `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
   (omitted in JSON for handoff and review hits); handoff and review hits carry
   `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
-  and journal hits). Journal hits carry `path` (in the project's repository),
+  and journal hits), and `verdict` (`accept` or `reject`) when a trusted actor
+  that can accept has reviewed the attempt ("Intake gate", AB-5332): the newest
+  such review's, on a review hit and on an attempt's own handoff. A handoff
+  written later by someone else, such as a lead on merged work, has no
+  `verdict`. Journal hits carry `path` (in the project's repository),
   `commit` and, if the entry has one, `status`. When `section_text` is cut, the match can lie past the cut so only
   `snippet` shows it; a piece of a section split at 4,000 characters is not
   marked as cut unless that piece itself exceeds 1,500 characters.
@@ -17934,8 +17982,12 @@ proxy `researcher serve`'s `GET /api/v1/papers/search` and
 corpus mid-task while the corpus stays on the researcher's host. The
 researcher is the one `serve --researcher-url` names for the `/research`
 pages. The tools use the MCP token like every other tool (and are refused to
-role and answer tokens by the same gate). The researcher's API has no token;
-if it gains one, it belongs beside `--researcher-url` in the server's config.
+role and answer tokens by the same gate). A researcher started with `serve
+--token-file` (researcher 0.9.12) answers `401 unauthorized` on every
+`/api/v1` route but health without its bearer token; the server sends the
+token in `--researcher-token-file` (env `AUTOBAHN_RESEARCHER_TOKEN_FILE`,
+mode 0600, beside `--researcher-url`) with every request, for the tools and
+the `/research` pages (AB-6235).
 
 - Limits. `k` is at most 25, not the researcher's 100. Text comes in parts of
   at most 50,000 characters (default 20,000), counted in Unicode scalar
@@ -17953,6 +18005,8 @@ if it gains one, it belongs beside `--researcher-url` in the server's config.
   server log only. The exception is a `400`: its message is passed on after
   `bad_request: `, cut to 300 characters, because it describes the caller's
   arguments. The server adds `not_configured` (no `--researcher-url`),
+  `researcher_unauthorized` (a researcher `401`: the token is unset or does
+  not match; neither token nor the researcher's message is in the text),
   `researcher_unavailable` (no connection), `researcher_timeout` (20 s for a
   search, 150 s for a text, which covers a first fetch and the researcher's
   60 s pdftotext limit, or a researcher `504`), `researcher_outdated` (a 404

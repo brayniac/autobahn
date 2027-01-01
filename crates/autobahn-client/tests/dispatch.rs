@@ -63,6 +63,7 @@ async fn setup_inner(record_requests: bool) -> Setup {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -177,6 +178,25 @@ fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
     p
 }
 
+/// How long [`wait_job`] waits for a job to end. [`Dispatcher::wait`]
+/// returns as soon as the job is done, so a test that passes does not wait
+/// this long. A job that never ends is returned still running after it,
+/// and the test's assertion on its state fails. A test that checks that a
+/// process was killed gives it a life longer than this, so that it cannot
+/// end by itself first.
+///
+/// One limit for every test, set for a loaded machine (AB-5680): a
+/// sandboxed job on Linux runs about 40 commands under `sandbox-run`, and
+/// each took 1 to 3 s at a load of 80 with about 18,500 Landlock rules, so
+/// such a job took 80 to 90 s. See
+/// `docs/journal/2027-01-01-sandboxed-job-wait.md`.
+const JOB_WAIT: Duration = Duration::from_secs(600);
+
+/// Wait up to [`JOB_WAIT`] for job `id` to end and return its view.
+async fn wait_job(d: &Dispatcher, id: &str) -> Job {
+    d.wait(id, JOB_WAIT).await.unwrap()
+}
+
 fn worker(script: &Path) -> WorkerConfig {
     WorkerConfig {
         agent: "pi".into(),
@@ -289,7 +309,7 @@ async fn worker_runs_and_hands_off_for_review() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.state, JobState::Running);
     assert_eq!(job.branch, "task/web-1");
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // The worker's commit and its uncommitted file were both pushed.
@@ -440,7 +460,7 @@ async fn a_missing_env_variable_is_refused_or_warned() {
         "{:?}",
         job.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(
         job.warnings.iter().any(|x| x.contains(MISSING)),
@@ -514,7 +534,7 @@ async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
     );
 
     let job = d.dispatch("WEB-1", "gw", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let env = std::fs::read_to_string(
         job.log
@@ -540,7 +560,7 @@ async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
     assert!(!env.lines().any(str::is_empty), "{env}");
 
     let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let env = std::fs::read_to_string(
         job.log
@@ -607,7 +627,7 @@ async fn a_gateway_worker_refuses_a_missing_token_file_before_the_claim() {
 
     // The same config dispatches the worker without `gateway`.
     let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
@@ -617,7 +637,7 @@ async fn failed_worker_returns_the_task_to_ready_with_its_output() {
     let bad = script(&s, "bad.sh", "echo 'compiler exploded'\nexit 3");
     let d = dispatcher(&s, vec![("pi-local", worker(&bad))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.exit_code, Some(3));
     let h = job.handoff.unwrap();
@@ -661,7 +681,7 @@ async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
         )
         .await
         .unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(remote_refs(&s), before, "a ref was pushed");
     let code = job.code.unwrap();
@@ -704,7 +724,7 @@ async fn a_no_push_job_is_not_refused_for_a_push_url() {
         )
         .await
         .unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(git(&other, &["branch", "--list"]), "");
 }
@@ -764,7 +784,7 @@ async fn second_dispatch_continues_from_the_handoff_branch() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    let first = wait_job(&d, &first.id).await;
     let first_commit = first.code.unwrap().commit;
     // Send it back for more work.
     s.svc
@@ -788,7 +808,7 @@ async fn second_dispatch_continues_from_the_handoff_branch() {
     // The first job's worktree was removed when it succeeded, so this one
     // reuses the branch name and starts from the handoff commit.
     assert_eq!(second.branch, "task/web-1");
-    let second = d2.wait(&second.id, Duration::from_secs(30)).await.unwrap();
+    let second = wait_job(&d2, &second.id).await;
     assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
     let code2 = second.code.unwrap();
     // It pushes to the handoff's branch, not a new one.
@@ -1156,7 +1176,7 @@ async fn dispatch_after_a_project_rename_continues_the_old_branch() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    let first = wait_job(&d, &first.id).await;
     let mut prev = first.code.unwrap().commit;
 
     s.svc.rename_project("WEB", "SITE", false).await.unwrap();
@@ -1183,7 +1203,7 @@ async fn dispatch_after_a_project_rename_continues_the_old_branch() {
         assert_eq!(job.task, "SITE-1", "{reference}");
         assert_eq!(job.branch, "task/web-1", "{reference}");
         assert_eq!(job.base_commit, prev, "{reference}");
-        let job = d2.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d2, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let code = job.code.unwrap();
         assert_eq!(code.branch.as_deref(), Some("task/web-1"));
@@ -1330,14 +1350,14 @@ async fn a_normal_exit_kills_the_workers_background_children() {
     let bg = script(
         &s,
         "bg.sh",
-        "sleep 30 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/trajectory/child.pid\"\nexit 0",
+        "sleep 900 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/trajectory/child.pid\"\nexit 0",
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&bg))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     // In trajectory/, which the job's end keeps (docs/design.md, "Job
     // directories").
     let pid_file = job.log.parent().unwrap().join("trajectory/child.pid");
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let pid = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1448,7 +1468,7 @@ async fn pushes_to_a_remote_not_named_origin() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(
         git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
@@ -1479,7 +1499,7 @@ async fn a_redirected_upstream_does_not_redirect_the_push() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(
         git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
@@ -1511,7 +1531,7 @@ async fn a_changed_remote_url_is_not_pushed_to() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     assert!(
@@ -1547,7 +1567,7 @@ async fn assert_push_url_change_is_refused(s: &Setup, config: &str, other: &Path
     );
     let d = dispatcher(s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(git(other, &["branch", "--list"]), "");
     assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
@@ -1642,7 +1662,7 @@ async fn an_allowed_push_url_set_before_the_job_is_used_and_reported() {
     };
     let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.code.unwrap().repo, s.remote.display().to_string());
     assert!(
@@ -1662,7 +1682,7 @@ async fn assert_spawn_refused(s: &Setup, d: &Arc<Dispatcher>, other: &Path, expe
     // what the assertions below find.
     let err = match d.dispatch("WEB-2", "pi-local", &s.repo).await {
         Ok(job) => {
-            let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+            let job = wait_job(d, &job.id).await;
             format!("dispatched; the job ended {:?}: {:?}", job.state, job.error)
         }
         Err(e) => format!("{e:#}"),
@@ -1752,7 +1772,7 @@ async fn a_fetch_url_left_by_an_earlier_job_does_not_receive_the_next_push() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert_eq!(git(&other, &["branch", "--list"]), "");
     assert_eq!(
@@ -1803,7 +1823,7 @@ async fn a_task_with_no_handoff_pushes_to_the_projects_repository() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
     assert_eq!(git(&other, &["branch", "--list", "task/*"]), "");
@@ -1846,7 +1866,7 @@ async fn repo_url_anchors_a_task_with_no_handoff_in_another_repository() {
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     let spec = autobahn_client::jobfiles::read_spec(&layout.ctl(&job.id)).unwrap();
     assert_eq!(spec.remote_url.as_deref(), Some(s.remote.to_str().unwrap()));
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
     assert_eq!(git(&elsewhere, &["branch", "--list"]), "");
@@ -1921,7 +1941,7 @@ async fn repo_url_differing_from_the_handoffs_repository_is_refused() {
     assert_eq!(git(&other, &["branch", "--list"]), "");
 
     let job = dispatch_with_repo_url(&s, &d, &s.remote).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(git(&other, &["branch", "--list"]), "");
 }
@@ -1984,7 +2004,7 @@ const FIX_PHRASES: &[&str] = &[
 /// another repository.
 async fn assert_dispatches_from_corrected(s: &Setup, d: &Arc<Dispatcher>, head: &str) {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, head);
     assert!(
@@ -2090,7 +2110,7 @@ async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_ne!(git(&other, &["branch", "--list", "task/web-1"]), "");
     let job = d.job(&job.id).await.unwrap();
@@ -2113,7 +2133,7 @@ async fn a_handoff_from_another_repository_dispatches_with_a_warning() {
     let same = format!("file://{}", s.remote.display());
     let handoff = record_handoff(&s, &same, &head).await;
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let job = d.job(&job.id).await.unwrap();
     assert!(
@@ -2179,7 +2199,7 @@ async fn a_no_push_job_is_not_anchored_to_the_projects_repository() {
         )
         .await
         .unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(git(&elsewhere, &["branch", "--list"]), "");
 }
@@ -2217,7 +2237,7 @@ async fn a_worker_set_receivepack_is_refused_before_pushing() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     assert!(
@@ -2243,7 +2263,7 @@ async fn a_worker_set_ssh_command_is_refused_before_pushing() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     assert!(
@@ -2279,7 +2299,7 @@ async fn a_receivepack_in_the_repository_config_needs_client_toml() {
     };
     let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(marker.exists());
 }
@@ -2309,7 +2329,7 @@ async fn an_ssh_command_in_the_repository_config_needs_client_toml() {
     };
     let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
 }
@@ -2358,7 +2378,7 @@ async fn a_repository_with_worktree_config_dispatches_and_pushes() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(
         git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
@@ -2385,7 +2405,7 @@ async fn a_respelled_remote_url_for_the_same_repository_is_pushed_to() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let code = job.code.unwrap();
     assert_eq!(
@@ -2510,8 +2530,8 @@ fi
     let b = d.dispatch("WEB-2", "finisher", &s.repo).await.unwrap();
     assert_eq!(a.branch, "task/web-1");
     assert_eq!(b.branch, "task/web-2");
-    let a = d.wait(&a.id, Duration::from_secs(120)).await.unwrap();
-    let b = d.wait(&b.id, Duration::from_secs(120)).await.unwrap();
+    let a = wait_job(&d, &a.id).await;
+    let b = wait_job(&d, &b.id).await;
     for job in [&a, &b] {
         let log = std::fs::read_to_string(&job.log).unwrap_or_default();
         assert_eq!(
@@ -2561,7 +2581,7 @@ async fn a_worker_that_rewires_another_jobs_branch_is_still_reported() {
         vec![("pi-local", worker(&good)), ("rewire", worker(&rewiring))],
     );
     let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    let first = wait_job(&d, &first.id).await;
     assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
     assert!(but_argv(&first.warnings).is_empty(), "{:?}", first.warnings);
     git(
@@ -2574,7 +2594,7 @@ async fn a_worker_that_rewires_another_jobs_branch_is_still_reported() {
         ],
     );
     let second = d.dispatch("WEB-2", "rewire", &s.repo).await.unwrap();
-    let second = d.wait(&second.id, Duration::from_secs(30)).await.unwrap();
+    let second = wait_job(&d, &second.id).await;
     assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
     assert!(
         second
@@ -2607,7 +2627,7 @@ async fn remote_push_default_decides_where_the_job_pushes() {
     };
     let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(
         git(&fork, &["rev-parse", "refs/heads/task/web-1"]),
@@ -2649,7 +2669,7 @@ async fn a_handoff_branch_of_main_is_not_pushed_to_main() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let code = job.code.unwrap();
     let pushed = code.branch.unwrap();
@@ -2746,7 +2766,7 @@ async fn a_worker_configured_the_documented_way_has_no_prompt_in_argv() {
     w.command = vec!["sh".into(), sh.display().to_string()];
     let d = dispatcher(&s, vec![("pi-local", w)]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let warned = |j: &autobahn_client::dispatch::Job| {
         j.warnings
@@ -2785,7 +2805,7 @@ async fn a_worker_configured_the_documented_way_has_no_prompt_in_argv() {
         .unwrap();
     let d = dispatcher(&s, vec![("pi-local", worker(&sh))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(warned(&job), "{:?}", job.warnings);
     assert!(seen(&job.id, "self").contains(&marker));
@@ -3037,7 +3057,7 @@ async fn a_new_task_starts_from_the_remote_default_branch() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.base, format!("origin/main ({main})"));
     assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     // The other task's commit is not in the worker's branch.
     let files = git(
@@ -3063,7 +3083,7 @@ async fn a_committed_handoff_file_is_read_and_removed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&sloppy))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(job.handoff.unwrap().body.contains("sloppy"));
     let files = git(
@@ -3121,7 +3141,7 @@ async fn a_force_added_handoff_file_is_not_pushed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     let shas = std::fs::read_to_string(&shas).unwrap();
@@ -3177,7 +3197,7 @@ async fn a_handoff_file_on_a_merged_side_branch_is_not_pushed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     let added = std::fs::read_to_string(&added).unwrap();
@@ -3219,7 +3239,7 @@ async fn a_leak_already_on_the_remote_does_not_refuse_a_rebased_job() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let leak = git(&s.remote, &["rev-parse", "refs/heads/main^"]);
     let in_branch = git(
@@ -3255,7 +3275,7 @@ async fn attempts_from_one_template_share_a_template_version() {
     let d = dispatcher(&s, vec![("pi-local", worker(&quick))]);
     for task in ["WEB-1", "WEB-2"] {
         let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }
     let rows = s.svc.training_attempts().await.unwrap();
@@ -3293,7 +3313,7 @@ async fn a_served_model_that_differs_is_recorded_and_flagged() {
     w.trajectory_format = Some(autobahn_server::dataset::PI_SESSION.into());
     let d = dispatcher(&s, vec![("pi-local", w)]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let id = job.attempt.clone().expect("attempt recorded");
     let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
@@ -3429,7 +3449,7 @@ async fn attempt_is_recorded_and_exported() {
     w.trajectory_format = Some(autobahn_server::dataset::PI_SESSION.into());
     let d = dispatcher(&s, vec![("pi-local", w)]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let id = job.attempt.clone().expect("attempt recorded");
@@ -3536,7 +3556,7 @@ async fn attempt_without_opt_in_keeps_no_content() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(job.attempt.is_some(), "{:?}", job.warnings);
     let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
@@ -3556,7 +3576,7 @@ async fn supervisor_written_handoffs_are_not_the_attempts() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&silent))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
@@ -3571,7 +3591,7 @@ async fn supervisor_written_handoffs_are_not_the_attempts() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&bad))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     let h = job.handoff.as_ref().expect("handoff recorded");
     assert!(h.body.contains("did not finish cleanly"), "{}", h.body);
@@ -3594,7 +3614,7 @@ async fn the_diff_of_uncommitted_work_leaves_the_index_alone() {
     let hook = script(&s, "hook.sh", body);
     let d = dispatcher(&s, vec![("pi-local", worker(&hook))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert!(job.code.is_none(), "{:?}", job.code);
     let status = git(&job.worktree, &["status", "--porcelain"]);
@@ -3616,7 +3636,7 @@ async fn an_unreadable_trajectory_is_a_warning() {
     w.command.push("{trajectory_dir}".into());
     let d = dispatcher(&s, vec![("pi-local", w)]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(job.attempt.is_some());
     assert!(
@@ -3652,7 +3672,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("claude", w)]);
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let stored = s.svc.training_attempts().await.unwrap();
@@ -3693,7 +3713,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("agy", w)]);
     let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let attempt_id = job.attempt.as_deref().expect("attempt recorded");
@@ -3780,7 +3800,7 @@ exit 1"#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("agy", w)]);
     let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.exit_code, Some(1));
 
@@ -3840,7 +3860,7 @@ exit 1"#;
     w.trajectory_stdout = false;
     let d = dispatcher(&s, vec![("agy-log", w)]);
     let job = d.dispatch("WEB-1", "agy-log", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.exit_code, Some(1));
 
@@ -3936,7 +3956,7 @@ echo feature > feature.txt"#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("claude", w)]);
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
@@ -3958,7 +3978,7 @@ async fn stdout_worker_error_result_and_symlink() {
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("claude", w.clone())]);
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(h.body.contains("ended with error_max_turns"), "{}", h.body);
     assert!(!h.body.contains("earlier"), "{}", h.body);
@@ -3971,7 +3991,7 @@ ln -s "$AUTOBAHN_JOB_DIR/../secret.txt" "$AUTOBAHN_JOB_DIR/trajectory/stdout.jso
     w.command[1] = sj.display().to_string();
     let d = dispatcher(&s, vec![("claude", w)]);
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(!h.body.contains("secret outside the job"), "{}", h.body);
 }
@@ -3990,7 +4010,7 @@ exit 1"#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("claude", w)]);
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     let want = "worker exited with exit status: 1: You've hit your limit [1m· resets 3pm";
     assert_eq!(job.error.as_deref(), Some(want));
@@ -4021,7 +4041,7 @@ exit 1"#,
         w.trajectory_stdout = true;
         let d = dispatcher(&s, vec![("claude", w)]);
         let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Failed);
         assert_eq!(
             job.error.as_deref(),
@@ -4046,7 +4066,7 @@ exit 1"#;
     w.trajectory_stdout = true;
     let d = dispatcher(&s, vec![("agy", w)]);
     let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(
         job.error.as_deref(),
@@ -4261,7 +4281,7 @@ async fn a_symlinked_handoff_is_not_followed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(!h.body.contains("TOP-SECRET"), "{}", h.body);
@@ -4283,7 +4303,7 @@ async fn a_directory_at_the_handoff_path_is_removed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
@@ -4316,7 +4336,7 @@ async fn a_directory_at_the_handoff_path_is_removed() {
     );
     let d2 = dispatcher(&s, vec![("pi-local", worker(&again))]);
     let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let second = d2.wait(&second.id, Duration::from_secs(30)).await.unwrap();
+    let second = wait_job(&d2, &second.id).await;
     assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
     let h = second.handoff.unwrap();
     assert!(h.body.contains("more"), "{}", h.body);
@@ -4338,7 +4358,7 @@ async fn an_unremovable_handoff_directory_is_not_pushed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     // A failed job keeps its worktree; make it removable with the temp dir.
     let _ = std::process::Command::new("chmod")
         .args(["-R", "u+w"])
@@ -4379,7 +4399,7 @@ async fn a_committed_handoff_directory_is_removed_from_the_pushed_tip() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let _ = std::process::Command::new("chmod")
         .args(["-R", "u+w"])
         .arg(s.tmp.path())
@@ -4409,7 +4429,7 @@ async fn a_commit_with_the_handoff_path_is_not_pushed() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert!(
         format!("{:?} {:?}", job.error, job.warnings).contains("not pushing"),
@@ -4434,7 +4454,7 @@ async fn a_staged_handoff_and_no_other_change_is_nothing_to_commit() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("handoff recorded");
     assert!(h.body.contains("nothing to change"), "{}", h.body);
@@ -4466,7 +4486,7 @@ async fn a_workers_hook_does_not_reach_the_main_repository() {
         .map(|e| e.unwrap().file_name())
         .collect();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     // The worker's own commit ran its hook, from the job directory.
     assert!(marker.exists());
@@ -4506,7 +4526,7 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.unwrap();
     assert_eq!(h.body.trim(), "## Goal\nx");
@@ -4532,7 +4552,7 @@ async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
     for id in [&a.id, &b.id] {
-        let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
+        let j = wait_job(&d, id).await;
         assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
         assert!(
             !j.warnings.iter().any(|w| w.contains("config")),
@@ -4558,7 +4578,7 @@ async fn the_repositorys_hooks_run_on_the_workers_commits_from_the_copy() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(marker.exists(), "the repository's hook did not run");
 }
@@ -4585,7 +4605,7 @@ async fn a_repository_the_worker_creates_runs_its_own_hooks() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(marker.exists(), "the new repository's own hook did not run");
 }
@@ -4608,7 +4628,7 @@ async fn the_users_main_worktree_resolves_hooks_to_the_job_copy() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let got = std::fs::read_to_string(&out).unwrap();
     let want = job.worktree.parent().unwrap().join("hooks");
@@ -4664,7 +4684,7 @@ async fn a_handoff_file_over_the_limit_gets_the_fallback_body() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(
@@ -4689,7 +4709,7 @@ async fn a_handoff_file_at_the_limit_is_used_and_cut() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("handoff recorded");
     assert!(
@@ -4736,7 +4756,7 @@ fn with_attribution(
 
 async fn run(d: &Arc<Dispatcher>, s: &Setup) -> autobahn_client::dispatch::Job {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap()
+    wait_job(d, &job.id).await
 }
 
 #[tokio::test]
@@ -5269,6 +5289,7 @@ async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     )
@@ -5349,7 +5370,7 @@ fn fast_dispatcher_with(s: &Setup, token: &str, options: Options) -> Arc<Dispatc
 /// `resume_pending_attempts` skips a control directory whose lock stays held
 /// for `RESUME_LOCK_WAIT`.
 async fn settled(d: &Dispatcher, s: &Setup, id: &str) -> autobahn_client::dispatch::Job {
-    let job = d.wait(id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(d, id).await;
     let lock = s
         .tmp
         .path()
@@ -5715,7 +5736,7 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     );
     let before_ms = autobahn_client::jobfiles::now_ms();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(150)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert_eq!(job.end.as_deref(), Some("timed_out"));
     assert!(
@@ -5900,7 +5921,7 @@ async fn a_worker_that_keeps_printing_runs_past_its_idle_timeout() {
     assert!(view.max_deadline_ms.is_some(), "{view:?}");
     assert!(view.last_progress_ms.is_some(), "{view:?}");
     assert_eq!(view.last_progress.as_deref(), Some("output"));
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
     assert_eq!(job.end.as_deref(), Some("succeeded"));
     // A finished job has no deadline.
@@ -5925,7 +5946,7 @@ async fn a_printing_worker_is_not_stopped_when_git_is_slow() {
         h.head_timeout_ms = Some(2000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     let log = std::fs::read_to_string(layout.ctl(&job.id).join("supervisor.log")).unwrap();
@@ -5952,7 +5973,7 @@ async fn a_worker_that_exits_during_a_slow_deadline_check_is_not_timed_out() {
         h.head_timeout_ms = Some(3000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
     assert_eq!(job.end.as_deref(), Some("succeeded"));
     assert_eq!(job.exit_code, Some(0));
@@ -6004,7 +6025,7 @@ wait"###,
     assert!(!overdue(deadline + grace - 1000));
     assert!(overdue(deadline + grace + 1000));
 
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert_eq!(job.end.as_deref(), Some("timed_out"));
     let error = job.error.clone().unwrap_or_default();
@@ -6044,7 +6065,7 @@ async fn a_busy_worker_is_stopped_at_its_cap() {
     })
     .await;
     assert_eq!(st.deadline_ms, st.max_deadline_ms, "{st:?}");
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"));
     let error = job.error.unwrap_or_default();
     assert!(error.contains("cap"), "{error}");
@@ -6101,7 +6122,7 @@ while :; do sleep 0.2; done"###,
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
     let error = job.error.clone().unwrap_or_default();
     assert!(error.contains("exited after SIGTERM"), "{error}");
@@ -6176,7 +6197,7 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         "{:?}",
         v.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"));
     assert!(job.error.unwrap_or_default().contains("cap"));
     let attempts = s.svc.list_attempts(&s.admin, "WEB-2").await.unwrap();
@@ -6205,18 +6226,35 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let deadline = st.deadline_ms.unwrap();
-    // `extend` waits up to 5 s for the supervisor to remove the request,
-    // which it does after the deadline branch's write. The deadline is at
-    // most `idle_timeout_ms` (4 s) away, inside that 5 s.
-    let v = d.extend(&job.id, 1).await.unwrap();
-    assert!(but_argv(&v.warnings).is_empty(), "{:?}", v.warnings);
+    // The request `extend` writes, written here so the wait for the
+    // supervisor to remove it is not `extend`'s 5 s: the deadline is up to
+    // `idle_timeout_ms` (4 s) away, and on a loaded machine the deadline
+    // branch ran after those 5 s (AB-5680). It removes the request after
+    // writing the new deadline.
+    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    let until_ms = autobahn_client::jobfiles::now_ms() + 60_000;
+    assert!(
+        autobahn_client::jobfiles::now_ms() < deadline,
+        "the request must be sent before the deadline"
+    );
+    let req = autobahn_client::jobfiles::request_extend(
+        &ctl,
+        autobahn_client::jobfiles::ExtendRequest { until_ms },
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    while req.exists() && t.elapsed() < Duration::from_secs(60) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!req.exists(), "the supervisor did not apply the request");
+    let v = d.job(&job.id).await.unwrap();
+    assert_eq!(v.state, JobState::Running, "{v:?}");
     assert!(
         v.deadline_ms.unwrap() > deadline + 50_000,
         "deadline_ms {:?}, was {deadline}",
         v.deadline_ms
     );
-    // Written before the request file is removed, which `extend` waits for.
-    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    // Written before the request file is removed.
     let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
     assert!(
         log.contains("extend_job applied at the deadline"),
@@ -6277,7 +6315,7 @@ async fn the_deadline_is_written_before_the_grace_period() {
         written + 1000 >= deadline && written <= now,
         "deadline_ms {written}: first written {deadline}, now {now}"
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
 }
 
@@ -6306,7 +6344,7 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
@@ -6364,7 +6402,7 @@ async fn a_tool_call_in_its_own_group_is_stopped_at_the_deadline() {
     let traj = job.log.parent().unwrap().join("trajectory");
     let pid = read_when_written(&traj.join("tool.pid")).await;
     assert!(alive(&pid));
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
     assert!(gone(&pid).await, "tool call {pid} survived the deadline");
     assert!(
@@ -6404,7 +6442,7 @@ async fn a_tool_call_that_ignores_sigterm_is_killed_after_the_grace() {
     let w = script(
         &s,
         "deaf-tool.sh",
-        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 300' "$AUTOBAHN_JOB_DIR/trajectory" &
+        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 900' "$AUTOBAHN_JOB_DIR/trajectory" &
 wait $!"#,
     );
     let d = deadline_dispatcher(&s, &w, |h| {
@@ -6414,7 +6452,7 @@ wait $!"#,
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let traj = job.log.parent().unwrap().join("trajectory");
     let pid = read_when_written(&traj.join("tool.pid")).await;
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
     assert!(gone(&pid).await, "tool call {pid} survived the deadline");
 }
@@ -6487,7 +6525,7 @@ async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(
         job.state,
         JobState::Succeeded,
@@ -6535,9 +6573,12 @@ async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
         "work"
     );
     // The grace period of 1 s, plus a check interval and the time to start.
+    // The bound rules out the slow ends: a SIGKILL after the 10 s
+    // `term_grace_ms`, at 11 s or later, and the 30 s cap. It was 5 s,
+    // which a loaded machine passed at 5.2 s (AB-5680).
     let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
     let ms = attempts[0].duration_ms.unwrap_or(0);
-    assert!((1000..5000).contains(&ms), "duration_ms {ms}");
+    assert!((1000..11_000).contains(&ms), "duration_ms {ms}");
 }
 
 /// A result event with `is_error: true` ends the job `failed` with the
@@ -6556,7 +6597,7 @@ async fn a_result_event_with_is_error_ends_the_job_failed() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.end.as_deref(), Some("failed"), "{:?}", job.error);
     let error = job.error.clone().unwrap_or_default();
@@ -6585,7 +6626,7 @@ async fn a_worker_stopped_after_its_error_result_has_its_text() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("failed"), "{:?}", job.error);
     assert!(job.stopped_after_result);
     assert_eq!(
@@ -6644,7 +6685,7 @@ async fn a_worker_past_its_result_is_not_idle_stopped() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
     assert!(job.stopped_after_result, "{job:?}");
     // The warning and the handoff name the idle deadline as the trigger.
@@ -6680,7 +6721,7 @@ async fn a_worker_past_its_result_at_its_cap_names_the_cap() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
     assert!(job.stopped_after_result, "{job:?}");
     assert!(
@@ -6718,7 +6759,7 @@ async fn a_refused_push_keeps_the_stop_note_in_the_handoff() {
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert!(job.stopped_after_result, "{job:?}");
     let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
@@ -6756,7 +6797,7 @@ printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
     assert!(!job.stopped_after_result, "{:?}", job.warnings);
     assert_eq!(job.exit_code, Some(0));
@@ -6794,7 +6835,7 @@ printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
         h.term_grace_ms = Some(10_000);
     });
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
     assert!(!job.stopped_after_result, "{:?}", job.warnings);
     assert_eq!(job.exit_code, Some(0));
@@ -6868,7 +6909,7 @@ async fn dispatch_uses_the_current_client_toml() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.model.as_deref(), Some("model-b"));
     assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
     let claim = t.history.iter().find(|e| e.kind == "task_claimed").unwrap();
@@ -6899,7 +6940,7 @@ async fn unparsable_client_toml_keeps_the_last_good_config() {
         "{:?}",
         job.warnings
     );
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(&d, &job.id).await;
 
     // A later good rewrite is picked up again.
     std::fs::write(&path, config_file(&good, "model-c")).unwrap();
@@ -7084,7 +7125,7 @@ async fn a_changed_server_is_used_by_the_next_dispatch() {
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     let spec = autobahn_client::jobfiles::read_spec(&layout.ctl(&job.id)).unwrap();
     assert_eq!(spec.server, s.base);
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
@@ -7269,7 +7310,7 @@ async fn an_experiment_task_gets_the_experiment_prompt() {
         ),
     ] {
         let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let prompt = std::fs::read_to_string(
             s.tmp
@@ -7359,7 +7400,7 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
 
     // 1. The worker parks.
     let job = d.dispatch(&exp, "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(
         job.warnings
@@ -7416,7 +7457,7 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
         panic!("{out:?}");
     };
     assert_eq!(task, &exp);
-    let job = d.wait(job, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, job).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     // Resumed with no role, as it was dispatched.
     assert_eq!(job.role, None);
@@ -7461,7 +7502,7 @@ async fn park_lines_park_only_an_experiment_job_outside_a_fence() {
     let d = dispatcher(&s, vec![("pi-local", worker(&worker_script))]);
     for task in ["WEB-1", exp.as_str()] {
         let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         assert!(
             job.handoff.as_ref().unwrap().body.contains(id),
@@ -7648,7 +7689,7 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
         opts(None),
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
     for want in [
@@ -7752,7 +7793,7 @@ async fn an_isolated_workers_own_client_answers_initialize_and_job_status() {
         opts(None),
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let out = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.out"]);
     let err = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.err"]);
@@ -7819,7 +7860,7 @@ async fn an_isolated_workers_own_client_calls_the_dispatching_server() {
         opts(None),
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let out = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.out"]);
     let err = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.err"]);
@@ -7929,7 +7970,7 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
         opts(None),
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     // gc runs git in a kept worktree outside the sandbox too.
     let wt = state.join("jobs").join(&job.id).join("worktree");
@@ -7958,7 +7999,7 @@ job="$AUTOBAHN_JOB_DIR"
 ln -s /bin/sleep "$job/holdout"
 cat > "$job/filter.sh" <<EOS
 #!/bin/sh
-"$job/holdout" 300 </dev/null >/dev/null 2>&1 &
+"$job/holdout" 900 </dev/null >/dev/null 2>&1 &
 cat
 EOS
 chmod +x "$job/filter.sh"
@@ -8055,7 +8096,7 @@ async fn filter_leaves_no_process(leave_uncommitted: bool) {
         opts(None),
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let left = pids_matching(&format!("{}/holdout", job.id));
     for pid in &left {
         unsafe { libc::kill(*pid, libc::SIGKILL) };
@@ -8136,7 +8177,7 @@ exit 3
     };
     let state = state.path();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.join("jobs").join(&job.id).join("worktree");
     assert!(wt.join("sub/.git").exists());
@@ -8221,7 +8262,7 @@ exit 3
     };
     let state = state.path();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.join("jobs").join(&job.id).join("worktree");
     let marker = wt.join(".git/filter-ran");
@@ -8283,7 +8324,7 @@ exit 3
     };
     let state = state.path();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert!(
         !s.tmp.path().join("clone-filter-ran.worker").exists(),
@@ -8555,7 +8596,7 @@ printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
             .any(|p| p.as_u64() == Some(47316)),
         "{ports}"
     );
-    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
     assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
     let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
@@ -8611,7 +8652,7 @@ printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
     let (d, state_dir) = linux_isolated_with(&s, w, opts(None), Config::default(), &extra);
     let state = state_dir.path().to_path_buf();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
     assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
     let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
@@ -8654,7 +8695,7 @@ async fn an_isolated_linux_worker_runs_sandboxed_and_still_hands_off() {
         .replace("@LEADS@", &leads.display().to_string());
     script(&s, "linux-sandboxed.sh", &body);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
     assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
     let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
@@ -8834,7 +8875,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         "{:?}",
         job.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(
         notices()
@@ -8850,7 +8891,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     let job = d.dispatch("WEB-2", "claude", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
     assert!(notices().is_empty(), "{:?}", notices());
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // AB-3628: the warning names which limit applies. A quarter into the
@@ -8922,7 +8963,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             "{:?}",
             notices()
         );
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }
 }
@@ -8963,7 +9004,7 @@ async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
         "{:?}",
         job.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
@@ -9085,7 +9126,7 @@ async fn a_credit_too_low_error_refuses_the_next_dispatch_after_gc() {
     let sh = script(&s, "too-low.sh", &body);
     let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
     let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(&d, &job.id).await;
     sweep_job_away(&s, &job.id).await;
     let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
     let msg = format!("{e:#}");
@@ -9102,7 +9143,7 @@ async fn a_jobs_cost_spends_the_credit_for_every_worker_after_gc() {
     let sh = script(&s, "costly.sh", &body);
     let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api-1", "api-2"]), credit_opts());
     let job = d.dispatch("WEB-1", "api-1", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     sweep_job_away(&s, &job.id).await;
     for w in ["api-2", "api-1"] {
@@ -9130,11 +9171,11 @@ echo 'Credit balance too low' >&2
     let sh = script(&s, "quotes.sh", &body);
     let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
     let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(&d, &job.id).await;
 }
 
 /// AB-4295: a failed job whose worker's error result only quotes the
@@ -9162,7 +9203,7 @@ async fn a_failed_job_whose_error_text_quotes_the_credit_error_leaves_the_credit
         );
         let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
         let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = wait_job(&d, &job.id).await;
         assert_eq!(job.state, JobState::Failed, "{line}");
         let error = job.error.clone().unwrap_or_default();
         assert!(error.contains(quote), "{error}");
@@ -9178,11 +9219,11 @@ async fn a_failed_job_whose_error_text_quotes_the_credit_error_leaves_the_credit
         assert!(!entry.too_low, "{line}");
         let job2 = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
         assert_eq!(but_argv(&job2.warnings), Vec::<&String>::new());
-        d.wait(&job2.id, Duration::from_secs(30)).await.unwrap();
+        wait_job(&d, &job2.id).await;
         std::fs::remove_file(autobahn_client::credit::ledger_path(&state, "anthropic")).unwrap();
         let job3 = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
         assert_eq!(but_argv(&job3.warnings), Vec::<&String>::new());
-        d.wait(&job3.id, Duration::from_secs(30)).await.unwrap();
+        wait_job(&d, &job3.id).await;
     }
 }
 
@@ -9216,7 +9257,7 @@ async fn credit_job_without_ledger(
 ) -> (String, std::path::PathBuf) {
     let state = s.tmp.path().join("state");
     let job = d.dispatch(task, "api", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(d, &job.id).await;
     let t0 = std::time::Instant::now();
     loop {
         let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
@@ -9270,7 +9311,7 @@ async fn a_backed_workers_subscription_job_leaves_the_credit() {
     st.job.billing = Billing::Subscription;
     autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
     let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(&d, &job.id).await;
 }
 
 /// AB-3983: an ended API-billed job whose spec names no credit, of a worker
@@ -9289,7 +9330,7 @@ async fn an_unbacked_workers_job_whose_spec_names_no_credit_leaves_the_credit() 
     st.job.worker = "gone".into();
     autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
     let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    wait_job(&d, &job.id).await;
 }
 
 /// AB-3041, AB-3983: the spec of a credit-backed worker's ended job that
@@ -9482,14 +9523,14 @@ async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
         "{:?}",
         job.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // Credit left: no credit warning, and the job runs.
     let d = dispatcher_cfg(&s, cfg(false), with_spend(10.0));
     let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
@@ -9555,7 +9596,7 @@ async fn an_unattended_lead_is_refused_a_worker_on_another_subscription() {
         "{:?}",
         job.warnings
     );
-    let job = lead.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&lead, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // Another caller: a warning on the job naming both, and it runs.
@@ -9568,7 +9609,7 @@ async fn an_unattended_lead_is_refused_a_worker_on_another_subscription() {
         "{:?}",
         job.warnings
     );
-    let job = owner.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&owner, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(
         job.warnings.iter().any(|w| w.contains("AB-3126")),
@@ -9670,7 +9711,7 @@ async fn a_dispatch_breaks_the_lease_of_a_job_with_a_failed_attempt() {
         "{:?}",
         job.warnings
     );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // The new job ran from the failure handoff.
@@ -9799,7 +9840,7 @@ async fn a_failed_job_over_a_broken_lease_returns_a_review_task_to_review() {
     let bad = script(&s, "bad.sh", "echo 'compiler exploded'\nexit 3");
     let d = dispatcher(&s, vec![("pi-local", worker(&bad))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.state, "review");
@@ -9830,7 +9871,7 @@ async fn a_tree_whose_git_names_another_clone_gets_no_finish_commit_there() {
     let w = script(&s, "redirect.sh", &body);
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{job:?}");
     let err = job.error.as_deref().unwrap_or("");
     assert!(err.contains("failed its check"), "{err}");
@@ -9891,7 +9932,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.path().join("jobs").join(&job.id).join("worktree");
     assert!(wt.join("work.txt").exists(), "the worktree was not kept");
@@ -9922,7 +9963,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let code = job.code.clone().expect("the job's work was pushed");
     assert_eq!(
@@ -9957,7 +9998,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert!(job.code.is_some(), "the job's work was not pushed");
     let layout = autobahn_client::jobfiles::Layout::new(state.path());
@@ -10052,7 +10093,7 @@ async fn gc_checks_a_linked_worktree_against_its_shared_repository() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{job:?}");
     let state = s.tmp.path().join("state");
     let spec =
@@ -10152,7 +10193,7 @@ async fn recovery_of_a_sandboxed_no_push_job_lists_no_remote_from_its_clone() {
     let wt = state.path().join("jobs").join(&id).join("worktree");
     assert!(wt.join(".git").is_dir(), "not an own clone");
     std::fs::remove_file(wt.join(".git/commondir")).unwrap();
-    let job = d.wait(&id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &id).await;
     assert_eq!(job.phase.as_deref(), Some("done"), "{job:?}");
     assert_ne!(
         git(&wt, &["rev-parse", "HEAD"]),
@@ -10195,7 +10236,7 @@ exit 3
         return;
     };
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(300)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let wt = state.path().join("jobs").join(&job.id).join("worktree");
     let spec =
@@ -10489,7 +10530,7 @@ async fn a_handoff_commit_on_no_branch_of_its_repository_gets_a_warning() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, local);
     let job = d.job(&job.id).await.unwrap();
@@ -10527,7 +10568,7 @@ async fn a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, merged);
     let job = d.job(&job.id).await.unwrap();
@@ -10544,7 +10585,7 @@ async fn a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches() {
         &["push", "--quiet", "origin", "--delete", "task/web-1"],
     );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, pushed);
     let job = d.job(&job.id).await.unwrap();
@@ -10611,7 +10652,7 @@ async fn a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit() {
         )
         .await
         .unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, foreign);
     assert!(naming(&job, &foreign).is_empty(), "{:?}", job.warnings);
@@ -10673,7 +10714,7 @@ probe
     let merged = squash_merged_and_deleted(&s);
     record_handoff_on(&s, remote, "task/web-1", &merged).await;
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(180)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, merged);
     let job = d.job(&job.id).await.unwrap();
@@ -10829,7 +10870,7 @@ async fn a_handoff_commit_on_another_branch_dispatches_whatever_the_refspec() {
             job.warnings
         );
         d.cancel(&job.id).await.unwrap();
-        d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        wait_job(&d, &job.id).await;
         let now = git(&s.repo, &["rev-parse", &format!("refs/heads/{name}")]);
         assert_eq!(now, mine, "{name}: the local branch was overwritten");
     }
@@ -10901,7 +10942,7 @@ async fn a_failed_fetch_of_the_handoffs_repository_is_an_error() {
     }
     git(&s.repo, &["remote", "prune", "origin"]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = wait_job(&d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, sub);
 }

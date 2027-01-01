@@ -57,6 +57,9 @@ pub struct Config {
     /// and the `search_papers` and `get_paper` MCP tools proxy its paper
     /// corpus.
     pub researcher_url: Option<String>,
+    /// The bearer token sent to that researcher (`serve
+    /// --researcher-token-file`, AB-6235). `None`: requests carry none.
+    pub researcher_token: Option<String>,
     /// Web sign-in, from `serve --config` (AB-3948). When `Some`, the
     /// sign-in routes are mounted and a session cookie authenticates
     /// wherever an answer token does, and on the web UI's accept and
@@ -73,6 +76,7 @@ pub fn router(svc: Service, config: Config) -> Router {
     // search_papers and get_paper proxy the same researcher as /research.
     let research = config.researcher_url.as_deref().and_then(|u| {
         crate::web::research_client::ResearchClient::new(u)
+            .map(|c| c.with_token(config.researcher_token.clone()))
             .inspect_err(|e| tracing::error!(error = %e, "paper corpus tools disabled"))
             .ok()
     });
@@ -91,6 +95,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         metrics_hosts.clone(),
         config.ui_exclude_projects,
         config.researcher_url,
+        config.researcher_token,
         config.web_auth.clone(),
     );
     let api = Router::new()
