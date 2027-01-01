@@ -177,7 +177,8 @@ before the upgrade is read at the first run after it.
 
 ## Verification
 
-Tests against the fake server (`crates/researcher/tests/autobahn.rs`):
+Tests against the fake server (`crates/researcher/tests/autobahn.rs`), which
+now returns briefs unless `detail: "full"` is asked for, and pages:
 `a_declined_flag_revised_relevant_replaces_its_recorded_answer`
 (not-relevant to relevant; only the revised task is read; the hand label
 follows; not read again once recorded),
@@ -185,30 +186,31 @@ follows; not read again once recorded),
 (relevant to not-relevant, after completion),
 `a_revision_of_a_shared_task_changes_only_its_holders_answer`,
 `a_revised_label_on_a_task_with_no_recorded_answer_is_not_read_twice`,
-`a_web_answer_and_a_missing_task_are_not_revised` and
-`a_failed_read_of_a_revised_flag_is_counted_and_tried_again`. Against the
+`a_web_answer_and_a_missing_task_are_not_revised`,
+`a_failed_read_of_a_revised_flag_is_counted_and_tried_again` and
+`revised_flags_are_read_from_every_page` (pages of one task). Against the
 real server in process (`tests/contract.rs`):
 `a_revision_replaces_a_recorded_answer`, which flips one declined and one
-accepted flag, shows the held researcher's edit is refused, and shows the
-decline stays in history. Through `serve` (`tests/write.rs`):
-`feedback_revise_is_written_through_serve`. Unit tests in `post.rs` cover
-`revision`: after a decline or an accept, two revisions in turn, edits that
-are not revisions (no label, both labels, neither label, `reproposed`), and
-a revision of a flag answered by label and completion.
+accepted flag, shows the held researcher's edit is refused, shows the
+decline stays in history, and counts no `get_task` on a second run (through
+a forwarder that counts them); `a_revision_in_a_renamed_project_is_read`;
+and `a_revision_in_a_merged_project_is_read`. Through `serve`
+(`tests/write.rs`): `feedback_revise_is_written_through_serve`. Unit tests in
+`post.rs` cover `revision`: after a decline or an accept, two revisions in
+turn, edits that are not revisions (no label, both labels, neither label,
+`reproposed`), a revision of a flag answered by label and completion, and a
+revision that also passes `state: "canceled"`.
 
-Results on Linux, on a machine at load average 135 from other jobs:
+Each new check was seen to fail with its fix undone: without `detail:
+"full"`, three fake-server tests and the contract test's read count (2, not
+0); with every ref taken as its own, both rename and merge tests; with the
+decline arm first, the cancel-again unit test; reading only the first page,
+the paging test.
 
-- `cargo test -p researcher --lib`: 259 passed.
-- `cargo test -p researcher --no-fail-fast --test autobahn --test write
-  --test contract --test missing --test labels`: `contract` 13 passed,
-  `labels` 3, `missing` 2. `autobahn` 124 passed, 3 failed, 1 ignored; the
-  3 that failed are the wall-clock deadline tests of `match post`
-  (`a_run_past_its_deadline_starts_no_pair_and_exits_0`,
-  `no_prepare_is_attempted_after_the_deadline`,
-  `the_task_ref_gets_its_full_retry_past_the_deadline`), and all 3 passed
-  when run alone. `write` 79 passed, 2 failed:
-  `stop_closes_idle_connections_without_the_socket_file` (connection reset)
-  passed alone, and `a_serve_that_never_answers_fails_the_write_after_retry_for`
-  failed alone too. That is the wall-clock test
-  `2026-12-31-researcher-cross-profile-link.md` also saw fail under load,
-  and this change does not touch its code. Every new test passed.
+Results on Linux, at load average about 145 from other jobs:
+`cargo test -p researcher --lib` 260 passed; `--test autobahn` 128 passed,
+1 ignored; `--test contract` 15 passed; `--test write` 80 passed and 1
+failed, `a_serve_that_never_answers_fails_the_write_after_retry_for`, the
+wall-clock test that fails on main under load too
+(`2026-12-31-researcher-cross-profile-link.md`); this change does not touch
+its code.
