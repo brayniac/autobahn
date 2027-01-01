@@ -370,7 +370,7 @@ async fn registered_job_tree(repo: &Repo, path: &Path) -> Result<Repo> {
     Repo::open_checked_job_tree(dirs, None).await
 }
 
-/// Why the checked job tree `wt` must not be removed although its status
+/// Why the checked job tree `wt` must not be removed even when its status
 /// is clean: a submodule is checked out in it. `git worktree remove`
 /// refuses such a tree without `--force` ("working trees containing
 /// submodules cannot be moved or removed"), and with `--force` it removes
@@ -388,7 +388,10 @@ async fn checked_out_submodule(wt: &Repo) -> Result<Option<String>> {
     }
     for p in wt.gitlinks().await? {
         if std::fs::symlink_metadata(dirs.work_tree.join(&p).join(".git")).is_ok() {
-            return Ok(Some(format!("its submodule {p} is checked out")));
+            return Ok(Some(format!(
+                "its submodule {} is checked out",
+                p.display()
+            )));
         }
     }
     Ok(None)
@@ -407,6 +410,21 @@ async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c
             ));
         }
     };
+    match checked_out_submodule(&wt).await {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return c.warnings.push(format!(
+                "{label} was kept: {why}, which removing the worktree would remove"
+            ));
+        }
+        Err(e) => {
+            return c.warnings.push(format!(
+                "{label} was kept: reading its submodules failed: {e:#}"
+            ));
+        }
+    }
+    // The status comes after the submodule check, so that nothing runs
+    // between it and the removal.
     // `--no-optional-locks`: this status looks into submodules, where
     // git starts without the pinned directories; a submodule whose
     // `.git` names another clone would otherwise have that clone's
@@ -431,19 +449,6 @@ async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c
         Err(e) => {
             return c.warnings.push(format!(
                 "{label} was kept: reading its status failed: {e:#}"
-            ));
-        }
-    }
-    match checked_out_submodule(&wt).await {
-        Ok(None) => {}
-        Ok(Some(why)) => {
-            return c.warnings.push(format!(
-                "{label} was kept: {why}, which removing the worktree would remove"
-            ));
-        }
-        Err(e) => {
-            return c.warnings.push(format!(
-                "{label} was kept: reading its submodules failed: {e:#}"
             ));
         }
     }

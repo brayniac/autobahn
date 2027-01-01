@@ -57,12 +57,16 @@ package when that version is new.
 - autobahn-client: the job-tree check covers what git follows from a linked
   worktree's registered git directory (AB-5865). `git::job_tree_git_dir`
   requires its `commondir` to name the shared repository and refuses a
-  symlink, a hard link or a special file in it (`.lock` names aside;
-  `modules` is not walked). Every site that runs git in an unsandboxed job's
-  tree gets it. `complete` runs `git worktree remove --force` after its own
-  status in the checked directories, so git runs no second, unpinned status
-  in the tree. A clean tree with a submodule checked out is still kept, with
-  the warning "... which removing the worktree would remove".
+  symlink, a hard link, a FIFO or a device in it (`.lock` names aside;
+  `modules` is not walked), and a reftable `tables.list` that names a table
+  outside its directory. A `HEAD` symlink that `core.preferSymlinkRefs` made
+  and the socket of git's fsmonitor daemon pass. Every site that runs git in
+  an unsandboxed job's tree gets it. `complete` runs `git worktree remove
+  --force` after its own status in the checked directories, so git runs no
+  second, unpinned status in the tree. A clean tree with a submodule checked
+  out is still kept, also when the submodule's path is not UTF-8, with the
+  warning "... which removing the worktree would remove". gc finds changes in
+  a submodule at such a path too.
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace

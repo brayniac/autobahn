@@ -685,6 +685,79 @@ async fn a_clean_job_worktree_with_a_submodule_is_kept() {
     assert!(w.contains("submodule"), "{w}");
 }
 
+/// Options for a commit in a test's tree.
+const AS_W: [&str; 4] = ["-c", "user.name=w", "-c", "user.email=w@example.com"];
+
+/// Commit what is staged at `dir`, or an empty commit.
+fn commit_as_w(dir: &Path) {
+    let mut args = AS_W.to_vec();
+    args.extend(["commit", "--quiet", "--allow-empty", "-m", "c"]);
+    git(dir, &args);
+}
+
+/// A clean job worktree with a nested repository, its own `.git` directory
+/// in it, at a path that is not UTF-8 is kept (AB-5865): the repository's
+/// only commit is on no remote. Linux only: macOS file systems refuse such
+/// a name.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_nested_repository_at_a_path_that_is_not_utf8_is_kept() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = setup().await;
+    let (wt, _gd) = clean_job_worktree(&s, "nu").await;
+    let sub = wt.join(std::ffi::OsStr::from_bytes(b"s\xffb"));
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "--quiet", "-b", "main"]);
+    commit_as_w(&sub);
+    git(&wt, &["add", "."]);
+    commit_as_w(&wt);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    assert!(sub.join(".git/HEAD").is_file(), "{w}");
+    assert!(w.contains("is checked out"), "{w}");
+}
+
+/// A clean job worktree whose submodule was deinitialised is kept
+/// (AB-5865): git leaves the submodule's repository in the registered
+/// directory's `modules`, and a commit there can be on no remote.
+#[tokio::test]
+async fn a_deinitialised_submodules_repository_is_kept() {
+    let s = setup().await;
+    let (wt, gd) = clean_job_worktree(&s, "di").await;
+    let origin = s._tmp.path().join("subrepo");
+    git(
+        s._tmp.path(),
+        &["init", "--quiet", "-b", "main", origin.to_str().unwrap()],
+    );
+    commit_as_w(&origin);
+    git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            origin.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    commit_as_w(&wt.join("sub"));
+    let only_here = git(&wt.join("sub"), &["rev-parse", "HEAD"]);
+    git(&wt, &["add", "sub"]);
+    commit_as_w(&wt);
+    git(&wt, &["submodule", "--quiet", "deinit", "sub"]);
+    assert!(!wt.join("sub/.git").exists());
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let g = complete(&s).await.git.unwrap();
+    let w = g.warnings.join("\n");
+    let modules = gd.join("modules/sub");
+    assert!(modules.is_dir(), "{w}");
+    assert_eq!(git(&modules, &["cat-file", "-t", &only_here]), "commit");
+    assert!(w.contains("has submodule repositories"), "{w}");
+}
+
 #[tokio::test]
 async fn a_local_branch_with_an_unpushed_commit_is_kept() {
     let s = setup().await;

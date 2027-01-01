@@ -2012,6 +2012,31 @@ pub fn main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    /// A change inside a submodule counts when the submodule's path is not
+    /// UTF-8 (AB-5865). Linux only: macOS file systems refuse such a name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_changed_submodule_at_a_path_that_is_not_utf8_counts() {
+        use std::os::unix::ffi::OsStrExt;
+        let git_in = |dir: &Path, args: &[&str]| {
+            let st = crate::hygiene::git_command(dir, args).status().unwrap();
+            assert!(st.success(), "git {args:?} in {}", dir.display());
+        };
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join(std::ffi::OsStr::from_bytes(b"s\xffb"));
+        std::fs::create_dir(&sub).unwrap();
+        for dir in [d.path(), sub.as_path()] {
+            git_in(dir, &["init", "-q"]);
+        }
+        git_in(&sub, &["config", "user.name", "t"]);
+        git_in(&sub, &["config", "user.email", "t@example.com"]);
+        git_in(&sub, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git_in(d.path(), &["add", "."]);
+        let repo = Repo::open(d.path()).await.unwrap();
+        std::fs::write(sub.join("new"), "x").unwrap();
+        assert_eq!(changed_submodules(&repo).await.unwrap(), 1);
+    }
+
     #[test]
     fn usage_only_trajectory_does_not_count_as_uploaded() {
         let dir = tempfile::tempdir().unwrap();
