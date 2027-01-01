@@ -35,9 +35,7 @@ async fn world() -> World {
 
 async fn world_at(url: &str) -> World {
     let clock = Clock::manual(START);
-    let svc = Service::open_with_clock(url, clock.clone())
-        .await
-        .unwrap();
+    let svc = Service::open_with_clock(url, clock.clone()).await.unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     let (lead, _) = svc
         .create_token("alice", Some("claude-code"), "laptop")
@@ -3102,7 +3100,12 @@ async fn every_slot_writer_sets_ended_at_on_the_first_end_only() {
     w.clock.advance(MINUTE);
     release(&w, &w.pi, &t, &job(5), None, true).await.unwrap();
 
-    let slots: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    let slots: Vec<SlotState> = group_of(&w, &t)
+        .await
+        .slots
+        .iter()
+        .map(|s| s.state)
+        .collect();
     assert_eq!(
         slots[..4],
         [
@@ -3141,7 +3144,12 @@ async fn every_slot_writer_sets_ended_at_on_the_first_end_only() {
         .add_group_jobs(&w.lead, &g, "r3", &["pi".into()], Some(&job(5)))
         .await
         .unwrap();
-    let slots: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    let slots: Vec<SlotState> = group_of(&w, &t)
+        .await
+        .slots
+        .iter()
+        .map(|s| s.state)
+        .collect();
     assert_eq!(slots[1], SlotState::Replaced);
     assert_eq!(slots[3], SlotState::Replaced);
     assert_eq!(slots[4], SlotState::Replaced);
@@ -3247,7 +3255,12 @@ async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
         .execute(w.svc.pool())
         .await
         .unwrap();
-    let states: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    let states: Vec<SlotState> = group_of(&w, &t)
+        .await
+        .slots
+        .iter()
+        .map(|s| s.state)
+        .collect();
     assert_eq!(
         states,
         [
