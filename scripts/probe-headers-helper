@@ -923,7 +923,7 @@ def main():
         pr.close()
     if interrupted is not None:
         print("interrupted (%s): every process group started was killed "
-              "and the temp dir removed" % (interrupted or "Ctrl-C"))
+              "and the temp dir removed" % (str(interrupted) or "Ctrl-C"))
         return 130
 
     # 1. Trust prompt.
