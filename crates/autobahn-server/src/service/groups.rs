@@ -314,24 +314,36 @@ pub(crate) async fn end_job_slot(
     now: i64,
 ) -> Result<()> {
     if let Some((g, slot, SlotState::Claimed)) = slot_of_job(conn, task_id, job_id).await? {
-        set_slot(conn, &g, slot, SlotState::Ended).await?;
+        set_slot(conn, &g, slot, SlotState::Ended, now).await?;
         maybe_finish(conn, &g, now).await?;
     }
     Ok(())
 }
 
+/// Move a slot to `state`, one of `ended`, `canceled` or `replaced`, at
+/// `now`. `ended_at` is set on the first such move only, so a slot that was
+/// `ended` or `canceled` keeps its end time when it is `replaced`.
 async fn set_slot(
     conn: &mut SqliteConnection,
     group_id: &str,
     slot: i64,
     state: SlotState,
+    now: i64,
 ) -> Result<()> {
-    sqlx::query("UPDATE group_jobs SET state = ? WHERE group_id = ? AND slot = ?")
-        .bind(state.as_str())
-        .bind(group_id)
-        .bind(slot)
-        .execute(&mut *conn)
-        .await?;
+    debug_assert!(matches!(
+        state,
+        SlotState::Ended | SlotState::Canceled | SlotState::Replaced
+    ));
+    sqlx::query(
+        "UPDATE group_jobs SET state = ?, ended_at = COALESCE(ended_at, ?) \
+         WHERE group_id = ? AND slot = ?",
+    )
+    .bind(state.as_str())
+    .bind(now)
+    .bind(group_id)
+    .bind(slot)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -350,7 +362,9 @@ pub(crate) async fn release_slot(
         return Ok(());
     };
     match (outcome, with_handoff) {
-        (Some(JobOutcome::Canceled), _) => set_slot(conn, &g, slot, SlotState::Canceled).await?,
+        (Some(JobOutcome::Canceled), _) => {
+            set_slot(conn, &g, slot, SlotState::Canceled, now).await?
+        }
         (Some(JobOutcome::NotStarted), _) | (None, false) => {
             sqlx::query(
                 "UPDATE group_jobs SET state = 'planned', job_id = NULL, claimed_at = NULL, \
@@ -362,7 +376,7 @@ pub(crate) async fn release_slot(
             .await?;
             return Ok(());
         }
-        (None, true) => set_slot(conn, &g, slot, SlotState::Ended).await?,
+        (None, true) => set_slot(conn, &g, slot, SlotState::Ended, now).await?,
     }
     maybe_finish(conn, &g, now).await
 }
@@ -910,7 +924,7 @@ impl Service {
                     )));
                 }
             }
-            set_slot(&mut tx, group, slot, SlotState::Replaced).await?;
+            set_slot(&mut tx, group, slot, SlotState::Replaced, self.clock.now()).await?;
         }
         let (count, next): (i64, i64) = sqlx::query_as(
             "SELECT COUNT(*), COALESCE(MAX(slot) + 1, 0) FROM group_jobs WHERE group_id = ?",

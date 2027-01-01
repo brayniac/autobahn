@@ -7,6 +7,28 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the two values the stage of a task at a past time needs
+  are recorded (AB-4043; `docs/pipeline.md` section 3.2). Every
+  `task_released` event has `blocked_on`, the value the release left:
+  `external` for a parked experiment task, else null. Migration 0039 adds
+  `group_jobs.ended_at`, set when a slot first leaves `planned` or
+  `claimed` for `ended`, `canceled` or `replaced` (a release, a handoff or
+  an attempt of its job, or `add_group_jobs` with `replaces`), and kept
+  when an ended or canceled slot is replaced or its group is reopened. The
+  migration fills it for the slots already ended, canceled or replaced:
+  the creation time of the slot job's attempt, else the group's
+  `updated_at`. No tool output changes. The migration is numbered 0039;
+  0038 is left for another change, and sqlx applies it when it lands. To
+  go back, stop the service, then run on the database as root with sqlite3
+  and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE group_jobs DROP COLUMN ended_at;
+  DELETE FROM _sqlx_migrations WHERE version = 39;
+  COMMIT;
+  ```
+
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's

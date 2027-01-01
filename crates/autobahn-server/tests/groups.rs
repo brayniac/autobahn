@@ -30,8 +30,12 @@ struct World {
 }
 
 async fn world() -> World {
+    world_at("sqlite::memory:").await
+}
+
+async fn world_at(url: &str) -> World {
     let clock = Clock::manual(START);
-    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+    let svc = Service::open_with_clock(url, clock.clone())
         .await
         .unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
@@ -3027,4 +3031,258 @@ async fn a_selection_handoff_never_drops_a_role() {
         stored[0].body
     );
     assert!(!stored[0].drops_role, "{:?}", stored[0]);
+}
+
+// ---- group_jobs.ended_at (AB-4043) -----------------------------------------
+
+/// Each slot's `ended_at`, by slot number.
+async fn ended_at(svc: &Service, group: &str) -> Vec<Option<i64>> {
+    sqlx::query_scalar("SELECT ended_at FROM group_jobs WHERE group_id = ? ORDER BY slot")
+        .bind(group)
+        .fetch_all(svc.pool())
+        .await
+        .unwrap()
+}
+
+/// Every writer of `group_jobs.state` sets `ended_at` when the slot first
+/// leaves `planned` or `claimed` for `ended`, `canceled` or `replaced`, and
+/// no other move sets or changes it (docs/pipeline.md section 3.2).
+#[tokio::test]
+async fn every_slot_writer_sets_ended_at_on_the_first_end_only() {
+    let w = world().await;
+    let t = task(&w).await;
+    let g = gid(1);
+    // create_group: planned slots, no end.
+    create(&w, &t, &g, &["pi", "pi", "pi", "pi", "pi", "pi"]).await;
+    assert_eq!(ended_at(&w.svc, &g).await, [None; 6]);
+
+    // fill_slot (claim), then release_slot's return to planned: no end.
+    claim(&w, &w.pi, &t, &g, 0, &job(1)).await.unwrap();
+    assert_eq!(ended_at(&w.svc, &g).await[0], None);
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::NotStarted), false)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Planned);
+    assert_eq!(ended_at(&w.svc, &g).await[0], None);
+
+    // release_slot, a release with a handoff: ended.
+    claim(&w, &w.pi, &t, &g, 0, &job(2)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let t_released = w.clock.now();
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+
+    // release_slot, job_outcome canceled: canceled.
+    claim(&w, &w.pi, &t, &g, 1, &job(3)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let t_canceled = w.clock.now();
+    release(&w, &w.pi, &t, &job(3), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+
+    // end_job_slot from write_handoff naming the job; the release after it
+    // leaves the ended slot alone.
+    claim(&w, &w.pi, &t, &g, 2, &job(4)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let t_handoff = w.clock.now();
+    w.svc
+        .write_handoff(&w.pi, &t, &handoff(&job(4), "## Done\nwork"))
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    release(&w, &w.pi, &t, &job(4), None, true).await.unwrap();
+
+    // end_job_slot from record_attempt.
+    claim(&w, &w.pi, &t, &g, 3, &job(5)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let t_attempt = w.clock.now();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(5)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    release(&w, &w.pi, &t, &job(5), None, true).await.unwrap();
+
+    let slots: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    assert_eq!(
+        slots[..4],
+        [
+            SlotState::Ended,
+            SlotState::Canceled,
+            SlotState::Ended,
+            SlotState::Ended
+        ]
+    );
+    assert_eq!(
+        ended_at(&w.svc, &g).await[..5],
+        [
+            Some(t_released),
+            Some(t_canceled),
+            Some(t_handoff),
+            Some(t_attempt),
+            None
+        ]
+    );
+
+    // add_group_jobs with replaces, from claimed: replaced now.
+    claim(&w, &w.pi, &t, &g, 4, &job(6)).await.unwrap();
+    sweep_after_expiry(&w).await;
+    let t_replaced = w.clock.now();
+    w.svc
+        .add_group_jobs(&w.lead, &g, "r1", &["pi".into()], Some(&job(6)))
+        .await
+        .unwrap();
+    // From canceled and from ended: replaced, the end time kept.
+    w.clock.advance(MINUTE);
+    w.svc
+        .add_group_jobs(&w.lead, &g, "r2", &["pi".into()], Some(&job(3)))
+        .await
+        .unwrap();
+    w.svc
+        .add_group_jobs(&w.lead, &g, "r3", &["pi".into()], Some(&job(5)))
+        .await
+        .unwrap();
+    let slots: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    assert_eq!(slots[1], SlotState::Replaced);
+    assert_eq!(slots[3], SlotState::Replaced);
+    assert_eq!(slots[4], SlotState::Replaced);
+    // add_group_jobs' new slots (6, 7, 8) and the untouched slot 5 are
+    // planned, with no end.
+    assert_eq!(
+        ended_at(&w.svc, &g).await,
+        [
+            Some(t_released),
+            Some(t_canceled),
+            Some(t_handoff),
+            Some(t_attempt),
+            Some(t_replaced),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}
+
+/// A finished group that add_group_jobs reopens keeps its earlier slots'
+/// end times; the new slot gets its own when it ends.
+#[tokio::test]
+async fn a_reopened_group_keeps_its_earlier_slots_end_times() {
+    let w = world().await;
+    let t = task(&w).await;
+    let g = gid(1);
+    create(&w, &t, &g, &["pi"]).await;
+    claim(&w, &w.pi, &t, &g, 0, &job(1)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let first = w.clock.now();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+
+    w.clock.advance(10 * MINUTE);
+    let added = w
+        .svc
+        .add_group_jobs(&w.lead, &g, "r1", &["claude".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(added.group.state, GroupState::Open);
+    assert_eq!(ended_at(&w.svc, &g).await, [Some(first), None]);
+
+    claim(&w, &w.claude, &t, &g, 1, &job(2)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let second = w.clock.now();
+    release(&w, &w.claude, &t, &job(2), None, true)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    assert_eq!(ended_at(&w.svc, &g).await, [Some(first), Some(second)]);
+}
+
+/// Migration 0039's backfill: a slot already `ended`, `canceled` or
+/// `replaced` gets its attempt's `created_at`, else the group's
+/// `updated_at`; a planned or claimed slot gets none. The database is taken
+/// back to before 0039 with CHANGELOG.md's rollback statements, and opening
+/// it again applies 0039 to the existing rows.
+#[tokio::test]
+async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+    let w = world_at(&url).await;
+    let t = task(&w).await;
+    let g = gid(1);
+    create(&w, &t, &g, &["pi", "pi", "pi", "pi", "pi", "pi"]).await;
+    // Slot 0 ends with an attempt, at t_attempt.
+    claim(&w, &w.pi, &t, &g, 0, &job(1)).await.unwrap();
+    w.clock.advance(MINUTE);
+    let t_attempt = w.clock.now();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    // Slot 1 ends with a handoff and no attempt; slot 2 is canceled; slot 3
+    // is claimed and replaced. Slot 4 stays claimed (its lease swept) and
+    // slot 5 planned, so the group stays open.
+    claim(&w, &w.pi, &t, &g, 1, &job(2)).await.unwrap();
+    w.clock.advance(MINUTE);
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+    claim(&w, &w.pi, &t, &g, 2, &job(3)).await.unwrap();
+    w.clock.advance(MINUTE);
+    release(&w, &w.pi, &t, &job(3), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    claim(&w, &w.pi, &t, &g, 3, &job(4)).await.unwrap();
+    sweep_after_expiry(&w).await;
+    w.svc
+        .add_group_jobs(&w.lead, &g, "r1", &["pi".into()], Some(&job(4)))
+        .await
+        .unwrap();
+    claim(&w, &w.pi, &t, &g, 4, &job(5)).await.unwrap();
+    sweep_after_expiry(&w).await;
+    // A different updated_at from every slot's own end, so the backfill's
+    // source shows.
+    let group_updated = w.clock.now() + 7;
+    sqlx::query("UPDATE attempt_groups SET updated_at = ? WHERE id = ?")
+        .bind(group_updated)
+        .bind(&g)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let states: Vec<SlotState> = group_of(&w, &t).await.slots.iter().map(|s| s.state).collect();
+    assert_eq!(
+        states,
+        [
+            SlotState::Ended,
+            SlotState::Ended,
+            SlotState::Canceled,
+            SlotState::Replaced,
+            SlotState::Claimed,
+            SlotState::Planned,
+            SlotState::Planned
+        ]
+    );
+    w.svc.pool().close().await;
+
+    // CHANGELOG.md's rollback of 0039.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    for sql in [
+        "ALTER TABLE group_jobs DROP COLUMN ended_at",
+        "DELETE FROM _sqlx_migrations WHERE version = 39",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let svc = Service::open(&url).await.unwrap();
+    assert_eq!(
+        ended_at(&svc, &g).await,
+        [
+            Some(t_attempt),
+            Some(group_updated),
+            Some(group_updated),
+            Some(group_updated),
+            None,
+            None,
+            None
+        ]
+    );
 }
