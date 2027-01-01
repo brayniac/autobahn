@@ -2006,7 +2006,7 @@ absent without `client`); see the next section.
 |---|---|---|
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
-| `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the latest of that doc version, the task's last update and its newest group's end (AB-4462) |
 | `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and both its last update and its newest group's end, if it has a group, are at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the later of the task's last update and its newest group's end, plus the threshold (AB-4157) |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
@@ -2025,7 +2025,11 @@ Notes on the reasons:
   `get_task` resolves them (renamed and merged keys follow), and one that is
   not this project's, or names no task, is skipped. "Held by no one" stands
   for "with no job": a dispatched job holds the task's lease, and a group's
-  slots run under the group.
+  slots run under the group. `since` counts the newest group's end, as
+  `ready_aged`'s does: abandoning a group before any slot was claimed does
+  not update the task, and a `since` from before a lead's clean end is
+  filtered out by the client, so a named task that group left `ready` would
+  start no lead (AB-4462).
 - `ready_aged` (AB-3694): the rule for work filed outside a lead session.
   `ready_dispatch` reads only the newest lead handoff. On the first day of
   full-auto an attended session filed four ready tasks in the 20 minutes before
@@ -2051,21 +2055,21 @@ Notes on the reasons:
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
-  launch and end do not move it, so a task that a lead was started for and
-  left `ready` is not demand again until it is updated or an attempt group of
-  it ends (a lead that makes a group and abandons it moves `since`). The same holds for a task that aged
-  before the last clean lead's launch when the project opts in only after it:
-  update such a task to have it counted. One that crosses the threshold while
-  a lead runs starts one more lead after that lead's clean end, and only one. A
-  backlog task a lead promotes to `ready` becomes demand one threshold after the
-  promotion, so grooming can start a later lead; the five promotions per
-  session, `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
-  it: a rule for what the suspending lead puts in "Next dispatches" (it cannot
-  see work filed after the suspend, as the fifth task was) and a convention that
-  the attended session edits the handoff (manual; the failure was forgetting
-  it). Reopen if `ready_aged` causes launch churn on a project with a
-  deliberately parked backlog despite the opt-in; parking such work in `backlog`
-  rather than `ready` keeps it out.
+  launch and end do not move it, so a task that a lead was started for and left
+  `ready` is not demand again until it is updated or an attempt group of it ends
+  (a lead that makes a group and abandons it moves `since`). The same holds for
+  a task that aged before the last clean lead's launch when the project opts in
+  only after it: update such a task to have it counted. One that crosses the
+  threshold while a lead runs starts one more lead after that lead's clean end,
+  and only one. A backlog task a lead promotes to `ready` becomes demand one
+  threshold after the promotion, so grooming can start a later lead; the five
+  promotions per session, `min_gap_minutes` and `max_sessions_per_day` bound it.
+  Ruled out with it: a rule for what the suspending lead puts in "Next
+  dispatches" (it cannot see work filed after the suspend, as the fifth task
+  was) and a convention that the attended session edits the handoff (manual; the
+  failure was forgetting it). Reopen if `ready_aged` causes launch churn on a
+  project with a deliberately parked backlog despite the opt-in; parking such
+  work in `backlog` rather than `ready` keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most

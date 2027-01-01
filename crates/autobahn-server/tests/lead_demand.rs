@@ -599,6 +599,62 @@ async fn ready_dispatch_reads_the_newest_lead_handoff() {
     assert_eq!(of(&d, "ready_dispatch"), [(unnamed.clone(), T0 + 5 * MIN)]);
 }
 
+#[tokio::test]
+async fn ready_dispatch_dates_from_the_end_of_an_abandoned_group() {
+    // AB-4462: abandoning a group before any slot was claimed leaves the
+    // task's updated_at alone. Dating a named task from the doc and that
+    // alone gave a time before a lead's clean end, which the client
+    // filters out, so no lead started for the task the group left ready.
+    let w = world().await;
+    let t = task(&w, "named, grouped then abandoned").await;
+    write_doc(
+        &w,
+        "handoffs/lead-2026-12-25",
+        &format!("## Next dispatches\n1. {t}\n"),
+    )
+    .await;
+    create_group(&w, &t, 1).await;
+    // In a running group: not demand.
+    assert!(of(&demand(&w).await, "ready_dispatch").is_empty());
+    w.clock.advance(30 * MIN);
+    w.svc
+        .abandon_group(&w.lead, &gid(1), "wrong base")
+        .await
+        .unwrap();
+    assert_eq!(
+        w.svc.get_task(&w.alice, &t).await.unwrap().task.updated_at,
+        T0,
+        "abandon_now leaves the task's updated_at"
+    );
+    assert_eq!(
+        of(&demand(&w).await, "ready_dispatch"),
+        [(t.clone(), T0 + 30 * MIN)]
+    );
+    // Of several groups, the newest end counts.
+    create_group(&w, &t, 2).await;
+    w.clock.advance(MIN);
+    w.svc
+        .abandon_group(&w.lead, &gid(2), "wrong base again")
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&demand(&w).await, "ready_dispatch"),
+        [(t.clone(), T0 + 31 * MIN)]
+    );
+    // A newer doc version dates it instead.
+    w.clock.advance(MIN);
+    write_doc(
+        &w,
+        "handoffs/lead-2026-12-25",
+        &format!("## Next dispatches\n- {t}\n"),
+    )
+    .await;
+    assert_eq!(
+        of(&demand(&w).await, "ready_dispatch"),
+        [(t, T0 + 32 * MIN)]
+    );
+}
+
 // ---- ready_aged -----------------------------------------------------------
 
 fn aged(m: u32) -> LeadDemandQuery {

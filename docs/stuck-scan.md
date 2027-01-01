@@ -91,8 +91,9 @@ ends, and a lead session that leaves the shape as it was changes nothing
 (`each_detector_pushes_once_across_three_lead_sessions`,
 `crates/autobahn-server/tests/stuck.rs`).
 
-`lead_demand` dates a `ready_dispatch` reason from the later of the task's
-update and the handoff doc that names it, and every lead writes that doc anew.
+`lead_demand` dates a `ready_dispatch` reason from the latest of the task's
+update, the end of its newest attempt group and the handoff doc that names it,
+and every lead writes that doc anew.
 The scan takes the task's own `updated_at` there and the minimum over the
 reasons itself (`demand_since`), or each lead that names the same waiting task
 would cause a push
