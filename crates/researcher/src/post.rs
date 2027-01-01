@@ -1983,9 +1983,13 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
     }
     // History is oldest first.
     let decided = history.iter().enumerate().rev().find_map(|(at, e)| {
-        let verdict = match kind(e) {
-            Some("task_accepted") => "relevant",
-            Some("task_updated")
+        // A revision first: one that also sets a declined flag's state to
+        // canceled again is marked `declined` too, and its labels are the
+        // verdict.
+        let verdict = match (revision(e), kind(e)) {
+            (Some(v), _) => v,
+            (None, Some("task_accepted")) => "relevant",
+            (None, Some("task_updated"))
                 if e.get("data")
                     .and_then(|d| d.get("declined"))
                     .and_then(Value::as_bool)
@@ -1993,7 +1997,7 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
             {
                 "not-relevant"
             }
-            _ => revision(e)?,
+            _ => return None,
         };
         Some((at, e, verdict))
     });
@@ -2349,13 +2353,19 @@ fn read_failed(r: &mut FeedbackReport, unreachable: &mut usize, what: &str, e: &
 /// record each revision ([`revision`]) that changes the recorded answer.
 ///
 /// In each project with such a task, `search_tasks` lists the tasks labelled
-/// [`REVISED_LABEL`], done and canceled included, in pages. A task whose
-/// `updated_at` is at or before its recorded answer's time has not changed
-/// since (a label edit moves `updated_at` to its own time or later), and is
-/// not read. Each other one is read with `get_task`, and when [`answer`]
-/// gives a verdict whose answer, reason, source or time differs from the row,
-/// the row is replaced (`feedback.revise`). The answer before it stays in the
-/// task's history; the row keeps only the newest.
+/// [`REVISED_LABEL`], done and canceled included, as full tasks (a brief has
+/// no `updated_at`), in pages. A task whose `updated_at` is at or before its
+/// recorded answer's time has not changed since (a label edit moves
+/// `updated_at` to its own time or later), and is not read. Each other one is
+/// read with `get_task` under its recorded ref, and when [`answer`] gives a
+/// verdict whose answer, reason, source or time differs from the row, the
+/// row is replaced (`feedback.revise`). The answer before it stays in the
+/// task's history; the row keeps only the newest. A revised task changed
+/// again after its revision (completed, say) is read on every run.
+///
+/// Rows keep the ref they were recorded under. When the search's tasks are
+/// in another project than the key searched, the project was renamed or
+/// merged ([`current_refs`]).
 ///
 /// A web answer (`client` set), and a task recorded [`MISSING_SOURCE`], is
 /// not revised. A linked pair (`posted.kind` = `link:<profile>`) has no row
@@ -2381,7 +2391,7 @@ fn read_revisions(
     };
     let projects: BTreeSet<&str> = recorded.keys().map(|t| project_of(t)).collect();
     for project in projects {
-        let mut due = Vec::new();
+        let mut hits = Vec::new();
         let mut cursor = String::new();
         let searched = loop {
             let page = match client.call(
@@ -2390,6 +2400,7 @@ fn read_revisions(
                     "project": project,
                     "label": REVISED_LABEL,
                     "open_only": false,
+                    "detail": "full",
                     "limit": 500,
                     "cursor": cursor,
                 }),
@@ -2402,22 +2413,7 @@ fn read_revisions(
                     "search_tasks returned no items: {page}"
                 )));
             };
-            for t in items {
-                let Some(task_ref) = t.get("ref").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some((_, _, _, answered_at)) = recorded.get(task_ref) else {
-                    continue;
-                };
-                let updated = time(t.get("updated_at").and_then(Value::as_str).map(Into::into));
-                let unchanged = matches!(
-                    (updated, time(Some(answered_at.clone()))),
-                    (Some(u), Some(a)) if u <= a
-                );
-                if !unchanged {
-                    due.push(task_ref.to_string());
-                }
-            }
+            hits.extend(items.iter().filter_map(RevisedHit::new));
             match page.get("next_cursor").and_then(Value::as_str) {
                 Some(next) if !next.is_empty() => cursor = next.to_string(),
                 _ => break Ok(()),
@@ -2430,7 +2426,37 @@ fn read_revisions(
             }
             continue;
         }
-        for task_ref in due {
+        *unreachable = 0;
+        let ours: Vec<&str> = recorded
+            .keys()
+            .filter(|t| project_of(t) == project)
+            .map(String::as_str)
+            .collect();
+        let Some(current) = current_refs(client, project, &ours, &hits, r, unreachable)? else {
+            return Ok(());
+        };
+        let mut due = Vec::new();
+        for hit in &hits {
+            let Some(task_ref) = current.get(&hit.task_ref) else {
+                continue;
+            };
+            let (_, _, _, answered_at) = &recorded[*task_ref];
+            let unchanged = matches!(
+                (hit.updated_at, time(Some(answered_at.clone()))),
+                (Some(u), Some(a)) if u <= a
+            );
+            if !unchanged {
+                if hit.verdicts != 1 {
+                    tracing::warn!(
+                        "{}: labelled {REVISED_LABEL} but not with exactly one of relevant \
+                         and not-relevant; its recorded answer is kept",
+                        hit.task_ref
+                    );
+                }
+                due.push((task_ref.to_string(), hit.task_ref.as_str()));
+            }
+        }
+        for (task_ref, hit_ref) in due {
             if w.spent() {
                 r.budget_spent = true;
                 return Ok(());
@@ -2438,12 +2464,14 @@ fn read_revisions(
             let got = client
                 .call("get_task", json!({"task": task_ref}))
                 .and_then(|v| {
-                    answer(&v)
+                    let now = v.pointer("/task/ref").and_then(Value::as_str);
+                    let a = answer(&v)
                         .with_context(|| format!("get_task {task_ref}"))
-                        .map_err(CallError::from)
+                        .map_err(CallError::from)?;
+                    Ok((now == Some(hit_ref), a))
                 });
-            let a = match got {
-                Ok(a) => a,
+            let (same, a) = match got {
+                Ok(got) => got,
                 Err(e) => {
                     if read_failed(r, unreachable, &format!("reading {task_ref}"), &e) {
                         return Ok(());
@@ -2452,6 +2480,15 @@ fn read_revisions(
                 }
             };
             *unreachable = 0;
+            if !same {
+                // A merge taken for a rename: the hit is another task, and a
+                // revision of this one may be missed.
+                tracing::warn!(
+                    "{task_ref}: read for the revised task {hit_ref}, but it is another task; \
+                     its project's refs were not matched"
+                );
+                continue;
+            }
             let (source, answer, reason, answered_at) = &recorded[&task_ref];
             // A task made proposed again, or read without a verdict, keeps
             // the answer recorded.
@@ -2479,6 +2516,98 @@ fn read_revisions(
         }
     }
     Ok(())
+}
+
+/// A task of a `search_tasks` page for [`REVISED_LABEL`].
+struct RevisedHit {
+    task_ref: String,
+    /// The key of the project the task is in now.
+    project: String,
+    updated_at: Option<DateTime<Utc>>,
+    /// How many of `relevant` and `not-relevant` its labels carry.
+    verdicts: usize,
+}
+
+impl RevisedHit {
+    fn new(t: &Value) -> Option<RevisedHit> {
+        let task_ref = t.get("ref").and_then(Value::as_str)?.to_string();
+        let project = t
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or(project_of(&task_ref))
+            .to_string();
+        let verdicts = t
+            .get("labels")
+            .and_then(Value::as_array)
+            .map_or(0, |l| {
+                l.iter()
+                    .filter(|l| matches!(l.as_str(), Some("relevant" | "not-relevant")))
+                    .count()
+            });
+        Some(RevisedHit {
+            updated_at: time(t.get("updated_at").and_then(Value::as_str).map(Into::into)),
+            task_ref,
+            project,
+            verdicts,
+        })
+    }
+}
+
+/// The recorded refs `ours` of the project searched under `key`, by the ref
+/// each has now: a map from a hit's ref to the recorded ref it stands for.
+/// Returns None when the run is to stop.
+///
+/// While every hit is in `key`, a ref is its own. A hit in another project
+/// means `key` is now a former key of it. autobahn still resolves the
+/// recorded refs, so one of them is read to tell how. If it comes back with
+/// its number under the new key, the project was renamed and every ref keeps
+/// its number. Otherwise `key` was merged into that project and its tasks
+/// were numbered again, so each recorded ref is read for its current ref:
+/// one `get_task` per recorded answer of a merged project, each run. A ref
+/// that cannot be read is left out, counted as failed and tried next run.
+fn current_refs<'a>(
+    client: &mut Client,
+    key: &str,
+    ours: &[&'a str],
+    hits: &[RevisedHit],
+    r: &mut FeedbackReport,
+    unreachable: &mut usize,
+) -> Result<Option<BTreeMap<String, &'a str>>> {
+    let Some(moved) = hits.iter().find(|h| h.project != key) else {
+        return Ok(Some(ours.iter().map(|t| (t.to_string(), *t)).collect()));
+    };
+    let to = moved.project.clone();
+    let renamed = |t: &str| format!("{to}-{}", t.rsplit_once('-').map_or("", |(_, n)| n));
+    let mut current = BTreeMap::new();
+    let mut merged = false;
+    for (i, &t) in ours.iter().enumerate() {
+        if i > 0 && !merged {
+            current.insert(renamed(t), t);
+            continue;
+        }
+        let now = client.call("get_task", json!({"task": t})).and_then(|v| {
+            v.get("task")
+                .and_then(|t| t.get("ref"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| CallError::from(anyhow!("get_task {t} returned no ref: {v}")))
+        });
+        match now {
+            Ok(now) => {
+                *unreachable = 0;
+                merged = merged || now != renamed(t);
+                current.insert(now, t);
+            }
+            Err(e) => {
+                if read_failed(r, unreachable, &format!("reading {t} for its current ref"), &e) {
+                    return Ok(None);
+                }
+                // The first ref tells nothing: read each one.
+                merged = true;
+            }
+        }
+    }
+    Ok(Some(current))
 }
 
 /// Count a task whose `feedback` insert failed as failed. It has no row, so
@@ -2821,6 +2950,31 @@ mod tests {
             a.reason.as_deref(),
             Some("The full reading shows it bears on paging.")
         );
+        assert_eq!(a.answered_at, "2026-12-15T02:00:03Z");
+    }
+
+    #[test]
+    fn a_revision_that_also_cancels_again_is_its_label_verdict() {
+        // A declined flag stays proposed, so an edit that passes `state:
+        // "canceled"` with the labels is marked `declined` again.
+        let mut edit = relabel(
+            &["not-relevant", "research-flag"],
+            &["relevant", "research-flag", REVISED_LABEL],
+        );
+        edit["declined"] = json!(true);
+        let v = view(
+            "canceled",
+            true,
+            &[
+                ("progress", "lead", note("Acts at the scheduler.")),
+                ("task_updated", "lead", declined()),
+                ("progress", "owner", note("It bears on paging.")),
+                ("task_updated", "owner", edit),
+            ],
+        );
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!((a.answer, a.source.as_str()), ("relevant", "owner"));
+        assert_eq!(a.reason.as_deref(), Some("It bears on paging."));
         assert_eq!(a.answered_at, "2026-12-15T02:00:03Z");
     }
 

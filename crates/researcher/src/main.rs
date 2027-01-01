@@ -624,10 +624,14 @@ enum MatchCommand {
     /// a canceled task, is recorded as no answer (`none`). Open non-proposed
     /// tasks with neither event are read again next run. A task is read until
     /// its first answer is recorded, and after that only when it carries the
-    /// label verdict-revised and changed since: a lead's label edit that adds
-    /// it and swaps relevant and not-relevant replaces the recorded answer,
-    /// with that lead's newest note as the reason. Any other later change or
-    /// reopen is not read. A task autobahn reports `not found` in a project
+    /// label verdict-revised and changed since its answer (one search_tasks
+    /// per project with recorded answers, then one get_task per such task; a
+    /// merged project's recorded tasks are each read too, for their current
+    /// refs). Then the newest accept, decline or revision is the answer: a
+    /// lead's label edit that adds verdict-revised and swaps relevant and
+    /// not-relevant, with that lead's newest note as the reason, and a later
+    /// accept or decline too. A change to a task without the label is not
+    /// read. A task autobahn reports `not found` in a project
     /// the token can read is recorded as no answer from `missing`. A task
     /// that cannot be read for another reason, or whose project cannot be
     /// read either, or whose answer cannot be recorded, is skipped and the

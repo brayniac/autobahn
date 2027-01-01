@@ -55,9 +55,11 @@ ships with.
 - The researcher reads an answer once: `run_feedback` reads only flags with
   no recorded answer (`crates/researcher/src/post.rs:2236`). After that it
   reads a flag again only when it carries the label `verdict-revised`
-  (`read_revisions`, `post.rs:2366`); see "Revising an answer". A second
-  accept or decline, or a label edit without `verdict-revised`, is not read.
-  Do not answer a flag until you have decided.
+  (`read_revisions`, `post.rs:2366`); see "Revising an answer". Once it
+  does, every later change is read, and the newest accept, decline or
+  revision is the answer. On a flag without `verdict-revised`, a second
+  accept or decline, or any other label edit, is not read. Do not answer a
+  flag until you have decided.
 - A worker's actor loses `can_accept` when it records an attempt
   (`crates/autobahn-server/src/service/training.rs:722`), unless the actor
   has a role. It cannot accept or decline a proposed task.
@@ -107,7 +109,7 @@ refused. Pick the form from `get_task`:
 | `proposed` | Relevant | Not relevant |
 | --- | --- | --- |
 | `true` | `log_progress` (one sentence), then `accept_task` with the `updated_at` you read | `log_progress` (one sentence), then `update_task` with `state: "canceled"` and the label list plus `not-relevant` |
-| `false`, history has `task_accepted`, or `task_updated` with `declined: true` | already answered: do not label it; `complete_task` with a one-sentence summary | already answered: do not label it; `complete_task` with a one-sentence summary |
+| `false`, history has `task_accepted`, or `task_updated` with `declined: true` | already answered: do not label it unless you are revising it ("Revising an answer"); `complete_task` with a one-sentence summary | already answered: do not label it unless you are revising it ("Revising an answer"); `complete_task` with a one-sentence summary |
 | `false`, neither event | `update_task` with the label list plus `relevant`, then `complete_task` with a one-sentence summary | `update_task` with the label list plus `not-relevant`, then `complete_task` with a one-sentence summary |
 
 When the body's form and the table agree, this is following the body. When
@@ -149,7 +151,9 @@ revise it again, the same two calls with the labels swapped; the label
 
 Do not revise by accepting a declined flag or canceling an accepted one.
 `accept_task` on a declined flag reopens it into the backlog and a cancel is
-not a decline, and neither is read once the answer is recorded. A flag that
+not a decline. Neither is read once the answer is recorded, unless the flag
+already carries `verdict-revised`: then the newest accept, decline or
+revision is the answer, so a later accept or decline replaces the revision. A flag that
 stands for two profiles (its second profile has a `link:` row and a progress
 note naming it) has one recorded answer, the first profile's, and a revision
 changes that answer only. A flag the researcher recorded as `missing`, and
@@ -166,7 +170,8 @@ Do this when the lead is out of other work (`lead-resume`, step 5).
    history:
    - It has a `task_accepted` event, or a `task_updated` event with
      `declined: true`: it is already answered, and the researcher reads that
-     answer whatever the labels (`post.rs:2000`). Do not label it. If a
+     answer whatever the labels (`post.rs:2000`). Do not label it, unless
+     you are revising it ("Revising an answer"). If a
      worker attempt is on it, review that per `delegate` first. Then complete
      it with `complete_task` and a one-sentence summary.
    - It has neither event: it is unanswered. Triage it as below and answer it

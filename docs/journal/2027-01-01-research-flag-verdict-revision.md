@@ -22,6 +22,15 @@ lead declines on the abstract and a full reading later finds the paper
 relevant, when the owner disagrees with an answer, and when two leads answer
 one flag differently.
 
+This was decided earlier, as accepted: "An answer once read is final"
+(`docs/design.md`, "Research-tool changes", change 2, and
+`docs/journal/2026-12-14-research-flags.md:141`), with the reopen condition
+"if wrong answers are reported in the tool's records". That condition is
+met: leads declined flags on the abstract that the owner then sent for full
+readings, and earlier abstract-level answers were found wrong on a later
+review (this task, AB-4309). `docs/design.md` now says so at each place
+that called an answer final.
+
 ## Decision
 
 A revision is a label edit, read by the researcher; the server is unchanged.
@@ -45,8 +54,11 @@ A revision is a label edit, read by the researcher; the server is unchanged.
 - `run_feedback`, after the unanswered tasks, calls `read_revisions`. For
   each project that has a `feedback` row read from a task (`client` NULL,
   `source` not `missing`), it pages `search_tasks` with `label:
-  verdict-revised` and `open_only: false`, and reads with `get_task` each
-  task whose `updated_at` is after its row's `answered_at`. A label edit sets
+  verdict-revised`, `open_only: false` and `detail: "full"` (a brief, the
+  default, has no `updated_at`: `TaskBrief` in
+  `crates/autobahn-server/src/brief.rs`), and reads with `get_task`, under
+  the recorded ref, each task whose `updated_at` is after its row's
+  `answered_at`. A label edit sets
   `updated_at` to the edit's time or later, and a progress note does not
   change it. When the answer differs from the row, the new write op
   `feedback.revise` (`crates/researcher/src/write.rs`) replaces the row's
@@ -56,6 +68,36 @@ A revision is a label edit, read by the researcher; the server is unchanged.
   so there is no schema change, and `answered_labels`, which takes a pair's
   newest answer, needs no change. The first answer is kept in autobahn's
   history, not in `feedback`.
+
+- Once a flag carries `verdict-revised`, every later change to it is read,
+  so a later accept or decline is read too: the newest accept, decline or
+  revision is the answer. A revision event that also passes `state:
+  "canceled"` on a declined flag is marked `declined: true` by the server
+  (`tasks.rs`, `if declined { changed.insert("declined", ...) }`), so
+  `answer` tests `revision` before the decline arm: its labels are the
+  verdict. Unit test:
+  `a_revision_that_also_cancels_again_is_its_label_verdict`.
+- A `verdict-revised` task read with not exactly one of `relevant` and
+  `not-relevant` keeps its recorded answer, and the run logs a warning.
+
+### Renamed and merged projects
+
+Rows keep the ref they were recorded under (`NET-3`). After a rename
+(`rename_project` in `service/projects.rs`) the tasks come back as
+`PAGE-3`; after a merge (`merge_project` in `service/merge.rs`) as `OPS-N`
+with a new number, and the old ref resolves through `task_ref_aliases`.
+Searching the old key still works: `push_key_match` matches a former key.
+`current_refs` in `post.rs`: while every hit is in the key searched, a ref
+is its own. Otherwise one recorded ref is read with `get_task`. If it comes
+back with its number under the new key it is a rename, and every ref keeps
+its number. Otherwise it is a merge, and each recorded ref of the key is read
+for its current ref. Each revised task is then read under its recorded ref,
+and a read that returns another task than the search's is skipped with a
+warning. A revised flag with no recorded answer is not matched, and stays
+silent, as before. Tests against the real server:
+`a_revision_in_a_renamed_project_is_read` and
+`a_revision_in_a_merged_project_is_read` (an OPS task with the label and the
+number of a recorded NET ref is not taken for it).
 
 ### What a revision does to a linked row
 
@@ -84,7 +126,18 @@ row and no hand label. Test:
 - Reading every answered flag on every run. That is one `get_task` for each
   posted task, every run, for ever. With the label, a run costs one
   `search_tasks` page per project, plus one `get_task` for each revised flag
-  that changed since its answer.
+  that changed since its answer. The first version of this branch (898de76c)
+  searched without `detail: "full"`, so the real server's briefs had no
+  `updated_at` and every revised flag was read on every run; the fake server
+  returned full tasks either way. It now returns briefs unless asked, and
+  `a_revision_replaces_a_recorded_answer` counts the `get_task` calls of a
+  second run against the real server: none.
+- Mapping a renamed or merged project's refs by swapping the key alone. A
+  merge numbers the moved tasks after the destination's, so `NET-2` may be
+  `OPS-5` while `OPS-2` is another task that can carry the label too. One
+  read tells the two apart. Reading every recorded ref of a renamed project
+  on every run was ruled out for cost. Reopen if autobahn returns a task's
+  former refs, which would make the merge case free.
 - Keeping each revision as a new `feedback` row. This needs `feedback_task`
   to allow more than one row per `task_ref`, which is a schema change, and
   `run_feedback`'s pending query and the `CANDIDATES` raise branch would have
@@ -108,8 +161,15 @@ before the upgrade is read at the first run after it.
   a label edit does not check `can_accept`. The original accept and decline
   do check it.
 - A revised flag on a proposed (declined) task may keep an `updated_at` one
-  second after the event (`next_proposed_updated_at`). It is then read on
-  every run, and nothing is written because the answer is the same.
+  second after the event (`next_proposed_updated_at`), when the revision
+  comes within a second or two of the task's last write. It is then read on
+  every run, and nothing is written because the answer is the same. The
+  contract test waits two seconds before revising for this reason.
+- A revised task changed again after its revision (completed, or labelled)
+  is read on every run, and nothing is written. Removing that needs a
+  "last read" time per row, a schema change.
+- A merged project costs one `get_task` per recorded answer under its old
+  key, on every run, once any of its tasks carries `verdict-revised`.
 - A flag whose project can no longer be searched fails the search on every
   run (counted in `failed`, exit 1), as a task in a gone project already
   does for unanswered flags.

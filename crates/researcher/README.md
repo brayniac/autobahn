@@ -728,7 +728,9 @@ it: a progress note, then a label edit that swaps `relevant` and
 `not-relevant` and adds `verdict-revised`. Each run searches the projects of
 the recorded tasks for that label, reads each such task changed since its
 answer, and replaces the row with the revised answer, the note as its
-reason (`docs/design-feedback.md`, "Revising an answer"). The summary
+reason (`docs/design-feedback.md`, "Revising an answer"). The cost is one
+search per project plus one read per revised task changed since its
+answer, and, for a merged project, one read per recorded answer. The summary
 counts them as `answers revised`. Flags filed before the new body keep the
 old text, which asks for a label and a completion.
 Deploy this reading on every instance before any lead declines a flag

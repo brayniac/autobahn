@@ -226,10 +226,10 @@ A canceled task, or one completed with neither label, is recorded as no
 answer. Labels can be read without parsing text. The summary is free text,
 stored as given.
 
-The answer is read once: at the first `match feedback` run after the task
-is done or canceled. A label added after that run is not read, and a task
-reopened after it is not read again. So the task body tells the lead to
-add the label before completing the task.
+The answer is read at the first `match feedback` run after the task is
+done or canceled. After that run, a label added or a reopen is not read,
+unless the task carries `verdict-revised` ("Revising an answer" below). So
+the task body tells the lead to add the label before completing the task.
 
 ### Revising an answer
 
@@ -249,15 +249,31 @@ as the answer, with the revising actor as the source and its newest note at
 or before the edit as the reason. After reading the unanswered tasks,
 `match feedback` (`read_revisions`) searches each project that has a task
 with a recorded answer for tasks labelled `verdict-revised`, done and
-canceled included, and reads with `get_task` each one whose `updated_at` is
+canceled included, as full tasks (`detail: "full"`: a brief has no
+`updated_at`), and reads with `get_task` each one whose `updated_at` is
 after its recorded answer's time. A label edit moves `updated_at` to the
-edit's time or later, and a progress note does not move it. When the answer
+edit's time or later, and a progress note does not move it. So a run costs
+one `search_tasks` page per such project, plus one `get_task` per revised
+task changed since its answer; a revised task changed again after its
+revision (completed, say) is read on every run, and nothing is written.
+Once a task carries `verdict-revised`, any later accept or decline is read
+too: the newest accept, decline or revision is the answer.
+
+The rows keep the ref they were recorded under, and a renamed or merged
+project's tasks come back under the new key. When the search's tasks are in
+another project than the key searched, the run reads one recorded ref with
+`get_task`: if it comes back with its number under the new key, the project
+was renamed and each ref keeps its number; otherwise it was merged, and
+each recorded ref of that key is read for its current ref (one `get_task`
+per recorded answer of a merged project, each run). Every revised task is
+read under its recorded ref, which autobahn still resolves, and a read that
+returns another task than the search's is skipped with a warning. When the
+answer
 differs from the row, `feedback.revise` replaces the row's source, answer,
 reason and time. The row keeps only the newest answer; the earlier ones are
 in the task's history. A web answer and a `missing` row are not revised. A
 linked pair has no row of its own, so a revision of the shared task changes
 its holder's row only.
-
 
 ## Reading answers back
 

@@ -36,10 +36,16 @@ package when that version is new.
 - researcher: a lead can revise a research flag's recorded answer (AB-4309).
   A progress note with the reason, then a label edit that swaps `relevant`
   and `not-relevant` and adds `verdict-revised`. `match feedback` searches
-  each project with recorded answers for that label, reads each such task
-  changed since its answer, and replaces the `feedback` row with the new
-  verdict, the note as its reason and the lead as its source (new write op
-  `feedback.revise`). The first answer stays in the task's history. The
+  each project with recorded answers for that label (full tasks, for
+  `updated_at`), reads each such task changed since its answer, and replaces
+  the `feedback` row with the new verdict, the note as its reason and the
+  lead as its source (new write op `feedback.revise`). A run costs one
+  search per such project plus one `get_task` per revised task changed
+  since its answer; a revised task changed again later is read every run,
+  and once a merged project has a task with the label, its recorded tasks
+  are each read every run for their current refs. Once a flag carries the label, a later accept or decline is
+  read too. Rows recorded under a renamed or merged project's old key are
+  matched to their tasks. The first answer stays in the task's history. The
   summary counts `answers revised`. A shared task's revision changes only
   its holder's row; a linked profile still has no row. Web answers and
   `missing` rows are not revised. No autobahn-server change and no schema

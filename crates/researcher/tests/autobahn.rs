@@ -104,6 +104,9 @@ struct State {
     outage: Option<Outage>,
     /// Papers whose create_task gets HTTP 400.
     reject_papers: HashSet<String>,
+    /// At most this many tasks per search_tasks page, if set, whatever
+    /// the `limit`.
+    page_size: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -378,6 +381,25 @@ fn tool_error(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
+/// The fields of a task brief (`TaskBrief` in autobahn-server's
+/// `brief.rs`): no `updated_at`, no body.
+const BRIEF_FIELDS: &[&str] = &[
+    "ref",
+    "project",
+    "title",
+    "state",
+    "priority",
+    "assignee",
+    "workstream",
+    "labels",
+    "lease_holder",
+    "blocked_on",
+    "proposed",
+    "stage",
+    "needs_owner",
+    "excerpt",
+];
+
 /// One tool call: the fixture whose framing to use and the result.
 fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
     s.calls.push((tool.to_string(), args.clone()));
@@ -461,7 +483,7 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                 .tasks
                 .iter()
                 .rev()
-                .filter(|t| t.project == args["project"].as_str().unwrap())
+                .filter(|t| t.project == project)
                 .filter(|t| !open_only || !matches!(t.state.as_str(), "done" | "canceled"))
                 .filter(|t| {
                     args["label"]
@@ -470,8 +492,26 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                 })
                 .filter(|t| terms.iter().all(|w| t.body.contains(w.as_str())))
                 .map(|t| task_json(t, template.clone()))
+                .map(|mut v| {
+                    // A brief, as autobahn returns without detail full.
+                    if args["detail"] != "full" {
+                        v.as_object_mut().unwrap().retain(|k, _| BRIEF_FIELDS.contains(&k.as_str()));
+                    }
+                    v
+                })
                 .collect();
-            ("search_tasks.sse", ok(json!({ "items": items })))
+            // Pages as autobahn's: `cursor` is where the page starts, and
+            // `next_cursor` is "" after the last one.
+            let from: usize = args["cursor"].as_str().unwrap_or("").parse().unwrap_or(0);
+            let size = s.page_size.unwrap_or(usize::MAX);
+            let size = args["limit"].as_u64().map_or(size, |l| size.min(l as usize));
+            let to = items.len().min(from.saturating_add(size));
+            let next = if to < items.len() { to.to_string() } else { String::new() };
+            let items = items[from.min(to)..to].to_vec();
+            (
+                "search_tasks.sse",
+                ok(json!({ "items": items, "next_cursor": next })),
+            )
         }
         "get_task" => {
             let r = args["task"].as_str().unwrap();
@@ -5840,4 +5880,65 @@ fn a_failed_read_of_a_revised_flag_is_counted_and_tried_again() {
     let f = feedback_once(&s, &fake);
     assert_eq!((f.revised, f.failed), (1, 0));
     assert_eq!(recorded(&s, "SCHED-1").1, "relevant");
+}
+
+/// The search for revised flags reads every page, and asks for full tasks:
+/// a brief has no `updated_at`, and without it each revised flag would be
+/// read on every run.
+#[test]
+fn revised_flags_are_read_from_every_page() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    fake.state.lock().unwrap().page_size = Some(1);
+    for id in ["2612.00001", "2612.00002", "2612.00003"] {
+        s.flag(id, "scheduler", "weak", "2026-12-15");
+    }
+    post_once(&s, &fake, "2026-12-15");
+    let decline = ("2026-12-16T01:00:01Z", "lead", "task_updated", declined());
+    for r in ["SCHED-1", "SCHED-2", "SCHED-3"] {
+        fake.history(
+            r,
+            "canceled",
+            true,
+            &["not-relevant", "research-flag"],
+            std::slice::from_ref(&decline),
+        );
+    }
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.not_relevant, f.failed), (3, 3, 0));
+    // SCHED-1 and SCHED-3 are revised: two pages of one task.
+    for r in ["SCHED-1", "SCHED-3"] {
+        fake.history(
+            r,
+            "canceled",
+            true,
+            &["relevant", "research-flag", "verdict-revised"],
+            &[
+                decline.clone(),
+                (
+                    "2026-12-18T00:00:00Z",
+                    "owner",
+                    "task_updated",
+                    relabelled(
+                        &["not-relevant", "research-flag"],
+                        &["relevant", "research-flag", "verdict-revised"],
+                    ),
+                ),
+            ],
+        );
+    }
+    let searches = fake.calls("search_tasks").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (2, 0));
+    let pages = &fake.calls("search_tasks")[searches..];
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert!(pages.iter().all(|p| p["detail"] == "full"), "{pages:?}");
+    assert_eq!(recorded(&s, "SCHED-1").1, "relevant");
+    assert_eq!(recorded(&s, "SCHED-2").1, "not-relevant");
+    assert_eq!(recorded(&s, "SCHED-3").1, "relevant");
+    // Recorded, neither is read again.
+    let reads = fake.calls("get_task").len();
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    assert_eq!(fake.calls("get_task").len(), reads);
 }

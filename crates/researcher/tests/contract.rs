@@ -20,11 +20,13 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
-/// A server with the project NET, which `lead/claude-code` and
+/// A server with the projects NET and OPS, which `lead/claude-code` and
 /// `lead/finder` (the research tool's actor) can see, and the project
 /// HIDDEN of a customer neither belongs to.
 struct Server {
@@ -52,6 +54,12 @@ impl Server {
                 svc.create_project(&actor, customer, project, project, "", None)
                     .await
                     .unwrap();
+                if user == "lead" {
+                    // A project for NET to be merged into.
+                    svc.create_project(&actor, customer, "OPS", "OPS", "", None)
+                        .await
+                        .unwrap();
+                }
             }
             let (_, lead) = svc
                 .create_token("lead", Some("claude-code"), "")
@@ -181,6 +189,48 @@ fn forwarder(server: &Server) -> String {
     url
 }
 
+/// A TCP forwarder to `server` that counts the `get_task` calls sent
+/// through it. Returns its url and the count.
+fn counting_forwarder(server: &Server) -> (String, Arc<AtomicUsize>) {
+    let to = server.url.strip_prefix("http://").unwrap().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let upstream = TcpStream::connect(&to).unwrap();
+            let count = counted.clone();
+            std::thread::spawn(move || {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _ = std::io::copy(&mut &upstream, &mut &client);
+                        let _ = client.shutdown(Shutdown::Both);
+                    });
+                    // Requests: count the tool name, also across reads.
+                    let (needle, mut seen) = (b"\"name\":\"get_task\"", Vec::new());
+                    let mut buf = [0; 64 * 1024];
+                    while let Ok(n @ 1..) = (&client).read(&mut buf) {
+                        seen.extend_from_slice(&buf[..n]);
+                        while let Some(at) = seen.windows(needle.len()).position(|w| w == needle) {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            seen.drain(..at + needle.len());
+                        }
+                        let keep = seen.len().saturating_sub(needle.len());
+                        seen.drain(..keep);
+                        if (&upstream).write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = upstream.shutdown(Shutdown::Both);
+                });
+            });
+        }
+    });
+    (url, count)
+}
+
 /// A researcher database.
 struct Finder {
     _dir: tempfile::TempDir,
@@ -256,10 +306,15 @@ impl Finder {
     }
 
     fn feedback(&self, server: &Server) -> FeedbackReport {
+        self.feedback_at(server, &server.url)
+    }
+
+    /// `match feedback`, connected through `url`.
+    fn feedback_at(&self, server: &Server, url: &str) -> FeedbackReport {
         let mut db = Db::open(&self.path).unwrap();
         post::run_feedback(
             &mut db,
-            &mut server.finder(),
+            &mut Client::connect(url, &server.finder).unwrap(),
             t0(),
             researcher::write::Target::Direct,
             post::FEEDBACK_BUDGET,
@@ -609,7 +664,12 @@ fn a_revision_replaces_a_recorded_answer() {
             .call("update_task", json!({"task": refs[0], "labels": l}))
             .is_err()
     );
-    // The lead revises 0 to relevant and 1 to not relevant.
+    // The lead revises 0 to relevant and 1 to not relevant, in a later
+    // second: a write to a proposed task moves its `updated_at` to at least
+    // the second after its last one (`next_proposed_updated_at`), so a
+    // revision right after the decline leaves it after the revision's time,
+    // and the flag would be read on every run.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let revise = |r: &str, from: &str, to: &str, note: &str| {
         progress(r, note);
         let mut l: Vec<String> = labels(r).into_iter().filter(|x| x != from).collect();
@@ -662,8 +722,108 @@ fn a_revision_replaces_a_recorded_answer() {
             .any(|e| e["data"]["declined"] == true),
         "{history}"
     );
-    // Recorded, a revision is not recorded again.
-    assert_eq!(finder.feedback(&server).revised, 0);
+    // Recorded, a revision is not recorded again, and no task is read:
+    // each revised task's `updated_at` is at its recorded answer.
+    let (url, reads) = counting_forwarder(&server);
+    let f = finder.feedback_at(&server, &url);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+/// Flag NET's papers `ids`, post them, and decline each flag with the
+/// label as the skill says. Returns their refs.
+fn declined_flags(server: &Server, finder: &Finder, ids: &[&str]) -> Vec<String> {
+    for id in ids {
+        finder.flag(id, "weak");
+    }
+    assert_eq!(finder.post(server, 0).created, ids.len());
+    let refs: Vec<String> = ids.iter().map(|id| finder.task_ref(id).unwrap()).collect();
+    for r in &refs {
+        server.lead(
+            "log_progress",
+            json!({"task": r, "note": "Acts at the scheduler."}),
+        );
+        server.lead(
+            "update_task",
+            json!({"task": r, "state": "canceled",
+                   "labels": ["not-relevant", "research-flag", "research-paging"]}),
+        );
+    }
+    let f = finder.feedback(server);
+    assert_eq!((f.not_relevant, f.failed), (ids.len(), 0));
+    refs
+}
+
+/// A lead revises the declined flag `task_ref` to relevant.
+fn revise_relevant(server: &Server, task_ref: &str) {
+    server.lead(
+        "log_progress",
+        json!({"task": task_ref, "note": "The full reading shows it bears on paging."}),
+    );
+    server.lead(
+        "update_task",
+        json!({"task": task_ref,
+               "labels": ["relevant", "research-flag", "research-paging", "verdict-revised"]}),
+    );
+}
+
+/// After NET is renamed, its tasks carry the new key and the rows keep the
+/// old refs. A revision is still read, under the recorded ref, with no
+/// extra read of the tasks not revised.
+#[test]
+fn a_revision_in_a_renamed_project_is_read() {
+    let (server, finder) = (Server::start(), Finder::new());
+    let refs = declined_flags(&server, &finder, &["2612.00001", "2612.00002"]);
+    server
+        .rt
+        .block_on(server.svc.rename_project("NET", "PAGE", false))
+        .unwrap();
+    revise_relevant(&server, &refs[1]);
+    assert!(server.task(&refs[1])["ref"].as_str().unwrap().starts_with("PAGE-"));
+    let (url, reads) = counting_forwarder(&server);
+    let f = finder.feedback_at(&server, &url);
+    assert_eq!((f.revised, f.failed), (1, 0));
+    assert_eq!(finder.answer(&refs[1]).unwrap().1, "relevant");
+    assert_eq!(finder.answer(&refs[0]).unwrap().1, "not-relevant");
+    // One read to tell a rename from a merge, one of the revised task.
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// After NET is merged into OPS, its tasks are numbered after OPS's. A
+/// revision of a NET flag is read; one of OPS's own tasks with the same
+/// number as a recorded ref is not taken for it.
+#[test]
+fn a_revision_in_a_merged_project_is_read() {
+    let (server, finder) = (Server::start(), Finder::new());
+    let refs = declined_flags(&server, &finder, &["2612.00001", "2612.00002"]);
+    // OPS-1 and OPS-2 are OPS's own; OPS-2 carries the label too.
+    for title in ["one", "two"] {
+        server.lead(
+            "create_task",
+            json!({"project": "OPS", "title": title, "body": "b", "acceptance": "a",
+                   "priority": 3, "state": "ready", "labels": ["relevant", "verdict-revised"]}),
+        );
+    }
+    server
+        .rt
+        .block_on(server.svc.merge_project("NET", "OPS", &Default::default()))
+        .unwrap();
+    let now = server.task(&refs[1])["ref"].as_str().unwrap().to_string();
+    assert!(now.starts_with("OPS-") && now != refs[1].replace("NET", "OPS"), "{now}");
+    let f = finder.feedback(&server);
+    assert_eq!((f.revised, f.failed), (0, 0));
+    revise_relevant(&server, &refs[1]);
+    let f = finder.feedback(&server);
+    assert_eq!((f.revised, f.failed), (1, 0));
+    assert_eq!(
+        finder.answer(&refs[1]),
+        Some((
+            "lead/claude-code".into(),
+            "relevant".into(),
+            Some("The full reading shows it bears on paging.".into())
+        ))
+    );
+    assert_eq!(finder.answer(&refs[0]).unwrap().1, "not-relevant");
 }
 
 /// The server's `not found` is recognised: a task missing from a project the
