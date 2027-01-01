@@ -1258,12 +1258,17 @@ impl Repo {
     }
 
     /// Fetch from `remote` and tell whether a handoff's `commit` was pushed
-    /// there, as far as this repository can tell (AB-4705). The handoff's
-    /// `branch` is fetched first; one deleted on the remote is no error.
-    /// Then the whole remote, without pruning, so a remote-tracking ref of a
-    /// branch deleted since the last fetch still counts. Then the reflog of
-    /// the branch's remote-tracking ref, which keeps a commit the branch was
-    /// force-pushed away from, if this repository fetched it before.
+    /// there, as far as this repository can tell (AB-4705). Only a branch
+    /// the remote has now is proof: the handoff's `branch` is fetched
+    /// first (one deleted on the remote is no error), then every branch,
+    /// into `refs/remotes/<remote>/*` whatever the repository's refspecs
+    /// say (`--refmap=` keeps git from also applying them), and
+    /// `git ls-remote --heads` tells which of those refs are live.
+    /// A remote-tracking ref of a branch deleted since (kept, as the fetch
+    /// does not prune) or the reflog of the handoff branch's
+    /// remote-tracking ref is not proof: either can come from another
+    /// repository the remote pointed at once. They are named in the
+    /// warning only when the commit shares history with a live branch.
     pub(crate) async fn pushed_to(
         &self,
         remote: &str,
@@ -1271,20 +1276,69 @@ impl Repo {
         commit: &str,
     ) -> Result<HandoffCommit> {
         if let Some(b) = branch {
-            let refspec = format!("+refs/heads/{b}:refs/remotes/{remote}/{b}");
+            let tracking = format!("refs/remotes/{remote}/{b}");
+            let refspec = format!("+refs/heads/{b}:{tracking}");
             if self
-                .git_ok(&["fetch", "--quiet", "--", remote, &refspec])
+                .git_ok(&["fetch", "--quiet", "--refmap=", "--", remote, &refspec])
                 .await
-                && self.on_remote(remote, commit).await
+                && self.is_ancestor(commit, &tracking).await
             {
                 return Ok(HandoffCommit::Yes);
             }
         }
-        self.git(&["fetch", "--quiet", "--no-prune", "--", remote])
-            .await?;
-        if self.on_remote(remote, commit).await {
-            return Ok(HandoffCommit::Yes);
+        let all = format!("+refs/heads/*:refs/remotes/{remote}/*");
+        if let Err(e) = self
+            .git(&[
+                "fetch",
+                "--quiet",
+                "--no-prune",
+                "--refmap=",
+                "--",
+                remote,
+                &all,
+            ])
+            .await
+        {
+            let hint = if format!("{e:#}").contains("cannot lock ref") {
+                format!(
+                    ". A remote-tracking ref of a branch deleted on {remote} is in the way of \
+                     a new one; run `git remote prune {remote}` in {} and dispatch again",
+                    self.root.display()
+                )
+            } else {
+                String::new()
+            };
+            return Err(e.context(format!(
+                "fetching the branches of {remote}, to check that the handoff's commit \
+                 {commit} was pushed there{hint}"
+            )));
         }
+        let listed = self
+            .git(&["ls-remote", "--heads", "--", remote])
+            .await
+            .with_context(|| format!("listing the branches of {remote}"))?;
+        let live: std::collections::HashMap<String, &str> = listed
+            .lines()
+            .filter_map(|l| {
+                let (sha, name) = l.split_once('\t')?;
+                let b = name.strip_prefix("refs/heads/")?;
+                Some((format!("refs/remotes/{remote}/{b}"), sha))
+            })
+            .collect();
+        // The remote-tracking refs that are at a live branch's commit.
+        let local = self
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &format!("refs/remotes/{remote}/"),
+            ])
+            .await?;
+        let live_shas: Vec<&str> = local
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(r, sha)| live.get(*r) == Some(sha))
+            .map(|(_, sha)| sha)
+            .collect();
         if self
             .git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
             .await
@@ -1292,47 +1346,76 @@ impl Repo {
         {
             return Ok(HandoffCommit::Missing);
         }
-        if let Some(b) = branch {
-            let tracking = format!("refs/remotes/{remote}/{b}");
-            let logged = self
-                .git(&["log", "--walk-reflogs", "--format=%H", &tracking, "--"])
-                .await
-                .unwrap_or_default();
-            let mut seen = std::collections::HashSet::new();
-            for entry in logged.lines().filter(|l| seen.insert(*l)) {
-                if self
-                    .git_ok(&["merge-base", "--is-ancestor", commit, entry])
-                    .await
-                {
-                    return Ok(HandoffCommit::Yes);
-                }
-            }
-        }
         // The commits that would be new to the remote, and the boundary
-        // (`-<sha>`) where the commit's history meets the remote's branches.
+        // (`-<sha>`) where the commit's history meets its live branches.
+        let not: String = live_shas.iter().map(|s| format!("^{s}\n")).collect();
         let walked = self
-            .git(&[
-                "rev-list",
-                "--boundary",
-                commit,
-                "--not",
-                &format!("--remotes={remote}"),
-            ])
+            .git_stdin(&["rev-list", "--boundary", commit, "--stdin"], &not)
             .await?;
         let new = walked.lines().filter(|l| !l.starts_with('-')).count();
-        let has_branches = !self
-            .git(&[
-                "for-each-ref",
-                "--count=1",
-                "--format=%(refname)",
-                &format!("refs/remotes/{remote}/"),
-            ])
+        if new == 0 {
+            return Ok(HandoffCommit::Yes);
+        }
+        let shared = walked.lines().any(|l| l.starts_with('-'));
+        let shallow = self
+            .git(&["rev-parse", "--is-shallow-repository"])
             .await?
-            .is_empty();
-        if has_branches && !walked.lines().any(|l| l.starts_with('-')) {
+            .trim()
+            == "true";
+        if !shared && !live_shas.is_empty() && !shallow {
             return Ok(HandoffCommit::Unrelated);
         }
-        Ok(HandoffCommit::Unknown { new })
+        let seen = if shared {
+            self.seen_on(remote, branch, commit, &live).await?
+        } else {
+            None
+        };
+        Ok(HandoffCommit::Unknown { new, seen })
+    }
+
+    /// A remote-tracking ref of `remote` that has `commit` but is at no
+    /// live branch, or else the reflog of `branch`'s remote-tracking ref
+    /// when an entry has it: where this repository saw `commit` on the
+    /// remote before (AB-4705).
+    async fn seen_on(
+        &self,
+        remote: &str,
+        branch: Option<&str>,
+        commit: &str,
+        live: &std::collections::HashMap<String, &str>,
+    ) -> Result<Option<String>> {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        let stale = self
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                "--contains",
+                commit,
+                &format!("refs/remotes/{remote}/"),
+            ])
+            .await?;
+        if let Some(r) = stale.lines().find(|r| *r != head && !live.contains_key(*r)) {
+            return Ok(Some(format!(
+                "it is on {r}, whose branch {remote} no longer has"
+            )));
+        }
+        let Some(b) = branch else {
+            return Ok(None);
+        };
+        let tracking = format!("refs/remotes/{remote}/{b}");
+        let logged = self
+            .git(&["log", "--walk-reflogs", "--format=%H", &tracking, "--"])
+            .await
+            .unwrap_or_default();
+        let mut tried = std::collections::HashSet::new();
+        for entry in logged.lines().filter(|l| tried.insert(*l)) {
+            if self.is_ancestor(commit, entry).await {
+                return Ok(Some(format!(
+                    "the reflog of {tracking} has it, so {b} was moved away from it"
+                )));
+            }
+        }
+        Ok(None)
     }
 
     async fn on_remote(&self, remote: &str, commit: &str) -> bool {
@@ -1353,20 +1436,21 @@ impl Repo {
 /// What [`Repo::pushed_to`] found about a handoff's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HandoffCommit {
-    /// On a branch of the remote, on a remote-tracking ref not yet pruned,
-    /// or in the reflog of the handoff's branch's remote-tracking ref.
+    /// On a branch the remote has now.
     Yes,
     /// Not in this repository even after the fetch.
     Missing,
-    /// On none of those, and its history shares no commit with any branch
-    /// of the remote, which has some: it was pushed to another repository,
-    /// or to none.
+    /// On no live branch of the remote, which has some, and its history
+    /// shares no commit with any of them: it was pushed to another
+    /// repository, or to none. A remote-tracking ref or a reflog entry
+    /// that has it does not change that.
     Unrelated,
-    /// On none of those, but its history meets the remote's branches (or
-    /// the remote has none), so it may be a branch deleted after a squash
-    /// merge or force-pushed before this repository saw it. `new` is the
-    /// number of its commits on no branch of the remote.
-    Unknown { new: usize },
+    /// On no live branch, but its history meets one (or the remote has
+    /// none, or this repository is shallow), so it may be on a branch
+    /// deleted after a squash merge or force-pushed. `new` is the number
+    /// of its commits on no live branch; `seen` says where this repository
+    /// saw it on the remote before, if it did.
+    Unknown { new: usize, seen: Option<String> },
 }
 
 /// Where [`Repo::start_task_branch`] left the tree.

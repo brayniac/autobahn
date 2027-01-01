@@ -3188,7 +3188,61 @@ async fn a_group_from_an_unpushed_handoff_commit() {
     );
     assert!(made[0].ends_with(", and make a new group"), "{}", made[0]);
     wait_done(&d, &v.jobs[0].id, 60).await;
+    // The group file keeps the warning: a client that reads it again shows
+    // it with the group, and on each of its jobs.
+    let again = two(quick(&s)).build(&s);
+    let view = again.group_view(&lead, &v.group, vec![]).await.unwrap();
+    assert!(view.warnings.contains(made[0]), "{:?}", view.warnings);
+    let job = again.job(&v.jobs[0].id).await.unwrap();
+    assert!(job.warnings.contains(made[0]), "{:?}", job.warnings);
     d.cancel_group(&lead, &v.group).await.unwrap();
+}
+
+/// A group made with `base` another commit and `handoff: "none"` does not
+/// start from the handoff's commit, so it gets no handoff commit check:
+/// a latest handoff whose commit shares no history with the repository,
+/// or is only in this checkout, makes the group with no warning
+/// (AB-4705).
+#[tokio::test]
+async fn a_group_with_its_own_base_is_not_checked_against_the_handoff() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    let commit = |name: &str| {
+        std::fs::write(s.repo.join(name), "x\n").unwrap();
+        git(&s.repo, &["add", name]);
+        git(&s.repo, &["commit", "--quiet", "-m", name]);
+        git(&s.repo, &["rev-parse", "HEAD"])
+    };
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit("other.txt");
+    git(&s.repo, &["checkout", "--quiet", "-B", "side", "main"]);
+    let local = commit("local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    for c in [&foreign, &local] {
+        let handoff = record_handoff(&s, &project, c).await;
+        let a = GroupArgs {
+            workers: vec!["pi-local".into(), "second".into()],
+            base: Some(main.clone()),
+            handoff: HandoffChoice::None,
+            ..Default::default()
+        };
+        let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+        assert_eq!(v.base.commit, main);
+        let named: Vec<&String> = v
+            .warnings
+            .iter()
+            .filter(|w| w.contains(c.as_str()) || w.contains(&handoff))
+            .collect();
+        assert_eq!(named, Vec::<&String>::new());
+        let f = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+        assert_eq!(f.unpushed, None);
+        wait_done(&d, &v.jobs[0].id, 60).await;
+        d.cancel_group(&lead, &v.group).await.unwrap();
+    }
 }
 
 /// A group job looks up the project's repositories only for the warning, so

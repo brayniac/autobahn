@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 task: AB-4705
 branch: task/ab-4705
 prs: []
@@ -43,35 +43,68 @@ people to record a corrected handoff by hand.
     nothing shows it.
   - A sandboxed job: `choose_base` runs before the sandbox exists, in the
     dispatcher's checkout, so nothing differs.
-  - A `no_push` job pushes nothing, so the rule is not at stake, and its
-    repository need not be a clone of the handoff's.
+  - A `no_push` job pushes nothing, so the rule is not at stake. It is
+    still fetched and checked (`find_remote`, `dispatch.rs`, refuses a
+    repository that is not a clone of the handoff's, for `no_push` too),
+    but the result is not used.
+- A remote-tracking ref or a reflog entry can come from another
+  repository (review of PR #364): `origin` pointed at another repository,
+  an orphan commit pushed there and fetched, `origin` set back. The
+  round-1 check took the stale `refs/remotes/origin/x` as proof, and the
+  foreign history reached the project's remote. The same with the reflog,
+  once the project has an `x`.
+- The whole-remote fetch used the repository's refspecs: a custom
+  `+refs/heads/*:refs/heads/*` overwrote a local branch, and a
+  single-branch clone never fetched the branch with the commit. With a
+  stale `refs/remotes/origin/t` and a new branch `t/sub`, a `--no-prune`
+  fetch fails with `cannot lock ref`.
+- In a shallow clone the history that meets the remote's branches can be
+  cut off, so a commit shares no history with them as far as the clone
+  knows.
 
 ## Decisions
 
 - `Repo::pushed_to` (`crates/autobahn-client/src/git.rs`) fetches the
-  handoff's branch (a failure is no error), then the whole remote with
-  `--no-prune`, then looks at the remote-tracking refs, then at the reflog
-  of the branch's remote-tracking ref. Any of them containing the commit
-  counts as pushed.
+  handoff's branch (a failure is no error) and counts the commit as pushed
+  if that branch has it. Else it fetches every branch with the refspec
+  `+refs/heads/*:refs/remotes/<remote>/*`, `--no-prune`, whatever the
+  repository's config says, and lists the live branches with
+  `git ls-remote --heads`. Only a remote-tracking ref at a live branch's
+  commit counts as proof. A failed fetch is an error with git's message;
+  `cannot lock ref` gets the fix `git remote prune <remote>`, rather than
+  pruning the user's refs without asking.
+- A stale remote-tracking ref or a reflog entry is not proof (review of PR
+  #364). It is used only to name, in the warning, where the checkout saw
+  the commit, and only once the commit shares history with a live branch;
+  otherwise the result is `Unrelated`. So a squash-merged-and-deleted
+  branch and a force-pushed one now get the warning too, where round 1 was
+  silent: the reviewer preferred a warning, and a `set-url` to a fork
+  leaves the same refs. Reopen if: the warning proves noisy for squash
+  merges and a source is found that ties a ref to the remote's URL.
 - Refuse only what no legitimate case produces: a commit not in the
   checkout after the fetch, or one whose history shares no commit with any
-  branch of the remote, when the remote has branches. The error names the
-  handoff, the commit and the repository, and says to push the commit to a
-  branch of the repository or to record a corrected handoff
-  (`handoff_fix`).
-- Warn, not refuse, for a commit whose history meets the remote's branches
-  (or a remote with no branches). A branch squash-merged and deleted from
-  this checkout, or force-pushed before this checkout fetched it, leaves the
-  same state as a commit pushed only to a fork of the repository, and the
-  task asks for a warning when a legitimate case cannot be told apart. The
-  warning names the handoff, the commit, the repository and how many of its
-  commits are on no branch, and its fix starts with `cancel_job` (the job's
-  id, or the group's for a group), as AB-188's does.
-  Reopen if: a source is found that tells a deleted or force-pushed branch
-  from a fork here, such as a record of what earlier jobs pushed.
-- Skip the check for a `no_push` job (the dispatch's `JobOptions::no_push`
-  reaches `choose_base`). An attempt group gets the check when it is made
-  (`groups.rs`); `group_base` reuses the commit chosen then.
+  live branch, when the remote has branches and the checkout is not
+  shallow. The error names the handoff, the commit and the repository, and
+  says to push the commit to a branch of the repository or to record a
+  corrected handoff (`handoff_fix`).
+- Warn, not refuse, for a commit whose history meets a live branch, one in
+  a shallow clone, or one on a remote with no branches. A branch
+  squash-merged and deleted, or force-pushed, leaves the same state as a
+  commit pushed only to a fork of the repository, and the task asks for a
+  warning when a legitimate case cannot be told apart. The warning names
+  the handoff, the commit, the repository, how many of its commits are on
+  no live branch, and a stale ref or reflog entry that has it; its fix
+  starts with `cancel_job` (the job's id, or the group's), as AB-188's
+  does. Reopen if: a source is found that tells a deleted or force-pushed
+  branch from a fork here, such as a record of what earlier jobs pushed.
+- `choose_base` returns the refusal (`Base::unpushed_refusal`) and the
+  warning (`Base::unpushed`) instead of deciding. `prepare` ignores both for
+  a `no_push` job. `dispatch_group` (`groups.rs`) uses them only when the
+  group's base is the handoff's commit: a group with `base` another commit
+  and `handoff: "none"` pushes none of the handoff's history.
+- The group's warning is kept in `GroupFile::unpushed` (optional, so older
+  files load), and `group_view` and `group_base` show it, so it is not only
+  in the first dispatch's result.
 
 ## Ruled out
 

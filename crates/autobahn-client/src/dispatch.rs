@@ -680,6 +680,11 @@ pub(crate) struct Base {
     /// force-pushed), a sentence naming the handoff, the commit and the
     /// repository (AB-4705). The caller makes it a warning, as `foreign`.
     pub unpushed: Option<String>,
+    /// When the latest handoff's commit was not pushed to its repository
+    /// (AB-4705), why the job may not start from it. The caller refuses
+    /// when the job pushes and starts from that commit: not for `no_push`,
+    /// nor for a group whose `base` is another commit.
+    pub unpushed_refusal: Option<String>,
 }
 
 /// Who wrote the parts of the prompt `render_prompt` makes.
@@ -2637,11 +2642,10 @@ impl Dispatcher {
     /// `from_dispatch`), else of the default remote. `project` is the
     /// project's repositories when the dispatch names none: a handoff whose
     /// repository is not one of them is followed, with a warning (AB-188).
-    /// A handoff's commit must be on a branch of its repository: one whose
-    /// history shares nothing with them, or that is not here at all, is
-    /// refused, and one that may be on a branch since deleted or
-    /// force-pushed gets a warning (AB-4705), unless `no_push`.
-    #[allow(clippy::too_many_arguments)]
+    /// A handoff's commit must be on a branch of its repository: for one
+    /// whose history shares nothing with them, or that is not here at all,
+    /// `unpushed_refusal` says why, and for one that may be on a branch
+    /// since deleted or force-pushed, `unpushed` does (AB-4705).
     pub(crate) async fn choose_base(
         &self,
         repo: &Repo,
@@ -2650,7 +2654,6 @@ impl Dispatcher {
         project_repo: Option<&str>,
         from_dispatch: bool,
         project: Option<&ProjectRepos>,
-        no_push: bool,
     ) -> Result<Base> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
@@ -2667,6 +2670,7 @@ impl Dispatcher {
         let mut remote_url = None;
         let mut foreign_note = None;
         let mut unpushed_note = None;
+        let mut unpushed_refusal = None;
         if let Some(c) = &code {
             // The handoff's repository decides; a `repo_url` naming another
             // one is a mistake in the dispatch, not an override.
@@ -2715,43 +2719,52 @@ impl Dispatcher {
             remote_url = Some(c.repo.clone());
             // The job pushes the handoff's history to its repository, so the
             // commit must have been pushed there (AB-4705); a handoff written
-            // by hand can name a commit pushed only to another repository. A
-            // `no_push` job pushes nothing, and its repository need not be a
-            // clone of the handoff's, so it is not checked.
+            // by hand can name a commit pushed only to another repository.
+            // The fetch is needed in any case; the result is not used for a
+            // `no_push` job, which pushes nothing.
             let pushed = repo
                 .pushed_to(&remote, c.branch.as_deref(), &c.commit)
                 .await?;
             let where_ = format!("{} (remote {remote} here)", c.repo);
             match pushed {
-                _ if no_push => {}
                 HandoffCommit::Yes => {}
-                HandoffCommit::Missing => bail!(
-                    "{named} and commit {}, which is on no branch of {where_} and not in {}; \
-                     dispatch starts from the handoff's commit. If the commit is in another \
-                     checkout, push it to a branch of {} and dispatch again. If the handoff \
-                     names the wrong commit or repository, {}, and dispatch again",
-                    c.commit,
-                    repo.root.display(),
-                    c.repo,
-                    handoff_fix(task)
-                ),
-                HandoffCommit::Unrelated => bail!(
-                    "{named} and commit {}, which is on no branch of {where_} and shares no \
-                     history with any of them, so it was not pushed there; dispatch would push \
-                     another repository's history to {}. If the handoff names the wrong \
-                     repository or commit, {}, and dispatch again. If the commit does belong \
-                     in {}, push it to a branch there and dispatch again",
-                    c.commit,
-                    c.repo,
-                    handoff_fix(task),
-                    c.repo
-                ),
-                HandoffCommit::Unknown { new } => {
+                HandoffCommit::Missing => {
+                    unpushed_refusal = Some(format!(
+                        "{named} and commit {}, which is on no branch of {where_} and not in \
+                         {}; dispatch starts from the handoff's commit. If the commit is in \
+                         another checkout, push it to a branch of {} and dispatch again. If \
+                         the handoff names the wrong commit or repository, {}, and dispatch \
+                         again",
+                        c.commit,
+                        repo.root.display(),
+                        c.repo,
+                        handoff_fix(task)
+                    ))
+                }
+                HandoffCommit::Unrelated => {
+                    unpushed_refusal = Some(format!(
+                        "{named} and commit {}, which is on no branch of {where_} and shares \
+                         no history with any of them, so it was not pushed there; dispatch \
+                         would push another repository's history to {}. If the handoff names \
+                         the wrong repository or commit, {}, and dispatch again. If the commit \
+                         does belong in {}, push it to a branch there and dispatch again",
+                        c.commit,
+                        c.repo,
+                        handoff_fix(task),
+                        c.repo
+                    ))
+                }
+                HandoffCommit::Unknown { new, seen } => {
+                    let seen = match seen {
+                        Some(s) => format!(" ({s})"),
+                        None => String::new(),
+                    };
                     unpushed_note = Some(format!(
-                        "{named} and commit {}, which is on no branch of {where_}, and {new} of \
-                         its commits are on none; that is expected when its branch was deleted \
-                         after a squash merge or force-pushed, but if the commit was pushed only \
-                         to another repository, the job pushes that history to {}",
+                        "{named} and commit {}, which is on no branch of {where_}{seen}, and \
+                         {new} of its commits are on none; that is expected when its branch \
+                         was deleted after a squash merge or force-pushed, but if the commit \
+                         was pushed only to another repository, the job pushes that history \
+                         to {}",
                         c.commit, c.repo
                     ));
                 }
@@ -2829,6 +2842,7 @@ impl Dispatcher {
             warnings,
             foreign: foreign_note,
             unpushed: unpushed_note,
+            unpushed_refusal,
         })
     }
 
@@ -2895,6 +2909,7 @@ impl Dispatcher {
                 handoff_fix(task)
             ));
         }
+        warnings.extend(g.unpushed.clone());
         Ok(Base {
             rev: g.base_commit.clone(),
             desc: format!("group {} base {}", g.id, g.base_commit),
@@ -2909,6 +2924,7 @@ impl Dispatcher {
             warnings,
             foreign: None,
             unpushed: None,
+            unpushed_refusal: None,
         })
     }
 
@@ -2948,6 +2964,7 @@ impl Dispatcher {
             mut warnings,
             foreign,
             unpushed,
+            unpushed_refusal,
         } = match group {
             Some(g) => self.group_base(repo, task, g, id, project).await?,
             None => {
@@ -2958,12 +2975,16 @@ impl Dispatcher {
                     project_repo,
                     from_dispatch,
                     project,
-                    no_push,
                 )
                 .await?
             }
         };
-        if let Some(u) = unpushed {
+        // A `no_push` job pushes nothing, so it may start from a commit
+        // that is on no branch of the handoff's repository (AB-4705).
+        if !no_push && let Some(r) = unpushed_refusal {
+            bail!("{r}");
+        }
+        if !no_push && let Some(u) = unpushed {
             warnings.push(format!(
                 "{u}. If so, stop this job with cancel_job {id} (or wait until it ends), then \
                  {}, and dispatch again",
