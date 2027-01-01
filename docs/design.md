@@ -2579,8 +2579,8 @@ Two consequences, both seen:
 
 - Leads and reviewer subagents printed the values into transcripts, by
   listing `AUTOBAHN_*` variables: the reviewer of AB-3891 (AB-3967), twice
-  for FERALLM-1899#q2, and a SLIPWAY lead on 2026-12-31 (SLIPWAY-1337, in
-  AB-3967's note of that day), which printed the worker token minted for
+  in a lead of another project, and once more on 2026-12-31 in a lead of a
+  third project, which printed the worker token minted for
   AB-3967 the day before. A transcript is sent to the model provider.
 - Rotation ends work. Revoking the old lead token fails every session that
   holds it: 16 lead sessions on delta at the restart of 2026-12-30 19:42Z,
