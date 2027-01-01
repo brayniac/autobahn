@@ -1911,7 +1911,13 @@ impl Dispatcher {
             prepared.warnings.extend(sb.warnings.iter().cloned());
         }
         let mut cfg = w.clone();
-        cfg.token = None;
+        // An inline token wins over `token_env` (`resolve_token`), so the
+        // spec keeps `token_env` only when it is the one used: the refused-
+        // token advice reads it, and nothing else reads it from the spec
+        // (AB-4852).
+        if cfg.token.take().is_some() {
+            cfg.token_env = None;
+        }
         let spec = Spec {
             spec_version: jobfiles::SPEC_VERSION,
             id: id.clone(),

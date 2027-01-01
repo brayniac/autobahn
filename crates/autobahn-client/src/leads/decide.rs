@@ -143,6 +143,18 @@ pub fn sort_reasons<'a>(
     out
 }
 
+/// Whether the day's reserve (AB-4263, AB-4867) binds: reasons count, but
+/// none is fresh, and the day has `launches_today` of `cap` launches with
+/// one left. A cap of 1 keeps no reserve. [`decide`] checks it past its
+/// other gates; the loop keeps the reserve record and its log counter while
+/// it binds, across the verdicts of those gates (AB-4676).
+pub fn reserve_binds(sorted: &Sorted<'_>, launches_today: u32, cap: u32) -> bool {
+    cap > 1
+        && launches_today + 1 == cap
+        && sorted.fresh.is_empty()
+        && !sorted.effective().is_empty()
+}
+
 /// The reasons that count at `now_ms`: [`Sorted::effective`].
 pub fn effective_reasons<'a>(
     d: &'a Demand,
@@ -299,7 +311,7 @@ pub fn decide(i: &Input) -> Verdict {
     // list that changes each session, would otherwise spend the cap, and
     // an owner's answer later that day would wait for the next. A cap of 1
     // keeps no reserve.
-    if sorted.fresh.is_empty() && cap > 1 && i.launches.today(i.now_ms) >= cap - 1 {
+    if reserve_binds(&sorted, i.launches.today(i.now_ms), cap) {
         let why = match (sorted.expired.is_empty(), sorted.listed.is_empty()) {
             (false, true) => format!(
                 "every reason is one whose suppression expired at {}",
@@ -352,6 +364,30 @@ mod tests {
                 .collect(),
             capable: true,
             ..Default::default()
+        }
+    }
+
+    /// AB-4676: the reserve is the one launch left under a cap over 1. With
+    /// the cap reached (lowered during the day, say) none is left to keep.
+    #[test]
+    fn the_reserve_binds_only_with_one_launch_left() {
+        let reason = Reason {
+            kind: "review".into(),
+            task: "AB-1".into(),
+            since: 0,
+        };
+        let sorted = Sorted {
+            expired: vec![&reason],
+            ..Default::default()
+        };
+        for cap in 0..=6 {
+            for today in 0..=8 {
+                assert_eq!(
+                    reserve_binds(&sorted, today, cap),
+                    cap > 1 && today == cap - 1,
+                    "{today} of {cap}"
+                );
+            }
         }
     }
 

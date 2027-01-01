@@ -920,7 +920,8 @@ pub enum LeaseCheck {
     /// lease.
     OnlyExpired,
     Fail(String),
-    NoResponse(String),
+    /// No answer, or a refused token (AB-4852).
+    NoResponse(lease::NoAnswer),
 }
 
 /// The context for a kept release's `call` that got no answer `e`: no
@@ -952,7 +953,7 @@ async fn lease_check_task(
     {
         Ok(v) => v,
         Err(e) if is_refusal(&e) => return (LeaseCheck::Fail(format!("{e:#}")), None),
-        Err(e) => return (LeaseCheck::NoResponse(format!("{e:#}")), None),
+        Err(e) => return (LeaseCheck::NoResponse(lease::NoAnswer::of(&e)), None),
     };
     (lease_check_on(&v, job_id, worker_actor), Some(v))
 }
@@ -1213,7 +1214,7 @@ pub async fn complete_pending_release(
                 }
             }
         }
-        LeaseCheck::NoResponse(e) => bail!("the lease check got no response; kept: {e}"),
+        LeaseCheck::NoResponse(e) => bail!("{}; kept: {e}", e.of_call("the lease check")),
     };
     // The handoff id that a pending attempt may need, before removing
     // the file that another client could see missing.
@@ -1503,6 +1504,18 @@ impl WriteLog {
     }
 }
 
+/// The end of [`Sup::token_advice`] for a token taken from a variable: the
+/// installed service reads its variables from `<state_dir>/service/env`,
+/// which `service install` writes and which replaces the inherited value
+/// (AB-4852).
+///
+/// `service install` rewrites the whole env file and the unit from the shell
+/// it runs in and its arguments, so a run without the earlier options, or in
+/// a shell without every token, drops what the earlier run wrote.
+const SERVICE_ADVICE: &str = " (for the installed service, run `autobahn-client service \
+                              install` again with the same options, in a shell that has every \
+                              token, then the commands it prints)";
+
 impl Sup {
     /// The watched git file (`info/attributes`, `info/exclude`) in the
     /// worktree's common directory that would block git, if any. Sets
@@ -1523,7 +1536,11 @@ impl Sup {
 
     /// Where the token this process acts with is corrected, for a message
     /// on a refused token (HTTP 401). Names a variable, never a value
-    /// (AB-4042).
+    /// (AB-4042). A variable's value reaches the installed service from the
+    /// env file `service install` writes, which replaces the inherited one,
+    /// so the advice says to run it again (AB-4852). Dispatch keeps
+    /// `token_env` in the spec only for a worker without an inline `token`,
+    /// which is the one used then.
     fn token_advice(&self) -> String {
         let worker = &self.spec.worker;
         match (&self.st().role, &self.spec.worker_config.token_env) {
@@ -1531,11 +1548,11 @@ impl Sup {
             // a 401, so a 401 left means the role's token is refused.
             (Some(role), _) => format!(
                 "correct the variable that [roles.{role}].token_env names in client.toml, \
-                 and restart the client"
+                 and restart the client{SERVICE_ADVICE}"
             ),
             (None, Some(var)) => format!(
                 "correct the variable {var} that client.toml names for worker {worker}, and \
-                 restart the client"
+                 restart the client{SERVICE_ADVICE}"
             ),
             (None, None) => format!("correct the token client.toml gives worker {worker}"),
         }
@@ -2718,6 +2735,57 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
     Ok(SlotTry::Wait)
 }
 
+/// The start of the warning a queued job has while the server refuses its
+/// token (AB-4852).
+const QUEUE_REFUSED: &str = "the server refused the token for the queue's lease check";
+
+/// A lease check of a queued job that got no answer `e`. A refused token
+/// (HTTP 401) adds one warning, and one log line, that names it and what to
+/// do, however many checks it refuses; the job waits in the queue either
+/// way, and the warning goes at the next answer ([`queue_answered`]) or when
+/// the job ends ([`finish_done`]). No response changes nothing: it does not
+/// say whether the token works.
+///
+/// The advice is not [`Sup::token_advice`] alone: this process acts with the
+/// token of its start payload and never reads it again, so a corrected token
+/// reaches only a new dispatch. The server does not accept a revoked token
+/// again (AB-4852; AB-6298 is filed for a job that recovers by itself).
+fn queue_no_answer(sup: &Sup, e: &anyhow::Error) {
+    let e = lease::NoAnswer::of(e);
+    if !e.token_refused
+        || sup
+            .st()
+            .job
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(QUEUE_REFUSED))
+    {
+        return;
+    }
+    // The sentence only: the error can carry the server's URL or a
+    // proxy's 401 body.
+    let w = format!(
+        "{QUEUE_REFUSED} (HTTP 401); this job keeps the token it was dispatched with, so \
+         correcting it does not help this job: {}, then cancel this job and dispatch the task \
+         again once its lease has ended; the job stays queued and starts by itself only if the \
+         server accepts its token again",
+        sup.token_advice()
+    );
+    tracing::warn!("job {}: {w} ({e})", sup.id);
+    let _ = sup.save(|s| s.job.warnings.push(w));
+}
+
+/// The server answered both of a queued job's lease-check calls: a
+/// refused-token warning from an earlier check goes.
+fn queue_answered(sup: &Sup) -> Result<()> {
+    let refused = |w: &String| w.starts_with(QUEUE_REFUSED);
+    if !sup.st().job.warnings.iter().any(refused) {
+        return Ok(());
+    }
+    tracing::info!("job {}: the server accepts the token again", sup.id);
+    sup.save(|s| s.job.warnings.retain(|w| !refused(w)))
+}
+
 /// Leave the queue: the lease check, then `starting`. `slot` is the
 /// per-worker slot taken, or `None` when only the host gate queued the job
 /// (AB-4231), which takes no slot.
@@ -2754,8 +2822,14 @@ async fn leave_queue(sup: &mut Sup, slot: Option<(u32, File)>) -> Result<SlotTry
     {
         Ok(v) => Ok(lease::classify(&v, &lease::Who::of(&sup.id, &st))),
         Err(e) if is_refusal(&e) => Err(Some(format!("{e:#}"))),
-        Err(_) => Err(None),
+        Err(e) => {
+            queue_no_answer(sup, &e);
+            Err(None)
+        }
     };
+    // The warning goes only once both calls are answered, so that a refused
+    // `log_progress` after an answered `get_task` does not remove it and add
+    // it again.
     let lost = match class {
         Ok(lease::Class::Own { swept: false }) => {
             match tracker
@@ -2773,7 +2847,8 @@ async fn leave_queue(sup: &mut Sup, slot: Option<(u32, File)>) -> Result<SlotTry
                     t["lease_session_id"].as_str().unwrap_or("none")
                 )),
                 Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
-                Err(_) => {
+                Err(e) => {
+                    queue_no_answer(sup, &e);
                     drop(slot);
                     return Ok(SlotTry::Wait);
                 }
@@ -2800,6 +2875,7 @@ async fn leave_queue(sup: &mut Sup, slot: Option<(u32, File)>) -> Result<SlotTry
         })?;
         return Ok(SlotTry::Ended);
     }
+    queue_answered(sup)?;
     let n = slot.as_ref().map(|(n, _)| *n);
     sup.slot_lock = slot.map(|(_, f)| f);
     sup.save(|s| {
@@ -2906,6 +2982,10 @@ fn finish_done(s: &mut State, end: End, error: Option<String>) {
     }
     s.end = Some(end);
     s.slot = None;
+    // A queued job's refused-token warning says that the job stays queued;
+    // it does not, so the warning goes (AB-4852). The error of a job that
+    // ends on the refusal names it.
+    s.job.warnings.retain(|w| !w.starts_with(QUEUE_REFUSED));
 }
 
 async fn branch_exists(repo: &Repo, branch: &str) -> Result<bool> {

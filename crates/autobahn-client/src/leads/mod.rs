@@ -915,8 +915,9 @@ pub struct Loop<S, M, C> {
     /// Consecutive passes per project on which the server reported demand
     /// but every reason was filtered (AB-3981), for the periodic log line.
     filtered: HashMap<String, u32>,
-    /// Consecutive passes per project held back by the day's reserve
-    /// (AB-4263), for the same periodic log line.
+    /// Passes per project held back by the day's reserve since it began to
+    /// bind (AB-4263), for the same periodic log line. Another gate's wait
+    /// neither counts nor resets it (AB-4676).
     reserved: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
@@ -1248,9 +1249,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         Some(e) => format!("end at {}", rfc3339(e.at_ms)),
                         None => format!("end at {}", rfc3339(now)),
                     };
+                    // A window past chrono's range (a huge stale_demand
+                    // saturates to i64::MAX) does not end (AB-4676).
                     let expires = sorted
                         .expires_ms
-                        .map(|t| format!("; suppressed, expires at {}", rfc3339(t)))
+                        .map(|t| match chrono::DateTime::from_timestamp_millis(t) {
+                            Some(_) => format!("; suppressed, expires at {}", rfc3339(t)),
+                            None => "; suppressed, does not expire".to_string(),
+                        })
                         .unwrap_or_default();
                     did.push(format!(
                         "{k}: no launch: all {} server demand reason(s) predate the last \
@@ -1371,9 +1377,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
-            // The reserve is said on its first pass and then about once an
-            // hour, as the filtered line is (AB-4263): it can bind from the
-            // morning to midnight.
+            // The reserve is said on its first pass and then once per 60
+            // passes it holds back, about an hour when no other gate's wait
+            // comes between, as the filtered line is (AB-4263): it can bind
+            // from the morning to midnight.
             if let Verdict::Reserved(why) = &v {
                 let c = self.reserved.entry(k.clone()).or_insert(0);
                 if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
@@ -1390,7 +1397,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         tracing::warn!("leads {k}: recording the reserve: {e:#}");
                     }
                 }
-            } else {
+            } else if !d.settings.enabled
+                || !decide::reserve_binds(&sorted, launches.today(now), p.max_sessions_per_day())
+            {
+                // Another gate's wait (the debounce after a restart, the
+                // budget, the host gate) leaves the record, its `since` and
+                // the log counter as they are while the reserve still binds
+                // (AB-4676). With leads off in the project's settings on the
+                // server no demand launches, new or not, so they go.
                 self.reserved.remove(k);
                 let _ = pd.set_reserve(None);
             }
@@ -1448,6 +1462,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             .find(|(_, p)| preflight::Cli::of(&p.command) == preflight::Cli::Claude)
             .map(|(k, _)| k.clone())
         else {
+            // No login is checked, so no notice of one stays: a service
+            // that registered keeps running rounds after `[leads]` goes
+            // off, and `clear_idle_notices` does not run then (AB-4676).
+            // The credentials task and its question are left as they are.
+            for kind in ["credentials", "credentials-expiring"] {
+                set_notice(&self.state_dir, "", kind, None, now);
+            }
             return Some(logins);
         };
         // Each login is named in the text (AB-3041): the subscription,
@@ -1528,14 +1549,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         {
             // The action asked on the task (AB-3986) no longer applies:
             // withdraw it so it leaves the inbox with the task. One already
-            // answered and applied refuses; the task closes either way.
+            // answered and applied refuses, and the task closes. A call
+            // with no answer keeps the task open until a later round's
+            // withdrawal is answered, so that the action does not stay
+            // open on a done task (AB-4449).
             if let Some(q) = &t.question
                 && let Err(e) = self
                     .server
                     .withdraw_question(q, "the login check no longer reports this")
                     .await
             {
-                tracing::debug!("leads: withdrawing {q} failed: {e:#}");
+                if !crate::tracker::is_refusal(&e) {
+                    tracing::warn!("leads: withdrawing {q} failed: {e:#}");
+                    return Some(logins);
+                }
+                tracing::debug!("leads: withdrawing {q} refused: {e:#}");
             }
             match self.server.close_owner_task(&t.task).await {
                 Ok(()) => {
@@ -1662,7 +1690,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 did.push(format!("{project}: asked {id} on {task}"));
             }
             Err(e) => {
-                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}")
+                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}");
+                // A task someone closed by hand (a conflict, the only one
+                // `ask_owner` has) or one that is gone is dropped, so the
+                // next round opens another. Any other failure keeps it: it
+                // is asked on again, and closed when the login passes. To
+                // drop an open task would leave it open for good (AB-4449).
+                if crate::tracker::is_conflict(&e) || crate::tracker::is_not_found(&e) {
+                    let _ = state::set_credentials_task(&self.state_dir, None);
+                }
             }
         }
         Some(logins)
@@ -2970,7 +3006,8 @@ pub async fn run_every(
             lp.mux.bin = bin;
             lp.tmux_ok = None;
         }
-        // A config with no [leads] and nothing on record costs nothing.
+        // A config with no [leads] and nothing on record runs no round; it
+        // only clears the notices a round left.
         if cfg.leads.enabled
             || lp.registered.is_some()
             || state::project_keys(&state_dir)

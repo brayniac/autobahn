@@ -260,6 +260,41 @@ async fn a_role_job_runs_under_its_own_tokens_and_revokes_them() {
     assert!(autobahn_client::tracker::is_unauthorized(&e), "{e:#}");
 }
 
+/// AB-4852: a role job whose tokens are refused (401) before the push, its
+/// supervisor token and the role's own, with which it mints a new one,
+/// names the variable `[roles.<role>].token_env` and the service's env
+/// file in its warning and its `supervisor_gone` notice, without a token.
+#[tokio::test]
+async fn a_role_jobs_refused_token_names_the_roles_variable() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let mut d = r.d(r.gated());
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    let d = d.build(s);
+    let id = r.start(&d, "WEB-1").await;
+    r.started(&id).await;
+    for t in s.svc.list_tokens(Some("alice"), false).await.unwrap() {
+        s.svc.revoke_token_by_id(&t.id).await.unwrap();
+    }
+    r.go(&id);
+    let (w, notice) = left_to_recovery(s, &id).await;
+    let advice = "the server refused the token before the push (HTTP 401); correct the variable \
+                  that [roles.integrator].token_env names in client.toml, and restart the client \
+                  (for the installed service, run `autobahn-client service install` again with \
+                  the same options, in a shell that has every token, then the commands it \
+                  prints); the next recovery retries";
+    assert!(w.starts_with(advice), "{w}");
+    assert!(notice.contains(advice), "{notice}");
+    let (sup, wt) = r.stored(&id);
+    for text in [&w, &notice, &state(s, &id).to_string()] {
+        assert!(!text.contains("WORKER_TOKEN"), "{text}");
+        for tok in [&s.token, &sup, &wt, &r.role_token] {
+            assert!(!text.contains(tok.as_str()), "a token in a message");
+        }
+    }
+}
+
 /// Dispatch with a role is refused before the claim, and before anything is
 /// minted, when the role has no token or the worker cannot be given one.
 #[tokio::test]

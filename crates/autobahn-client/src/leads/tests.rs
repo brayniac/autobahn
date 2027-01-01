@@ -29,6 +29,17 @@ struct FakeServer {
     demand_down: Mutex<bool>,
     /// The next this many `ask_owner` calls fail.
     ask_fails: Mutex<u32>,
+    /// Every `ask_owner` call is refused, whatever the task's state.
+    ask_refused: Mutex<bool>,
+    /// Every `ask_owner` call is refused with a 401.
+    ask_unauthorized: Mutex<bool>,
+    /// The owner tasks, as `owner_task` opens them: reference, title and
+    /// whether the task is open.
+    tasks: Mutex<Vec<(String, String, bool)>>,
+    /// The next this many `withdraw_question` calls get no answer.
+    withdraw_fails: Mutex<u32>,
+    /// Every `withdraw_question` call is refused (the question is applied).
+    withdraw_refused: Mutex<bool>,
 }
 
 impl FakeServer {
@@ -48,6 +59,18 @@ impl FakeServer {
     }
     fn log(&self, s: String) {
         self.calls.lock().unwrap().push(s);
+    }
+    /// Someone moves `task` to done by hand.
+    fn close_by_hand(&self, task: &str) {
+        for t in self.tasks.lock().unwrap().iter_mut() {
+            if t.0 == task {
+                t.2 = false;
+            }
+        }
+    }
+    /// How many owner tasks were opened.
+    fn opened_tasks(&self) -> usize {
+        self.tasks.lock().unwrap().len()
     }
 }
 
@@ -104,10 +127,19 @@ impl LeadServer for &FakeServer {
     }
     async fn owner_task(&self, project: &str, title: &str, _b: &str) -> Result<String> {
         self.log(format!("owner_task {project} {title}"));
-        Ok(format!("{project}-99"))
+        // The open task of the same title, else a new one, as the server's
+        // `search_tasks` with `open_only` and then `create_task` give it.
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter().find(|t| t.1 == title && t.2) {
+            return Ok(t.0.clone());
+        }
+        let r = format!("{project}-{}", 99 + tasks.len());
+        tasks.push((r.clone(), title.to_string(), true));
+        Ok(r)
     }
     async fn close_owner_task(&self, task: &str) -> Result<()> {
         self.log(format!("close_owner_task {task}"));
+        self.close_by_hand(task);
         Ok(())
     }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
@@ -124,6 +156,26 @@ impl LeadServer for &FakeServer {
                 bail!("ask_owner refused");
             }
         }
+        if *self.ask_unauthorized.lock().unwrap() {
+            return Err(crate::tracker::PostRejected::for_test(401).into());
+        }
+        if *self.ask_refused.lock().unwrap() {
+            return Err(
+                crate::tracker::ToolError("autobahn ask_owner: invalid: too long".into()).into(),
+            );
+        }
+        let closed = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.0 == task && !t.2);
+        if closed {
+            return Err(crate::tracker::ToolError(format!(
+                "autobahn ask_owner: conflict: {task} is done; ask on an open task"
+            ))
+            .into());
+        }
         // The n-th question asked on a task is `<task>#q<n>`.
         let n = self
             .calls()
@@ -139,6 +191,19 @@ impl LeadServer for &FakeServer {
     }
     async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()> {
         self.log(format!("withdraw_question {id} {reason}"));
+        {
+            let mut f = self.withdraw_fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                bail!("unreachable");
+            }
+        }
+        if *self.withdraw_refused.lock().unwrap() {
+            return Err(crate::tracker::ToolError(format!(
+                "autobahn withdraw_question: conflict: question {id} is applied"
+            ))
+            .into());
+        }
         Ok(())
     }
 }
@@ -1225,6 +1290,184 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
     assert_eq!(*reserve_rows.last().unwrap(), starts[5] - MIN);
 }
 
+const RESERVE_ROW: &str = "the day's last launch is kept for new demand until";
+const RESERVE_LINE: &str = "AB: demand, no launch: max_sessions_per_day less one reached";
+
+/// AB at the day's reserve without a day of passes (AB-4676): 5 of its 6
+/// launches today, a clean end 90 minutes ago, and one reason from before
+/// that lead's launch, whose suppression has expired. Runs the two passes
+/// of the debounce; the second holds the launch back and says so.
+async fn at_the_reserve(w: &World, lp: &mut L<'_>, c: &Config) {
+    let now = w.clock.now();
+    let pd = w.pd("AB");
+    pd.set_launches(&state::Launches {
+        times_ms: (1..=5).map(|i| now - (100 + i) * MIN).collect(),
+    })
+    .unwrap();
+    pd.set_last_end(&LastEnd {
+        at_ms: now - 90 * MIN,
+        clean: true,
+        session: "s".into(),
+        reason: None,
+        started_ms: Some(now - 110 * MIN),
+        launched_for: None,
+    })
+    .unwrap();
+    w.demand("AB", 120 * MIN);
+    lp.round(c).await;
+    assert!(pd.reserve(w.clock.now()).is_none());
+    w.clock.advance(MIN);
+    let did = lp.round(c).await;
+    assert!(did.iter().any(|l| l.contains(RESERVE_LINE)), "{did:?}");
+    assert!(w.mux.launches().is_empty());
+}
+
+/// AB-4676: the reserve row of `leads` is not shown for a project the
+/// launch pass skips: with `[leads]` off, for a project that is not listed
+/// or is listed with `enabled = false`, and for one the owner disabled; nor
+/// while a session runs. The record ends at the next UTC midnight, and is
+/// not shown from then on.
+#[tokio::test]
+async fn the_reserve_row_is_not_shown_for_a_project_the_launch_pass_skips() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    let sd = w.tmp.path();
+    let now = w.clock.now();
+    let r = w.pd("AB").reserve(now).unwrap();
+    let midnight = (now.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+    assert_eq!(r.until_ms, midnight);
+    assert!(midnight - now < state::DAY_MS);
+    assert!(super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+
+    let off = cfg(&AB.replace("enabled = true", "enabled = false"));
+    let unlisted = cfg("[leads]\nenabled = true\n[leads.projects.CD]\nrepo = \"/src/cd\"\n");
+    let listed_off = cfg(&format!("{AB}enabled = false\n"));
+    assert!(listed_off.leads.project("AB").is_some_and(|p| !p.enabled()));
+    for (what, c) in [
+        ("off", &off),
+        ("unlisted", &unlisted),
+        ("listed off", &listed_off),
+    ] {
+        let s = super::cli::list(c, sd, now);
+        assert!(!s.contains(RESERVE_ROW), "{what}: {s}");
+    }
+    w.pd("AB").set_disabled(Some("the owner said so")).unwrap();
+    assert!(!super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+    w.pd("AB").set_disabled(None).unwrap();
+    assert!(super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+
+    w.pd("AB")
+        .set_current(Some(&Current {
+            session: "s2".into(),
+            started_ms: now,
+            argv: vec![],
+            client: "client-1".into(),
+            subscription: None,
+            subscription_reason: None,
+            profile: None,
+            converted: true,
+            launched_for: None,
+            wind_down: None,
+            exit_sent_ms: None,
+            suspend_nudge_ms: None,
+            lost_lease_exit_ms: None,
+            unit: None,
+            ended: None,
+        }))
+        .unwrap();
+    assert!(!super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+    w.pd("AB").set_current(None).unwrap();
+
+    assert!(super::cli::list(&c, sd, midnight - 1).contains(RESERVE_ROW));
+    assert!(!super::cli::list(&c, sd, midnight).contains(RESERVE_ROW));
+}
+
+/// AB-4676: with leads turned off in the project's settings on the server,
+/// which still lists its reasons, the next round removes the record, so the
+/// row does not promise a launch to new demand.
+#[tokio::test]
+async fn the_reserve_goes_when_the_server_turns_leads_off() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    w.server.set("AB", |d| d.settings.enabled = false);
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let now = w.clock.now();
+    assert!(w.pd("AB").reserve(now).is_none());
+    assert!(!super::cli::list(&c, w.tmp.path(), now).contains(RESERVE_ROW));
+}
+
+/// AB-4676: a restart keeps the reserve's `since`: the new loop's first
+/// pass waits on the debounce while the reserve still binds, and leaves the
+/// record as it is.
+#[tokio::test]
+async fn a_restart_keeps_the_reserve_since() {
+    let w = World::new();
+    let c = cfg(AB);
+    {
+        let mut lp = w.lp();
+        at_the_reserve(&w, &mut lp, &c).await;
+    }
+    let r = w.pd("AB").reserve(w.clock.now()).unwrap();
+    let mut lp = w.lp();
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert_eq!(w.pd("AB").reserve(w.clock.now()), Some(r.clone()));
+    }
+    assert!(w.mux.launches().is_empty());
+}
+
+/// AB-4676: the reserve's line is said once per 60 passes that it holds
+/// back, though another gate's wait comes between them; once
+/// the reserve stops binding (the demand went), its record goes, and the
+/// next reserve is said on its first pass.
+#[tokio::test]
+async fn the_reserve_line_keeps_its_hourly_count_across_other_waits() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    let r = w.pd("AB").reserve(w.clock.now()).unwrap();
+    let mut said = 0;
+    for i in 0..60 {
+        w.server.set("AB", |d| d.capable = i % 2 == 1);
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains(RESERVE_LINE)).count();
+        assert_eq!(
+            w.pd("AB").reserve(w.clock.now()),
+            Some(r.clone()),
+            "pass {i}"
+        );
+    }
+    assert_eq!(said, 0, "said on the first pass only");
+
+    // The demand goes: the reserve no longer binds.
+    let mut reasons = vec![];
+    w.server
+        .set("AB", |d| reasons = std::mem::take(&mut d.reasons));
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").reserve(w.clock.now()).is_none());
+    w.server.set("AB", |d| d.reasons = reasons.clone());
+    let mut first = None;
+    for i in 0..3 {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        if first.is_none() && did.iter().any(|l| l.contains(RESERVE_LINE)) {
+            first = Some(i);
+        }
+    }
+    assert_eq!(first, Some(1), "said again once the debounce passed");
+    let r2 = w.pd("AB").reserve(w.clock.now()).unwrap();
+    assert!(r2.since_ms > r.since_ms);
+}
+
 /// AB-4867's cost beside AB-4263's, over the same simulated UTC day: the
 /// day's first lead, launched for a review, lists AB-2 for the first time,
 /// so AB-2 starts the next lead after the 30-minute cooldown rather than
@@ -1404,6 +1647,33 @@ async fn the_loop_expires_the_suppression_after_the_configured_window() {
         (15..=17).contains(&after),
         "launched {after} minutes after the end"
     );
+}
+
+/// AB-4676: with a window past the clock's range (a huge
+/// `stale_demand_minutes`), the filtered line says the suppression does not
+/// expire rather than print `i64::MAX` as a time.
+#[tokio::test]
+async fn a_huge_window_is_logged_as_not_expiring() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(&AB.replace(
+        "enabled = true\n",
+        &format!("enabled = true\nstale_demand_minutes = {}\n", i64::MAX),
+    ));
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(
+        did.iter()
+            .any(|l| l.ends_with("; suppressed, does not expire")),
+        "{did:?}"
+    );
+    assert!(!did.iter().any(|l| l.contains("expires at")), "{did:?}");
 }
 
 /// AB-4263: the keeps-dying notice leaves the listing of `leads` once the
@@ -4490,6 +4760,48 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
     );
 }
 
+/// AB-4676: a service that registered keeps running rounds after `[leads]`
+/// goes off, so [`run_every`]'s idle clearing does not run; the round itself
+/// clears the credentials notice it left, and leaves the owner task and its
+/// question as they are (AB-4449 owns those).
+#[tokio::test]
+async fn a_credentials_notice_is_cleared_by_the_round_after_leads_go_off() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert!(lp.registered.is_some());
+    let has = |kind: &str| {
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.project.is_empty() && n.kind == kind)
+    };
+    assert!(has("credentials"));
+    set_notice(w.tmp.path(), "", "credentials-expiring", Some("held"), T0);
+    let task = state::credentials_task(w.tmp.path());
+    assert!(task.is_some());
+
+    let off = cfg(&format!(
+        "[leads]\nenabled = false\n[leads.projects.AB]\nrepo = {:?}\n",
+        login.repo.to_str().unwrap()
+    ));
+    w.clock.advance(MIN);
+    lp.round(&off).await;
+    assert!(!has("credentials"), "{:?}", read_notices(w.tmp.path()));
+    assert!(!has("credentials-expiring"));
+    assert_eq!(state::credentials_task(w.tmp.path()), task);
+    assert!(
+        !w.server.called("close_owner_task"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(!w.server.called("withdraw_question"));
+}
+
 /// The owner ticks the credentials action off (AB-3986): the client
 /// applies the answer with a note saying it keeps checking, and the task
 /// stays until a check passes. A `wont` is applied too, recorded as such.
@@ -4606,6 +4918,176 @@ async fn a_failed_credentials_ask_is_retried_on_the_same_task() {
         state::credentials_task(w.tmp.path()).and_then(|t| t.question),
         Some("AB-99#q1".into())
     );
+}
+
+/// A credentials task held without a question that someone closes by hand
+/// while the login still fails (AB-4449): the server refuses the ask on the
+/// closed task, the client drops it, and the next round opens another and
+/// asks on it, instead of a refused ask every round.
+#[tokio::test]
+async fn a_credentials_task_closed_by_hand_is_replaced() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_fails.lock().unwrap() = 1;
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+    w.server.close_by_hand("AB-99");
+    for _ in 0..10 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    let on_99 = w
+        .server
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("ask_owner AB-99 "))
+        .count();
+    assert_eq!(on_99, 2, "one failed, one refused: {:?}", w.server.calls());
+    assert_eq!(w.server.opened_tasks(), 2, "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-100".into(), Some("AB-100#q1".into())))
+    );
+    assert!(w.mux.launches().is_empty());
+}
+
+/// An ask the server refuses on an open task, for example for a text that
+/// is too long, round after round (AB-4449): the client keeps the task and
+/// asks on it again, and closes it when the login passes. Dropped, it would
+/// stay open for good.
+#[tokio::test]
+async fn an_ask_refused_on_an_open_task_leaves_one_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_refused.lock().unwrap() = true;
+    for _ in 0..10 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(asks(&w), 10, "{:?}", w.server.calls());
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
+    assert!(!w.server.called("asked "), "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+    login.login_until(w.clock.now() + 30 * DAY);
+    lp.round(&c).await;
+    assert!(
+        w.server.called("close_owner_task AB-99"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+}
+
+/// A refused token (a 401) keeps the held task too: it is asked on again,
+/// with no `owner_task` call per round (AB-4449).
+#[tokio::test]
+async fn an_ask_with_a_refused_token_keeps_the_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_unauthorized.lock().unwrap() = true;
+    for _ in 0..4 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(asks(&w), 4, "{:?}", w.server.calls());
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+}
+
+/// The login passes and the withdrawal of the action gets no answer
+/// (AB-4449): the task stays open for the round, as on a failed close, and
+/// a later round withdraws the action and then closes the task, so no
+/// action stays open on a done task. A withdrawal the server refuses (the
+/// answer is already applied) still lets the task close.
+#[tokio::test]
+async fn a_failed_credentials_withdrawal_keeps_the_task_open() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-99#q1".into())
+    );
+    login.login_until(w.clock.now() + 30 * DAY);
+    *w.server.withdraw_fails.lock().unwrap() = 1;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("withdraw_question AB-99#q1"));
+    assert!(
+        !w.server.called("close_owner_task"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(state::credentials_task(w.tmp.path()).is_some());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let calls = w.server.calls();
+    let withdrawals: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("withdraw_question AB-99#q1"))
+        .map(|(i, _)| i)
+        .collect();
+    let close = calls
+        .iter()
+        .position(|c| c == "close_owner_task AB-99")
+        .expect("the task closes");
+    assert_eq!(withdrawals.len(), 2, "{calls:?}");
+    assert!(withdrawals[1] < close, "{calls:?}");
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+}
+
+#[tokio::test]
+async fn a_refused_credentials_withdrawal_still_closes_the_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    login.login_until(w.clock.now() + 30 * DAY);
+    *w.server.withdraw_refused.lock().unwrap() = true;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("withdraw_question AB-99#q1"));
+    assert!(
+        w.server.called("close_owner_task AB-99"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+    assert!(w.mux.exists("AB"));
 }
 
 /// A state file from a client before actions has no question: the task is
