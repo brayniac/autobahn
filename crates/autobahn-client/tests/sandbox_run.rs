@@ -9,8 +9,11 @@
 //!
 //! On a kernel or machine where `sandbox-run` refuses (no
 //! `RESOLVE_UNIX`, no unprivileged user namespaces), each test checks the
-//! refusal and stops, unless `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
+//! refusal and skips, or fails with `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
 #![cfg(target_os = "linux")]
+
+#[path = "../../../test-support/skip.rs"]
+mod skip;
 
 use std::io::Read as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -117,10 +120,6 @@ fn probe() {
         other => panic!("unknown probe {other}"),
     };
     println!("PROBE-RESULT {out}");
-}
-
-fn require() -> bool {
-    std::env::var("AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN").as_deref() == Ok("1")
 }
 
 struct Fx {
@@ -260,7 +259,8 @@ impl Fx {
 }
 
 /// Whether `sandbox-run` works here. If not, checks that it refused (exit
-/// 125, a message) and says the test is skipped.
+/// 125, a message) and skips the test, or fails it with
+/// `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1` (`test-support/skip.rs`).
 fn supported(f: &Fx) -> bool {
     let out = f.run(&f.spec(|_, _| {}), "", &["/bin/true"], &[]);
     if out.status.success() {
@@ -269,8 +269,10 @@ fn supported(f: &Fx) -> bool {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(125), "{err}");
     assert!(err.contains("refusing"), "{err}");
-    assert!(!require(), "sandbox-run refused: {err}");
-    eprintln!("skipped: sandbox-run refuses on this machine: {err}");
+    skip::skip(
+        Some(skip::REQUIRE_SANDBOX_RUN),
+        &format!("sandbox-run refuses on this machine: {err}"),
+    );
     false
 }
 

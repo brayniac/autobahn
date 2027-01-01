@@ -8,6 +8,8 @@ use std::process::Command;
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+#[path = "../../../test-support/skip.rs"]
+mod skip;
 
 #[test]
 fn leak_probe() {
@@ -75,6 +77,20 @@ fn leak_probe() {
                 "HYGIENE_SKIP was not scrubbed"
             );
         }
+        "kept" => {
+            // Each kept variable reached this binary, and no other
+            // `AUTOBAHN_*` did. Names only: values are not printed.
+            for k in hygiene::KEPT_VARS {
+                assert_eq!(std::env::var(k).as_deref(), Ok("1"), "{k} was scrubbed");
+            }
+            let stray: Vec<String> = std::env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .filter(|k| k.starts_with("AUTOBAHN_") && !hygiene::KEPT_VARS.contains(&k.as_str()))
+                .collect();
+            assert!(stray.is_empty(), "not scrubbed: {stray:?}");
+        }
+        "skip_sandbox" => skip::skip(Some(skip::REQUIRE_SANDBOX_RUN), "the probe's reason"),
+        "skip_systemd" => skip::skip(Some(skip::SYSTEMD), "the probe's reason"),
         other => panic!("unknown probe {other}"),
     }
 }
@@ -191,6 +207,81 @@ fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
     std::fs::create_dir_all(&sandbox_tmp).unwrap();
     let (ok, stderr) = run("tmpdir", &sandbox_tmp);
     assert!(ok, "the skip was not honoured in a sandbox tmp\n{stderr}");
+}
+
+/// AB-5451: the scrub keeps the variables that make a skipped test fail or
+/// turn a test on ([`hygiene::KEPT_VARS`]), and still removes every other
+/// `AUTOBAHN_*`, test hooks included.
+#[test]
+fn the_scrub_keeps_only_the_listed_test_variables() {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "leak_probe", "--test-threads=1"])
+        .env("HYGIENE_PROBE", "kept");
+    for k in hygiene::KEPT_VARS {
+        cmd.env(k, "1");
+    }
+    // Test hooks of other binaries, and one with no meaning.
+    for k in [
+        "AUTOBAHN_TEST_SLEEP",
+        "AUTOBAHN_TEST_SETSID",
+        "AUTOBAHN_TEST_AB5451_HOOK",
+    ] {
+        cmd.env(k, "1");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// AB-5451: with its variable `1` a skip fails the test; without it the
+/// test passes and its skip line, with the test's name and the reason,
+/// shows in the output of a plain run (no `--nocapture`).
+#[test]
+fn a_skip_fails_only_where_its_variable_requires_the_test() {
+    for (kind, var) in [
+        ("skip_sandbox", skip::REQUIRE_SANDBOX_RUN),
+        ("skip_systemd", skip::SYSTEMD),
+    ] {
+        let run = |set: bool| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "leak_probe"])
+                .env("HYGIENE_PROBE", kind)
+                .env_remove(skip::REQUIRE_SANDBOX_RUN)
+                .env_remove(skip::SYSTEMD);
+            if set {
+                cmd.env(var, "1");
+            }
+            let out = cmd.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.success(), text)
+        };
+        let (ok, text) = run(true);
+        assert!(!ok, "{kind}: passed with {var}=1\n{text}");
+        assert!(
+            text.contains(&format!(
+                "{var}=1, but leak_probe would skip: the probe's reason"
+            )),
+            "{kind}: {text}"
+        );
+        let (ok, text) = run(false);
+        assert!(ok, "{kind}: failed without {var}\n{text}");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("test skipped: "))
+            .collect();
+        assert_eq!(
+            lines,
+            ["test skipped: leak_probe: the probe's reason"],
+            "{kind}: {text}"
+        );
+    }
 }
 
 #[test]

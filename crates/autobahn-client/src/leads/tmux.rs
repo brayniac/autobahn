@@ -719,13 +719,11 @@ mod tests {
         }
     }
 
-    /// Whether a skip of a test that needs tmux and a user systemd is a
-    /// failure: `AUTOBAHN_TEST_SYSTEMD=1`, for a machine that has them.
+    /// Skips a test that needs tmux and a user systemd, or fails it with
+    /// `AUTOBAHN_TEST_SYSTEMD=1`, for a machine that has them
+    /// (`test-support/skip.rs`).
     fn skip(why: &str) {
-        if std::env::var_os("AUTOBAHN_TEST_SYSTEMD").is_some_and(|v| v == "1") {
-            panic!("AUTOBAHN_TEST_SYSTEMD=1 but: {why}");
-        }
-        eprintln!("skipped: {why}");
+        crate::skip::skip(Some(crate::skip::SYSTEMD), why);
     }
 
     fn have(p: &str, a: &[&str]) -> bool {
@@ -998,6 +996,64 @@ mod tests {
                 why(session)
             );
         }
+    }
+
+    /// AB-5451: with no tmux, the OOM test skips with one line naming it and
+    /// the reason, and with `AUTOBAHN_TEST_SYSTEMD=1` it fails. Runs this
+    /// binary again on that test, with a `PATH` that has only what the
+    /// hygiene check needs (git and ps), so the machine is not changed.
+    #[test]
+    fn a_skip_fails_with_autobahn_test_systemd_and_prints_one_line_without() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        for tool in ["git", "ps"] {
+            let found = path
+                .split(':')
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no {tool} on PATH"));
+            std::os::unix::fs::symlink(found, bin.path().join(tool)).unwrap();
+        }
+        let name = "leads::tmux::tests::a_lead_scope_outlives_an_oom_kill_of_a_child";
+        let var = crate::skip::SYSTEMD;
+        let run = |set: bool| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", name])
+                .env("PATH", bin.path())
+                .env_remove(var);
+            if set {
+                cmd.env(var, "1");
+            }
+            let out = cmd.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.success(), text)
+        };
+        let (ok, text) = run(true);
+        assert!(!ok, "passed with {var}=1\n{text}");
+        assert!(
+            text.contains(&format!(
+                "{var}=1, but {name} would skip: no tmux or python3"
+            )),
+            "{text}"
+        );
+        let (ok, text) = run(false);
+        assert!(ok, "{text}");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("test skipped: "))
+            .collect();
+        assert_eq!(
+            lines,
+            [format!("test skipped: {name}: no tmux or python3")],
+            "{text}"
+        );
     }
 
     /// A `systemd-run` before 254 does not know `--expand-environment`:

@@ -126,7 +126,10 @@ On this Linux machine (kernel `7.2.12+deb13-amd64`), with
   fallback needed no change); git under the ruleset commits in the
   worktree, writes a bundle in `out/` and cannot write one in the job
   directory.
-- `cargo test -p autobahn-client --test dispatch` with
+- `cargo test -p autobahn-client --test dispatch` (corrected by AB-5451,
+  2027-01-01: this binary's hygiene scrub removed
+  `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN` then, so the variable did not apply to
+  this run; the results below show the tests ran) with
   `an_isolated_linux_worker_runs_sandboxed_and_still_hands_off`,
   `a_failing_linux_selftest_refuses_the_dispatch` and
   `a_kernel_without_resolve_unix_refuses_the_dispatch`: 3 passed. The stub

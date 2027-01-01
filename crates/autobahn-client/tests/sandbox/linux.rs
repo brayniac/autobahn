@@ -6,7 +6,8 @@
 //!
 //! On a kernel or machine where `sandbox-run --check` refuses (no
 //! `RESOLVE_UNIX`, no unprivileged user namespaces), each test checks the
-//! refusal names it and stops, unless `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
+//! refusal names it and skips, or fails with
+//! `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,12 +17,9 @@ use autobahn_client::sandbox_linux::{MUTANT_ENV, RulesetSpec};
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_autobahn-client");
 
-fn require() -> bool {
-    std::env::var("AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN").as_deref() == Ok("1")
-}
-
 /// Whether `sandbox-run` can run here. When it cannot, the refusal must
-/// name what is missing; the test then stops, unless it is required.
+/// name what is missing; the test then skips, or fails with
+/// `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1` (`test-support/skip.rs`).
 fn usable() -> bool {
     match sandbox::check_sandbox_run(Path::new(CLIENT), &[]) {
         Ok(()) => true,
@@ -33,8 +31,10 @@ fn usable() -> bool {
                     || e.contains("Landlock is not available"),
                 "{e}"
             );
-            assert!(!require(), "sandbox-run is required here: {e}");
-            eprintln!("skipping: {e}");
+            crate::skip::skip(
+                Some(crate::skip::REQUIRE_SANDBOX_RUN),
+                &format!("sandbox-run refuses on this machine: {e}"),
+            );
             false
         }
     }
@@ -204,6 +204,57 @@ fn each_probe_catches_its_rule_removed() {
             assert_eq!(reported, n == fail, "{what}: probe {n}: {err}");
         }
     }
+}
+
+/// AB-5451: where `sandbox-run --check` refuses (here through the
+/// debug-only mutant, so the machine is not changed), a test skips with one
+/// line naming it and the reason, and with
+/// `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1` it fails. Runs this binary again on
+/// one test.
+#[test]
+fn a_refusing_sandbox_run_skips_a_test_or_fails_it_where_required() {
+    if !cfg!(debug_assertions) {
+        // The mutant is debug-only.
+        return;
+    }
+    let name = "linux::selftest_passes_under_the_job_ruleset";
+    let run = |set: bool| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", name])
+            .env(MUTANT_ENV, "reject-resolve-unix")
+            .env_remove(crate::skip::REQUIRE_SANDBOX_RUN);
+        if set {
+            cmd.env(crate::skip::REQUIRE_SANDBOX_RUN, "1");
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    let (ok, text) = run(true);
+    assert!(!ok, "passed with the variable set\n{text}");
+    assert!(
+        text.contains(&format!(
+            "AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1, but {name} would skip: sandbox-run refuses"
+        )),
+        "{text}"
+    );
+    let (ok, text) = run(false);
+    assert!(ok, "{text}");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("test skipped: "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "test skipped: {name}: sandbox-run refuses on this machine: "
+        )) && lines[0].contains("RESOLVE_UNIX"),
+        "{text}"
+    );
 }
 
 /// A kernel whose Landlock rejects `RESOLVE_UNIX` (the debug-only mutant

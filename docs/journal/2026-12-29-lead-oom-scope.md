@@ -190,14 +190,17 @@ missing `systemd-run` and one that refuses the property, and
 `a_systemd_run_without_expand_environment_still_gives_the_scope` one that
 refuses `--expand-environment=no` (it fails with the `--quiet` form taken
 out of the wrapper). At 89ff174, `leads::tmux` passed 30 of 30 runs in a
-row (`AUTOBAHN_TEST_SYSTEMD=1`, `--test-threads=4`). In `leads::tests`,
+row (`AUTOBAHN_TEST_SYSTEMD=1`, `--test-threads=4`; the variable did not
+reach the test binary then, see below, so this run does not show that no
+test skipped). In `leads::tests`,
 `a_lead_in_tmuxs_own_scope_is_logged_once_and_its_oom_stop_found` checks
 the fallback line (once over several rounds, none while starting) and the
 journal read of both units, and
 `a_lead_that_dies_before_its_unit_is_read_has_its_own_scope_read` the
 death before the first read. These tests skip, printing why, where tmux, a
 user systemd or python3 is missing; with `AUTOBAHN_TEST_SYSTEMD=1` a skip
-fails. No CI configuration in this repository sets it, and whether
+fails (only since AB-5451; before it the scrub removed the variable, see
+"Ruled out"). No CI configuration in this repository sets it, and whether
 rack-ci's hosts have tmux and a user systemd was not checked, so CI may
 skip them.
 
@@ -284,4 +287,6 @@ Review remarks from AB-3891 addressed on `task/ab-4114`:
   variable before a test starts (`test-support/hygiene.rs`), so
   `AUTOBAHN_TEST_SYSTEMD=1` does not make a skip fail, unlike what
   "Verification" says above. Run with `--nocapture` and look for
-  `skipped:`.
+  `skipped:`. Fixed by AB-5451 (2027-01-01,
+  `2027-01-01-skip-variables-kept.md`): the scrub keeps the variable, and a
+  skip prints `test skipped: <test>: <reason>` without `--nocapture`.

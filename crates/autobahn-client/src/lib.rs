@@ -973,3 +973,7 @@ mod hygiene;
 #[cfg(test)]
 #[path = "../../../test-support/write_exe.rs"]
 mod write_exe;
+
+#[cfg(test)]
+#[path = "../../../test-support/skip.rs"]
+mod skip;
