@@ -249,7 +249,9 @@ fn a_refusing_sandbox_run_skips_a_test_or_fails_it_where_required() {
     assert!(
         lines[0].starts_with(&format!(
             "test skipped: {name}: sandbox-run refuses on this machine: "
-        )) && lines[0].contains("RESOLVE_UNIX"),
+        )) && (lines[0].contains("RESOLVE_UNIX")
+            // A kernel without Landlock says so before the mutant counts.
+            || lines[0].contains("Landlock is not available")),
         "{text}"
     );
 }

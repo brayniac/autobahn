@@ -12,10 +12,9 @@
 //! panics when the variable it is given is `1`. The line is written to the
 //! process's stderr past libtest's output capture, so it shows in a plain
 //! `cargo test` run of a passing test, without `--nocapture` or
-//! `--show-output`. It starts its own line when tests run in parallel; with
-//! `--test-threads=1` (or `RUST_TEST_THREADS=1`) it follows libtest's
-//! `test <name> ... ` on that line, so look for `test skipped: ` anywhere
-//! in a line ([`lines_in`]).
+//! `--show-output`. It can share a line with libtest's own output, before or
+//! after it, so look for `test skipped: ` anywhere in a line ([`lines_in`])
+//! and do not rely on where the reason ends.
 //!
 //! The variables are kept by the scrub in `test-support/hygiene.rs`
 //! (`KEPT_VARS` there); a new one must be added to that list.
@@ -71,5 +70,6 @@ pub fn skip(require: Option<&str>, why: &str) {
     {
         panic!("{var}=1, but {} would skip: {why}", test_name());
     }
-    let _ = writeln!(std::io::stderr(), "{}", line(why));
+    // One write, so that other output cannot get between text and newline.
+    let _ = std::io::stderr().write_all(format!("{}\n", line(why)).as_bytes());
 }

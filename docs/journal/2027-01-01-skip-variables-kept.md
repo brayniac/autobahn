@@ -39,10 +39,12 @@ test print one line in one form.
   `tests/dispatch.rs` checks the refusal rather than skipping, so it no
   longer goes through `linux_sandbox_usable` and prints no skip line; it
   still fails with the variable set where the sandbox refuses.
-- With `--test-threads=1` (or `RUST_TEST_THREADS=1`) libtest prints
-  `test <name> ... ` before the test runs, so the skip line follows it on
-  the same line; `skip::lines_in` finds the line anywhere, and the tests
-  use it.
+- The skip line can share a line with libtest's output. With
+  `--test-threads=1` libtest prints `test <name> ... ` before the test
+  runs, so the skip line follows it. With parallel tests, rack-ci's log of
+  this branch has one test's skip line inside another test's result line,
+  whose `ok` follows the reason. `skip::lines_in` finds `test skipped: `
+  anywhere in a line, and the tests use it.
 - Tests: in `tests/leftovers.rs`,
   `the_scrub_keeps_only_the_listed_test_variables` (the three reach a child
   run of the binary, three other `AUTOBAHN_TEST_*` do not) and
@@ -104,12 +106,14 @@ On this Linux machine (kernel `7.2.12+deb13-amd64`, load average 40 to
 
 ## Left to do
 
-- `exit_status_and_signals_pass_through` in `tests/sandbox_run.rs` fails
-  at a load of about 50 (see "Measured"); not filed from here.
+- AB-6296: `exit_status_and_signals_pass_through` in
+  `tests/sandbox_run.rs` fails at a load of about 50 (see "Measured").
+- Silent on macOS: six Linux-only tests in `leads/tmux.rs` return at a
+  `cfg!` check without a skip line. In a release build the new sandbox test
+  does the same, because its mutant is debug-only.
 - The tmux-only skips in `tests/leads.rs` (`have_tmux`) and
   `tests/supervisor.rs` (`a_live_lead_session_counts_toward_the_agent_cap`)
   still print their own `skipped:` text inside the capture; they need
   neither a sandbox nor systemd.
-
 - AB-6266: set `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN` in CI once its guest
   can run the sandbox. `.rack-ci.toml` is unchanged here.
