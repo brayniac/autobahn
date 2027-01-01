@@ -74,8 +74,16 @@ CSRF and session handling of the owner-question answer path (AB-3948,
 `cargo test -p autobahn-server --no-fail-fast`: every test binary passed,
 0 failed (`web_login` 23 passed, the 5 new ones among them).
 `npm run ci` in `web/`: eslint, prettier and svelte-check clean, vitest 336
-passed, "web-dist matches the source". See the handoff of the branch for the
-workspace run and `.autobahn/pre-handoff`.
+passed, "web-dist matches the source". `cargo test --workspace --exclude
+researcher --no-fail-fast`: every autobahn-server and autobahn-types test
+passed; three autobahn-client tests failed at a load average of about 82
+(`a_launch_at_the_floor_holds_the_next_for_the_settle_time`,
+`extend_job_just_before_the_idle_deadline_keeps_the_worker`,
+`gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox`, the last
+still `Running` at its 60 s wait) and each passed when run again alone;
+this change touches no autobahn-client file. `.autobahn/pre-handoff`: ok.
+Disabling the session-only check in `authenticate` made
+`only_a_signed_in_session_that_may_accept_uses_the_endpoint` fail.
 
 ## Decisions
 
