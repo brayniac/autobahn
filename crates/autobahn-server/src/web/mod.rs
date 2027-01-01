@@ -258,6 +258,8 @@ pub fn router(
         .route("/leads.json", get(leads_json))
         .route("/activity", get(activity))
         .route("/activity.json", get(activity_json))
+        .route("/pipeline", get(fleet_pipeline))
+        .route("/pipeline.json", get(fleet_pipeline_json))
         .route("/p/{key}", get(project))
         .route("/p/{key}/about", get(about))
         .route("/p/{key}/about.json", get(about_json))
@@ -1146,6 +1148,141 @@ struct PipelineTask {
     question: Option<(String, String, QuestionSignal)>,
 }
 
+/// The oldest open owner question per task of the projects `keep` accepts,
+/// from the inbox's query (newest first, so the last one seen is the
+/// oldest): its id, kind and line.
+fn oldest_questions(
+    open: Vec<crate::service::questions::OwnerQuestion>,
+    keep: impl Fn(&str) -> bool,
+) -> HashMap<String, (String, String, QuestionSignal)> {
+    let mut questions = HashMap::new();
+    for q in open {
+        let project = q.task.rsplit_once('-').map_or("", |(k, _)| k);
+        if !keep(project) {
+            continue;
+        }
+        let number =
+            q.id.rsplit_once("#q")
+                .and_then(|(_, n)| n.parse().ok())
+                .unwrap_or(0);
+        let signal = QuestionSignal {
+            number,
+            question: q.question,
+            created_at: q.created_at,
+        };
+        questions.insert(q.task, (q.id, q.kind, signal));
+    }
+    questions
+}
+
+/// Open tasks labelled `needs-owner` with no open question: counted as the
+/// inbox counts them ("needs conversion"), not listed.
+fn needs_conversion(
+    tasks: &[Task],
+    questions: &HashMap<String, (String, String, QuestionSignal)>,
+) -> i64 {
+    tasks
+        .iter()
+        .filter(|t| {
+            let open = !matches!(t.state.as_str(), "done" | "canceled");
+            open && t.labels.iter().any(|l| l == NEEDS_OWNER_LABEL)
+                && !questions.contains_key(&t.reference)
+        })
+        .count() as i64
+}
+
+/// `tasks` with their stage and question (taken from `questions`), by
+/// priority, then newest change first, as the board orders its cards.
+fn pipeline_tasks(
+    tasks: impl Iterator<Item = Task>,
+    questions: &mut HashMap<String, (String, String, QuestionSignal)>,
+) -> Vec<PipelineTask> {
+    let mut all: Vec<PipelineTask> = tasks
+        .map(|task| PipelineTask {
+            stage: task.stage.clone().unwrap_or_default(),
+            question: questions.remove(&task.reference),
+            task,
+        })
+        .collect();
+    all.sort_by(|a, b| {
+        (a.task.priority, -a.task.updated_at, &a.task.reference).cmp(&(
+            b.task.priority,
+            -b.task.updated_at,
+            &b.task.reference,
+        ))
+    });
+    all
+}
+
+/// Whether `t` is listed, and counted, under `stage`: "Needs you" lists the
+/// needs-you stage and every task with an open question beside its own
+/// stage; the other stages list their own. `/p/KEY` and `/pipeline` both
+/// count with it, so their counts agree.
+fn in_stage(t: &PipelineTask, stage: Stage) -> bool {
+    t.stage == stage.as_str() || (stage == Stage::NeedsYou && t.question.is_some())
+}
+
+/// How a stage's rows are drawn: at most `limit` of them, with a "+N more"
+/// link when `more` is set.
+struct StageRows<'a> {
+    limit: i64,
+    more: bool,
+    now: i64,
+    ws_names: &'a HashMap<String, String>,
+    colors: &'a HashMap<String, usize>,
+}
+
+impl StageRows<'_> {
+    /// The stage `stage` of `all` (sorted), whose full list is at `href`.
+    fn column(
+        &self,
+        all: &[PipelineTask],
+        stage: Stage,
+        title: &'static str,
+        href: String,
+    ) -> app::StageColumn {
+        let needs_you = stage == Stage::NeedsYou;
+        let members: Vec<&PipelineTask> = all.iter().filter(|t| in_stage(t, stage)).collect();
+        let count = members.len() as i64;
+        let rows = members
+            .into_iter()
+            .take(self.limit as usize)
+            .map(|t| {
+                let question = t.question.as_ref().filter(|_| needs_you);
+                let detail = match question {
+                    Some((_, _, q)) if t.stage != stage.as_str() => question_detail(q, self.now),
+                    _ => t.task.stage_detail.clone().unwrap_or_default(),
+                };
+                app::StageRow {
+                    reference: t.task.reference.clone(),
+                    title: t.task.title.clone(),
+                    stage: t.stage.clone(),
+                    detail,
+                    question: question.map(|(id, kind, _)| app::QuestionLink {
+                        href: format!("/inbox#{}", id.replace('#', "-")),
+                        id: id.clone(),
+                        kind: kind.clone(),
+                    }),
+                    ws: ws_tag(t.task.workstream.as_deref(), self.ws_names, self.colors),
+                }
+            })
+            .collect::<Vec<_>>();
+        let rest = count - rows.len() as i64;
+        let more = (self.more && rest > 0).then(|| app::MoreLink {
+            count: rest,
+            href: href.clone(),
+        });
+        app::StageColumn {
+            stage: stage.as_str(),
+            title,
+            count,
+            href,
+            rows,
+            more,
+        }
+    }
+}
+
 /// The pipeline section (docs/pipeline.md section 4): every open task of
 /// the project (or of the `?ws=` workstream) by its derived stage, and the
 /// closed tasks with an open owner question.
@@ -1209,25 +1346,11 @@ async fn pipeline_section(
     // inbox uses (newest first, so the last one seen is the oldest). It
     // covers closed tasks too: a question left open on a closed task shows,
     // so it can be withdrawn.
-    let mut questions: HashMap<String, (String, String, QuestionSignal)> = HashMap::new();
-    if !scope.ws_unknown {
-        for q in svc.open_questions(v).await? {
-            let project = q.task.rsplit_once('-').map_or("", |(k, _)| k);
-            if project != scope.key {
-                continue;
-            }
-            let number =
-                q.id.rsplit_once("#q")
-                    .and_then(|(_, n)| n.parse().ok())
-                    .unwrap_or(0);
-            let signal = QuestionSignal {
-                number,
-                question: q.question,
-                created_at: q.created_at,
-            };
-            questions.insert(q.task, (q.id, q.kind, signal));
-        }
-    }
+    let mut questions = if scope.ws_unknown {
+        HashMap::new()
+    } else {
+        oldest_questions(svc.open_questions(v).await?, |project| project == scope.key)
+    };
     let open: HashSet<String> = tasks.iter().map(|t| t.reference.clone()).collect();
     let mut closed: Vec<Task> = Vec::new();
     for reference in questions.keys().filter(|r| !open.contains(*r)) {
@@ -1243,79 +1366,23 @@ async fn pipeline_section(
         }
     }
     svc.fill_stages(&mut closed).await?;
-    out.needs_conversion = tasks
-        .iter()
-        .filter(|t| {
-            t.labels.iter().any(|l| l == NEEDS_OWNER_LABEL) && !questions.contains_key(&t.reference)
-        })
-        .count() as i64;
-    let mut all: Vec<PipelineTask> = tasks
-        .into_iter()
-        .chain(closed)
-        .map(|task| PipelineTask {
-            stage: task.stage.clone().unwrap_or_default(),
-            question: questions.remove(&task.reference),
-            task,
-        })
-        .collect();
-    all.sort_by(|a, b| {
-        (a.task.priority, -a.task.updated_at, &a.task.reference).cmp(&(
-            b.task.priority,
-            -b.task.updated_at,
-            &b.task.reference,
-        ))
-    });
+    out.needs_conversion = needs_conversion(&tasks, &questions);
+    let all = pipeline_tasks(tasks.into_iter().chain(closed), &mut questions);
     let limit = if scope.stage_known.is_some() {
         BOARD_STATE_CARDS
     } else {
         BOARD_CARDS
     };
     let column = |stage: Stage, title: &'static str| -> app::StageColumn {
-        let needs_you = stage == Stage::NeedsYou;
-        // "Needs you" lists the needs-you stage and every task with an open
-        // question beside its own stage; the other stages list their own.
-        let members: Vec<&PipelineTask> = all
-            .iter()
-            .filter(|t| t.stage == stage.as_str() || (needs_you && t.question.is_some()))
-            .collect();
-        let count = members.len() as i64;
-        let rows = members
-            .into_iter()
-            .take(limit as usize)
-            .map(|t| {
-                let question = t.question.as_ref().filter(|_| needs_you);
-                let detail = match question {
-                    Some((_, _, q)) if t.stage != stage.as_str() => question_detail(q, now),
-                    _ => t.task.stage_detail.clone().unwrap_or_default(),
-                };
-                app::StageRow {
-                    reference: t.task.reference.clone(),
-                    title: t.task.title.clone(),
-                    stage: t.stage.clone(),
-                    detail,
-                    question: question.map(|(id, kind, _)| app::QuestionLink {
-                        href: format!("/inbox#{}", id.replace('#', "-")),
-                        id: id.clone(),
-                        kind: kind.clone(),
-                    }),
-                    ws: ws_tag(t.task.workstream.as_deref(), ws_names, colors),
-                }
-            })
-            .collect::<Vec<_>>();
         let href = pipeline_href(scope.key, scope.ws_known, Some(stage.as_str()));
-        let rest = count - rows.len() as i64;
-        let more = (scope.stage_known.is_none() && rest > 0).then(|| app::MoreLink {
-            count: rest,
-            href: href.clone(),
-        });
-        app::StageColumn {
-            stage: stage.as_str(),
-            title,
-            count,
-            href,
-            rows,
-            more,
-        }
+        let rows = StageRows {
+            limit,
+            more: scope.stage_known.is_none(),
+            now,
+            ws_names,
+            colors,
+        };
+        rows.column(&all, stage, title, href)
     };
     let wanted = |s: Stage| scope.stage_known.is_none_or(|k| k == s);
     out.waiting = PIPELINE_WAITING
@@ -1352,6 +1419,133 @@ async fn pipeline_section(
         out.needs_conversion = 0;
     }
     Ok(out)
+}
+
+/// The stages whose tasks `/pipeline` lists under each project, in the
+/// order it lists them: the ones that need someone's attention.
+const FLEET_ATTENTION: [(Stage, &str); 5] = [
+    (Stage::NeedsYou, "Needs you"),
+    (Stage::Measuring, "Measuring"),
+    (Stage::Review, "Review"),
+    (Stage::Merge, "Merge"),
+    (Stage::Development, "Development"),
+];
+
+async fn fleet_pipeline(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<usage::DaysQuery>,
+) -> Page {
+    let data = fleet_pipeline_data(&svc, &ui, q.days)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("pipeline.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
+}
+
+/// `/pipeline.json`: the fleet pipeline's data, for any `?days=`.
+async fn fleet_pipeline_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<usage::DaysQuery>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &fleet_pipeline_data(&svc, &ui, q.days)
+            .await
+            .map_err(|e| ui.fail(e))?,
+    ))
+}
+
+/// `/pipeline` (docs/pipeline.md section 4): one row per project the UI
+/// shows, with its stage counts as `/p/KEY` counts them, and the tasks of
+/// the stages in [`FLEET_ATTENTION`]. The tasks come from one query across
+/// the shown projects ([`Service::pipeline_tasks`]), the questions and the
+/// done counts from one each.
+async fn fleet_pipeline_data(
+    svc: &Service,
+    ui: &Ui,
+    days: Option<i64>,
+) -> Result<app::FleetPipelineData, Error> {
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let now = svc.clock().now();
+    let done_days = usage::Period::ending(now, days).days;
+    let mut projects: Vec<Project> = svc
+        .list_projects(&v, None, true)
+        .await?
+        .into_iter()
+        .filter(|p| !hidden.has(&p.key))
+        .collect();
+    // Active projects first, then paused and done ones, each group by key,
+    // as on `/`.
+    projects.sort_by(|a, b| (a.status != "active", &a.key).cmp(&(b.status != "active", &b.key)));
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let mut by_project: HashMap<String, Vec<Task>> = HashMap::new();
+    for t in svc.pipeline_tasks(&v, &ids).await? {
+        by_project.entry(t.project_id.clone()).or_default().push(t);
+    }
+    let mut questions = oldest_questions(svc.open_questions(&v).await?, |k| !hidden.has(k));
+    let today = now.div_euclid(DAY_MS);
+    let done = svc
+        .done_since_by_project(&v, (today - (done_days - 1)) * DAY_MS)
+        .await?;
+    let no_names = HashMap::new();
+    let no_colors = HashMap::new();
+    let rows = StageRows {
+        limit: BOARD_CARDS,
+        more: true,
+        now,
+        ws_names: &no_names,
+        colors: &no_colors,
+    };
+    let stages = PIPELINE_WAITING
+        .iter()
+        .chain(PIPELINE_STRIP.iter())
+        .map(|(s, title)| app::FleetStage {
+            stage: s.as_str(),
+            title,
+        })
+        .collect();
+    let rows = projects
+        .into_iter()
+        .map(|p| {
+            let tasks = by_project.remove(&p.id).unwrap_or_default();
+            let needs_conversion = needs_conversion(&tasks, &questions);
+            let all = pipeline_tasks(tasks.into_iter(), &mut questions);
+            let counts = PIPELINE_WAITING
+                .iter()
+                .chain(PIPELINE_STRIP.iter())
+                .map(|(s, _)| app::FleetStageCount {
+                    stage: s.as_str(),
+                    count: all.iter().filter(|t| in_stage(t, *s)).count() as i64,
+                    href: pipeline_href(&p.key, None, Some(s.as_str())),
+                })
+                .collect();
+            let attention = FLEET_ATTENTION
+                .iter()
+                .map(|(s, title)| {
+                    rows.column(&all, *s, title, pipeline_href(&p.key, None, Some(s.as_str())))
+                })
+                .filter(|c| c.count > 0)
+                .collect();
+            app::FleetPipelineRow {
+                href: format!("/p/{}", p.key),
+                inactive: p.status != "active",
+                done: done.get(&p.id).copied().unwrap_or(0),
+                key: p.key,
+                name: p.name,
+                status: p.status,
+                counts,
+                needs_conversion,
+                attention,
+            }
+        })
+        .collect();
+    Ok(app::FleetPipelineData {
+        stages,
+        projects: rows,
+        done_days,
+        period_links: usage::period_links("/pipeline", "", done_days),
+    })
 }
 
 async fn project(

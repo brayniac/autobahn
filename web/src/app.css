@@ -111,6 +111,24 @@ article.question textarea {
   }
 }
 
+/* /pipeline (AB-4046): one table row of stage counts per project, and
+   under it a full-width row with the groups of the stages that need
+   attention, drawn as the project pipeline's Waiting band groups. */
+.fleet-pipeline tr.project td {
+  border-bottom: none;
+}
+.fleet-pipeline tr.inactive td {
+  opacity: 0.7;
+}
+.fleet-pipeline tr.attention td {
+  padding-top: 0;
+}
+.fleet-pipeline th.stage-needs-you,
+.fleet-pipeline td.stage-needs-you {
+  background: var(--badge-needs-you-bg);
+  color: var(--badge-needs-you-text);
+}
+
 /* /usage echoes ?project= as given when it names no project; a long value
    wraps rather than widening the page (AB-4426). */
 .filters .clear,

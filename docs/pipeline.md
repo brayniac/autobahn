@@ -337,10 +337,12 @@ stays in MCP and the state machine.
   `done` is the count of tasks done in the page's period (`?days=`, by
   their last change), plain text: no list shows exactly those.
 - **Counts** derive the stage of every open task with no 500-row limit;
-  `/pipeline` runs the query once across the visible projects. The query
-  should leave out `body` and `acceptance`; the project page does not do
-  this yet: it pages through `search_tasks_page`, which loads them (AB-4045,
-  journal `2026-12-30-project-pipeline-view.md`).
+  `/pipeline` runs the query once across the visible projects, without
+  `body` and `acceptance` (`Service::pipeline_tasks`, AB-4046, journal
+  `2027-01-01-fleet-pipeline-page.md`). The project page does not leave
+  them out yet: it pages through `search_tasks_page`, which loads them
+  (AB-4045, journal `2026-12-30-project-pipeline-view.md`). Both count
+  with one rule (`in_stage` in `web/mod.rs`), so their counts agree.
 - Plumbing follows the existing pages: data structs in `web/app.rs`, ts-rs
   bindings regenerated, `web-dist/` rebuilt, CSP unchanged, router tests
   pin `?view=`, `?stage=` and unknown values (empty view with a note, as

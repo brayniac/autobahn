@@ -11,6 +11,7 @@
 <header>
   <span class="brand">autobahn</span>
   <a href="/">Projects</a>
+  <a href="/pipeline">Pipeline</a>
   <a href="/inbox">Inbox</a>
   <a href="/leads">Leads</a>
   <a href="/activity">Activity</a>
