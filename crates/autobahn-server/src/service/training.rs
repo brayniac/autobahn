@@ -253,7 +253,7 @@ enum HandoffStep {
 ///   records the attempt after it, and until then this is not told from
 ///   unreviewed work;
 /// - a selection of none in a group with no base handoff: the code went
-///   back to the group's base, from before any attempt.
+///   back to the group's base, from before any attempt of the group.
 pub(crate) async fn handoff_review(
     conn: &mut SqliteConnection,
     task_id: &str,
