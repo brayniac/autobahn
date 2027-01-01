@@ -58,10 +58,14 @@ run = "bash scripts/test-pre-handoff"
 # times while keeping file:line backtraces. Local builds keep full debug
 # info. See docs/journal/2026-12-02-ci-link-oom.md and
 # docs/journal/2026-12-17-ci-test-x86.md.
+#
+# CARGO_BUILD_JOBS=8 because the guest has 16 CPUs for its 8 GiB: with 16 jobs,
+# overlapping rustc and linker peaks ran it out of memory (AB-6243). It limits
+# the build only, not the test threads.
 [checks.test]
 target = "x86"
 paths_ignore = ["crates/researcher/**", "CHANGELOG.md", "docs/journal/**"]
-run = "CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --exclude researcher --all-targets"
+run = "CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --exclude researcher --all-targets"
 
 # The research tool: fmt, clippy, its tests and its scripts' tests, each run
 # even after one fails. tests/contract.rs runs the tool against
