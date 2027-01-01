@@ -269,8 +269,14 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
             );
         }
         // The day's reserve (AB-4263, AB-4867), while it binds and no session
-        // runs.
-        if pd.current().is_none()
+        // runs. Only the launch pass removes the record, and it skips a
+        // project with `[leads]` off, one not listed or enabled, and one the
+        // owner disabled, so the row is not shown for those (AB-4676).
+        let launchable = cfg.leads.enabled
+            && cfg.leads.project(&k).is_some_and(|p| p.enabled())
+            && pd.disabled().is_none();
+        if launchable
+            && pd.current().is_none()
             && let Some(r) = pd.reserve(now_ms)
         {
             let _ = writeln!(

@@ -119,6 +119,18 @@ package when that version is new.
   job's end took over 60 s at a load of about 100, almost all of it in
   starting each sandboxed git command with a ruleset of one rule per
   `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+- autobahn-client: notices and `leads` rows no longer stay once leads are
+  off (AB-4676). A service that has registered clears the `credentials` and
+  `credentials-expiring` notices in its next round after `[leads]` goes off
+  (or when no enabled project is led with claude); the credentials task and
+  its question are left as they are. `leads` shows the row "the day's last
+  launch is kept for new demand" only while `[leads]` is on and the project
+  is listed, enabled and not disabled by the owner, and the row goes when
+  the project's leads are turned off on the server. The reserve keeps its
+  "since" time across a restart, and its hourly log line keeps its count
+  when another gate's wait comes between reserved passes. With a huge
+  `stale_demand_minutes` the log says the suppression does not expire,
+  rather than print a number as its expiry.
 - autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
   and `token-list --holders`, to finish a token rotation (AB-4965;
   docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,

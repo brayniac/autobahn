@@ -10513,9 +10513,10 @@ session's uuid, start, argv, the wind-down's progress), `launches` (two
 days of launch times), `deaths` (consecutive count, consecutive sessions
 stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
-owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
-counter is in memory, so removing a project from the config and adding it
-back keeps its deaths and launches.
+owner's "disable" answer), `stop` (`leads stop`) and `reserve` (the day's
+last launch kept for new demand, until the next UTC midnight, for `leads`
+to show). Only the debounce and log counters are in memory, so removing a
+project from the config and adding it back keeps its deaths and launches.
 
 Registration: the client's id is a uuid in `<state_dir>/client-id`. Its
 tags are `os:*`, `arch:*`, `worker:<name>` for each worker allowed
@@ -10576,11 +10577,15 @@ fresh reason that comes first. With a cap of 2 one expired-reason launch
 holds the rest until midnight UTC. When the server reports demand but
 every reason is held back, the round logs one line about it per 60 passes
 (about hourly), with the time the suppression expires ("suppressed,
-expires at T"), so the wait is visible in the journal; the reserve's wait
-is logged the same way, and `leads` names it in the project's row until
-midnight UTC or the next other verdict; a launch whose reasons include
-expired ones says so in its own line. No launch without a successful
-`lead_demand`.
+expires at T", or "does not expire" for a window past the clock's range),
+so the wait is visible in the journal. The reserve's wait is logged the same
+way. `leads` names it in the project's row until midnight UTC, or until the
+reserve no longer binds (a fresh reason, no reason left, a launch) or the
+project's leads are off on the server; another gate's wait leaves it. The
+row is left out while a session runs, and for a project that is not listed,
+not enabled or disabled by the owner, or with `[leads]` off. A launch whose
+reasons include expired ones says so in its own line. No launch without a
+successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket

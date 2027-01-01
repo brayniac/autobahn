@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-30
-updated: 2026-12-30
+updated: 2027-01-01
 task: AB-4263
 branch: task/ab-4263
 prs: []
@@ -79,9 +79,28 @@ after lead for a reason a lead deferred on purpose.
   `leads/mod.rs`. Logged on each pass it was 1,013 equal lines at `info`
   in the simulated day, from 07:07 to midnight (T2 review of 65efa93),
   the repetition AB-3981 ruled out. The loop also writes
-  `leads/<KEY>/reserve` (`state::Reserve`, until the next UTC midnight,
-  removed at any other verdict), and `leads` names it in the project's
-  row while no session runs.
+  `leads/<KEY>/reserve` (`state::Reserve`, until the next UTC midnight),
+  and `leads` names it in the project's row while no session runs.
+  AB-4676 amended both: see the next decision.
+- **The reserve record and its log counter last while the reserve binds
+  (AB-4676).** They were removed at any other verdict, so a restart (whose first
+  pass waits on the debounce) wrote a new record with a new "since", and a
+  reserve that alternated with another gate's wait was logged on every reserved
+  pass (30 lines in 60 passes). `decide::reserve_binds` (no fresh reason, one
+  launch left of a cap over 1) is now checked apart from the verdict: another
+  gate's wait leaves the record and the counter as they are while it holds, and
+  both go once it does not (the demand went, a fresh reason came, a launch, a
+  new UTC day). `decide` uses the same function, so the two cannot disagree.
+  Both also go when the project's leads are turned off on the server: it still
+  lists the reasons, but new demand would launch nothing (found by the review of
+  b8ac8894, `the_reserve_goes_when_the_server_turns_leads_off`). The row in
+  `leads` is shown only while `[leads]` is on and the project is listed, enabled
+  and not disabled by the owner: the launch pass skips every other project, so
+  it never removes their record, which stayed until midnight
+  (`crates/autobahn-client/src/leads/cli.rs`).
+- **A window past chrono's range does not expire** (AB-4676): the filtered
+  line said "suppressed, expires at 9223372036854775807" with a huge
+  `stale_demand_minutes`; it now says "suppressed, does not expire".
 - **After a lead that did not end clean, every reason is fresh**, and may
   take the day's last launch: a dead lead did not handle its demand, so a
   retry is right. Unchanged from AB-3981.
@@ -163,6 +182,22 @@ ignoring `stale_demand_minutes`
 (`the_loop_expires_the_suppression_after_the_configured_window`, a
 15-minute window); `scaled` unchecked
 (`a_huge_stale_demand_window_never_expires`).
+
+AB-4676 (2027-01-01): `cargo test --locked -p autobahn-client --lib --
+leads` passed, with the new tests
+`the_reserve_row_is_not_shown_for_a_project_the_launch_pass_skips`,
+`a_restart_keeps_the_reserve_since`,
+`the_reserve_line_keeps_its_hourly_count_across_other_waits` and
+`a_huge_window_is_logged_as_not_expiring` (`tests.rs`). Each caught its
+mutation, run by hand: the row's `[leads]`/listed/disabled gate removed;
+the row shown while a session runs; the record's midnight expiry not
+applied (`state::ProjectDir::reserve`); the `until` a day late; the
+record removed at every other verdict (restart and alternation tests);
+the log counter not reset once the reserve stops binding; the old
+"expires at" text. Added after the review of b8ac8894:
+`the_reserve_goes_when_the_server_turns_leads_off`, which fails without
+the check of the server's setting, and
+`the_reserve_binds_only_with_one_launch_left` (`decide.rs`).
 
 ## Left to do
 

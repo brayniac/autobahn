@@ -1290,6 +1290,184 @@ async fn a_task_listed_all_day_launches_once_per_window_and_an_answer_still_laun
     assert_eq!(*reserve_rows.last().unwrap(), starts[5] - MIN);
 }
 
+const RESERVE_ROW: &str = "the day's last launch is kept for new demand until";
+const RESERVE_LINE: &str = "AB: demand, no launch: max_sessions_per_day less one reached";
+
+/// AB at the day's reserve without a day of passes (AB-4676): 5 of its 6
+/// launches today, a clean end 90 minutes ago, and one reason from before
+/// that lead's launch, whose suppression has expired. Runs the two passes
+/// of the debounce; the second holds the launch back and says so.
+async fn at_the_reserve(w: &World, lp: &mut L<'_>, c: &Config) {
+    let now = w.clock.now();
+    let pd = w.pd("AB");
+    pd.set_launches(&state::Launches {
+        times_ms: (1..=5).map(|i| now - (100 + i) * MIN).collect(),
+    })
+    .unwrap();
+    pd.set_last_end(&LastEnd {
+        at_ms: now - 90 * MIN,
+        clean: true,
+        session: "s".into(),
+        reason: None,
+        started_ms: Some(now - 110 * MIN),
+        launched_for: None,
+    })
+    .unwrap();
+    w.demand("AB", 120 * MIN);
+    lp.round(c).await;
+    assert!(pd.reserve(w.clock.now()).is_none());
+    w.clock.advance(MIN);
+    let did = lp.round(c).await;
+    assert!(did.iter().any(|l| l.contains(RESERVE_LINE)), "{did:?}");
+    assert!(w.mux.launches().is_empty());
+}
+
+/// AB-4676: the reserve row of `leads` is not shown for a project the
+/// launch pass skips: with `[leads]` off, for a project that is not listed
+/// or is listed with `enabled = false`, and for one the owner disabled; nor
+/// while a session runs. The record ends at the next UTC midnight, and is
+/// not shown from then on.
+#[tokio::test]
+async fn the_reserve_row_is_not_shown_for_a_project_the_launch_pass_skips() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    let sd = w.tmp.path();
+    let now = w.clock.now();
+    let r = w.pd("AB").reserve(now).unwrap();
+    let midnight = (now.div_euclid(state::DAY_MS) + 1) * state::DAY_MS;
+    assert_eq!(r.until_ms, midnight);
+    assert!(midnight - now < state::DAY_MS);
+    assert!(super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+
+    let off = cfg(&AB.replace("enabled = true", "enabled = false"));
+    let unlisted = cfg("[leads]\nenabled = true\n[leads.projects.CD]\nrepo = \"/src/cd\"\n");
+    let listed_off = cfg(&format!("{AB}enabled = false\n"));
+    assert!(listed_off.leads.project("AB").is_some_and(|p| !p.enabled()));
+    for (what, c) in [
+        ("off", &off),
+        ("unlisted", &unlisted),
+        ("listed off", &listed_off),
+    ] {
+        let s = super::cli::list(c, sd, now);
+        assert!(!s.contains(RESERVE_ROW), "{what}: {s}");
+    }
+    w.pd("AB").set_disabled(Some("the owner said so")).unwrap();
+    assert!(!super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+    w.pd("AB").set_disabled(None).unwrap();
+    assert!(super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+
+    w.pd("AB")
+        .set_current(Some(&Current {
+            session: "s2".into(),
+            started_ms: now,
+            argv: vec![],
+            client: "client-1".into(),
+            subscription: None,
+            subscription_reason: None,
+            profile: None,
+            converted: true,
+            launched_for: None,
+            wind_down: None,
+            exit_sent_ms: None,
+            suspend_nudge_ms: None,
+            lost_lease_exit_ms: None,
+            unit: None,
+            ended: None,
+        }))
+        .unwrap();
+    assert!(!super::cli::list(&c, sd, now).contains(RESERVE_ROW));
+    w.pd("AB").set_current(None).unwrap();
+
+    assert!(super::cli::list(&c, sd, midnight - 1).contains(RESERVE_ROW));
+    assert!(!super::cli::list(&c, sd, midnight).contains(RESERVE_ROW));
+}
+
+/// AB-4676: with leads turned off in the project's settings on the server,
+/// which still lists its reasons, the next round removes the record, so the
+/// row does not promise a launch to new demand.
+#[tokio::test]
+async fn the_reserve_goes_when_the_server_turns_leads_off() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    w.server.set("AB", |d| d.settings.enabled = false);
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let now = w.clock.now();
+    assert!(w.pd("AB").reserve(now).is_none());
+    assert!(!super::cli::list(&c, w.tmp.path(), now).contains(RESERVE_ROW));
+}
+
+/// AB-4676: a restart keeps the reserve's `since`: the new loop's first
+/// pass waits on the debounce while the reserve still binds, and leaves the
+/// record as it is.
+#[tokio::test]
+async fn a_restart_keeps_the_reserve_since() {
+    let w = World::new();
+    let c = cfg(AB);
+    {
+        let mut lp = w.lp();
+        at_the_reserve(&w, &mut lp, &c).await;
+    }
+    let r = w.pd("AB").reserve(w.clock.now()).unwrap();
+    let mut lp = w.lp();
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert_eq!(w.pd("AB").reserve(w.clock.now()), Some(r.clone()));
+    }
+    assert!(w.mux.launches().is_empty());
+}
+
+/// AB-4676: the reserve's line is said once per 60 passes that it holds
+/// back, though another gate's wait comes between them; once
+/// the reserve stops binding (the demand went), its record goes, and the
+/// next reserve is said on its first pass.
+#[tokio::test]
+async fn the_reserve_line_keeps_its_hourly_count_across_other_waits() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    let r = w.pd("AB").reserve(w.clock.now()).unwrap();
+    let mut said = 0;
+    for i in 0..60 {
+        w.server.set("AB", |d| d.capable = i % 2 == 1);
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains(RESERVE_LINE)).count();
+        assert_eq!(
+            w.pd("AB").reserve(w.clock.now()),
+            Some(r.clone()),
+            "pass {i}"
+        );
+    }
+    assert_eq!(said, 0, "said on the first pass only");
+
+    // The demand goes: the reserve no longer binds.
+    let mut reasons = vec![];
+    w.server
+        .set("AB", |d| reasons = std::mem::take(&mut d.reasons));
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").reserve(w.clock.now()).is_none());
+    w.server.set("AB", |d| d.reasons = reasons.clone());
+    let mut first = None;
+    for i in 0..3 {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        if first.is_none() && did.iter().any(|l| l.contains(RESERVE_LINE)) {
+            first = Some(i);
+        }
+    }
+    assert_eq!(first, Some(1), "said again once the debounce passed");
+    let r2 = w.pd("AB").reserve(w.clock.now()).unwrap();
+    assert!(r2.since_ms > r.since_ms);
+}
+
 /// AB-4867's cost beside AB-4263's, over the same simulated UTC day: the
 /// day's first lead, launched for a review, lists AB-2 for the first time,
 /// so AB-2 starts the next lead after the 30-minute cooldown rather than
@@ -1469,6 +1647,33 @@ async fn the_loop_expires_the_suppression_after_the_configured_window() {
         (15..=17).contains(&after),
         "launched {after} minutes after the end"
     );
+}
+
+/// AB-4676: with a window past the clock's range (a huge
+/// `stale_demand_minutes`), the filtered line says the suppression does not
+/// expire rather than print `i64::MAX` as a time.
+#[tokio::test]
+async fn a_huge_window_is_logged_as_not_expiring() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(&AB.replace(
+        "enabled = true\n",
+        &format!("enabled = true\nstale_demand_minutes = {}\n", i64::MAX),
+    ));
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(
+        did.iter()
+            .any(|l| l.ends_with("; suppressed, does not expire")),
+        "{did:?}"
+    );
+    assert!(!did.iter().any(|l| l.contains("expires at")), "{did:?}");
 }
 
 /// AB-4263: the keeps-dying notice leaves the listing of `leads` once the
@@ -4553,6 +4758,48 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
             .iter()
             .any(|n| n.kind.starts_with("credentials"))
     );
+}
+
+/// AB-4676: a service that registered keeps running rounds after `[leads]`
+/// goes off, so [`run_every`]'s idle clearing does not run; the round itself
+/// clears the credentials notice it left, and leaves the owner task and its
+/// question as they are (AB-4449 owns those).
+#[tokio::test]
+async fn a_credentials_notice_is_cleared_by_the_round_after_leads_go_off() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert!(lp.registered.is_some());
+    let has = |kind: &str| {
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.project.is_empty() && n.kind == kind)
+    };
+    assert!(has("credentials"));
+    set_notice(w.tmp.path(), "", "credentials-expiring", Some("held"), T0);
+    let task = state::credentials_task(w.tmp.path());
+    assert!(task.is_some());
+
+    let off = cfg(&format!(
+        "[leads]\nenabled = false\n[leads.projects.AB]\nrepo = {:?}\n",
+        login.repo.to_str().unwrap()
+    ));
+    w.clock.advance(MIN);
+    lp.round(&off).await;
+    assert!(!has("credentials"), "{:?}", read_notices(w.tmp.path()));
+    assert!(!has("credentials-expiring"));
+    assert_eq!(state::credentials_task(w.tmp.path()), task);
+    assert!(
+        !w.server.called("close_owner_task"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(!w.server.called("withdraw_question"));
 }
 
 /// The owner ticks the credentials action off (AB-3986): the client
