@@ -924,6 +924,9 @@ pub struct Loop<S, M, C> {
     /// The budget summary last registered (AB-5349), its `at` aside: a
     /// summary that differs from it registers again.
     registered_budget: Option<autobahn_types::budget::BudgetReport>,
+    /// What the last budget summary left out, as logged: logged again
+    /// only when it changes.
+    budget_notes: Vec<String>,
     tmux_ok: Option<bool>,
     was_enabled: bool,
     warned_unknown: HashSet<String>,
@@ -994,6 +997,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             screens: HashMap::new(),
             registered: None,
             registered_budget: None,
+            budget_notes: Vec::new(),
             tmux_ok: None,
             was_enabled: false,
             warned_unknown: HashSet::new(),
@@ -1011,6 +1015,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
     fn pd(&self, key: &str) -> ProjectDir {
         ProjectDir::new(&self.state_dir, key)
+    }
+
+    /// The lead projects the client registers: enabled in client.toml and
+    /// not turned off on the machine. The budget summary's routes use the
+    /// same list (AB-5349).
+    fn registered_projects<'c>(&self, cfg: &'c Config) -> Vec<(String, &'c LeadProject)> {
+        cfg.leads
+            .enabled_projects()
+            .into_iter()
+            .filter(|(k, _)| self.pd(k).disabled().is_none())
+            .collect()
     }
 
     /// One pass over `cfg`, the client.toml now in force (the last good one
@@ -1062,7 +1077,16 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
         // Registered after the budget is read, so the summary it carries
         // is this round's readings and reads nothing more (AB-5349).
-        let report = accounts::report(cfg, &self.budget, &standings, now).await;
+        let projects = self.registered_projects(cfg);
+        let (report, notes) =
+            accounts::report(cfg, &self.budget, &standings, &projects, now).await;
+        if notes != self.budget_notes {
+            // Once per change, not every round.
+            for n in &notes {
+                tracing::warn!("leads: {n}");
+            }
+            self.budget_notes = notes;
+        }
         self.register(cfg, report, now).await;
         let mut routes: HashMap<String, Route> = HashMap::new();
 
@@ -1699,12 +1723,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         now: i64,
     ) {
         let tags = registry::tags(cfg);
-        let projects: Vec<String> = cfg
-            .leads
-            .enabled_projects()
+        let projects: Vec<String> = self
+            .registered_projects(cfg)
             .into_iter()
             .map(|(k, _)| k)
-            .filter(|k| self.pd(k).disabled().is_none())
             .collect();
         let wanted = cfg.leads.enabled
             || self

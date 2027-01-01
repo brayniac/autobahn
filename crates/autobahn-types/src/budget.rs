@@ -32,6 +32,23 @@ pub struct BudgetReport {
     /// One per `[subscriptions.<name>]`, by name.
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionBudget>,
+    /// What the client left out to keep within the bounds, when it left
+    /// anything out. A later field: an older client never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
+}
+
+/// What a summary leaves out to keep within the bounds the server accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    /// `[subscriptions]` entries past [`MAX_SUBSCRIPTIONS`], or with a name
+    /// or vendor out of bounds.
+    #[serde(default)]
+    pub subscriptions: u32,
+    /// Worker and lead project names left out of an entry's routes: past
+    /// [`MAX_ROUTES`], or longer than [`MAX_NAME`].
+    #[serde(default)]
+    pub routes: u32,
 }
 
 /// One subscription's thresholds, routing and standing.
@@ -66,7 +83,8 @@ pub struct SubscriptionBudget {
     /// When the reading was taken (RFC 3339).
     #[serde(default)]
     pub read_at: Option<String>,
-    /// Why the usage is not read, when it is not.
+    /// Why the usage is not read, when it is not; with a reading, why the
+    /// last read of it failed, while the older reading still serves.
     #[serde(default)]
     pub unread: Option<Unread>,
     /// The `[workers]` whose jobs bill it.
@@ -140,19 +158,22 @@ pub enum Unread {
     Expired,
     /// The login could not be read or parsed.
     Unreadable,
-    /// The provider did not answer, or not usably; or the last reading is
-    /// of a window that has reset.
+    /// The provider did not answer, or not usably.
     NoAnswer,
     /// The vendor has no usage reader.
     NoReader,
-    /// Nothing has read it on this client yet (a worker's subscription
-    /// before its first dispatch).
+    /// Nothing in the client's service has read it yet, or not since its
+    /// window reset, and no read of it has failed: a subscription that only
+    /// workers use is read by the process that dispatches them, which is
+    /// often not the service.
     NotRead,
     #[serde(other)]
     Other,
 }
 
-fn name_ok(what: &str, s: &str) -> Result<(), String> {
+/// Whether `s` is a name the server accepts: 1 to [`MAX_NAME`] characters
+/// with no control character.
+pub fn name_ok(what: &str, s: &str) -> Result<(), String> {
     if s.is_empty() || s.chars().count() > MAX_NAME || s.chars().any(char::is_control) {
         return Err(format!(
             "budget: {what} must be 1-{MAX_NAME} characters with no control characters"
@@ -287,6 +308,7 @@ mod tests {
         let ok = BudgetReport {
             at: "2027-01-01T00:00:00Z".into(),
             subscriptions: vec![sub()],
+            left_out: None,
         };
         ok.validate().unwrap();
         let bad = |f: &dyn Fn(&mut BudgetReport)| {

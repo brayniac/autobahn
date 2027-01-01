@@ -40,6 +40,8 @@ struct FakeServer {
     withdraw_fails: Mutex<u32>,
     /// Every `withdraw_question` call is refused (the question is applied).
     withdraw_refused: Mutex<bool>,
+    /// Every `register_client` call, in order.
+    registrations: Mutex<Vec<Registration>>,
 }
 
 impl FakeServer {
@@ -123,6 +125,7 @@ impl LeadServer for &FakeServer {
     }
     async fn register(&self, r: &Registration) -> Result<()> {
         self.log(format!("register {}", r.lead_projects.join(",")));
+        self.registrations.lock().unwrap().push(r.clone());
         Ok(())
     }
     async fn owner_task(&self, project: &str, title: &str, _b: &str) -> Result<String> {
@@ -3114,6 +3117,51 @@ async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
     let did = lp.round(&c).await;
     assert!(w.mux.exists("AB"), "{did:?}");
     assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+/// AB-5349: a budget summary that changes registers again at once; the
+/// same one does not until REGISTER_EVERY.
+#[tokio::test]
+async fn a_changed_budget_summary_registers_again() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let reset = Some(w.clock.now() + 3 * 24 * 60 * MIN);
+    set_usage(&reading, 10.0, reset);
+    let c = cfg(AB_BUDGET);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let regs = w.server.registrations.lock().unwrap().clone();
+    assert_eq!(regs.len(), 1, "{regs:?}");
+    let used = |r: &Registration| r.budget.as_ref().unwrap().subscriptions[0].used_percent;
+    assert_eq!(used(&regs[0]), Some(10.0));
+
+    set_usage(&reading, 20.0, reset);
+    w.clock.advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    lp.round(&c).await;
+    let regs = w.server.registrations.lock().unwrap().clone();
+    assert_eq!(regs.len(), 2, "{regs:?}");
+    assert_eq!(used(&regs[1]), Some(20.0));
+}
+
+/// AB-5349: a project turned off on the machine is not registered, and
+/// the budget summary does not list it among a subscription's routes.
+#[tokio::test]
+async fn a_project_turned_off_here_is_not_in_the_budget_routes() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, Some(w.clock.now() + 60 * MIN));
+    let c = cfg(&format!(
+        "{AB_BUDGET}[leads.projects.CD]\nrepo = \"/src/cd\"\n"
+    ));
+    w.pd("CD").set_disabled(Some("owner")).unwrap();
+    lp.round(&c).await;
+    let regs = w.server.registrations.lock().unwrap().clone();
+    let r = regs.last().unwrap();
+    assert_eq!(r.lead_projects, ["AB"]);
+    assert_eq!(r.budget.as_ref().unwrap().subscriptions[0].lead_projects, ["AB"]);
 }
 
 /// The budget notice's message carries the live percentage, which moves

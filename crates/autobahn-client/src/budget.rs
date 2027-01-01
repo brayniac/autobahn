@@ -320,8 +320,7 @@ impl Budget {
 
     /// [`Self::standing`] from what is cached, never reading the provider:
     /// for the budget summary of a subscription this round did not read
-    /// (AB-5349). With nothing cached it is [`Standing::Unknown`], and
-    /// [`Self::last_failure`] says [`Unread::NotRead`].
+    /// (AB-5349). With nothing cached it is [`Standing::Unknown`].
     pub(crate) async fn standing_cached(
         &self,
         name: &str,
@@ -338,14 +337,10 @@ impl Budget {
         cache.get(name).map(|c| (c.reading.clone(), c.fetched_ms))
     }
 
-    /// Why the last fetch for `name` failed, when it did; `NotRead` when
-    /// nothing has fetched it yet and nothing is cached.
-    pub(crate) fn last_failure(&self, name: &str) -> Option<Unread> {
-        if let Some(u) = self.0.failures.lock().unwrap().get(name) {
-            return Some(*u);
-        }
-        let cached = self.0.cache.lock().unwrap().contains_key(name);
-        (!cached).then_some(Unread::NotRead)
+    /// Why the last fetch for `name` failed, when it did; `None` when it
+    /// worked or nothing has fetched it yet.
+    pub(crate) fn failure(&self, name: &str) -> Option<Unread> {
+        self.0.failures.lock().unwrap().get(name).copied()
     }
 
     async fn standing_with(
@@ -960,8 +955,10 @@ pub(crate) fn output_within(
 pub use autobahn_types::budget::Unread;
 
 /// An error that carries why a usage read failed, as a fixed [`Unread`]
-/// reason (AB-5349). It prints as the error it wraps, whole, so the notice
-/// text is unchanged.
+/// reason (AB-5349). It prints as the error it wraps with its whole chain
+/// (`{:#}`): so `{e}` of a `Tagged` error prints the chain where the plain
+/// error printed only its top, and `{e:#}`, which the notices use, is
+/// unchanged.
 #[derive(Debug)]
 struct Tagged {
     why: Unread,
@@ -976,7 +973,7 @@ impl std::fmt::Display for Tagged {
 
 impl std::error::Error for Tagged {}
 
-fn tag(why: Unread, inner: anyhow::Error) -> anyhow::Error {
+pub(crate) fn tag(why: Unread, inner: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Tagged { why, inner })
 }
 
