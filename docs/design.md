@@ -2719,10 +2719,10 @@ answer would be a `claude-code` token.
 **Automatic leads.** The launch (`leads::launch`, after the reservation)
 mints a session token for the session's uuid (`AUTOBAHN_LEAD_SESSION`),
 writes it to `<state_dir>/leads/<KEY>/token`, mode 0600, and passes
-`AUTOBAHN_TOKEN_FILE=<that path>` with `-e`. It adds `AUTOBAHN_TOKEN`,
-and every worker's and role's `token_env` to the `env -u` list, and starts the tmux server with those
-names removed from its environment, so the global environment a pane
-inherits holds none. A tmux server started by an older service still has
+`AUTOBAHN_TOKEN_FILE=<that path>` with `-e`. It adds `AUTOBAHN_TOKEN`
+and every worker's and role's `token_env` to the `env -u` list, and
+starts the tmux server with those names removed from its environment, so
+the global environment a pane inherits holds none. A tmux server started by an older service still has
 them: the first launch by a new service runs `set-environment -g -u NAME`
 for each, which changes later panes only. The token is in a file rather
 than in the environment because `-e` puts a value in tmux's arguments,
@@ -2942,7 +2942,8 @@ token.
 | Work to build | Server tokens, the socket, the launch, `connect-agent`, dispatch | A `leads restart` after the env file changes |
 
 Signal-and-restart makes the revoke less manual but leaves the threat as
-it is: each print above would still have exposed a long-lived token. This design recommends session tokens and does not build
+it is: each print above would still have exposed a long-lived token.
+This design recommends session tokens and does not build
 signal-and-restart as a feature; `leads stop` is enough for the one use
 it keeps, moving running leads onto session tokens during the migration
 (step 2).
