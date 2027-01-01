@@ -62,6 +62,9 @@ The owner chose to run this before deciding on the rest of the design
   runs, typing a prompt and `/mcp reconnect probe` where a run needs them;
 - after each scenario reports, and removes, a credentials file the run
   left in the profile;
+- with the failure scenarios off (the default on macOS), answers a request
+  with no `Authorization` header 404 instead of 401, so that no OAuth
+  discovery follows ("macOS" below);
 - prints each finding as FOUND or OPEN. A finding's title is the claim;
   FOUND needs every run it rests on to have run and shown it, and OPEN
   names what is missing. With a stub `claude` that only exits 0 all five
@@ -146,6 +149,17 @@ below and in the design.
      with a good token, connected, against a server that answers 401 on
      the discovery paths and `/register` as autobahn's does. The rejected
      header left no credentials file; the failing helper did.
+   - The pane shows the reconnect's result under the command: "Reconnected
+     to probe" in three runs made for this, "Couldn't reconnect to probe"
+     in a fourth. That one took the `ps` path on the loaded host and had
+     logged no helper run 15 s after the command; a helper past the 10 s
+     limit is the likely cause, not shown.
+   - Run by the reviewer of PR #372, not by this script: `/mcp reconnect`
+     typed into an idle session with the server connected is harmless (the
+     helper ran, the server reconnected, the next call worked). Typed with
+     a tool call in flight, it ran at once, not after the turn, and the
+     call failed with "connection closed before the tool call was answered.
+     The tool may have run".
    - A helper past the 10 s limit is not killed on Linux: both helpers
      that slept 20 s ran to their end. Only the `/bin/sh` parent ends.
 4. **`${VAR}` expands.** In a user-scope entry with no helper,
@@ -184,10 +198,13 @@ updated in this change:
   watches, is disconnected for good by one call that gets a 401 while the
   file is stale: the service down or the machine asleep past the token's
   life, or a revoke before the pass that writes the new token. Section 3
-  ("An automatic lead after a 401") gives the options: the watch types
-  `/mcp reconnect autobahn` (recommended), restarts the lead, or the
-  lead's helper asks the socket first; they are in question 1 for the
-  owner. Nothing is built.
+  ("An automatic lead after a 401") gives the options: a, the watch types
+  `/mcp reconnect autobahn`, only at an idle prompt, because during a turn
+  it aborts a call in flight; b, it restarts the lead; c, the lead's
+  helper asks the socket first. Recommended: a, then b when the pane does
+  not show that the reconnect worked, and c in addition, because it
+  prevents the revocation case instead of repairing it. They are in
+  question 1 for the owner. Nothing is built.
 - The helper is not killed at 10 s on Linux; on macOS `/bin/sh` may
   replace itself with the command, so it may be. `mcp-header` bounds its
   own time either way.
@@ -207,8 +224,11 @@ Findings 4 and 5 agree with the design as written.
 ## Linux output
 
 `scripts/probe-headers-helper` on 2027-01-01 (commit 6ccc6e61), exit 0, on
-a host with a load average near 90 from other jobs. A run takes about 9
-minutes.
+a host with a load average near 90 from other jobs. A run takes 6 to 9
+minutes. The later version, with the 404 for macOS, prints the same text on
+Linux; its full run there (exit 0, 6.5 minutes) gave five FOUND, the same
+helper runs and the same nine credentials files. One thing differed: the
+helper also had `CLAUDE_CODE_PERSONS_COREDUMP_FILTER` from Claude Code.
 
 ```
 probe-headers-helper (AB-5981) on Linux 7.2.12+deb13-amd64
@@ -285,35 +305,56 @@ credentials files left in the throwaway profile (removed):
 
 ## macOS
 
-Open. A worker here runs on Linux only. On macOS the script runs by
-default only the scenarios that wrote no credentials file on Linux:
-`baseline`, `-p` in a folder not trusted, `claude` by its versions path,
-`retry-after-401`, `var-expansion`, the two interactive trust runs and the
-interactive rejected-header runs. The fail, empty and sleep scenarios
-made Claude Code write an `mcpOAuth` entry to its credential store, which
-on macOS is the keychain, so they run only with `--failures`, and finding
-3 prints `OPEN` without it. If a run still sends a request with no header
-(a helper too slow for the 10 s limit does that), the script skips every
-later scenario and says so.
+Open. A worker here runs on Linux only. The owner will run the script, so
+by default it must write nothing to the keychain.
 
-`HOME` stays in the temp dir on macOS too. With the real `HOME`, Claude
-Code could find the owner's own login in the login keychain and use it,
-and the task forbids a real login. The cost is that macOS may show a
-"Keychain Not Found" dialog; cancel it.
+The write: on a request with no `Authorization` header a 401 starts OAuth
+discovery, and Claude Code then writes an `mcpOAuth` entry to its
+credential store, which on macOS is the keychain. It sends such a request
+when the helper fails, prints nothing or passes 10 s. By default on macOS:
+
+- the fail, empty and sleep scenarios do not run, and finding 3 prints
+  `OPEN` (`--failures` runs them, and writes). What runs is what wrote no
+  credentials file on Linux: `baseline`, `-p` in a folder not trusted,
+  `claude` by its versions path, `retry-after-401`, `var-expansion`, the two
+  interactive trust runs and the interactive rejected-header runs;
+- a helper can still be too slow, so the server answers a request with no
+  header 404 instead of 401. This is what prevents the write;
+- as a second safeguard, after a scenario that sent such a request the
+  script skips every later one and says so. Alone it is not enough: it
+  acts after the scenario, when the entry is already written. The review
+  of PR #372 found that and proposed the 404.
+
+Tried on Linux with `PROBE_PLATFORM=Darwin PROBE_FORCE_PS=1` and a `ps` that
+takes 11 s, while watching the profile for `.credentials.json`: at start
+with `-p` and interactively, after a 401 with `-p`, and after a 401
+interactively with `/mcp reconnect` on top. With the 404 no file ever
+appeared, no discovery request came and the next scenario was skipped, in
+all four. With the 401 put back, all four wrote the file. This shows
+Claude Code's behaviour on Linux; that it is the same on macOS is inferred.
+
+`HOME` is in the temp dir on macOS too, to keep the owner's shell startup
+files and git settings out of the run. It is not needed to keep the
+owner's login out: with `CLAUDE_CONFIG_DIR` set, Claude Code keys its
+keychain entry to that directory
+(<https://code.claude.com/docs/en/authentication>), so the throwaway
+profile reads a different entry. macOS may show a "Keychain Not Found"
+dialog because of the temp `HOME` (not seen, inferred): choose Cancel,
+never "Reset To Defaults".
 
 The macOS half of the chain uses `ps -o ucomm=`, `ps -o args=` and `ps -o
-comm=` (the executable's path on macOS). A first version used `lsof` for
-the executable; simulated on Linux (`PROBE_PLATFORM=Darwin
-PROBE_FORCE_PS=1`) it made the helper take more than 10 s, Claude Code
-connected with no header and wrote `.credentials.json`, so `lsof` was
-dropped and the stop above added. With four `ps` calls per process the
-helper still took 6 to 10 s on this host (load average 85 to 117 from
-other jobs), and one simulated run stopped after `interactive-trusted` with
-the message above, as it should. With three `ps` calls in all (6ccc6e61) the
-simulated run gave findings 1, 2, 4 and 5 FOUND, 3 OPEN ("not run on
-macOS by default"), the rejected-header runs as on Linux, and no
-credentials file.
-It proves the scenario choice, the `ps` path's speed and output shape on
+comm=` (the executable's path on macOS). A first version used `lsof` for the
+executable; simulated on Linux (`PROBE_PLATFORM=Darwin PROBE_FORCE_PS=1`) it
+made the helper take more than 10 s, Claude Code connected with no header
+and wrote `.credentials.json`, so `lsof` was dropped and the stop above
+added (the 404 came later). With four `ps` calls per process the helper
+still took 6 to 10 s on this host (load average 85 to 117 from other jobs),
+and one simulated run stopped after `interactive-trusted` with the message
+above, as it should. With three `ps` calls in all (6ccc6e61) the simulated
+run gave findings 1, 2, 4 and 5 FOUND, 3 OPEN ("not run on macOS by
+default"), the rejected-header runs as on Linux, and no credentials file; so
+did a default simulated run of the version with the 404, in 3 minutes. It
+proves the scenario choice, the `ps` path's speed and output shape on
 Linux's `ps`, and the stop; it does not prove macOS's `ps` output, Claude
 Code's behaviour on macOS, or whether `/bin/sh` replaces itself there.
 
@@ -324,7 +365,11 @@ pointing at the real program:
 scripts/probe-headers-helper > probe-headers-helper-macos.txt 2>&1
 ```
 
-and its output goes in this section.
+It prints nothing more for about 3 minutes, longer on a busy machine. Do not
+add `--failures`. In a keychain dialog choose Cancel. To stop early, press
+Ctrl-C once and wait. Expected: findings 1, 2, 4 and 5 FOUND and 3 OPEN; a
+`SKIPPED` line means the helper was too slow. The output goes in this
+section.
 
 ## Ruled out
 
@@ -337,14 +382,19 @@ and its output goes in this section.
   tool. The Bash `sleep 3` turns replace it.
 - `lsof` for the executable on macOS: too slow for the helper's limit
   (above). Reopen if `ps -o comm=` turns out not to give the path there.
-- The real `HOME` on macOS (above). Reopen if the keychain dialog stops
-  the run and the keychain is shown to be keyed by the config directory.
+- The real `HOME` on macOS (above): it would bring in the owner's shell
+  startup files and git settings. Reopen if the keychain dialog stops the
+  run; the owner's login is not at risk, since the entry is keyed to the
+  config directory.
+- Stopping after the first header-less request as the only protection of
+  the keychain: the write comes first (above).
+- The server's view of the new token as the sign that a lead's reconnect
+  worked: the client does not see it, and the pane shows the result. Reopen
+  if Claude Code stops printing it.
 
 ## Left to do
 
 - The macOS run (above).
 - 403, as opposed to 401: the page names both; only 401 was probed.
-- Typing `/mcp reconnect autobahn` into a pane while a turn runs (the
-  design's recommended recovery for an automatic lead): not probed.
 - The owner's decision on the design (AB-4964, question 1), with this
   result, then questions 2 to 5.

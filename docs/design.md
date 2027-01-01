@@ -2930,23 +2930,37 @@ can recover it:
 
 - a. The watch types `/mcp reconnect autobahn` into the lead's pane after
   it renews a lead token that had expired, or writes a new one to its
-  file. The session keeps its context. A reconnect of a server that is
-  connected reconnects it again, so the watch need not know whether a 401
-  came. Open: what Claude Code does with a slash command typed while a
-  turn runs; a probe like AB-5981's answers it.
+  file. The session keeps its context. At an idle prompt a reconnect of a
+  connected server is harmless: the helper runs, the server reconnects and
+  the next call works (AB-5981's review), so the watch need not know
+  whether a 401 came. The watch types it only when the pane is idle at its
+  prompt, the check it already makes before `/exit` (`tmux::at_prompt`).
+  Typed during a turn, Claude Code runs it at once and aborts an autobahn
+  call in flight (AB-5981's review). Until the lead is idle its autobahn
+  HTTP calls fail. A long wait does not by itself cost the lead its
+  30-minute lease, which the stdio client's background `record_lead_usage`
+  renews every 10 minutes once the lead has called that tool, but a
+  `renew_lead` of its own fails, and a lead whose renewal fails writes its
+  handoff and stops ("Lead leases").
 - b. The watch restarts the lead: it ends the pane and relaunches, as for
   a lead that exited. The session's context is lost; the lead lease and
   the lead's handoff carry on as after a crash.
 - c. The lead's `mcp-header` asks the socket first, as an attended
-  session's does, with the file only when the service does not answer.
-  That closes the revocation window but not an outage, and the socket
-  would have to key a lead's `claude` process to the token the launch
-  minted.
+  session's does, with the file only when the service does not answer. The
+  helper run that follows the 401 then gets a good token at once, so a
+  revocation no longer disconnects the session: c prevents that case,
+  where a and b repair it. It does not help in an outage, when the service
+  is not there to answer. Its cost: the socket has to key a lead's
+  `claude` process to the token the launch minted, which is more to build
+  than a and b need.
 
-Recommended: a, with b when the reconnect does not bring the server back
-(the server sees no call with the new token within some minutes of the
-reconnect while the pane is busy). Nothing of this is built before the
-owner decides (question 1).
+Recommended: a, with b when the reconnect does not bring the server back,
+and c in addition. The watch reads the reconnect's result from the pane:
+Claude Code 2.1.358 prints "Reconnected to <name>" or "Couldn't reconnect
+to <name>" under the command (AB-5981). Without the first within a minute
+or so, the watch does b. It needs nothing from the server for this, so
+AB-5982's answer to `renew_session_token` does not change. Nothing of this
+is built before the owner decides (question 1).
 
 **The socket.** The service answers a socket request from a peer of its
 own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
@@ -3271,7 +3285,8 @@ What ends:
   request, for an attended one). An automatic lead reads its token from a
   file, so its calls fail until that pass has replaced it, and a call
   that got a 401 meanwhile leaves its `autobahn` server disconnected until
-  a reconnect (section 3, "An automatic lead after a 401").
+  a reconnect (section 3, "An automatic lead after a 401"; option c there
+  prevents this).
 - The job tokens the old role token minted, for a role token. A running
   role job's supervisor gets the new role token from the socket, as its
   job's live `owner`, and re-mints with it; its worker's MCP configuration
@@ -3378,18 +3393,39 @@ there (section 4a). AB-5987 can run at any time after acceptance.
 The lead asked the first with `ask_owner` once the design had passed
 review; the others wait until the owner accepts it.
 
-1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
-   it; run AB-5981 now and decide on the rest when its result is in
-   (recommended: the attended half depends on it); reject it, and build
-   signal-and-restart instead. With AB-5981's result in
-   (section 3: the helper can be used at user scope, a failed or rejected
-   helper run after a 401 disconnects the server until `/mcp`), the lead
-   asks again. Options: accept it, with an automatic lead recovered by a
-   reconnect the watch types, and a restart when that does not work
-   (recommended; "An automatic lead after a 401", options a and b); accept
-   it with automatic leads restarted only (b); accept it with a lead's
-   helper asking the socket first (c) as well; reject it, and build
-   signal-and-restart instead.
+1. The design: each agent session gets a short-lived token of its own, which
+   the service renews and revokes, in place of the machine's long-lived
+   token. Answered on 2027-01-01: run AB-5981 now, and decide on the rest
+   when its result is in. The result (section 3): Claude Code can get its
+   session token from a helper command, as the design needs. But when a call
+   is refused with a 401 and the helper has no good token at that moment,
+   Claude Code drops its connection to the autobahn server until someone
+   types `/mcp`. A person at an attended session can do that; an automatic
+   lead has nobody. It happens to a lead that makes a call after the service
+   was down, or the machine asleep, for more than 2 hours, or just after its
+   token was revoked. Three remedies ("An automatic lead after a 401"):
+   - a, reconnect: the service types `/mcp reconnect autobahn` into the
+     lead's pane, only when the pane is idle at its prompt, because typed
+     during a turn it aborts an autobahn call in flight. The lead keeps its
+     context; until it is idle its autobahn HTTP calls fail.
+   - b, restart: the service ends the lead and starts a new one, which
+     loses the session's context.
+   - c, prevent: the lead's helper asks the running service for the token
+     instead of reading it from a file, so a revoked token is replaced
+     before the connection drops. It does not help after an outage, and
+     the service needs extra code to match a lead's process to its token.
+
+   The lead asks the owner again. Options:
+   - accept the design with a, b when the reconnect fails, and c
+     (recommended: c prevents the revocation case instead of repairing it,
+     and a and b cover an outage);
+   - accept it with a, and b when the reconnect fails, without c: less to
+     build, and a lead whose token was revoked is repaired afterwards;
+   - accept it with b only: the simplest, and each such lead loses its
+     context;
+   - reject it, and build signal-and-restart instead: sessions keep the
+     long-lived token, and after each change of it every automatic lead is
+     stopped and relaunched ("Compared with signal-and-restart").
 2. The expiry. Options: 2 hours with renewal every 10 minutes
    (recommended: it covers a restart and a short outage, and bounds a
    token printed by a session that ended while the service was down); 8
