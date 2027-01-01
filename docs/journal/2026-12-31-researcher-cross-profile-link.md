@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 task: AB-5484
 branch: task/ab-5484
 prs: []
@@ -132,14 +132,18 @@ one answer is a label for each.
 
 ## Verification
 
-- `cargo test --locked -p researcher --lib`: 247 passed, including
-  `a_linked_pair_is_raised_on_its_holders_task` (holder by key, by a renamed
-  key through the plan, and not in another project). Added after that run:
-  `a_link_note_is_not_the_reason_of_an_answer`.
-- `cargo test --locked -p researcher --test autobahn`: 106 passed and
-  `a_run_past_its_deadline_starts_no_pair_and_exits_0` failed in the full run
-  (its 500 ms deadline passed before the first pair on a loaded machine); run
-  alone three times it passed. New or changed tests:
+- `cargo test --locked -p researcher --no-fail-fast` on Linux: every test
+  binary passed except two wall-clock tests on a machine loaded by other
+  jobs: `tests/autobahn.rs` `a_run_past_its_deadline_starts_no_pair_and_exits_0`
+  (its 500 ms deadline passed before the first pair's `posted.prepare`) and
+  `tests/write.rs` `a_serve_that_never_answers_fails_the_write_after_retry_for`
+  (took 2.9 s). Run again on a quieter machine, `--test autobahn` passed
+  twice (107 passed, 1 ignored) and the `write` test passed. `--test
+  autobahn` on `origin/main` passed too (95 passed).
+- `--lib`: 248 passed, including `a_linked_pair_is_raised_on_its_holders_task`
+  (holder by key, by a renamed key through the plan, and not in another
+  project) and `a_link_note_is_not_the_reason_of_an_answer`.
+- New or changed tests in `tests/autobahn.rs`:
   `two_profiles_flagging_one_paper_into_one_project_share_a_task`,
   `a_stronger_second_profile_raises_the_existing_task_when_it_links`,
   `two_profiles_flagging_one_paper_into_different_projects_get_two_tasks`,
@@ -153,6 +157,5 @@ one answer is a label for each.
   `a_dry_run_counts_a_link_apart_from_a_create`,
   `a_renamed_project_key_gives_one_task`, and
   `recovery_does_not_take_another_pairs_task` (rewritten: the pair whose
-  create never ran now links).
-- `tests/write.rs` `posted_link_is_written_through_serve`: see the full-crate
-  run in the handoff.
+  create never ran now links, and the other pair's stale recovery does
+  nothing). In `tests/write.rs`: `posted_link_is_written_through_serve`.
