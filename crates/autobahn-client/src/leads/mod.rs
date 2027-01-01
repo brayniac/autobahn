@@ -1248,9 +1248,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         Some(e) => format!("end at {}", rfc3339(e.at_ms)),
                         None => format!("end at {}", rfc3339(now)),
                     };
+                    // A window past chrono's range (a huge stale_demand
+                    // saturates to i64::MAX) does not end (AB-4676).
                     let expires = sorted
                         .expires_ms
-                        .map(|t| format!("; suppressed, expires at {}", rfc3339(t)))
+                        .map(|t| match chrono::DateTime::from_timestamp_millis(t) {
+                            Some(_) => format!("; suppressed, expires at {}", rfc3339(t)),
+                            None => "; suppressed, does not expire".to_string(),
+                        })
                         .unwrap_or_default();
                     did.push(format!(
                         "{k}: no launch: all {} server demand reason(s) predate the last \
@@ -1390,7 +1395,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         tracing::warn!("leads {k}: recording the reserve: {e:#}");
                     }
                 }
-            } else {
+            } else if !decide::reserve_binds(
+                &sorted,
+                launches.today(now),
+                p.max_sessions_per_day(),
+            ) {
+                // Another gate's wait (the debounce after a restart, the
+                // budget, the host gate) leaves the record, its `since` and
+                // the log counter as they are while the reserve still binds
+                // (AB-4676).
                 self.reserved.remove(k);
                 let _ = pd.set_reserve(None);
             }
@@ -1448,6 +1461,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             .find(|(_, p)| preflight::Cli::of(&p.command) == preflight::Cli::Claude)
             .map(|(k, _)| k.clone())
         else {
+            // No login is checked, so no notice of one stays: a service
+            // that registered keeps running rounds after `[leads]` goes
+            // off, and `clear_idle_notices` does not run then (AB-4676).
+            // The credentials task and its question are left as they are.
+            for kind in ["credentials", "credentials-expiring"] {
+                set_notice(&self.state_dir, "", kind, None, now);
+            }
             return Some(logins);
         };
         // Each login is named in the text (AB-3041): the subscription,
@@ -2985,7 +3005,8 @@ pub async fn run_every(
             lp.mux.bin = bin;
             lp.tmux_ok = None;
         }
-        // A config with no [leads] and nothing on record costs nothing.
+        // A config with no [leads] and nothing on record runs no round; it
+        // only clears the notices a round left.
         if cfg.leads.enabled
             || lp.registered.is_some()
             || state::project_keys(&state_dir)
