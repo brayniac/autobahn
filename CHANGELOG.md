@@ -7,6 +7,53 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: `/activity` reads as a feed (AB-4430;
+  `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
+  its age and its one-line summary, with the JSON in a closed `<details>`;
+  events group under `Today`, `Yesterday` and the date (UTC). The window is
+  offered as links, `6 h · 24 h · 3 d · 7 d · 30 d`, the current one bold.
+  `?project=KEY` narrows the feed on the server, as on `/usage`: a project
+  select, `project: KEY ✕` to clear it, and a note for an unknown or hidden
+  key, which lists no event. The recent memory activations (last 14 days)
+  are listed after the events, under `?project=KEY` only that project's;
+  they stay on `/` until the overview is slimmed. `/activity.json` gains
+  `window_links`, `project_filter`, `project_note`, `project_clear_href`,
+  `project_keys`, `memory_activations` and, per item, `at_age` and `day`.
+  `/p/KEY` lists its last 5 events (was 20) as summaries with ages, the
+  JSON in a `<details>`, and links `/activity?project=KEY`; its data gains
+  `events[].at_age` and `activity_href`.
+- autobahn-server, autobahn-client, skills (au 0.4.34): an unattended lead
+  may release, on the owner's answer or by a per-project grant (AB-5490).
+  `lead-resume/references/unattended.md` gains "Releasing": with
+  `lead.allow_release` false (the default), an owner's yes to a release
+  question on the release task, carrying the version, the commit it was
+  asked at and the content since the last tag, lets the lead carry the
+  release out by the repository's own procedure (release PR, recorded
+  review, pinned merge, tag, tag check), recording each action on the task.
+  With `allow_release` true no question is needed, except for a task that
+  names no version or that an unattended lead or a worker filed, promoted
+  or gave its version. Publishing to a registry, by command or by CI, stays
+  the owner's; a step needing a machine the lead lacks is asked for by
+  name, and holds the merge or the tag when it comes before them. An answer
+  is stale once the default branch moves past the asked commit, the version
+  changes, or an agent answered it. The release PR needs a fresh reviewer's
+  accepting review and green CI, and a release that stops half way is
+  finished or reported, never redone.
+  `update_project` takes `lead: {allow_release: bool}`, refused for a held
+  actor as `allow_merge` is; `get_project`, `list_projects` and
+  `lead_demand`'s `settings` return it, and the client parses it. An older
+  client that leaves the field out keeps the stored value; a server before
+  it sends none, which the client and the skill read as false. Migration
+  0037 adds `projects.lead_allow_release`, default 0. To go back, stop the
+  service, then run on the database as root with sqlite3 and install the
+  previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE projects DROP COLUMN lead_allow_release;
+  DELETE FROM _sqlx_migrations WHERE version = 37;
+  COMMIT;
+  ```
 - autobahn-client: the job-tree check covers what git follows from a linked
   worktree's registered git directory (AB-5865). `git::job_tree_git_dir`
   requires its `commondir` to name the shared repository and refuses a
@@ -129,6 +176,19 @@ package when that version is new.
   `--no-mcp`) pastes the doc's "What to try" section. The `research`
   skill and its reading-task template: each filed task's body has a
   `## Research` section with the doc path and the arXiv id.
+- client: a lead session whose lead lease expired before it suspended is
+  exited and reaped on the next poll, not after the idle wind-down and
+  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
+  the leads service took it for a lead that had not suspended and held
+  its slot for up to 45 minutes. Now a session that sits idle at its
+  prompt, whose lease expired with nobody holding it since, and that
+  wrote a `handoffs/lead-*` doc at or after the expiry gets `/exit`, and
+  its end is clean, dated the second after the doc; so is such a session
+  whose CLI exits with status 0 before a poll sees it idle. A session that
+  holds its lease, was taken over or wrote its only doc before the expiry
+  is still left to the idle rule, and one that claims its lease again
+  after the `/exit` is watched as a lead again. The service does not
+  renew the lease itself: the lead-usage recorder does (AB-4294).
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
@@ -163,6 +223,51 @@ package when that version is new.
   `--dry-run` counts `link` and `wait` apart from `create`, also for two new
   flags of one paper in one run (AB-5484). Pairs already posted twice are
   unchanged.
+- autobahn-server: a periodic stuck-state scan (AB-4879;
+  `docs/stuck-scan.md`). `serve` runs it every `--stuck-scan-minutes` (default
+  5; 0 turns it off) over every active project, with four detectors that read
+  tracker state only: `demand_unserved` (lead demand needed for 2 hours, filed
+  once no lead has run for 2 hours while a capable client is alive),
+  `ready_undemanded` (a ready, unheld task for 6 hours in a lead-enabled
+  project, filed while it has no demand and no lead runs), `attempt_untouched`
+  (a task's newest attempt unreviewed and untouched past the job's own events
+  for 12 hours) and `group_idle` (an open attempt group with no job running
+  and no activity for 30 minutes; a claimed slot whose task has been unheld
+  for 12 hours counts as not running). The last two are filed once no lead has
+  run for their threshold, or once they have matched for three thresholds.
+  `--stuck-threshold DETECTOR=MINUTES` overrides a threshold. A finding stays
+  open while its subject matches, whatever leads do, and clears when it does
+  not; one that matches again from a later start is cleared and filed anew
+  (`demand_unserved` only for demand that began after it was filed, so a
+  backlog finished task by task is pushed once). Each scan records one
+  `stuck_found` and one `stuck_cleared` event per project, on the project,
+  never on a task, and queues one `lead_alert` push per project for the
+  findings not pushed yet, linking to `/activity`, in the transaction that
+  marks them pushed. A project's first successful scan files what it finds
+  quietly (no push), and so does a shape seen again with the same start that
+  was pushed or quiet before (after a silence is lifted or a project merge).
+  Editing a task, or claiming and releasing it, is a new start and can be
+  pushed again. A merge carries the source's silences to the destination,
+  where they cover the whole project. A project whose detectors fail is logged
+  and counted, and the scan goes on. The scan changes no task. New MCP tools
+  `stuck_findings` (the last scan, open findings, silences; the counts over
+  every project only for an admin) and `stuck_silence` (silence one detector
+  for a project, with a reason; refused for a held actor and a job's worker),
+  the route `GET /api/stuck`, and the command `autobahn-server stuck`.
+  Migration 0036 adds `stuck_findings`, `stuck_silences`, `stuck_scans` and
+  `stuck_scanned_projects`.
+  To roll it back without restoring a backup, stop the server and run:
+
+  ```sql
+  DROP TABLE stuck_scanned_projects;
+  DROP TABLE stuck_scans;
+  DROP TABLE stuck_silences;
+  DROP INDEX stuck_findings_subject;
+  DROP INDEX stuck_findings_project;
+  DROP INDEX stuck_findings_open;
+  DROP TABLE stuck_findings;
+  DELETE FROM _sqlx_migrations WHERE version = 36;
+  ```
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
@@ -211,6 +316,39 @@ package when that version is new.
   get the same refusal and a warning whose fix starts with abandoning the
   group; a group job that cannot look up the project's repositories starts
   without the check, with a note in its `warnings`.
+- autobahn-client: on a logged-in macOS profile, automatic leads no
+  longer stop with "subscription <name>'s weekly usage could not be read:
+  the token in the credentials file <profile>/.credentials.json expired"
+  when the profile also holds a stale `.credentials.json` (AB-5862). The
+  budget read used the file whenever it existed and looked at the keychain
+  only when it did not, so an expired file hid the keychain item the CLI
+  keeps its login in, and the leads loop launched no unattended lead on
+  that subscription. Affected: 0.1.37, and earlier builds with the
+  keychain read of AB-3693 (one such client reported 0.1.36). On macOS the
+  read now takes the file and the profile's keychain item, uses the one
+  whose access token has not expired (the later expiry when both are
+  live), and when neither is live names both in the error. That error no
+  longer says an interactive session refreshes the file when a keychain
+  item exists: it says the CLI keeps its login in the item and a file it
+  no longer writes can be removed. A configured `credentials` file of
+  another name alone decides unless `keychain_service` is set, since it
+  may be another account's login. The keychain lookup runs off the async
+  runtime and is stopped after 8 seconds, so a keychain dialog holds up a
+  round of the leads loop, `leads`, `leads check` or the dispatch of a job
+  billed to a subscription by at most that per lookup; a live file then
+  still serves, with one warning in the log. A 401 and a failed lookup give
+  advice that fits the source. On macOS the launch preflight no longer blocks
+  every lead on a present file that is expired, has no token or does not parse,
+  and raises no "expires soon" owner task for one: it reports the file as not
+  checked and says it may be stale and can be removed. A Mac whose only login is
+  an expired file is therefore no longer stopped by the preflight. The budget
+  read stops it only when a `[leads]` subscription with `automatic_share` below
+  1 is set and the service holds no reading of the current weekly window;
+  otherwise the lead launches and fails to sign in, and the death backoff and
+  owner question apply. Linux reads the file alone, and its messages and
+  preflight are unchanged. `leads check`'s credentials line still reads only the
+  file, and on macOS says the keychain is not read by it; the budget line names
+  the source the token came from.
 - A role-parked task is no longer resumed or dispatched with no role after a
   later handoff (AB-4670). A handoff with no role that repeats or changes the
   park lines, written by a lead or by a worker running under its own token, no

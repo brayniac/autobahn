@@ -177,6 +177,7 @@ undo: back up the database first. Below, SOURCE is
 | `lead_leases` | OLD's rows are deleted: a merged project has no leads, and NEW keeps its own lease and last release per scope. See "Lead leases". |
 | `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
 | `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
+| `stuck_silences` | OLD's are copied to NEW, which keeps its own for a detector both silence. A silence covers the whole project, so a detector silenced in OLD is off for NEW's own tasks from then on. OLD's `stuck_findings` stay with it and are cleared by the next scan. See `docs/stuck-scan.md`. |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
@@ -187,8 +188,9 @@ docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal ent
 `memories_fts` and `attempt_memories` to memories (and attempts) by id. They
 follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `lead_leases`, `memories`,
-`workstreams`, `journal_syncs`, `journal_entries` and `project_key_aliases`
-are the only tables with a `project_id`.
+`workstreams`, `journal_syncs`, `journal_entries`, `project_key_aliases`,
+`notifications`, `lead_alerts`, `stuck_findings`, `stuck_silences` and
+`stuck_scanned_projects` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -2132,16 +2134,26 @@ The 60 s background loop deletes clients unseen for more than 30 days
 
 ### Project lead settings
 
-`update_project` takes `lead: {enabled?, requires?, allow_merge?}`; each
-field left out keeps its value. `get_project`, `update_project` and
-`list_projects` return the settings as `lead`, and `lead_demand` as
-`settings`:
+`update_project` takes `lead: {enabled?, requires?, allow_merge?,
+allow_release?}`; each field left out keeps its value. `get_project`,
+`update_project` and `list_projects` return the settings as `lead`, and
+`lead_demand` as `settings`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
+| `lead.allow_release` | false | whether an unattended lead may release (tag, publish a release, bump versions for it) by the repository's release procedure without a per-release owner question; with false it releases only on the owner's answer to a release question. A task that names no version, or that an unattended lead or a worker filed, promoted or gave its version, needs that answer with true too. Publishing to a registry, by command or by CI, stays the owner's either way (AB-5490; the lead-resume skill's `references/unattended.md`, "Releasing") |
+
+Only an actor that is not held can set the lead settings (an agent's token
+included): `update_project` refuses a held actor, and the unattended rules
+forbid a lead to change them. Merging a project into another does not copy
+them: the destination keeps its own, so tasks moved into a project with
+`allow_release` true come under its grant. A server or client that does not
+know `allow_release` reads it as false: the column defaults to 0 (migration
+0037), an update that leaves the field out keeps it, and autobahn-client and
+the skill read an absent field as false.
 
 `lead.enabled = false` is enforced in three places (AB-3708), so an old
 client against a new server and a new client against an old server both
@@ -2361,8 +2373,8 @@ question is never recorded without one. Kinds: `owner_question` (every
 question, the client's "keeps dying" question included, which is an
 ordinary owner question with `applied_by: "client"`) and `lead_alert`
 (`Service::queue_lead_alert`, for the server's own alerts such as AB-2531's
-no-capable-client alert). An `ask_owner` that returns an open question
-instead of asking again queues nothing.
+no-capable-client alert and the stuck scan's findings). An `ask_owner` that
+returns an open question instead of asking again queues nothing.
 
 Coalescing. A new `owner_question` notification is due 2 minutes after its
 first question (`COALESCE_MS`). A question asked on the same project while
@@ -2407,10 +2419,11 @@ can hold questions on several tasks of the project. `url` points at the
 question's card when the notification holds one question and at `/inbox`
 otherwise. A question's context and its options' details are never sent. A
 `lead_alert` carries `alert` (the text) instead of `questions`, `url`
-`/inbox`, and `task` and `title` when the alert names a task. `minimal`
-sends only `kind`, `project`, `task` and `url`. The row stores the full
-payload with paths; `--public-url` and `--notify-payload` apply when it is
-delivered.
+`/inbox` (`/activity` for the stuck scan's pushes, whose findings are
+listed there; `docs/stuck-scan.md`), and `task` and `title` when the alert names
+a task. `minimal` sends only `kind`, `project`, `task` and `url`. The row stores
+the full payload with paths; `--public-url` and `--notify-payload` apply when it
+is delivered.
 
 Retries and states. A row is `pending` until delivered. A failed attempt is
 retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
@@ -2708,8 +2721,12 @@ a lead lease.
   A service down for longer fails its sessions' calls with 401 until it
   runs again; then an attended session's next request to the socket, or
   the first pass for an automatic lead's token file, renews the token or
-  replaces it. A longer expiry lengthens the life of a token printed by a
-  session that ended while the service was down.
+  replaces it. An attended session makes that request only if no helper
+  run failed or returned a rejected token meanwhile: after a 401 either
+  leaves the server disconnected until `/mcp` (section 3, AB-5981). An
+  automatic lead has nobody to type `/mcp`; section 3 says when that
+  happens to it and what recovers it. A longer expiry lengthens the life
+  of a token printed by a session that ended while the service was down.
 - An expired token that is not revoked can be renewed:
   `renew_session_token` takes it as it takes a live one. After a sleep or
   an outage of more than 2 hours the service's next pass renews the tokens
@@ -2822,40 +2839,151 @@ authentication"), read on 2027-01-01:
   needing authentication in `/mcp`. So an attended session whose token
   expired or was revoked gets a good one at its next call, with no `/mcp`
   by hand, as long as the service and the server answer: the socket renews
-  or replaces the token before it returns it (below).
+  or replaces the token before it returns it (below). AB-5981 saw this
+  with a 401.
+- A helper that fails and a header the server rejects are not the same
+  to Claude Code (AB-5981, Claude Code 2.1.358 on Linux):
+  - At session start, a helper that exits non-zero, prints nothing or runs
+    past 10 s makes Claude Code connect with no `Authorization` header and
+    run OAuth discovery against the server (the
+    `/.well-known/oauth-protected-resource`, `oauth-authorization-server`
+    and `openid-configuration` paths, then a POST to `/register`); the
+    server is failed and the helper is not run again (40 s in the probe,
+    75 s in the review), so the server stays failed until `/mcp`. Claude
+    Code also writes an `mcpOAuth` entry for the server to its credential
+    store.
+  - At session start, a header the server rejects makes Claude Code run
+    the helper again, three times at growing intervals (the MCP page,
+    "Failed first connections"; AB-5981 saw the last re-run start 8 to 13
+    s after the first with a fast helper, later with a slow one), and the
+    session connects by itself once a run returns a good token. No
+    discovery is made and nothing is written. When every run is rejected
+    the helper is not run again in the next 60 s, and the server stays
+    failed until `/mcp`.
+  - After a 401 from a tool call, the helper's re-run decides: a good
+    token and the call is retried and succeeds (the page); a failure, no
+    output, a run past 10 s or a header the server rejects again, and the
+    call returns an error that says to run `/mcp`. The server is then
+    disconnected: later calls fail at once ("is not connected") with no
+    helper run (none in the 25 s AB-5981 watched).
+  - `/mcp reconnect <name>` runs the helper again and, with a good token,
+    connects. AB-5981 probed it against a server that answers 401 on the
+    discovery paths and `/register`, as the autobahn server does (its
+    fallback sits inside the authentication layer,
+    `crates/autobahn-server/src/api.rs:130-143`).
+
+  So `mcp-header` always prints an `Authorization` header and exits 0:
+  the token the socket returns, which is the stored one when the server
+  does not answer (below), or a placeholder the server rejects when the
+  service does not answer or refuses the peer. At session start that
+  keeps the server in Claude Code's retries, so a session started while
+  the service restarts connects if the service answers within about 10 s;
+  a failure would need `/mcp` at once. After a 401 neither helps: a
+  session whose helper cannot get a good token at that moment is
+  disconnected until `/mcp`.
+  For an attended session the user sees the error and types `/mcp`.
 - It runs the command "in a shell and gives up on it after 10 seconds".
-  The helper's parent is that shell, whose parent is `claude`; the session
-  lookup below skips shells. `mcp-header` makes one call to the service,
-  which makes at most two to the server (a renewal, then a mint if the
-  token was revoked), each bounded so that the helper answers inside 10 s.
+  The shell is `/bin/sh` (with `SHELL=/bin/bash` too), whose parent is
+  `claude`; the session lookup below skips shells. AB-5981 found, on
+  Linux, process name `claude`, `argv[0]` ending in `claude`, and the
+  executable `versions/2.1.358`. On Linux `/bin/sh` (dash) stays the
+  helper's parent, and at the limit the shell ends while the helper runs
+  on to its end (AB-5981). On macOS, where `/bin/sh` may replace itself
+  with a single command, the helper may be the process that is killed;
+  this is not probed. Either way `mcp-header` bounds itself: one call to
+  the service, which makes at most two to the server (a renewal, then a
+  mint if the token was revoked), each bounded so that the helper answers
+  and exits inside 10 s.
 - It sets `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
   for the helper; for a user-scope server the working directory is the
   configuration directory. Variables whose name looks like a credential
   (with `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH` in it) are removed
   from the helper's environment for project `.mcp.json` and plugin
-  servers, not at user scope. The page does not say that the helper
-  inherits the rest of the session's environment; an automatic lead's
-  helper needs `AUTOBAHN_TOKEN_FILE` from it, so AB-5981 checks that.
+  servers, not at user scope. The helper inherits the rest of the
+  session's environment (AB-5981): `AUTOBAHN_TOKEN_FILE`, so an automatic
+  lead's helper finds its file, and `AUTOBAHN_TOKEN` too, so a session
+  started from a shell that exports it gets the long-lived token from
+  `mcp-header` by the token order above.
 - The trust dialog gates the helper of a project or local-scope server
-  only; the page names no rule for user scope.
+  only. A user-scope helper has no prompt of its own, with `-p` or
+  interactively (AB-5981). Interactively, in a folder not yet trusted, it
+  runs only after the folder trust dialog is answered yes; `claude -p` in
+  such a folder shows no dialog and runs it at once.
 - `${VAR}` in a remote server's `headers` is expanded, except for known
   credentials such as `ANTHROPIC_AUTH_TOKEN`, which read as empty; the
-  page says a name outside that set "expands as written". So a wrapper,
+  page says a name outside that set "expands as written", and AB-5981
+  found that `${AUTOBAHN_SESSION_TOKEN}` expands in a user-scope entry,
+  although the name contains `TOKEN`. So a wrapper,
   `autobahn-client session -- claude ...`, which starts `claude` with a
   session token in a variable of its own name, is the fallback if the
-  helper cannot be used. AB-5981 checks it in a user-scope entry. It is
-  second choice: a variable cannot change while the session runs, so a
-  session whose token was revoked has to be restarted, and the wrapper,
-  started from a shell, would need its own rule on the socket.
+  helper cannot be used. It is second choice: a variable cannot change
+  while the session runs, so a session whose token was revoked has to be
+  restarted, and the wrapper, started from a shell, would need its own
+  rule on the socket.
 
-AB-5981 checks, with the Claude Code in use on Linux and macOS, what the
-page leaves open: that a user-scope entry runs the helper without a trust
-prompt, the process chain from the helper to `claude` and the names in it,
-what a session does when the helper fails or the socket is down, whether
-the helper sees `AUTOBAHN_TOKEN_FILE`, and whether `${VAR}` with a name of
-our own expands in a user-scope entry's `headers`. If neither can be used,
-the HTTP entry of an attended profile keeps a long-lived token and the
-owner decides whether that is enough.
+AB-5981 checked, with Claude Code 2.1.358 on Linux, what the page leaves
+open (`scripts/probe-headers-helper`;
+`docs/journal/2027-01-01-headers-helper-probe.md`): the helper can be used
+at user scope, with the limits above; the fallback works too. The macOS
+run is open. If neither could be used, the HTTP entry of an attended
+profile would keep a long-lived token and the owner would decide whether
+that is enough.
+
+**An automatic lead after a 401.** An automatic lead's helper reads its
+token file, and nobody is at the pane to type `/mcp`. One tool call that
+gets a 401 while the file holds a token the server refuses disconnects the
+session's `autobahn` HTTP server for the rest of the session (above); its
+stdio `autobahn-client` re-reads the file on each 401 and recovers by
+itself. That happens when:
+
+- the service is down, or the machine asleep, past the token's 2 hour
+  life, and the lead makes a call before the service's first pass renews
+  the token. The renewal keeps the token's value, but the session stays
+  disconnected;
+- the owner revokes the lead's token, by id or with its parent in a
+  compromise rotation (`--with-children`, "Revoking a compromised
+  token"), and the lead makes a call before the pass that writes the new
+  token to its file, up to about 11 minutes.
+
+The session process lives on, so the service's watch still sees it. What
+can recover it:
+
+- a. The watch types `/mcp reconnect autobahn` into the lead's pane after
+  it renews a lead token that had expired, or writes a new one to its
+  file. The session keeps its context. At an idle prompt a reconnect of a
+  connected server is harmless: the helper runs, the server reconnects and
+  the next call works (AB-5981's review), so the watch need not know
+  whether a 401 came. The watch types it only when the pane is idle at its
+  prompt, the check it already makes before `/exit`: `tmux::at_prompt` and
+  a screen unchanged for `idle_check_ms` (30 s).
+  Typed during a turn, Claude Code runs it at once and aborts an autobahn
+  call in flight (AB-5981's review). Not tested: a reconnect at an idle
+  prompt while a background subagent has an autobahn call in flight, which
+  may abort that call; the task that builds this (AB-5984) tests it first.
+  Until the lead is idle its autobahn HTTP calls fail. A long wait does not by
+  itself cost the lead its 30-minute lease, which the stdio client's
+  background `record_lead_usage` renews every 10 minutes once the lead has
+  called that tool, but a `renew_lead` of its own fails, and a lead whose
+  renewal fails writes its handoff and stops ("Lead leases").
+- b. The watch restarts the lead: it ends the pane and relaunches, as for
+  a lead that exited. The session's context is lost; the lead lease and
+  the lead's handoff carry on as after a crash.
+- c. The lead's `mcp-header` asks the socket first, as an attended
+  session's does, with the file only when the service does not answer. The
+  helper run that follows the 401 then gets a good token at once, so a
+  revocation no longer disconnects the session: c prevents that case,
+  where a and b repair it. It does not help in an outage, when the service
+  is not there to answer. Its cost: the socket has to key a lead's
+  `claude` process to the token the launch minted, which is more to build
+  than a and b need.
+
+Recommended: a, with b when the reconnect does not bring the server back,
+and c in addition. The watch reads the reconnect's result from the pane:
+Claude Code 2.1.358 prints "Reconnected to <name>" or "Couldn't reconnect
+to <name>" under the command (AB-5981). Without the first within a minute
+or so, the watch does b. It needs nothing from the server for this, so
+AB-5982's answer to `renew_session_token` does not change. Nothing of this
+is built before the owner decides (question 1).
 
 **The socket.** The service answers a socket request from a peer of its
 own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
@@ -2869,7 +2997,11 @@ a token it refuses, and says why, when:
   element) of a `[leads.projects.<KEY>].command` in client.toml. It
   compares the process name or the file name of `argv[0]`, not the
   executable's file name, which for an installed `claude` can be its
-  version number. An MCP server left running after its CLI exited has
+  version number. A `claude` started by its versions path
+  (`~/.local/share/claude/versions/2.1.358`) has the version number as
+  its process name and `argv[0]` too, and is refused (AB-5981); the
+  installer's `claude` link, which `PATH` finds, gives `claude`. An MCP
+  server left running after its CLI exited has
   init, `systemd` or `launchd` as its nearest such ancestor, and
   `mcp-header` run in a plain terminal has the terminal or `sshd`; without
   this rule each would get a token the service renews for as long as that
@@ -3174,8 +3306,10 @@ What ends:
   session, and the session gets it at its next 401 (the token file for an
   automatic lead; the helper's re-run, or the stdio client's socket
   request, for an attended one). An automatic lead reads its token from a
-  file, so its calls fail until that pass has replaced it, and its
-  `autobahn` server may then need a reconnect in `/mcp`.
+  file, so its calls fail until that pass has replaced it, and a call
+  that got a 401 meanwhile leaves its `autobahn` server disconnected until
+  a reconnect (section 3, "An automatic lead after a 401"; option c there
+  prevents this).
 - The job tokens the old role token minted, for a role token. A running
   role job's supervisor gets the new role token from the socket, as its
   job's live `owner`, and re-mints with it; its worker's MCP configuration
@@ -3192,8 +3326,8 @@ A session token that was printed, with its parent safe, is revoked by id
 alone (`token-revoke --id <session token id>`); the service mints that
 session a new one, at an attended session's next request to the socket and
 otherwise at the token's next renewal, up to about 11 minutes later, and
-nothing else changes. Until then an automatic lead's calls fail, and it
-may need the same reconnect.
+nothing else changes. Until then an automatic lead's calls fail, and one
+that got a 401 needs the same reconnect.
 
 ### Compared with signal-and-restart
 
@@ -3282,10 +3416,39 @@ there (section 4a). AB-5987 can run at any time after acceptance.
 The lead asked the first with `ask_owner` once the design had passed
 review; the others wait until the owner accepts it.
 
-1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
-   it; run AB-5981 now and decide on the rest when its result is in
-   (recommended: the attended half depends on it); reject it, and build
-   signal-and-restart instead.
+1. The design: each agent session gets a short-lived token of its own, which
+   the service renews and revokes, in place of the machine's long-lived
+   token. Answered on 2027-01-01: run AB-5981 now, and decide on the rest
+   when its result is in. The result (section 3): Claude Code can get its
+   session token from a helper command, as the design needs. But when a call
+   is refused with a 401 and the helper has no good token at that moment,
+   Claude Code drops its connection to the autobahn server until someone
+   types `/mcp`. A person at an attended session can do that; an automatic
+   lead has nobody. It happens to a lead that makes a call after the service
+   was down, or the machine asleep, for more than 2 hours, or just after its
+   token was revoked. Three remedies ("An automatic lead after a 401"):
+   - a, reconnect: the service types `/mcp reconnect autobahn` into the
+     lead's pane, only when the pane is idle at its prompt, because typed
+     during a turn it aborts an autobahn call in flight. The lead keeps its
+     context; until it is idle its autobahn HTTP calls fail.
+   - b, restart: the service ends the lead and starts a new one, which
+     loses the session's context.
+   - c, prevent: the lead's helper asks the running service for the token
+     instead of reading it from a file, so a revoked token is replaced
+     before the connection drops. It does not help after an outage, and
+     the service needs extra code to match a lead's process to its token.
+
+   The lead asks the owner again. Options:
+   - accept the design with a, b when the reconnect fails, and c
+     (recommended: c prevents the revocation case instead of repairing it,
+     and a and b cover an outage);
+   - accept it with a, and b when the reconnect fails, without c: less to
+     build, and a lead whose token was revoked is repaired afterwards;
+   - accept it with b only: the simplest, and each such lead loses its
+     context;
+   - reject it, and build signal-and-restart instead: sessions keep the
+     long-lived token, and after each change of it every automatic lead is
+     stopped and relaunched ("Compared with signal-and-restart").
 2. The expiry. Options: 2 hours with renewal every 10 minutes
    (recommended: it covers a restart and a short outage, and bounds a
    token printed by a session that ended while the service was down); 8
@@ -10411,6 +10574,16 @@ Watching a running session, every round:
   of a session never idle counts from the nudge; a `list_docs` that keeps
   failing ends the session at that deadline, the reason saying the check
   failed;
+- a converted session whose lease expired without a release (`last_end`
+  is an expiry of this session and nobody holds the lease, so its own
+  `release_lead` was refused) and that sits idle at its prompt with a
+  `handoffs/lead-*` doc version written at or after the expiry gets
+  `/exit` typed into it on that poll, and is followed like a released one
+  from there (AB-4334). It is not exited on a doc while it holds its lease
+  (a lead waiting on a background subagent sits at its prompt too), after
+  another session took the lease over (that session writes lead docs
+  too), or on a doc from before the expiry. If it claims its lease again
+  after the `/exit`, it is watched as a lead again;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -10423,17 +10596,19 @@ An ended session (pane dead, session gone, or killed) has its scrollback
 saved to `<state_dir>/leads/<KEY>/<start>-<uuid>.log` (the last 16 MiB;
 removed by the job-directory sweep after `[gc] job_dir_retention_days`) and
 is classified from `lead_demand`: **clean** when its exit status was 0 (or
-it was killed), `last_release` names the session at or after its start
-with a handoff path — or, when the release named none, a
-`handoffs/lead-*` doc version was written during the session (AB-3818; a
-repeated `release_lead` keeps the stored release, so the doc is the
-ground truth for a lead that suspended only when nudged) — `last_end` is
-that release, and `lead_usage_mark` has
-a mark for the session; else **died**. Without the server's answer the
+it was killed), `lead_usage_mark` has a mark for it, and either it
+released its lease with a suspend doc (`last_end` is its release, and
+`last_release` names the session at or after its start with a handoff
+path, or, when the release named none, a `handoffs/lead-*` doc version
+was written during the session: AB-3818; a repeated `release_lead` keeps
+the stored release, so the doc is the ground truth for a lead that
+suspended only when nudged) or it wrote its doc after its lease expired
+(AB-4334); else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later
-(`min_gap_minutes` counts from the session's last act); the end records
+when the doc was found by `list_docs` and written later, or for a session
+with no release of its own (`min_gap_minutes` counts from the session's
+last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for a `ready_dispatch` for a task the session was launched for,
 which it compares with the end: the doc's listing of such a task again
@@ -10517,7 +10692,9 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   (below). A key that is not a boolean fails the preflight and nothing is
   written.
 - Credentials. The file the budget reads (the lead subscription's
-  `credentials`, else `<config dir>/.credentials.json`), of which only
+  `credentials`, else `<config dir>/.credentials.json`); on macOS the
+  budget reads the keychain item too, which this check does not (below).
+  Of the file only
   `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
   two tokens are present are parsed; the tokens are never held as strings
   and a parse error's text is not reported, since it can quote the file.
@@ -10541,7 +10718,17 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   to done (`update_task`).
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
-  checked" and blocks nothing.
+  checked" and blocks nothing. On macOS a present file that would fail or
+  warn (expired, no token, not parsable, within the warning) is "not
+  checked" too, and raises no owner task, since it may be a stale copy
+  beside the keychain item the CLI uses (AB-5862); its line says so and
+  that the file can then be removed. So a Mac whose only login is an expired
+  file is no longer stopped by the preflight. The budget read stops it only when
+  a `[leads]` subscription with `automatic_share` below 1 is set and the service
+  holds no reading of the current weekly window; otherwise the lead launches and
+  fails to sign in, and the death backoff and owner question apply. Every line
+  about a present file on macOS says the keychain is not read; the budget line
+  names the source the budget read used.
 - Lead tools (AB-4113, AB-4148, AB-5290). A lead claims its lease with
   the MCP servers `autobahn` and `autobahn-client` and works from the
   skills plugin; a profile without them starts a lead that cannot claim,
@@ -10734,10 +10921,20 @@ example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
 with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
-login in the login keychain and writes no file (AB-3693); when the file
-does not exist there, the token is read with `/usr/bin/security
-find-generic-password -s <service> -w`, whose output is used only as the
-request's bearer token and never logged. The service is `Claude
+login in the login keychain and writes no file (AB-3693); the token is
+read with `/usr/bin/security find-generic-password -s <service> -w`, whose
+output is used only as the request's bearer token and never logged. A
+profile may hold a stale `.credentials.json` beside the item (AB-5862), so
+on macOS the item is read when the file does not exist and also beside a
+file named `.credentials.json` (or any file when `keychain_service` is
+set), and the one with an unexpired access token is used, the later expiry
+when both have one, a tie to the item. A configured file of another name
+may be another account's login and alone decides. The lookup runs off the
+async runtime and is stopped after 8 seconds (`budget::KEYCHAIN_TIMEOUT`),
+so a keychain dialog holds up the read by at most that, and with it the
+leads round, `leads`, `leads check` or dispatch that waits for it; a failed
+lookup beside a live file leaves the file serving, with one warning in the
+log. The service is `Claude
 Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
@@ -17669,6 +17866,7 @@ a copy of a live database rather than the live file.
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+| `stuck_findings`, `stuck_silence` | The server's stuck-state scan: the last scan, open findings and silenced detectors; silence a detector for a project. See `docs/stuck-scan.md`. |
 | `search_papers` | Full-text search of the researcher's arXiv corpus (titles and abstracts): ranked hits with id, title, abstract snippet, categories, submission time and arxiv.org link. `k` 1 to 25 (default 10), `category`, `since`. See "Paper corpus tools". |
 | `get_paper` | A paper's extracted text from the researcher, mirrored and extracted on first demand, in parts of at most 50,000 characters (`max_chars`, default 20,000) from `offset`, with `next_offset` for the next part. See "Paper corpus tools". |
 

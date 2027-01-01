@@ -500,12 +500,25 @@ pub(super) struct LeadsClientProject {
 }
 
 /// `/activity` and `/activity.json`: the catch-up feed for the last `hours`,
-/// newest first, over every project the UI shows.
+/// newest first, over every project the UI shows or the one `?project=`
+/// names, then the recent memory activations.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ActivityData {
     /// The window, after `?hours=` is defaulted and clamped.
     pub hours: i64,
+    /// The offered windows, keeping a known `?project=`.
+    pub window_links: Vec<WindowLink>,
+    /// `?project=` as shown: the project's current key, or the value as given
+    /// when no visible project has it. `None` without `?project=`.
+    pub project_filter: Option<String>,
+    /// Set when `?project=` names no visible project; the page then lists no
+    /// event.
+    pub project_note: Option<String>,
+    /// The page without `?project=`, keeping the window.
+    pub project_clear_href: String,
+    /// Every visible project's key, for the filter form's select.
+    pub project_keys: Vec<String>,
     /// Older events in the window were dropped to keep the newest `limit`.
     pub dropped_older: bool,
     /// The read stopped before the end of the window: the time of the last
@@ -516,6 +529,21 @@ pub(super) struct ActivityData {
     /// The most events the page lists.
     pub limit: usize,
     pub items: Vec<ActivityItem>,
+    /// Recent activations of `owner` and `user`-scoped memories (last 14
+    /// days), newest first, as on `/`; under `?project=`, only those of
+    /// that project's scope.
+    pub memory_activations: Vec<MemoryActivationRow>,
+}
+
+/// One of the window links of `/activity`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct WindowLink {
+    pub hours: i64,
+    /// `6 h`, `24 h`, `3 d`, `7 d` or `30 d`.
+    pub label: String,
+    pub href: String,
+    pub current: bool,
 }
 
 /// One event of the activity feed.
@@ -524,6 +552,11 @@ pub(super) struct ActivityData {
 pub(super) struct ActivityItem {
     /// Event time, formatted by `ts::fmt` (UTC).
     pub at: String,
+    /// `rel_age` of `at`.
+    pub at_age: String,
+    /// The UTC day heading the event goes under: `Today`, `Yesterday` or
+    /// the date, `YYYY-MM-DD`.
+    pub day: String,
     /// The actor, or `server` when the event has none.
     pub actor: String,
     pub kind: String,
@@ -583,7 +616,8 @@ pub(super) struct OverviewData {
     pub memory_activations: Vec<MemoryActivationRow>,
 }
 
-/// One recent activation of an `owner` or `user`-scoped memory on `/`, shown
+/// One recent activation of an `owner` or `user`-scoped memory on `/` and
+/// `/activity`, shown
 /// for 14 days (docs/memory.md Section 3). `description` is always `None` for
 /// `user`-scoped activations.
 #[derive(Serialize)]
@@ -730,7 +764,10 @@ pub(super) struct ProjectData {
     /// board, with `view=board` when neither of the last two is set. The
     /// page shows them beside the done count.
     pub period_links: Vec<PeriodLink>,
+    /// The project's last 5 events, newest first.
     pub events: Vec<EventRow>,
+    /// `/activity?project=KEY`, the project's full feed.
+    pub activity_href: String,
     pub docs: Vec<DocRow>,
     /// The project's lead status, as on /leads.
     pub lead: LeadRow,
@@ -903,6 +940,8 @@ pub(super) struct WsRow {
 pub(super) struct EventRow {
     /// Event time, formatted by `ts::fmt` (UTC).
     pub at: String,
+    /// `rel_age` of `at`.
+    pub at_age: String,
     /// The actor, or `server` when the event has none.
     pub actor: String,
     pub kind: String,
@@ -1512,6 +1551,7 @@ mod tests {
             LeadsClientProject::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
+            WindowLink::decl(&cfg),
             AboutData::decl(&cfg),
             DocData::decl(&cfg),
             UsageTotals::decl(&cfg),

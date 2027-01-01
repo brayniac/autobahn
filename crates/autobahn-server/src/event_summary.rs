@@ -177,6 +177,23 @@ pub fn event_summary(kind: &str, data: &Value) -> String {
             Some(r) => format!("lead alert cleared: {r}"),
             None => "lead alert cleared".into(),
         },
+        "stuck_found" => match d.text("text") {
+            Some(t) => format!("stuck: filed {t}"),
+            None => "stuck: filed".into(),
+        },
+        "stuck_cleared" => match d.text("text") {
+            Some(t) => format!("stuck: cleared {t}"),
+            None => "stuck: cleared".into(),
+        },
+        "stuck_silenced" => match (d.str("detector"), d.text("reason")) {
+            (Some(det), Some(r)) => format!("stuck detector {det} silenced: {r}"),
+            (Some(det), None) => format!("stuck detector {det} silenced"),
+            _ => "stuck detector silenced".into(),
+        },
+        "stuck_unsilenced" => match d.str("detector") {
+            Some(det) => format!("stuck detector {det} unsilenced"),
+            None => "stuck detector unsilenced".into(),
+        },
         "owner_question_asked" => {
             let mut s = format!("{} asked", question(d));
             let mut extra = Vec::new();
@@ -741,6 +758,26 @@ mod tests {
                 "lead alert cleared: client back",
             ),
             (
+                "stuck_found",
+                json!({ "action": "filed", "count": 1, "text": "group_idle: idle", "findings": [] }),
+                "stuck: filed group_idle: idle",
+            ),
+            (
+                "stuck_cleared",
+                json!({ "action": "cleared", "count": 2, "text": "2 (2 group_idle), resolved: g1, g2", "findings": [] }),
+                "stuck: cleared 2 (2 group_idle), resolved: g1, g2",
+            ),
+            (
+                "stuck_silenced",
+                json!({ "detector": "ready_undemanded", "reason": "parked" }),
+                "stuck detector ready_undemanded silenced: parked",
+            ),
+            (
+                "stuck_unsilenced",
+                json!({ "detector": "ready_undemanded", "reason": null }),
+                "stuck detector ready_undemanded unsilenced",
+            ),
+            (
                 "owner_question_asked",
                 json!({ "question": "AB-12#q1", "kind": "choice", "options": ["keep", "drop"], "recommendation": "keep" }),
                 "question #q1 asked (2 options, recommends keep)",
@@ -875,8 +912,8 @@ mod tests {
             })
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        // 47 recorded kinds and the fallback.
-        assert_eq!(cases.len(), 48);
+        // 51 recorded kinds and the fallback.
+        assert_eq!(cases.len(), 52);
     }
 
     /// A selection of none does not read as a selection.

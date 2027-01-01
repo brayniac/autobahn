@@ -1161,6 +1161,166 @@ async fn activity_hours_bound_the_window() {
     assert_eq!(n(&v), 0, "{v}");
 }
 
+/// Every event gets an age and a day heading; the fixture's events are
+/// all recorded now, so under `Today`.
+#[tokio::test]
+async fn activity_items_carry_an_age_and_a_day() {
+    let w = world(&["SECRET"]).await;
+    let data = json(&w, "/activity.json").await;
+    let items = activity_items(&data);
+    assert!(!items.is_empty(), "{data}");
+    for i in items {
+        assert_eq!(i["day"], "Today", "{i}");
+        let age = i["at_age"].as_str().unwrap();
+        assert!(age == "just now" || age.ends_with(" ago"), "{i}");
+        // `at` stays the instant, for the element's datetime.
+        assert!(i["at"].as_str().unwrap().ends_with('Z'), "{i}");
+    }
+}
+
+/// `?hours=` is offered as five links, the current one marked, each
+/// keeping a known `?project=`.
+#[tokio::test]
+async fn activity_offers_window_links() {
+    let w = world(&["SECRET"]).await;
+    let links = |v: &serde_json::Value| -> Vec<(String, String, bool)> {
+        v["window_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["label"].as_str().unwrap().to_string(),
+                    l["href"].as_str().unwrap().to_string(),
+                    l["current"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let all = json(&w, "/activity.json").await;
+    let want = [
+        ("6 h", "/activity?hours=6", false),
+        ("24 h", "/activity?hours=24", true),
+        ("3 d", "/activity?hours=72", false),
+        ("7 d", "/activity?hours=168", false),
+        ("30 d", "/activity?hours=720", false),
+    ];
+    let want: Vec<(String, String, bool)> = want
+        .iter()
+        .map(|(l, h, c)| (l.to_string(), h.to_string(), *c))
+        .collect();
+    assert_eq!(links(&all), want);
+    let web = json(&w, "/activity.json?project=WEB&hours=72").await;
+    let got = links(&web);
+    assert_eq!(got[0].1, "/activity?project=WEB&hours=6");
+    assert!(got[2].2, "{got:?}");
+    assert_eq!(got.iter().filter(|l| l.2).count(), 1);
+    // A window that is not offered marks none.
+    let odd = json(&w, "/activity.json?hours=5").await;
+    assert!(links(&odd).iter().all(|l| !l.2));
+}
+
+/// `?project=KEY` narrows the feed on the server, in any case; the select
+/// still offers every visible project.
+#[tokio::test]
+async fn activity_filters_on_project() {
+    let w = world(&["SECRET"]).await;
+    let all = json(&w, "/activity.json?hours=48").await;
+    assert!(all["project_filter"].is_null(), "{all}");
+    assert!(all["project_note"].is_null(), "{all}");
+    assert_eq!(all["project_keys"], serde_json::json!(["OPS", "WEB"]));
+    assert_eq!(all["project_clear_href"], "/activity?hours=48");
+    let projects = |v: &serde_json::Value| -> std::collections::HashSet<String> {
+        activity_items(v)
+            .iter()
+            .filter_map(|i| i["project"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert!(projects(&all).contains("OPS"), "{all}");
+    assert!(projects(&all).contains("WEB"), "{all}");
+    let web = json_and_shell(
+        &w,
+        "/activity?project=web&hours=48",
+        "/activity.json?project=web&hours=48",
+    )
+    .await;
+    assert_eq!(web["project_filter"], "WEB", "{web}");
+    assert!(web["project_note"].is_null(), "{web}");
+    assert_eq!(web["project_clear_href"], "/activity?hours=48");
+    assert_eq!(web["project_keys"], all["project_keys"]);
+    assert!(!activity_items(&web).is_empty(), "{web}");
+    assert_eq!(
+        projects(&web),
+        std::collections::HashSet::from(["WEB".to_string()]),
+        "{web}"
+    );
+    // An empty value is no filter.
+    let empty = json(&w, "/activity.json?project=&hours=48").await;
+    assert!(empty["project_filter"].is_null(), "{empty}");
+    assert_eq!(empty["items"], all["items"]);
+}
+
+/// An unknown or hidden `?project=` gets a note naming what was asked and
+/// lists no event; a hidden one reads like an unknown one.
+#[tokio::test]
+async fn activity_notes_an_unknown_project() {
+    let w = world(&["SECRET"]).await;
+    for (q, given) in [("NOPES", "NOPES"), ("SECRET", "SECRET"), ("a%20b", "a b")] {
+        let path = format!("/activity?project={q}");
+        let v = json_and_shell(&w, &path, &format!("/activity.json?project={q}")).await;
+        assert_eq!(v["project_filter"], given, "{v}");
+        assert_eq!(
+            v["project_note"],
+            format!("no project with key {given:?}"),
+            "{v}"
+        );
+        assert!(activity_items(&v).is_empty(), "{v}");
+        assert!(
+            v["memory_activations"].as_array().unwrap().is_empty(),
+            "{v}"
+        );
+        // The links do not keep a key that names nothing.
+        assert_eq!(v["window_links"][0]["href"], "/activity?hours=6");
+        assert_eq!(v["project_clear_href"], "/activity?hours=24");
+        // The page echoes the key as given, and nothing of the project.
+        let body = page(&w, &path).await;
+        for s in [
+            "Hush",
+            "hidden-task-title",
+            "hidden-proposed",
+            "hidden-doc-title",
+        ] {
+            assert!(!body.contains(s), "{path} shows {s}: {body}");
+        }
+    }
+}
+
+/// The project page lists its last 5 events, with ages, and links the
+/// project's full feed.
+#[tokio::test]
+async fn project_page_lists_the_last_five_events() {
+    let w = world(&["SECRET"]).await;
+    // A minute ahead, so they are the project's newest.
+    bulk_events_in(&w, "WEB", 8, -60_000).await;
+    let project = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    let events = project["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5, "{project}");
+    for e in events {
+        assert!(!e["at_age"].as_str().unwrap().is_empty(), "{e}");
+    }
+    assert_eq!(project["activity_href"], "/activity?project=WEB");
+    // They are the newest five of the project's feed.
+    let feed = json(&w, "/activity.json?project=WEB").await;
+    let newest: Vec<&serde_json::Value> = activity_items(&feed)
+        .iter()
+        .take(5)
+        .map(|i| &i["data"])
+        .collect();
+    let shown: Vec<&serde_json::Value> = events.iter().map(|e| &e["data"]).collect();
+    assert_eq!(shown[0], "{\"bulk\":8}", "{project}");
+    assert_eq!(shown, newest, "{project}");
+}
+
 #[tokio::test]
 async fn activity_reads_no_catch_up_mark() {
     // The page passes an explicit window: a viewer actor that is not in the
@@ -5376,9 +5536,29 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
         assert!(!body.contains("Hidden SECRET owner rule"), "{body}");
     }
 
+    // `/activity` lists the same activations; under `?project=WEB`, only
+    // WEB's, and under an unknown key, none.
+    let act = json(&w, "/activity.json").await;
+    assert_eq!(act["memory_activations"], ov["memory_activations"]);
+    let web = json(&w, "/activity.json?project=WEB").await;
+    let web_acts = web["memory_activations"].as_array().unwrap();
+    assert_eq!(web_acts.len(), 2, "{web_acts:?}");
+    assert!(
+        web_acts.iter().all(|a| a["project"] == "WEB"),
+        "{web_acts:?}"
+    );
+    let nope = json(&w, "/activity.json?project=NOPE").await;
+    assert!(nope["memory_activations"].as_array().unwrap().is_empty());
+    let html = page(&w, "/activity").await;
+    assert!(html.contains(&user_m.id), "{html}");
+    assert!(!html.contains("secret-personal-desc"), "{html}");
+    assert!(!html.contains(&secret_m.id), "{html}");
+
     // After 14 days, activations expire from the web UI too.
     clock.advance(14 * DAY + 10_000);
     let after = json(&w, "/overview.json").await;
+    assert!(after["memory_activations"].as_array().unwrap().is_empty());
+    let after = json(&w, "/activity.json").await;
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
 }
 

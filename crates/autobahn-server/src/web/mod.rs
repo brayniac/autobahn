@@ -82,6 +82,16 @@ const ACTIVITY_LIMIT: usize = 1000;
 /// event read, and the page says so.
 const ACTIVITY_PAGES: usize = 20;
 const ACTIVITY_PAGE_SIZE: i64 = 1000;
+/// The windows `/activity` offers as links, in hours, with their labels.
+const ACTIVITY_WINDOWS: [(i64, &str); 5] = [
+    (6, "6 h"),
+    (24, "24 h"),
+    (72, "3 d"),
+    (168, "7 d"),
+    (720, "30 d"),
+];
+/// Events the project page lists; `/activity?project=KEY` has the rest.
+const PROJECT_EVENTS: usize = 5;
 
 /// The board's columns, in order.
 const BOARD_STATES: [(TaskState, &str); 5] = [
@@ -880,27 +890,6 @@ async fn overview_data(
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
-    let mut customer_has_project: HashSet<String> = HashSet::new();
-    let mut customer_has_visible: HashSet<String> = HashSet::new();
-    let mut repo_has_project: HashSet<(String, String)> = HashSet::new();
-    let mut repo_has_visible: HashSet<(String, String)> = HashSet::new();
-    // What an exclusion hides is read from every project row, merged-away
-    // leftovers included: a merged source keeps its repositories on its
-    // leftover row, and that row is hidden when its destination is.
-    for p in svc.list_projects_with_merged(&v).await? {
-        let is_hidden = hidden.has(&p.key);
-        customer_has_project.insert(p.customer.clone());
-        if !is_hidden {
-            customer_has_visible.insert(p.customer.clone());
-        }
-        for raw in p.repo.iter().chain(&p.repos) {
-            let norm = autobahn_types::repo::normalize_project_repo(raw);
-            repo_has_project.insert((p.customer.clone(), norm.clone()));
-            if !is_hidden {
-                repo_has_visible.insert((p.customer.clone(), norm));
-            }
-        }
-    }
     // Every listed project, not only the active ones: a paused or done
     // project shows its status as its badge.
     for p in svc.list_projects(&v, None, true).await? {
@@ -945,7 +934,48 @@ async fn overview_data(
     }
     // Active projects first, then paused and done ones, each group by key.
     rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
-    let memory_activations = svc
+    let memory_activations = memory_activation_rows(svc, &v, &hidden, now).await?;
+    let visible = usage::visible_projects(svc, &v, &hidden).await?;
+    let heatmaps = usage::heatmaps(svc, &v, &visible, now).await?;
+    Ok(app::OverviewData {
+        period,
+        projects: rows,
+        heatmaps,
+        memory_activations,
+    })
+}
+
+/// The recent activations of `owner` and `user`-scoped memories (last 14
+/// days), newest first, leaving out those whose every project is hidden.
+/// `/` and `/activity` list them.
+async fn memory_activation_rows(
+    svc: &Service,
+    v: &Actor,
+    hidden: &Hidden,
+    now: i64,
+) -> Result<Vec<app::MemoryActivationRow>, Error> {
+    let mut customer_has_project: HashSet<String> = HashSet::new();
+    let mut customer_has_visible: HashSet<String> = HashSet::new();
+    let mut repo_has_project: HashSet<(String, String)> = HashSet::new();
+    let mut repo_has_visible: HashSet<(String, String)> = HashSet::new();
+    // What an exclusion hides is read from every project row, merged-away
+    // leftovers included: a merged source keeps its repositories on its
+    // leftover row, and that row is hidden when its destination is.
+    for p in svc.list_projects_with_merged(v).await? {
+        let is_hidden = hidden.has(&p.key);
+        customer_has_project.insert(p.customer.clone());
+        if !is_hidden {
+            customer_has_visible.insert(p.customer.clone());
+        }
+        for raw in p.repo.iter().chain(&p.repos) {
+            let norm = autobahn_types::repo::normalize_project_repo(raw);
+            repo_has_project.insert((p.customer.clone(), norm.clone()));
+            if !is_hidden {
+                repo_has_visible.insert((p.customer.clone(), norm));
+            }
+        }
+    }
+    Ok(svc
         .recent_memory_activations_for_ui()
         .await?
         .into_iter()
@@ -986,15 +1016,7 @@ async fn overview_data(
                 description: a.description,
             }
         })
-        .collect();
-    let visible = usage::visible_projects(svc, &v, &hidden).await?;
-    let heatmaps = usage::heatmaps(svc, &v, &visible, now).await?;
-    Ok(app::OverviewData {
-        period,
-        projects: rows,
-        heatmaps,
-        memory_activations,
-    })
+        .collect())
 }
 
 // ---- Project page ---------------------------------------------------------
@@ -1650,6 +1672,7 @@ async fn project_data(
             }
         })
         .collect();
+    let activity_href = format!("/activity?project={}", p.key);
     Ok(app::ProjectData {
         lead,
         lead_enabled: p.lead.enabled,
@@ -1705,10 +1728,13 @@ async fn project_data(
         events: brief
             .recent_events
             .into_iter()
+            .take(PROJECT_EVENTS)
             .map(|e| {
+                let at_age = rel_age(now, e.at);
                 let e = EventView::from(e);
                 app::EventRow {
                     at: e.at,
+                    at_age,
                     actor: e.actor,
                     kind: e.kind,
                     task: e.task,
@@ -1718,6 +1744,7 @@ async fn project_data(
                 }
             })
             .collect(),
+        activity_href,
         docs: brief
             .docs
             .into_iter()
@@ -2721,13 +2748,27 @@ async fn doc_json(
 
 // ---- Activity -------------------------------------------------------------
 
-fn feed_item(e: CatchUpEvent) -> app::ActivityItem {
+/// The day heading of an event at `at_ms`, seen at `now_ms`: `Today`,
+/// `Yesterday` or the date, by UTC day as every time on the page is.
+fn day_heading(now_ms: i64, at_ms: i64) -> String {
+    let day = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.date_naive());
+    match (day(now_ms), day(at_ms)) {
+        (Some(today), Some(d)) if d == today => "Today".to_string(),
+        (Some(today), Some(d)) if today.pred_opt() == Some(d) => "Yesterday".to_string(),
+        (_, Some(d)) => d.format("%Y-%m-%d").to_string(),
+        _ => String::new(),
+    }
+}
+
+fn feed_item(now: i64, e: CatchUpEvent) -> app::ActivityItem {
     let (handoff_title, left_to_do) = match e.handoff {
         Some(h) => (Some(h.title), h.left_to_do),
         None => (None, None),
     };
     app::ActivityItem {
         at: ts::fmt(e.at),
+        at_age: rel_age(now, e.at),
+        day: day_heading(now, e.at),
         actor: e.actor.unwrap_or_else(|| "server".into()),
         summary: event_summary(&e.kind, &e.data),
         kind: e.kind,
@@ -2743,31 +2784,58 @@ fn feed_item(e: CatchUpEvent) -> app::ActivityItem {
 #[derive(Deserialize)]
 struct ActivityQ {
     hours: Option<i64>,
+    /// One project's key (or a former key), to narrow the feed to it.
+    project: Option<String>,
 }
 
 /// The catch-up feed for the last `hours` (default 24, at most 30 days),
-/// newest first, over every project the UI shows. It passes an explicit
-/// start time, so the call never reads or moves a catch-up mark.
-async fn activity_data(
-    svc: &Service,
-    ui: &Ui,
-    hours: Option<i64>,
-) -> Result<app::ActivityData, Error> {
+/// newest first, over every project the UI shows or the one `project`
+/// names. It passes an explicit start time, so the call never reads or
+/// moves a catch-up mark.
+async fn activity_data(svc: &Service, ui: &Ui, q: &ActivityQ) -> Result<app::ActivityData, Error> {
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
-    let hours = hours
+    let hours = q
+        .hours
         .unwrap_or(DEFAULT_ACTIVITY_HOURS)
         .clamp(1, MAX_ACTIVITY_HOURS);
-    let projects: Vec<String> = svc
-        .list_projects(&v, None, true)
+    let project_keys: Vec<String> = usage::visible_projects(svc, &v, &hidden)
         .await?
         .into_iter()
         .map(|p| p.key)
-        .filter(|k| !hidden.has(k))
         .collect();
+    let (projects, project_filter, project_note, known) =
+        match usage::project_sel(svc, &v, &hidden, q.project.as_deref()).await? {
+            usage::ProjectSel::All => (project_keys.clone(), None, None, None),
+            usage::ProjectSel::One(p) => {
+                (vec![p.key.clone()], Some(p.key.clone()), None, Some(p.key))
+            }
+            usage::ProjectSel::Unknown(given) => (
+                Vec::new(),
+                Some(given.clone()),
+                Some(format!("no project with key {given:?}")),
+                None,
+            ),
+        };
+    // A key passes `validate_key` (letters and digits), so it needs no
+    // escaping in a query.
+    let extra = known
+        .as_ref()
+        .map(|k| format!("project={k}&"))
+        .unwrap_or_default();
+    let window_links = ACTIVITY_WINDOWS
+        .iter()
+        .map(|&(h, label)| app::WindowLink {
+            hours: h,
+            label: label.to_string(),
+            href: format!("/activity?{extra}hours={h}"),
+            current: h == hours,
+        })
+        .collect();
+    let now = svc.clock().now();
     // An empty project list means every project to catch_up, so with every
-    // project hidden there is nothing to ask for.
-    let since = svc.clock().now() - hours * 60 * 60 * 1000;
+    // project hidden, or an unknown `?project=`, there is nothing to ask for.
+    let since = now - hours * 60 * 60 * 1000;
     // Events of proposed tasks (open or declined) are left out before the
     // limit, so a research run's flags do not push other events off.
     let proposed: HashSet<String> = svc.proposed_task_refs(&v).await?.into_iter().collect();
@@ -2819,15 +2887,30 @@ async fn activity_data(
         .rev()
         // Defence in depth: catch_up already scopes events to `projects`.
         .filter(|e| !hidden.has_opt(e.project.as_deref()))
-        .map(feed_item)
+        .map(|e| feed_item(now, e))
+        .collect();
+    let memory_activations = memory_activation_rows(svc, &v, &hidden, now)
+        .await?
+        .into_iter()
+        .filter(|a| match (&known, &project_note) {
+            (Some(k), _) => a.project.as_deref() == Some(k.as_str()),
+            (None, Some(_)) => false,
+            (None, None) => true,
+        })
         .collect();
     Ok(app::ActivityData {
         hours,
+        window_links,
+        project_filter,
+        project_note,
+        project_clear_href: format!("/activity?hours={hours}"),
+        project_keys,
         dropped_older,
         stopped_at,
         events_read_max: ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE as usize,
         limit: ACTIVITY_LIMIT,
         items,
+        memory_activations,
     })
 }
 
@@ -2836,9 +2919,7 @@ async fn activity(
     Extension(ui): Extension<Arc<Ui>>,
     Query(q): Query<ActivityQ>,
 ) -> Page {
-    let data = activity_data(&svc, &ui, q.hours)
-        .await
-        .map_err(|e| ui.fail(e))?;
+    let data = activity_data(&svc, &ui, &q).await.map_err(|e| ui.fail(e))?;
     app::shell("activity.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
@@ -2848,10 +2929,28 @@ async fn activity_json(
     Query(q): Query<ActivityQ>,
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
-        &activity_data(&svc, &ui, q.hours)
-            .await
-            .map_err(|e| ui.fail(e))?,
+        &activity_data(&svc, &ui, &q).await.map_err(|e| ui.fail(e))?,
     ))
+}
+
+#[cfg(test)]
+mod day_heading_tests {
+    use super::day_heading;
+
+    const HOUR: i64 = 3_600_000;
+    /// 2026-12-10T00:30:00Z, just past a UTC midnight.
+    const NOW: i64 = 1_796_862_600_000;
+
+    #[test]
+    fn labels_by_utc_day() {
+        assert_eq!(day_heading(NOW, NOW), "Today");
+        assert_eq!(day_heading(NOW, NOW - HOUR / 4), "Today");
+        // An hour ago is before midnight: yesterday, though under 24 h.
+        assert_eq!(day_heading(NOW, NOW - HOUR), "Yesterday");
+        assert_eq!(day_heading(NOW, NOW - 24 * HOUR), "Yesterday");
+        assert_eq!(day_heading(NOW, NOW - 25 * HOUR), "2026-12-08");
+        assert_eq!(day_heading(NOW, NOW - 30 * 24 * HOUR), "2026-11-10");
+    }
 }
 
 #[cfg(test)]

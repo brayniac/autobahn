@@ -93,6 +93,10 @@ pub struct LeadSettingsUpdate {
     /// Whether an unattended lead may merge.
     #[serde(default)]
     pub allow_merge: Option<bool>,
+    /// Whether an unattended lead may release without a per-release owner
+    /// question.
+    #[serde(default)]
+    pub allow_release: Option<bool>,
 }
 
 /// A `register_client` call, after the client id.
@@ -268,16 +272,19 @@ pub(crate) async fn lead_settings(
     conn: &mut SqliteConnection,
     project_id: &str,
 ) -> Result<LeadSettings> {
-    let (enabled, requires, allow_merge): (bool, String, bool) = sqlx::query_as(
-        "SELECT lead_enabled, lead_requires, lead_allow_merge FROM projects WHERE id = ?",
-    )
-    .bind(project_id)
-    .fetch_one(conn)
-    .await?;
+    let (enabled, requires, allow_merge, allow_release): (bool, String, bool, bool) =
+        sqlx::query_as(
+            "SELECT lead_enabled, lead_requires, lead_allow_merge, lead_allow_release \
+             FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_one(conn)
+        .await?;
     Ok(LeadSettings {
         enabled,
         requires: serde_json::from_str(&requires).unwrap_or_default(),
         allow_merge,
+        allow_release,
     })
 }
 
@@ -301,6 +308,23 @@ async fn matches(
     Ok(row.project_ids().contains(&p.id)
         && missing_tags(requires, &row.tags()).is_empty()
         && user_sees(conn, &row.owner_user, &p.customer_id).await?)
+}
+
+/// Whether a client that could lead `p` (it lists `p`, has every required
+/// tag and its owner sees `p`) is alive at `now`: the half of
+/// `check_lead_alerts`'s test the stuck scan's `demand_unserved` needs.
+pub(crate) async fn capable_client_alive(
+    conn: &mut SqliteConnection,
+    p: &ProjectRef,
+    now: i64,
+) -> Result<bool> {
+    let requires = lead_settings(conn, &p.id).await?.requires;
+    for row in project_client_rows(conn, &p.id).await? {
+        if row.alive(now) && matches(conn, &row, p, &requires).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether client `client` can lead `p` now, asked by `actor`. A client
@@ -361,7 +385,7 @@ pub(crate) async fn capability(
 
 /// The actor the background loop reads `lead_demand` as: an admin that
 /// exists only in memory and is never recorded.
-fn system_actor() -> Actor {
+pub(crate) fn system_actor() -> Actor {
     Actor {
         id: "server-lead-alerts".into(),
         user_id: "server-lead-alerts".into(),
@@ -379,7 +403,7 @@ fn system_actor() -> Actor {
     }
 }
 
-fn check_text(what: &str, s: &str, max: usize) -> Result<String> {
+pub(crate) fn check_text(what: &str, s: &str, max: usize) -> Result<String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > max || s.chars().any(char::is_control) {
         return Err(Error::Invalid(format!(
