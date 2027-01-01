@@ -29,6 +29,7 @@ async fn recording_twice_sends_only_new_messages() {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -143,6 +144,7 @@ async fn a_pi_lead_session_is_recorded_and_never_counted_twice() {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -330,6 +332,7 @@ async fn a_call_that_races_another_recording_reads_again_from_the_new_mark() {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     )
@@ -409,6 +412,7 @@ async fn serve_with(
                 metrics_exclude_projects: vec![],
                 ui_exclude_projects: vec![],
                 researcher_url: None,
+                researcher_token: None,
                 web_auth: None,
             },
         ),
@@ -1349,6 +1353,7 @@ async fn lease_world_with(
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     ));

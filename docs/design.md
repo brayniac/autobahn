@@ -17930,8 +17930,12 @@ proxy `researcher serve`'s `GET /api/v1/papers/search` and
 corpus mid-task while the corpus stays on the researcher's host. The
 researcher is the one `serve --researcher-url` names for the `/research`
 pages. The tools use the MCP token like every other tool (and are refused to
-role and answer tokens by the same gate). The researcher's API has no token;
-if it gains one, it belongs beside `--researcher-url` in the server's config.
+role and answer tokens by the same gate). A researcher started with `serve
+--token-file` (researcher 0.9.12) answers `401 unauthorized` on every
+`/api/v1` route but health without its bearer token; the server sends the
+token in `--researcher-token-file` (env `AUTOBAHN_RESEARCHER_TOKEN_FILE`,
+mode 0600, beside `--researcher-url`) with every request, for the tools and
+the `/research` pages (AB-6235).
 
 - Limits. `k` is at most 25, not the researcher's 100. Text comes in parts of
   at most 50,000 characters (default 20,000), counted in Unicode scalar
@@ -17949,6 +17953,8 @@ if it gains one, it belongs beside `--researcher-url` in the server's config.
   server log only. The exception is a `400`: its message is passed on after
   `bad_request: `, cut to 300 characters, because it describes the caller's
   arguments. The server adds `not_configured` (no `--researcher-url`),
+  `researcher_unauthorized` (a researcher `401`: the token is unset or does
+  not match; neither token nor the researcher's message is in the text),
   `researcher_unavailable` (no connection), `researcher_timeout` (20 s for a
   search, 150 s for a text, which covers a first fetch and the researcher's
   60 s pdftotext limit, or a researcher `504`), `researcher_outdated` (a 404

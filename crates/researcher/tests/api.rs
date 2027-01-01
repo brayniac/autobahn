@@ -2539,3 +2539,121 @@ fn cli_run_start_and_finish_round_trip_through_api_v1_runs() {
         .unwrap();
     assert!(!bad_finish.status.success());
 }
+
+/// A fixture value, not a deployed token.
+const FIXTURE_TOKEN: &str = "fixture-api-token";
+
+/// Every `/api/v1` route but health, with one path each.
+const TOKEN_ROUTES: &[&str] = &[
+    "/api/v1/overview",
+    "/api/v1/day/2026-12-01",
+    "/api/v1/papers",
+    "/api/v1/papers/search?q=kernel",
+    "/api/v1/papers/2612.00001",
+    "/api/v1/papers/2612.00001/text",
+    "/api/v1/runs",
+    "/api/v1/digest",
+    "/api/v1/feedback",
+    "/api/v1/nope",
+    "/api/v1",
+];
+
+fn token_server(f: &Fixture, token: Option<&str>) -> Server {
+    Server::start_with_token(
+        &f.db_path,
+        "127.0.0.1:0",
+        Some(Portal {
+            profiles: f.profiles_dir.clone(),
+            model: Some(MODEL.into()),
+            post_from: None,
+            autobahn_url: None,
+        }),
+        None,
+        token.map(str::to_string),
+    )
+    .unwrap()
+}
+
+fn get_with(
+    f: &Fixture,
+    server: &Server,
+    path: &str,
+    auth: Option<&str>,
+) -> (u16, Option<String>, Value) {
+    let mut req = f.client.get(format!("http://{}{path}", server.addr()));
+    if let Some(a) = auth {
+        req = req.header(reqwest::header::AUTHORIZATION, a);
+    }
+    let r = req.send().unwrap();
+    let status = r.status().as_u16();
+    let www = r
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = r.text().unwrap();
+    let json = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, www, json)
+}
+
+#[test]
+fn with_a_token_every_api_route_but_health_needs_the_bearer() {
+    let f = setup();
+    let server = token_server(&f, Some(FIXTURE_TOKEN));
+    let good = format!("Bearer {FIXTURE_TOKEN}");
+    let lower = format!("bearer {FIXTURE_TOKEN}");
+    let wrong = format!("Bearer {FIXTURE_TOKEN}x");
+    let short = format!("Bearer {}", &FIXTURE_TOKEN[1..]);
+    let basic = format!("Basic {FIXTURE_TOKEN}");
+    for path in TOKEN_ROUTES {
+        for auth in [
+            None,
+            Some(wrong.as_str()),
+            Some(short.as_str()),
+            Some(basic.as_str()),
+        ] {
+            let (status, www, json) = get_with(&f, &server, path, auth);
+            assert_eq!(status, 401, "{path} with {auth:?}: {json}");
+            assert_eq!(www.as_deref(), Some("Bearer"), "{path}");
+            assert_eq!(json["error"]["code"], "unauthorized", "{path}");
+            assert!(
+                !json.to_string().contains(FIXTURE_TOKEN),
+                "{path}: the 401 must not echo a token: {json}"
+            );
+        }
+        for auth in [good.as_str(), lower.as_str()] {
+            let (status, _, json) = get_with(&f, &server, path, Some(auth));
+            assert_ne!(status, 401, "{path} with the token: {json}");
+        }
+    }
+    // The token is checked before the method.
+    let r = f
+        .client
+        .post(format!("http://{}/api/v1/overview", server.addr()))
+        .send()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    // Health, /stream and the HTML pages stay tokenless.
+    for path in ["/api/v1/health", "/stream", "/", "/papers"] {
+        let (status, _, _) = get_with(&f, &server, path, None);
+        assert_eq!(status, 200, "{path} without a token");
+    }
+    let (status, _, json) = get_with(&f, &server, "/api/v1/overview", Some(&good));
+    assert_eq!(status, 200, "{json}");
+    server.stop();
+}
+
+#[test]
+fn without_a_token_the_api_stays_open() {
+    let f = setup();
+    let server = token_server(&f, None);
+    let stray = format!("Bearer {FIXTURE_TOKEN}");
+    for path in TOKEN_ROUTES {
+        for auth in [None, Some(stray.as_str())] {
+            let (status, _, json) = get_with(&f, &server, path, auth);
+            assert_ne!(status, 401, "{path} with {auth:?}: {json}");
+        }
+    }
+    let (status, _, json) = get_with(&f, &server, "/api/v1/overview", None);
+    assert_eq!(status, 200, "{json}");
+    server.stop();
+}

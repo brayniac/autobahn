@@ -30,7 +30,16 @@ enum TextMode {
 struct Fake {
     text: Arc<Mutex<TextMode>>,
     seen: Arc<Mutex<Vec<String>>>,
+    /// When set, every request without `Authorization: Bearer <it>` gets
+    /// the researcher's `401 unauthorized`.
+    required: Arc<Mutex<Option<String>>>,
+    /// The Authorization header of each request, if it had one.
+    auth: Arc<Mutex<Vec<Option<String>>>>,
 }
+
+/// Fixture values, not deployed tokens.
+const RESEARCHER_TOKEN: &str = "fixture-researcher-token";
+const WRONG_TOKEN: &str = "fixture-wrong-token";
 
 /// The message of a fake 400: a parser error echoing the caller's
 /// argument, as every researcher 400 on these routes is.
@@ -55,8 +64,10 @@ async fn start_fake(text: TextMode) -> (String, Fake) {
     let fake = Fake {
         text: Arc::new(Mutex::new(text)),
         seen: Arc::new(Mutex::new(Vec::new())),
+        required: Arc::new(Mutex::new(None)),
+        auth: Arc::new(Mutex::new(Vec::new())),
     };
-    let (f1, f2) = (fake.clone(), fake.clone());
+    let (f1, f2, f3) = (fake.clone(), fake.clone(), fake.clone());
     let app = Router::new()
         .route(
             "/api/v1/papers/search",
@@ -123,7 +134,35 @@ async fn start_fake(text: TextMode) -> (String, Fake) {
                     }
                 }
             }),
-        );
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let f = f3.clone();
+                async move {
+                    let given = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .map(|v| v.to_str().unwrap().to_string());
+                    f.auth.lock().unwrap().push(given.clone());
+                    let required = f.required.lock().unwrap().clone();
+                    if let Some(t) = required
+                        && given.as_deref() != Some(format!("Bearer {t}").as_str())
+                    {
+                        // The real researcher's 401 envelope, with the
+                        // message the researcher sends.
+                        let body = json!({
+                            "api_version": 1,
+                            "error": {
+                                "code": "unauthorized",
+                                "message": "this API requires Authorization: Bearer <token>",
+                            },
+                        });
+                        return (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -132,6 +171,14 @@ async fn start_fake(text: TextMode) -> (String, Fake) {
 
 /// An autobahn server with `researcher_url`, and a token for alice.
 async fn serve(researcher_url: Option<String>) -> (String, String) {
+    serve_with(researcher_url, None).await
+}
+
+/// As [`serve`], sending `researcher_token` to the researcher.
+async fn serve_with(
+    researcher_url: Option<String>,
+    researcher_token: Option<&str>,
+) -> (String, String) {
     let svc = Service::open("sqlite::memory:").await.unwrap();
     svc.create_user("alice", "Alice", false).await.unwrap();
     let (_, token) = svc
@@ -142,6 +189,7 @@ async fn serve(researcher_url: Option<String>) -> (String, String) {
         svc,
         api::Config {
             researcher_url,
+            researcher_token: researcher_token.map(str::to_string),
             ..Default::default()
         },
     );
@@ -393,4 +441,49 @@ async fn the_tools_need_a_token() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn the_researcher_token_is_sent_and_a_refusal_is_named() {
+    let (fake_url, fake) = start_fake(TextMode::Pages(vec!["one page".into()])).await;
+    *fake.required.lock().unwrap() = Some(RESEARCHER_TOKEN.into());
+    let no_token = |s: &str| !s.contains(RESEARCHER_TOKEN) && !s.contains(WRONG_TOKEN);
+
+    // With the right token both tools answer, and the token is in no result.
+    let (base, token) = serve_with(Some(fake_url.clone()), Some(RESEARCHER_TOKEN)).await;
+    let c = connect(&base, &token).await;
+    let r = call(&c, "search_papers", json!({"query": "tail latency"})).await;
+    ok(&r);
+    assert!(no_token(&raw(&r)), "{}", raw(&r));
+    let r = call(&c, "get_paper", json!({"id": "2612.00001"})).await;
+    ok(&r);
+    assert!(no_token(&raw(&r)), "{}", raw(&r));
+    let want = format!("Bearer {RESEARCHER_TOKEN}");
+    assert_eq!(
+        fake.auth.lock().unwrap().clone(),
+        vec![Some(want.clone()), Some(want)]
+    );
+
+    // With no token or the wrong one, a coded error naming neither token
+    // nor the researcher's message.
+    for sent in [None, Some(WRONG_TOKEN)] {
+        fake.auth.lock().unwrap().clear();
+        let (base, token) = serve_with(Some(fake_url.clone()), sent).await;
+        let c = connect(&base, &token).await;
+        for (tool, args) in [
+            ("search_papers", json!({"query": "tail latency"})),
+            ("get_paper", json!({"id": "2612.00001"})),
+        ] {
+            let e = err(&call(&c, tool, args).await);
+            assert!(
+                e.contains("researcher_unauthorized:"),
+                "{tool} {sent:?}: {e}"
+            );
+            assert!(no_token(&e), "{tool}: {e}");
+            assert!(!e.contains("Authorization: Bearer"), "{tool}: {e}");
+            assert!(!e.contains(&fake_url), "{tool}: {e}");
+        }
+        let want = sent.map(|t| format!("Bearer {t}"));
+        assert_eq!(fake.auth.lock().unwrap().clone(), vec![want.clone(), want]);
+    }
 }

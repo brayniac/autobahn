@@ -13,7 +13,9 @@ Group=researcher
 # config.toml and the database are under the instance directory.
 WorkingDirectory=/var/lib/researcher
 # LISTEN=<address>:<port>. Not shipped by the package. The leading - lets the
-# check below report a missing file.
+# check below report a missing file. RESEARCHER_API_TOKEN_FILE=<path>, if set,
+# names the file holding the API's bearer token (readable by the researcher
+# user, mode 0600); every /api/v1 route but health then needs it.
 EnvironmentFile=-/etc/researcher/serve.env
 # RESEARCHER_MIRROR, the mirror root, for GET /api/v1/papers/<id>/text, which
 # fetches and extracts one paper's PDF into it on demand. The file
