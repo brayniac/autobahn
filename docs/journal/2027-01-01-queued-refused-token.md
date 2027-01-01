@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-4852
@@ -24,7 +24,9 @@ is not enough for the installed service, whose variables come from the env
 file `service install` writes (`service.rs`). Three lines of #340 had no
 test that fails when they are undone.
 
-Outcome open.
+Outcome: shipped. A queued job and a kept release name a 401; the advice
+names the token source used and the service's `service install`; the three
+lines have tests that fail when undone.
 
 ## What changed
 
@@ -77,6 +79,10 @@ Tests (`crates/autobahn-client/tests/supervisor.rs` unless named):
   check: a client.toml with both would stop loading at the upgrade (the
   lead's note on the task). Reopen if the spec's `token_env` gets another
   reader.
+- A longer notice line rather than a shorter advice: the advice names the
+  worker and the variable, and cutting the service's sentence to fit would
+  drop what the task asks for. Reopen if notices are read where 600
+  characters a line is too long.
 - One static sentence for the service rather than detecting whether this
   client is the service: the supervisor cannot tell which client will
   recover the job, and the sentence is right for both.
@@ -90,4 +96,25 @@ Tests (`crates/autobahn-client/tests/supervisor.rs` unless named):
 
 ## Verification
 
-Outcome open.
+On 2027-01-01, on a heavily loaded host, filtered runs only (the full
+suite is left to CI):
+
+- `cargo test --locked -p autobahn-client --test supervisor --
+  a_token_refused_at_the_stop_paths a_role_jobs_refused_token
+  refused_inline_token token_refused_before_the_push
+  token_refused_for_whoami token_refused_at_the_side_handoff
+  a_worker_with_both_token_sources a_queued_job_whose_token`: 8 passed.
+  `a_kept_release_whose_token_is_refused_says_so`,
+  `a_recovery_that_dies_clears_an_earlier_refused_token` and
+  `an_unreachable_server_before_the_push_keeps_its_message` passed in the
+  first run of the same target.
+- `cargo test --locked -p autobahn-client --test supervisor -- queue
+  kept_release release_that_fails supervisor_gone token`: 48 passed.
+- `cargo test --locked -p autobahn-client --lib -- notices:: supervisor::
+  lease::`: 57 passed.
+- Mutations, all five at once, with the five new tests run: the clear of
+  `token_refused` at the start of a recovery skipped, `NoAnswer::during`
+  setting `token_refused: false`, the role advice without the service's
+  sentence, the queue warning added on every check, and dispatch keeping
+  `token_env`. Each of the five tests failed, on its own mutation's
+  assertion.
