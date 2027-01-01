@@ -10332,3 +10332,720 @@ tmux = "/opt/tmux-ab4316"
     assert_eq!(w["trajectory_stdout"], true, "{spec}");
     assert_eq!(w["timeout_minutes"], 3, "{spec}");
 }
+
+/// [`record_handoff`] with `code.branch` set.
+async fn record_handoff_on(s: &Setup, repo: &str, branch: &str, commit: &str) -> String {
+    let (_, latest) = s
+        .svc
+        .claim_task_with_handoff(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    let h = s
+        .svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: latest.map_or("## Goal\nx\n".into(), |h| h.body),
+                code: Some(autobahn_types::CodeRef {
+                    repo: repo.to_string(),
+                    branch: Some(branch.to_string()),
+                    commit: commit.to_string(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    h.id
+}
+
+/// Commit a new file `name` in `dir` and return the commit.
+fn commit_file(dir: &Path, name: &str) -> String {
+    std::fs::write(dir.join(name), format!("{name}\n")).unwrap();
+    git(dir, &["add", name]);
+    git(dir, &["commit", "--quiet", "-m", name]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A clone of the remote somewhere else, as another person's checkout.
+fn other_clone(s: &Setup) -> PathBuf {
+    let p = s.tmp.path().join("elsewhere");
+    git(
+        s.tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            s.remote.to_str().unwrap(),
+            p.to_str().unwrap(),
+        ],
+    );
+    git(&p, &["config", "user.name", "bob"]);
+    git(&p, &["config", "user.email", "bob@example.com"]);
+    p
+}
+
+/// Make branch `task/web-1` on the remote with a commit, squash-merge it
+/// into main from another checkout and delete it there, as a merged pull
+/// request does. This checkout keeps its remote-tracking ref. Returns the
+/// branch's commit.
+fn squash_merged_and_deleted(s: &Setup) -> String {
+    git(&s.repo, &["checkout", "--quiet", "-b", "task/web-1"]);
+    let c = commit_file(&s.repo, "merged.txt");
+    git(&s.repo, &["push", "--quiet", "origin", "task/web-1"]);
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let o = other_clone(s);
+    git(&o, &["merge", "--quiet", "--squash", "origin/task/web-1"]);
+    git(&o, &["commit", "--quiet", "-m", "squash"]);
+    git(&o, &["push", "--quiet", "origin", "main"]);
+    git(&o, &["push", "--quiet", "origin", "--delete", "task/web-1"]);
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+    c
+}
+
+/// The job's warnings that name `commit`.
+fn naming<'a>(job: &'a Job, commit: &str) -> Vec<&'a String> {
+    job.warnings.iter().filter(|w| w.contains(commit)).collect()
+}
+
+/// A handoff naming the project's repository and a commit pushed only to
+/// another repository, whose history shares nothing with the project's, is
+/// refused before the worker runs, naming the handoff, the commit and the
+/// repository; so is a commit in no repository here (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_pushed_only_to_another_repository_is_refused() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let remote = s.remote.to_str().unwrap();
+    let other = bare(&s, "other.git");
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit_file(&s.repo, "other.txt");
+    git(
+        &s.repo,
+        &["push", "--quiet", other.to_str().unwrap(), "elsewhere:main"],
+    );
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let handoff = record_handoff(&s, remote, &foreign).await;
+    let marker = s.tmp.path().join("worker-ran");
+    let w = script(
+        &s,
+        "marker.sh",
+        &format!("touch {}\n{GOOD}", marker.display()),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [handoff.as_str(), foreign.as_str(), remote] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    let mut phrases = vec![
+        "which is on no branch of",
+        "and shares no history with any of them, so it was not pushed there; dispatch would \
+         push another repository's history to",
+        "If the commit does belong in",
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(&msg, &phrases);
+    assert!(!marker.exists(), "the worker ran");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    let task = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(task.task.state, "ready");
+    assert_eq!(task.task.lease_holder, None);
+
+    let gone = "0123456789abcdef0123456789abcdef01234567";
+    let handoff = record_handoff(&s, remote, gone).await;
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [handoff.as_str(), gone, remote, "push it to a branch of"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_reads_whole(&msg, FIX_PHRASES);
+    assert!(!marker.exists(), "the worker ran");
+
+    record_handoff(&s, remote, &head).await;
+    assert_dispatches_from_corrected(&s, &d, &head).await;
+}
+
+/// A handoff commit on no branch of its repository whose history meets the
+/// repository's cannot be told from a branch deleted after a squash merge
+/// from this checkout, or force-pushed before this checkout saw it, so it
+/// dispatches with a warning naming the handoff, the commit and the
+/// repository (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_on_no_branch_of_its_repository_gets_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["checkout", "--quiet", "-b", "side"]);
+    let local = commit_file(&s.repo, "local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let handoff = record_handoff(&s, remote, &local).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, local);
+    let job = d.job(&job.id).await.unwrap();
+    let found = naming(&job, &local);
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    let w = found[0];
+    assert!(w.contains(&handoff) && w.contains(remote), "{w}");
+    let stop = format!(
+        "the job pushes that history to {remote}. If so, stop this job with cancel_job {} (or \
+         wait until it ends), then record a corrected one",
+        job.id
+    );
+    let mut phrases = vec![
+        "1 of its commits are on none; that is expected when its branch was deleted after a \
+         squash merge or force-pushed",
+        stop.as_str(),
+        "also from review or blocked, and dispatch again",
+    ];
+    phrases.extend(FIX_PHRASES);
+    assert_reads_whole(w, &phrases);
+}
+
+/// A handoff whose branch was squash-merged and deleted on the remote
+/// dispatches from its commit with a warning; before AB-4705 the fetch of
+/// the deleted branch failed. While this checkout has the branch's
+/// remote-tracking ref, the warning names it. Once the branch is deleted
+/// from this checkout too, the warning does not.
+#[tokio::test]
+async fn a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let merged = squash_merged_and_deleted(&s);
+    record_handoff_on(&s, remote, "task/web-1", &merged).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, merged);
+    let job = d.job(&job.id).await.unwrap();
+    let found = naming(&job, &merged);
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    let seen = "(it is on refs/remotes/origin/task/web-1, whose branch origin no longer has)";
+    assert!(found[0].contains(seen), "{}", found[0]);
+
+    // The job pushed task/web-1 again; delete it from this checkout, which
+    // takes the remote-tracking ref and its reflog with it.
+    let pushed = job.code.clone().expect("the job's code").commit;
+    git(
+        &s.repo,
+        &["push", "--quiet", "origin", "--delete", "task/web-1"],
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, pushed);
+    let job = d.job(&job.id).await.unwrap();
+    let found = naming(&job, &pushed);
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    assert!(!found[0].contains("it is on refs/"), "{}", found[0]);
+}
+
+/// A handoff whose branch was force-pushed away from its commit after this
+/// checkout fetched a descendant of it dispatches from the commit with a
+/// warning that names the reflog of the branch's remote-tracking ref,
+/// which shows the commit was there (AB-4705).
+#[tokio::test]
+async fn a_handoff_on_a_force_pushed_branch_dispatches() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["checkout", "--quiet", "-b", "task/web-1"]);
+    let before = commit_file(&s.repo, "before.txt");
+    commit_file(&s.repo, "later.txt");
+    git(&s.repo, &["push", "--quiet", "origin", "task/web-1"]);
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let o = other_clone(&s);
+    git(&o, &["checkout", "--quiet", "-B", "task/web-1", "main"]);
+    commit_file(&o, "after.txt");
+    git(&o, &["push", "--quiet", "--force", "origin", "task/web-1"]);
+    let handoff = record_handoff_on(&s, remote, "task/web-1", &before).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, before);
+    let found = naming(&job, &before);
+    assert_eq!(found.len(), 1, "{:?}", job.warnings);
+    assert!(found[0].contains(&handoff), "{}", found[0]);
+    let seen = "(the reflog of refs/remotes/origin/task/web-1 has it, so task/web-1 was moved \
+                away from it)";
+    assert!(found[0].contains(seen), "{}", found[0]);
+    d.cancel(&job.id).await.unwrap();
+}
+
+/// A `no_push` job pushes nothing, so a handoff commit that is on no branch
+/// of its repository and shares no history with it is not refused
+/// (AB-4705).
+#[tokio::test]
+async fn a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit() {
+    let s = setup().await;
+    let before = remote_refs(&s);
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit_file(&s.repo, "other.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    record_handoff(&s, s.remote.to_str().unwrap(), &foreign).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, foreign);
+    assert!(naming(&job, &foreign).is_empty(), "{:?}", job.warnings);
+    assert_eq!(remote_refs(&s), before, "a ref was pushed");
+}
+
+/// A `no_push` job from a commit only in this checkout, whose history
+/// meets the repository's, gets no warning either: the warning is about
+/// what the job would push (AB-4705).
+#[tokio::test]
+async fn a_no_push_job_gets_no_warning_for_an_unpushed_handoff_commit() {
+    let s = setup().await;
+    git(&s.repo, &["checkout", "--quiet", "-b", "side"]);
+    let local = commit_file(&s.repo, "local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    record_handoff(&s, s.remote.to_str().unwrap(), &local).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, local);
+    assert!(naming(&job, &local).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}
+
+/// A sandboxed job is checked as any other, before its sandbox exists: a
+/// handoff on a branch deleted after a squash merge dispatches with the
+/// warning, and one whose commit shares no history with the repository is
+/// refused (AB-4705).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_gets_the_handoff_commit_check() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let body = r#"
+echo feature > feature.txt
+git add feature.txt
+git -c user.name=t -c user.email=t@example.com commit -q -m feature
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+    let probe = script(&s, "probe.sh", body);
+    let Some((d, _state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let merged = squash_merged_and_deleted(&s);
+    record_handoff_on(&s, remote, "task/web-1", &merged).await;
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(180)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, merged);
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(naming(&job, &merged).len(), 1, "{:?}", job.warnings);
+
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit_file(&s.repo, "other.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let handoff = record_handoff(&s, remote, &foreign).await;
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [
+        handoff.as_str(),
+        foreign.as_str(),
+        remote,
+        "shares no history",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+}
+
+/// Point `origin` of this checkout at `other`, push `from` to branch `to`
+/// there and fetch it, then point `origin` back at the project's remote: a
+/// remote-tracking ref and a reflog entry from another repository.
+fn fetched_from_another_repository(s: &Setup, other: &Path, from: &str, to: &str) {
+    let project = s.remote.to_str().unwrap();
+    git(
+        &s.repo,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+    git(
+        &s.repo,
+        &["push", "--quiet", "origin", &format!("{from}:{to}")],
+    );
+    git(&s.repo, &["fetch", "--quiet", "origin"]);
+    git(&s.repo, &["remote", "set-url", "origin", project]);
+}
+
+/// A remote-tracking ref or a reflog entry is not proof that a commit was
+/// pushed: `origin` may have pointed at another repository when it was
+/// fetched. A commit that shares no history with a live branch is refused
+/// although this checkout has it on `refs/remotes/origin/x`, and again
+/// once the project has an `x` and only the ref's reflog has it (AB-4705).
+#[tokio::test]
+async fn a_stale_ref_from_another_repository_is_not_proof() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let other = bare(&s, "other.git");
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit_file(&s.repo, "other.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    fetched_from_another_repository(&s, &other, "elsewhere", "x");
+    assert_eq!(
+        git(&s.repo, &["rev-parse", "refs/remotes/origin/x"]),
+        foreign
+    );
+    let marker = s.tmp.path().join("worker-ran");
+    let w = script(
+        &s,
+        "marker.sh",
+        &format!("touch {}\n{GOOD}", marker.display()),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+
+    let handoff = record_handoff(&s, remote, &foreign).await;
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [handoff.as_str(), foreign.as_str(), "shares no history"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+
+    git(&s.repo, &["push", "--quiet", "origin", "main:x"]);
+    let handoff = record_handoff_on(&s, remote, "x", &foreign).await;
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in [handoff.as_str(), foreign.as_str(), "shares no history"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    let logged = git(
+        &s.repo,
+        &[
+            "log",
+            "--walk-reflogs",
+            "--format=%H",
+            "refs/remotes/origin/x",
+        ],
+    );
+    assert!(logged.contains(&foreign), "{logged}");
+    assert!(!marker.exists(), "the worker ran");
+    let refs = git(&s.remote, &["for-each-ref", "--format=%(objectname)"]);
+    assert!(!refs.contains(&foreign), "{refs}");
+}
+
+/// A commit only in this checkout gets the warning although the handoff's
+/// branch is on the remote: the branch is fetched, and the commit is not
+/// on it (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_not_on_its_live_branch_gets_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["push", "--quiet", "origin", "main:task/web-1"]);
+    git(&s.repo, &["checkout", "--quiet", "-b", "side"]);
+    let local = commit_file(&s.repo, "local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    record_handoff_on(&s, remote, "task/web-1", &local).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, local);
+    assert_eq!(naming(&job, &local).len(), 1, "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}
+
+/// A commit pushed from another clone to a branch the handoff does not
+/// name is found by the fetch of every branch, and dispatches with no
+/// warning, also when the repository's config fetches other refs than
+/// `refs/remotes/origin/*`: a custom refspec is not used, so a local branch
+/// of the same name is left alone, and a single-branch clone sees the other
+/// branches (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_on_another_branch_dispatches_whatever_the_refspec() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let o = other_clone(&s);
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let cases = [
+        ("feature", None),
+        ("custom", Some("+refs/heads/*:refs/heads/*")),
+        ("single", Some("+refs/heads/main:refs/remotes/origin/main")),
+    ];
+    for (name, refspec) in cases {
+        git(&s.repo, &["checkout", "--quiet", "-b", name, "main"]);
+        let mine = commit_file(&s.repo, &format!("mine-{name}.txt"));
+        git(&s.repo, &["checkout", "--quiet", "main"]);
+        if let Some(r) = refspec {
+            git(&s.repo, &["config", "remote.origin.fetch", r]);
+        }
+        git(&o, &["checkout", "--quiet", "-B", name, "main"]);
+        let theirs = commit_file(&o, &format!("{name}.txt"));
+        git(&o, &["push", "--quiet", "origin", name]);
+        record_handoff(&s, remote, &theirs).await;
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        let job = d.job(&job.id).await.unwrap();
+        assert_eq!(job.base_commit, theirs, "{name}");
+        assert!(
+            naming(&job, &theirs).is_empty(),
+            "{name}: {:?}",
+            job.warnings
+        );
+        d.cancel(&job.id).await.unwrap();
+        d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let now = git(&s.repo, &["rev-parse", &format!("refs/heads/{name}")]);
+        assert_eq!(now, mine, "{name}: the local branch was overwritten");
+    }
+}
+
+/// A remote with no branches has nothing to share history with, so a
+/// commit only in this checkout gets the warning, not the refusal
+/// (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_on_a_remote_with_no_branches_gets_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["checkout", "--quiet", "-b", "side"]);
+    let local = commit_file(&s.repo, "local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    git(&s.remote, &["update-ref", "-d", "refs/heads/main"]);
+    assert_eq!(git(&s.remote, &["for-each-ref", "refs/heads/"]), "");
+    record_handoff(&s, remote, &local).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, local);
+    assert_eq!(naming(&job, &local).len(), 1, "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}
+
+/// A fetch that fails is an error with git's message, and the task is
+/// released; a remote-tracking ref of a deleted branch that is in the way
+/// of a new branch is named with the fix (AB-4705).
+#[tokio::test]
+async fn a_failed_fetch_of_the_handoffs_repository_is_an_error() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    record_handoff(&s, remote, &head).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let away = s.tmp.path().join("away.git");
+    std::fs::rename(&s.remote, &away).unwrap();
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    std::fs::rename(&away, &s.remote).unwrap();
+    let msg = format!("{err:#}");
+    for want in [
+        "fetching the branches of origin",
+        head.as_str(),
+        "git fetch",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    let task = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(task.task.state, "ready");
+    assert_eq!(task.task.lease_holder, None);
+
+    git(&s.repo, &["push", "--quiet", "origin", "main:t"]);
+    git(&s.repo, &["fetch", "--quiet", "origin"]);
+    let o = other_clone(&s);
+    git(&o, &["push", "--quiet", "origin", "--delete", "t"]);
+    git(&o, &["checkout", "--quiet", "-b", "t/sub", "main"]);
+    let sub = commit_file(&o, "sub.txt");
+    git(&o, &["push", "--quiet", "origin", "t/sub"]);
+    record_handoff_on(&s, remote, "t/sub", &sub).await;
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in ["cannot lock ref", "run `git remote prune origin` in"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    git(&s.repo, &["remote", "prune", "origin"]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.base_commit, sub);
+}
+
+/// Make `origin` of this checkout run `body`, a shell script given the
+/// remote as `$1`, in place of `git-upload-pack` for each fetch and
+/// `git ls-remote`.
+fn upload_pack(s: &Setup, name: &str, body: &str) {
+    let p = script(s, name, body);
+    git(
+        &s.repo,
+        &["config", "remote.origin.uploadpack", p.to_str().unwrap()],
+    );
+}
+
+/// A branch that moves between the fetch and the list of live branches
+/// still counts: a handoff commit on `main` dispatches with no warning
+/// although `main` has moved on, and although the remote's other branch
+/// shares no history with it (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_on_a_branch_that_moves_during_the_check_dispatches() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "pages"]);
+    commit_file(&s.repo, "page.txt");
+    git(&s.repo, &["push", "--quiet", "origin", "pages"]);
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    record_handoff(&s, remote, &head).await;
+    // Every request finds `main` one commit further on.
+    let moves = s.tmp.path().join("moves");
+    upload_pack(
+        &s,
+        "moving.sh",
+        &format!(
+            r#"c=$(git --git-dir="$1" -c user.name=t -c user.email=t@example.com \
+    commit-tree -p main -m moved 'main^{{tree}}') || exit 1
+git --git-dir="$1" update-ref refs/heads/main "$c" || exit 1
+echo "$c" >> '{}'
+exec git-upload-pack "$@""#,
+            moves.display()
+        ),
+    );
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, head);
+    assert!(naming(&job, &head).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+    // The fetch and the list each saw another `main`.
+    let moved = std::fs::read_to_string(&moves).unwrap();
+    assert!(moved.lines().count() >= 2, "{moved}");
+}
+
+/// A fetch that fails because another one moved a ref is run once more,
+/// and the job starts; when that fails too, the error has git's message
+/// and no advice to prune, as no ref is in the way (AB-4705).
+#[tokio::test]
+async fn a_failed_fetch_of_a_ref_moved_by_another_fetch_runs_once_more() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    record_handoff(&s, remote, &head).await;
+    // git's message for the race, for as many requests as `left` has
+    // lines; after that, the remote.
+    let left = s.tmp.path().join("left");
+    upload_pack(
+        &s,
+        "racing.sh",
+        &format!(
+            r#"if [ -s '{0}' ]; then
+    sed -i.bak 1d '{0}'
+    echo "error: cannot lock ref 'refs/remotes/origin/main': is at 1 but expected 2" >&2
+    exit 1
+fi
+exec git-upload-pack "$@""#,
+            left.display()
+        ),
+    );
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+
+    std::fs::write(&left, "x\nx\nx\n").unwrap();
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in ["fetching the branches of origin", "but expected"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert!(!msg.contains("prune origin"), "{msg}");
+    let rest = std::fs::read_to_string(&left).unwrap();
+    assert_eq!(rest, "x\n", "the fetch runs twice");
+
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, head);
+    assert!(naming(&job, &head).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}
+
+/// In a shallow clone the history that would meet the remote's branches
+/// can be cut off, so a commit whose known history shares nothing with
+/// them gets the warning, not the refusal (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_in_a_shallow_clone_gets_a_warning() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let o = other_clone(&s);
+    git(&o, &["checkout", "--quiet", "-b", "feat", "main"]);
+    commit_file(&o, "feat.txt");
+    git(&o, &["push", "--quiet", "origin", "feat"]);
+    git(&o, &["checkout", "--quiet", "main"]);
+    commit_file(&o, "main.txt");
+    git(&o, &["push", "--quiet", "origin", "main"]);
+    let shallow = s.tmp.path().join("shallow");
+    git(
+        s.tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--depth=1",
+            "--no-single-branch",
+            &format!("file://{remote}"),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    git(&shallow, &["remote", "set-url", "origin", remote]);
+    git(&shallow, &["config", "user.name", "carol"]);
+    git(&shallow, &["config", "user.email", "carol@example.com"]);
+    git(
+        &shallow,
+        &["checkout", "--quiet", "-b", "mine", "origin/feat"],
+    );
+    let local = commit_file(&shallow, "local.txt");
+    git(&o, &["push", "--quiet", "origin", "--delete", "feat"]);
+    record_handoff(&s, remote, &local).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &shallow).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, local);
+    assert_eq!(naming(&job, &local).len(), 1, "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}

@@ -91,6 +91,23 @@ package when that version is new.
   under the write lock, which took 550 s for a 777 MB index on a
   synthetic corpus of 1.09M papers, so migrate with the timers stopped
   (crate README). researcher goes to 0.9.11.
+- autobahn-client: dispatch checks that the task's latest handoff's commit
+  was pushed to the handoff's repository before the job starts (AB-4705).
+  Only a branch the remote has now counts: a remote-tracking ref of a
+  deleted branch, or a reflog entry, may come from another repository the
+  remote pointed at. A commit that is not in the checkout, or whose history
+  shares nothing with the repository's live branches, is refused, and the
+  error names the handoff, the commit and the repository and says what to
+  do. A commit on no live branch whose history meets one (a branch deleted
+  after a squash merge, a force-pushed branch, or a commit pushed only to a
+  fork), one in a shallow clone, or one on a remote with no branches starts
+  with a warning. The fetch uses its own refspec, so a repository's custom
+  or single-branch refspec no longer matters, and a handoff whose branch
+  was deleted on the remote no longer fails at the fetch. A fetch that
+  fails because another one moved a ref is run once more. An attempt group
+  gets the same check when it is made, unless its `base` is another commit,
+  and keeps the warning for `job_status` and its jobs; a `no_push` job's
+  result is ignored.
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`
