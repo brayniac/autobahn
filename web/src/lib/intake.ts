@@ -25,7 +25,10 @@ export interface IntakeTask {
  * is a research flag. */
 export function intakeClosed(t: IntakeTask): boolean {
   return (
-    !t.proposed || t.state === "done" || t.state === "canceled" || t.research_flag
+    !t.proposed ||
+    t.state === "done" ||
+    t.state === "canceled" ||
+    t.research_flag
   );
 }
 

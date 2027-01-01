@@ -1179,7 +1179,9 @@ progress note before the decline, as a lead records one. Both are refused
 when the task changed since the page was rendered, and the page then shows
 the task as it is now. They call the same code as the MCP tools
 `accept_task` and `update_task`, which agents and tokens keep using: the
-web routes take only a sign-in session.
+web routes take only a sign-in session. A research flag has no controls (a
+lead answers it with the `research` skill), nor has a task already done or
+declined.
 
 The server holds every customer's projects, so hide the ones that should not be
 shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
