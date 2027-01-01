@@ -9,15 +9,12 @@
 {% if let Some(w) = ws %}<a class="tag ws{{ w.color }}" href="/p/{{ task.project|urlencode }}?ws={{ w.slug|urlencode }}">{{ w.name }}</a>{% endif %}
 {% for l in task.labels %}<span class="tag">{{ l }}</span>{% endfor %}
 </p>
-<div class="scroll-x">
-<table>
-<tr><th>Created by</th><td>{{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %}, <time datetime="{{ created.at }}" title="{{ created.at }}">{{ created.age }}</time></td></tr>
-<tr><th>Updated</th><td><time datetime="{{ updated.at }}" title="{{ updated.at }}">{{ updated.age }}</time></td></tr>
-{% if let Some(w) = task.workstream %}<tr><th>Workstream</th><td>{{ w }}</td></tr>{% endif %}
-{% if let Some(a) = task.assignee %}<tr><th>Assignee</th><td>{{ a }}</td></tr>{% endif %}
-{% if let Some(l) = task.lease_holder %}<tr><th>Lease</th><td>{{ l }}{% if let Some(e) = lease_expires %}, {% if e.past %}expired{% else %}expires{% endif %} <time datetime="{{ e.stamp.at }}" title="{{ e.stamp.at }}">{{ e.stamp.age }}</time>{% endif %}</td></tr>{% endif %}
-</table>
-</div>
+<p class="muted">created by {{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %} <time datetime="{{ created.at }}" title="{{ created.at }}">{{ created.age }}</time>
+· updated <time datetime="{{ updated.at }}" title="{{ updated.at }}">{{ updated.age }}</time>
+{% if let Some(w) = task.workstream %}· ws {{ w }}
+{% endif %}{% if let Some(a) = task.assignee %}· assignee {{ a }}
+{% endif %}{% if let Some(l) = task.lease_holder %}· lease {{ l }}{% if let Some(e) = lease_expires %}, {% if e.past %}expired{% else %}expires{% endif %} <time datetime="{{ e.stamp.at }}" title="{{ e.stamp.at }}">{{ e.stamp.age }}</time>{% endif %}
+{% endif %}</p>
 
 <section>
 <h2>Body</h2>
@@ -112,14 +109,10 @@
 {% endif %}
 </section>
 
-<section>
+<section id="usage">
 <h2>Usage</h2>
-<div class="scroll-x">
-<table>
-<tr><th>Rounds</th><td>{{ usage.rounds }}</td></tr>
-<tr><th>Accepted</th><td>{{ usage.accepted }}</td></tr>
-</table>
-</div>
+<p>{{ usage_summary }} · <a href="#attempts">per attempt</a> · <a href="/usage?project={{ task.project|urlencode }}">project spend</a></p>
+<details class="method"><summary>Usage by kind, and how it is counted</summary>
 <div class="scroll-x">
 <table>
 <tr><th></th><th>Records</th><th>Input tokens</th><th>Output tokens</th><th>Cache read / write tokens</th><th>Turns / model calls</th><th>Cost (USD)</th></tr>
@@ -128,8 +121,8 @@
 {% endfor %}
 </table>
 </div>
-<p><a href="#attempts">Usage per attempt</a> is in the Attempts table. The project's spend is on <a href="/usage?project={{ task.project|urlencode }}">Usage</a>.</p>
 <p class="muted">Turns / model calls: an attempt's or review's agent turns; for a lead window, the lead session's model calls in it (one per assistant message). Lead (attributed): lead-session windows during which this task held the only lease in its project. {{ usage.note }}</p>
+</details>
 </section>
 
 <section>

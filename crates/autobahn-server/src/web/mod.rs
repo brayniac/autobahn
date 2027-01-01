@@ -2319,6 +2319,9 @@ struct TaskPage {
     handoffs: Vec<HandoffView>,
     attempts: Vec<AttemptView>,
     usage: TaskUsage,
+    /// The Usage section's visible line (rule L1): rounds and the total
+    /// cost; the tables are in a closed `<details>`.
+    usage_summary: String,
     usage_rows: Vec<UsageRow>,
     research_enabled: bool,
 }
@@ -2413,6 +2416,31 @@ impl UsageRow {
             totals: totals.clone(),
         }
     }
+}
+
+/// The task page's usage line: "2 rounds, accepted · $4.50 (1 of 2 records
+/// costed)". A total with no cost reads "cost unknown"; no records at all
+/// reads "no usage recorded".
+fn usage_summary(
+    rounds: usize,
+    accepted: bool,
+    t: &crate::service::accounting::UsageTotals,
+) -> String {
+    let rounds = match rounds {
+        1 => "1 round".to_string(),
+        n => format!("{n} rounds"),
+    };
+    let accepted = if accepted { ", accepted" } else { "" };
+    let cost = match t.cost_usd {
+        None if t.records == 0 => "no usage recorded".to_string(),
+        None if t.records == 1 => "cost unknown (1 record)".to_string(),
+        None => format!("cost unknown ({} records)", t.records),
+        Some(c) if t.with_cost < t.records => {
+            format!("${c:.2} ({} of {} records costed)", t.with_cost, t.records)
+        }
+        Some(c) => format!("${c:.2}"),
+    };
+    format!("{rounds}{accepted} · {cost}")
 }
 
 async fn task(
@@ -2549,6 +2577,7 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
             UsageRow::new("Lead (attributed)", &usage.lead_totals),
             UsageRow::new("Total", &usage.total),
         ],
+        usage_summary: usage_summary(usage.rounds, usage.accepted, &usage.total),
         usage,
         task: t,
         research_enabled: ui.research_enabled(),
@@ -2804,7 +2833,7 @@ mod rel_age_tests {
 
 #[cfg(test)]
 mod stamp_tests {
-    use super::{fmt_duration, lease_expiry, stamp_rfc, stamp_until};
+    use super::{fmt_duration, lease_expiry, stamp_rfc, stamp_until, usage_summary};
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
@@ -2848,6 +2877,49 @@ mod stamp_tests {
                 "offset {offset}"
             );
         }
+    }
+
+    #[test]
+    fn usage_summary_reads_rounds_and_cost() {
+        use crate::service::accounting::UsageTotals;
+        let none = UsageTotals::default();
+        assert_eq!(
+            usage_summary(0, false, &none),
+            "0 rounds · no usage recorded"
+        );
+        let part = UsageTotals {
+            records: 2,
+            with_cost: 1,
+            cost_usd: Some(4.5),
+            ..Default::default()
+        };
+        assert_eq!(
+            usage_summary(2, false, &part),
+            "2 rounds · $4.50 (1 of 2 records costed)"
+        );
+        let all = UsageTotals {
+            records: 1,
+            with_cost: 1,
+            cost_usd: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(usage_summary(1, true, &all), "1 round, accepted · $1.00");
+        let unknown = UsageTotals {
+            records: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            usage_summary(1, false, &unknown),
+            "1 round · cost unknown (3 records)"
+        );
+        let one = UsageTotals {
+            records: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            usage_summary(1, false, &one),
+            "1 round · cost unknown (1 record)"
+        );
     }
 
     #[test]
