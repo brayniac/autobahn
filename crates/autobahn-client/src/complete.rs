@@ -370,49 +370,102 @@ async fn registered_job_tree(repo: &Repo, path: &Path) -> Result<Repo> {
     Repo::open_checked_job_tree(dirs, None).await
 }
 
+/// Why the checked job tree `wt` must not be removed even when its status
+/// is clean: a submodule is checked out in it. `git worktree remove`
+/// refuses such a tree without `--force` ("working trees containing
+/// submodules cannot be moved or removed"), and with `--force` it removes
+/// the submodule's git directory in `modules` with the tree, and any
+/// commit of the submodule on no remote with it. As git does, a `modules`
+/// directory counts, and so does a submodule in the index whose directory
+/// has a `.git`; read from files and from the pinned index.
+async fn checked_out_submodule(wt: &Repo) -> Result<Option<String>> {
+    let dirs = wt.job_tree_dirs().context("not a checked job tree")?;
+    if std::fs::symlink_metadata(dirs.git_dir.join("modules")).is_ok() {
+        return Ok(Some(format!(
+            "{} has submodule repositories",
+            dirs.git_dir.display()
+        )));
+    }
+    for p in wt.gitlinks().await? {
+        if std::fs::symlink_metadata(dirs.work_tree.join(&p).join(".git")).is_ok() {
+            return Ok(Some(format!(
+                "its submodule {} is checked out",
+                p.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
 async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c: &mut Cleanup) {
-    let dirty = match registered_job_tree(repo, path).await {
-        // `--no-optional-locks`: this status looks into submodules, where
-        // git starts without the pinned directories; a submodule whose
-        // `.git` names another clone would otherwise have that clone's
-        // index rewritten (AB-4850). Job-tree git sets it for every
-        // command (`GIT_OPTIONAL_LOCKS`); it is named here too.
-        Ok(wt) => wt
-            .git(&[
-                "--no-optional-locks",
-                "status",
-                "--porcelain",
-                "--untracked-files=normal",
-            ])
-            .await
-            .map(|s| !s.is_empty()),
-        Err(e) => Err(e),
-    };
     let label = match branch {
         Some(b) => format!("worktree {} (branch {b})", path.display()),
         None => format!("worktree {}", path.display()),
     };
-    match dirty {
-        Ok(false) => {
-            let p = path.to_string_lossy().to_string();
-            // `worktree remove` runs its own status in the tree, which
-            // looks into submodules too; with no optional locks, as above.
-            match repo
-                .git(&["--no-optional-locks", "worktree", "remove", &p])
-                .await
-            {
-                Ok(_) => c.removed_worktrees.push(path.to_path_buf()),
-                Err(e) => c
-                    .warnings
-                    .push(format!("worktree {p} was kept: removing it failed: {e:#}")),
-            }
+    let wt = match registered_job_tree(repo, path).await {
+        Ok(wt) => wt,
+        Err(e) => {
+            return c.warnings.push(format!(
+                "{label} was kept: reading its status failed: {e:#}"
+            ));
         }
-        Ok(true) => c
+    };
+    match checked_out_submodule(&wt).await {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return c.warnings.push(format!(
+                "{label} was kept: {why}, which removing the worktree would remove"
+            ));
+        }
+        Err(e) => {
+            return c.warnings.push(format!(
+                "{label} was kept: reading its submodules failed: {e:#}"
+            ));
+        }
+    }
+    // The status comes after the submodule check, so that nothing runs
+    // between it and the removal.
+    // `--no-optional-locks`: this status looks into submodules, where
+    // git starts without the pinned directories; a submodule whose
+    // `.git` names another clone would otherwise have that clone's
+    // index rewritten (AB-4850). Job-tree git sets it for every
+    // command (`GIT_OPTIONAL_LOCKS`); it is named here too.
+    let dirty = wt
+        .git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ])
+        .await
+        .map(|s| !s.is_empty());
+    match dirty {
+        Ok(false) => {}
+        Ok(true) => {
+            return c
+                .warnings
+                .push(format!("{label} was kept: it has uncommitted changes"));
+        }
+        Err(e) => {
+            return c.warnings.push(format!(
+                "{label} was kept: reading its status failed: {e:#}"
+            ));
+        }
+    }
+    let p = path.to_string_lossy().to_string();
+    // `--force`: the status above, in the checked directories, is the
+    // clean check. Without it `worktree remove` runs a status of its own
+    // in the tree, started from the tree's `.git` with none of the
+    // checked directories and none of the job-tree config (AB-5865).
+    // One `--force` still keeps a locked worktree.
+    match repo
+        .git(&["--no-optional-locks", "worktree", "remove", "--force", &p])
+        .await
+    {
+        Ok(_) => c.removed_worktrees.push(path.to_path_buf()),
+        Err(e) => c
             .warnings
-            .push(format!("{label} was kept: it has uncommitted changes")),
-        Err(e) => c.warnings.push(format!(
-            "{label} was kept: reading its status failed: {e:#}"
-        )),
+            .push(format!("worktree {p} was kept: removing it failed: {e:#}")),
     }
 }
 
