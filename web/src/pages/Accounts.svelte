@@ -71,11 +71,11 @@
           <table class="accounts">
             <thead>
               <tr>
-                <th>State</th><th>Subscription</th><th>Used / allowed</th><th
-                  >Share</th
-                ><th>Pacing</th><th>Burn</th><th>Resets</th><th>Read</th><th
-                  >Routes</th
-                >
+                <th>State</th><th>Subscription</th><th>Used / allowed</th><th>
+                  Share
+                </th><th>Pacing</th><th>Burn</th><th>Resets</th><th>
+                  Read
+                </th><th>Routes</th>
               </tr>
             </thead>
             <tbody>
@@ -86,13 +86,15 @@
                   data-state={r.state}
                 >
                   <td>
-                    <span class="badge {BADGE[r.badge] ?? 'waiting'}"
-                      >{r.badge}</span
-                    >
+                    <span class="badge {BADGE[r.badge] ?? 'waiting'}">
+                      {r.badge}
+                    </span>
                     {#if r.stale}<span
                         class="badge quiet"
-                        title={r.stale_reason ?? undefined}>stale</span
-                      >{/if}
+                        title={r.stale_reason ?? undefined}
+                      >
+                        stale
+                      </span>{/if}
                     <span class="muted">{r.reason}</span>
                   </td>
                   <td title={r.vendor}>{r.name}</td>

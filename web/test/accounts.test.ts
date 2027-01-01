@@ -158,9 +158,7 @@ describe("Accounts", () => {
 
   it("marks stale readings and stale clients, and hides neither", () => {
     const { container } = render(Accounts, { data: DATA });
-    const old = container.querySelector(
-      'tr[data-subscription="old-reading"]',
-    )!;
+    const old = container.querySelector('tr[data-subscription="old-reading"]')!;
     expect(old.classList.contains("stale")).toBe(true);
     const badges = [...old.querySelectorAll(".badge")].map(
       (b) => b.textContent,

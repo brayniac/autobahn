@@ -321,11 +321,12 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 11] = [
     "/",
     "/inbox",
     "/inbox/token",
     "/leads",
+    "/accounts",
     "/pipeline",
     "/activity",
     "/p/WEB",
@@ -6614,10 +6615,128 @@ async fn inbox_items_carry_the_age_of_the_proposed_task() {
     assert_eq!(data["items"][0]["created_age"], "2 h ago");
 }
 
+// ---- /accounts (AB-5349) --------------------------------------------------
+
+#[tokio::test]
+async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
+    use autobahn_server::service::clients::NewClientRegistration;
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let sub = |name: &str, state: &str, read: i64| {
+        serde_json::json!({
+            "name": name, "vendor": "claude", "automatic_share": 0.5,
+            "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
+            "state": state, "phase": "paced", "used_percent": 40.0,
+            "allowed_percent": 28.6, "resets_at": t(LEAD_T0 + 3 * 24 * 60 * LEAD_MIN),
+            "read_at": t(read), "workers": ["claude"], "leads": true,
+            "lead_projects": ["WEB", "SECRET"],
+        })
+    };
+    let reg = |display: &str, subs: serde_json::Value| NewClientRegistration {
+        display: display.into(),
+        version: "0.1.40".into(),
+        lead_projects: vec!["WEB".into()],
+        budget: Some(
+            serde_json::from_value(serde_json::json!({"at": t(LEAD_T0), "subscriptions": subs}))
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    // c2 is registered first and goes stale; c1's second reading is 20
+    // minutes old.
+    w.svc
+        .register_client(
+            &alice,
+            "c2",
+            &reg("linux-box", serde_json::json!([sub("spare", "under", LEAD_T0)])),
+        )
+        .await
+        .unwrap();
+    // A client with no budget is not listed.
+    w.svc
+        .register_client(
+            &alice,
+            "c3",
+            &NewClientRegistration {
+                display: "no-budget".into(),
+                version: "0.1.30".into(),
+                lead_projects: vec!["WEB".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    w.svc.clock().advance(20 * LEAD_MIN);
+    let now = LEAD_T0 + 20 * LEAD_MIN;
+    w.svc
+        .register_client(
+            &alice,
+            "c1",
+            &reg(
+                "mac-studio",
+                serde_json::json!([
+                    sub("team-max", "over_paced", now),
+                    sub("old-reading", "under", LEAD_T0),
+                ]),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let body = page(&w, "/accounts").await;
+    assert_no_hidden("/accounts", &body);
+    let data = page_data("/accounts", &body);
+    let (status, json) = get_with(&w.base, "/accounts.json", Some("autobahn.internal")).await;
+    assert_eq!(status, 200, "{json}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json, data, "/accounts.json is the page's data");
+    assert_eq!(data["sign_in_needed"], false);
+
+    let clients = data["clients"].as_array().unwrap();
+    let names: Vec<&str> = clients
+        .iter()
+        .map(|c| c["display"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["linux-box", "mac-studio"], "{data}");
+    let linux = &clients[0];
+    assert_eq!(linux["alive"], false);
+    let spare = &linux["subscriptions"][0];
+    assert_eq!(spare["badge"], "running");
+    assert_eq!(spare["stale"], true);
+    assert_eq!(spare["stale_reason"], "client not seen in 5+ min");
+
+    let mac = &clients[1];
+    assert_eq!(mac["alive"], true);
+    let team = &mac["subscriptions"][0];
+    assert_eq!(team["name"], "team-max");
+    assert_eq!(team["badge"], "paused");
+    assert_eq!(team["reason"], "ahead of pace");
+    assert_eq!(team["stale"], false);
+    assert_eq!(team["share_percent"], 50.0);
+    assert_eq!(team["burn_share_percent"], 100.0);
+    assert_eq!(team["used_percent"], 40.0);
+    assert_eq!(team["allowed_percent"], 28.6);
+    assert_eq!(team["resets_in"], "in 2 d");
+    assert_eq!(team["read_age"], "just now");
+    // The hidden project stays out of the routing.
+    assert_eq!(team["lead_projects"], serde_json::json!(["WEB"]));
+    assert_eq!(team["workers"], serde_json::json!(["claude"]));
+    let old = &mac["subscriptions"][1];
+    assert_eq!(old["stale"], true);
+    assert_eq!(old["stale_reason"], "reading older than 15 min");
+    assert_eq!(old["read_age"], "20 min ago");
+
+}
+
 #[tokio::test]
 async fn leads_json_is_refused_for_a_disallowed_host() {
     let w = lead_world().await;
-    for path in ["/leads", "/leads.json"] {
+    for path in ["/leads", "/leads.json", "/accounts", "/accounts.json"] {
         let (status, body) = get_with(&w.base, path, Some("evil.example")).await;
         assert_eq!(status, 403, "{path}: {body}");
     }
