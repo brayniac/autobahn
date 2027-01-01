@@ -1679,7 +1679,7 @@ async fn assert_spawn_refused(s: &Setup, d: &Arc<Dispatcher>, other: &Path, expe
     // what the assertions below find.
     let err = match d.dispatch("WEB-2", "pi-local", &s.repo).await {
         Ok(job) => {
-            let job = wait_job(&d, &job.id).await;
+            let job = wait_job(d, &job.id).await;
             format!("dispatched; the job ended {:?}: {:?}", job.state, job.error)
         }
         Err(e) => format!("{e:#}"),
@@ -2001,7 +2001,7 @@ const FIX_PHRASES: &[&str] = &[
 /// another repository.
 async fn assert_dispatches_from_corrected(s: &Setup, d: &Arc<Dispatcher>, head: &str) {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = wait_job(&d, &job.id).await;
+    let job = wait_job(d, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, head);
     assert!(
@@ -4753,7 +4753,7 @@ fn with_attribution(
 
 async fn run(d: &Arc<Dispatcher>, s: &Setup) -> autobahn_client::dispatch::Job {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    wait_job(&d, &job.id).await
+    wait_job(d, &job.id).await
 }
 
 #[tokio::test]
@@ -9253,7 +9253,7 @@ async fn credit_job_without_ledger(
 ) -> (String, std::path::PathBuf) {
     let state = s.tmp.path().join("state");
     let job = d.dispatch(task, "api", &s.repo).await.unwrap();
-    wait_job(&d, &job.id).await;
+    wait_job(d, &job.id).await;
     let t0 = std::time::Instant::now();
     loop {
         let ledger = autobahn_client::credit::read_ledger(&state, "anthropic").unwrap();
