@@ -579,7 +579,11 @@ async fn the_clean_check_runs_no_fsmonitor_of_the_registered_directory() {
     let g = complete(&s).await.git.unwrap();
     assert!(!mark.exists(), "complete started the fsmonitor");
     assert!(!wt.exists(), "{:?}", g.warnings);
-    assert!(g.removed_worktrees.iter().any(|p| p.ends_with("fsm/worktree")));
+    assert!(
+        g.removed_worktrees
+            .iter()
+            .any(|p| p.ends_with("fsm/worktree"))
+    );
 }
 
 /// A job worktree whose registered directory's `commondir` names another
@@ -603,7 +607,10 @@ async fn a_registered_directory_naming_another_repository_is_kept() {
     git(&decoy, &["branch", "task/web-1-cd", "origin/task/web-1-cd"]);
     let mark = s._tmp.path().join("fsmonitor-ran");
     let prog = fsmonitor(&s, &mark);
-    git(&decoy, &["config", "core.fsmonitor", prog.to_str().unwrap()]);
+    git(
+        &decoy,
+        &["config", "core.fsmonitor", prog.to_str().unwrap()],
+    );
     std::fs::write(
         gd.join("commondir"),
         format!("{}\n", decoy.join(".git").display()),
@@ -611,7 +618,10 @@ async fn a_registered_directory_naming_another_repository_is_kept() {
     .unwrap();
     let g = complete(&s).await.git.unwrap();
     let w = g.warnings.join("\n");
-    assert!(!mark.exists(), "complete started the other repository's fsmonitor");
+    assert!(
+        !mark.exists(),
+        "complete started the other repository's fsmonitor"
+    );
     assert!(wt.exists(), "{w}");
     assert!(w.contains("does not name"), "{w}");
 }

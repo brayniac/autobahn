@@ -2333,6 +2333,7 @@ mod tests {
         let dg = decoy.join(".git");
         let decoy_tip = sh_git(&decoy, &["rev-parse", "task/a"]);
         let commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let mut accepted = Vec::new();
         for kind in [
             "commondir",
             "index symlink",
@@ -2359,8 +2360,7 @@ mod tests {
                 "commondir" => {
                     copy("index");
                     copy("logs");
-                    std::fs::write(gd.join("commondir"), format!("{}\n", dg.display()))
-                        .unwrap();
+                    std::fs::write(gd.join("commondir"), format!("{}\n", dg.display())).unwrap();
                     ("", Vec::new())
                 }
                 "index symlink" => {
@@ -2404,8 +2404,9 @@ mod tests {
                 repo.git(&args).await.unwrap();
                 assert_ne!(before(watch), old, "{kind}: git did not write the decoy");
             }
-            let r = super::job_tree_git_dir(&wt, Some(&common), false);
-            assert!(r.is_err(), "{kind}: {r:?}");
+            if super::job_tree_git_dir(&wt, Some(&common), false).is_ok() {
+                accepted.push(kind);
+            }
             for f in ["commondir", "index", "logs"] {
                 let p = gd.join(f);
                 match std::fs::symlink_metadata(&p) {
@@ -2422,6 +2423,7 @@ mod tests {
                 "{kind}: undone"
             );
         }
+        assert!(accepted.is_empty(), "the check accepted {accepted:?}");
         // A `commondir` missing, or naming the repository by another path
         // that resolves to it, as git resolves it.
         let cd = gd.join("commondir");
