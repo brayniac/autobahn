@@ -650,7 +650,12 @@ describe("Answering modes on the inbox (section 4.3)", () => {
     context_html: null,
     options: [
       { id: "done", label: "Done", detail_html: null, recommended: true },
-      { id: "wont", label: "Not doing this", detail_html: null, recommended: false },
+      {
+        id: "wont",
+        label: "Not doing this",
+        detail_html: null,
+        recommended: false,
+      },
     ],
     recommendation: "done",
     allow_other: true,
@@ -673,7 +678,8 @@ describe("Answering modes on the inbox (section 4.3)", () => {
     alerts: [],
     auth,
   });
-  const text = (e: Element | null) => e!.textContent!.replace(/\s+/g, " ").trim();
+  const text = (e: Element | null) =>
+    e!.textContent!.replace(/\s+/g, " ").trim();
 
   /** Whether every question fieldset and action fieldset is enabled. */
   function forms(container: HTMLElement): { card: boolean; action: boolean } {
@@ -745,7 +751,10 @@ describe("Answering modes on the inbox (section 4.3)", () => {
   });
 
   it("puts the line above the first card, or above Waiting on you", () => {
-    const withQ = render(Inbox, { data: data({ actor: null }), store: memStore() });
+    const withQ = render(Inbox, {
+      data: data({ actor: null }),
+      store: memStore(),
+    });
     const line = withQ.container.querySelector("#signin-state")!;
     const card = withQ.container.querySelector("article.question")!;
     expect(
@@ -779,7 +788,9 @@ describe("The token page per mode (section 4.3 item 6)", () => {
     expect(container.querySelector("input")).toBeNull();
     expect(container.querySelector("details")).toBeNull();
     expect(
-      screen.getByRole("link", { name: "Back to the inbox" }).getAttribute("href"),
+      screen
+        .getByRole("link", { name: "Back to the inbox" })
+        .getAttribute("href"),
     ).toBe("/inbox");
   });
 
@@ -796,7 +807,9 @@ describe("The token page per mode (section 4.3 item 6)", () => {
     ).toBe("/api/oidc/login");
     expect(container.querySelector("input")).toBeNull();
     expect(container.querySelector("details")).toBeNull();
-    expect(screen.getByRole("link", { name: "Back to the inbox" })).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Back to the inbox" }),
+    ).toBeTruthy();
   });
 
   it("token mode: the state line, the form, then the closed how-to", () => {
@@ -828,7 +841,8 @@ describe("The token page per mode (section 4.3 item 6)", () => {
         line.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
       expect(
-        input.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
+        input.compareDocumentPosition(details) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
       expect(
         screen.getByRole("link", { name: "Back to the inbox" }),

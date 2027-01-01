@@ -62,7 +62,13 @@ const ROWS: LeadRow[] = [
       expires_in: "10 min ago",
     },
   },
-  { ...QUIET, project: "OFF", href: "/p/OFF", status: "off", demand_text: "1 review" },
+  {
+    ...QUIET,
+    project: "OFF",
+    href: "/p/OFF",
+    status: "off",
+    demand_text: "1 review",
+  },
   {
     ...QUIET,
     last_end: {
@@ -123,12 +129,21 @@ describe("Leads", () => {
     for (const g of groups) {
       const rows = g.querySelectorAll("tbody tr");
       expect(rows).toHaveLength(1);
-      expect(rows[0].classList.contains(`lead-${g.getAttribute("data-status")}`)).toBe(
-        true,
-      );
+      expect(
+        rows[0].classList.contains(`lead-${g.getAttribute("data-status")}`),
+      ).toBe(true);
     }
-    const heads = [...groups[0].querySelectorAll("th")].map((h) => h.textContent);
-    expect(heads).toEqual(["Project", "State", "Holder", "Expires", "Demand", "Oldest"]);
+    const heads = [...groups[0].querySelectorAll("th")].map(
+      (h) => h.textContent,
+    );
+    expect(heads).toEqual([
+      "Project",
+      "State",
+      "Holder",
+      "Expires",
+      "Demand",
+      "Oldest",
+    ]);
     // No intro prose: the grouping is the ordering.
     expect(container.textContent).not.toContain("come first");
   });
@@ -157,11 +172,13 @@ describe("Leads", () => {
     const { container } = render(Leads, { data: DATA });
     const docs = container.querySelector('tr[data-project="DOCS"]')!;
     const exp = docs.querySelectorAll("td")[3];
-    expect(exp.textContent!.replace(/\s+/g, " ").trim()).toBe("expired 10 min ago");
-    const idle = container.querySelector('tr[data-project="IDLE"]')!;
-    expect(idle.querySelectorAll("td")[2].textContent!.replace(/\s+/g, " ")).toContain(
-      "released 40 min ago",
+    expect(exp.textContent!.replace(/\s+/g, " ").trim()).toBe(
+      "expired 10 min ago",
     );
+    const idle = container.querySelector('tr[data-project="IDLE"]')!;
+    expect(
+      idle.querySelectorAll("td")[2].textContent!.replace(/\s+/g, " "),
+    ).toContain("released 40 min ago");
     const off = container.querySelector('tr[data-project="OFF"] .badge')!;
     expect(off.getAttribute("title")).toContain("lead.enabled = false");
   });
@@ -178,10 +195,9 @@ describe("Leads", () => {
     expect(cells[0].getAttribute("title")).toBe(
       "c1 · alice/autobahn-client · 0.1.36 · cores: 24",
     );
-    expect([...cells[1].querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-      "/p/OPS",
-      "/p/WEB",
-    ]);
+    expect(
+      [...cells[1].querySelectorAll("a")].map((a) => a.getAttribute("href")),
+    ).toEqual(["/p/OPS", "/p/WEB"]);
     expect(cells[3].querySelector("time")!.textContent).toBe("1 min ago");
     // Missing tags only where it is not capable, named per project.
     expect(cells[4].textContent!.replace(/\s+/g, " ").trim()).toBe(
@@ -191,9 +207,9 @@ describe("Leads", () => {
       "alive: seen within 5 min; stale: not seen since; deleted after 30 days unseen",
     );
     const linux = container.querySelector('tr[data-client="c2"]')!;
-    expect(linux.querySelectorAll("td")[4].textContent!.replace(/\s+/g, " ").trim()).toBe(
-      "stale · missing os:macos",
-    );
+    expect(
+      linux.querySelectorAll("td")[4].textContent!.replace(/\s+/g, " ").trim(),
+    ).toBe("stale · missing os:macos");
   });
 
   it("says None. when there are no projects or clients", () => {
@@ -205,8 +221,8 @@ describe("Leads", () => {
 
   it("carries the navigation with Leads", () => {
     render(Leads, { data: DATA });
-    expect(screen.getByRole("link", { name: "Leads" }).getAttribute("href")).toBe(
-      "/leads",
-    );
+    expect(
+      screen.getByRole("link", { name: "Leads" }).getAttribute("href"),
+    ).toBe("/leads");
   });
 });

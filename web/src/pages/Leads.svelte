@@ -58,9 +58,9 @@
         <table class="leads">
           <thead>
             <tr>
-              <th>Project</th><th>State</th><th>Holder</th><th>Expires</th><th
-                >Demand</th
-              ><th>Oldest</th>
+              <th>Project</th><th>State</th><th>Holder</th><th>Expires</th><th>
+                Demand
+              </th><th>Oldest</th>
             </tr>
           </thead>
           <tbody>
@@ -119,18 +119,16 @@
         <table class="clients">
           <thead>
             <tr>
-              <th>Client</th><th>Leads</th><th>Tags</th><th>Seen</th><th
-                >State</th
-              >
+              <th>Client</th><th>Leads</th><th>Tags</th><th>Seen</th><th>
+                State
+              </th>
             </tr>
           </thead>
           <tbody>
             {#each data.clients as c (c.id)}
               {@const lacking = c.projects.filter((p) => p.missing.length > 0)}
               <tr data-client={c.id}>
-                <td
-                  title={[c.id, c.owner, c.version, ...c.facts].join(" · ")}
-                >
+                <td title={[c.id, c.owner, c.version, ...c.facts].join(" · ")}>
                   {c.display}
                 </td>
                 <td>
@@ -140,7 +138,9 @@
                 <td>{c.tags.join(", ")}</td>
                 <td><Age at={c.last_seen} age={c.last_seen_age} /></td>
                 <td title={stateTitle}>
-                  {c.alive ? "alive" : "stale"}{#each lacking as p (p.project)}{` · missing ${p.missing.join(", ")}${
+                  {c.alive
+                    ? "alive"
+                    : "stale"}{#each lacking as p (p.project)}{` · missing ${p.missing.join(", ")}${
                       c.projects.length > 1 ? ` for ${p.project}` : ""
                     }`}{/each}
                 </td>

@@ -234,6 +234,10 @@ creator: string,
  */
 created: string, 
 /**
+ * `rel_age` of `created`.
+ */
+created_age: string, 
+/**
  * The body's first characters, trimmed (`EXCERPT_CHARS`).
  */
 excerpt: string, };
@@ -442,6 +446,82 @@ last_seen: string,
  * `rel_age` of `last_seen`.
  */
 last_seen_age: string, };
+
+export type LeadsData = { 
+/**
+ * One row per project, as the inbox's `leads`: projects that need a
+ * lead first, then held leases, expired ones, projects whose demand
+ * `lead.enabled = false` suppresses, then quiet projects.
+ */
+leads: Array<LeadRow>, 
+/**
+ * Every client that lists one of those projects in its lead projects,
+ * by display.
+ */
+clients: Array<LeadsClient>, 
+/**
+ * A client is alive while seen within this many minutes
+ * (`CLIENT_ALIVE_MINUTES`); otherwise it reads as stale.
+ */
+alive_minutes: number, 
+/**
+ * A client unseen this many days is deleted
+ * (`CLIENT_RETENTION_DAYS`).
+ */
+retention_days: number, };
+
+export type LeadsClient = { 
+/**
+ * The client's id.
+ */
+id: string, 
+/**
+ * The machine's name.
+ */
+display: string, 
+/**
+ * The actor that registered it, `user/agent`.
+ */
+owner: string, version: string, 
+/**
+ * Capability tags, sorted.
+ */
+tags: Array<string>, 
+/**
+ * The display-only facts as `key: value` items, e.g. "cores: 24".
+ */
+facts: Array<string>, 
+/**
+ * The projects it may lead that the UI shows, by key.
+ */
+projects: Array<LeadsClientProject>, 
+/**
+ * Seen within `alive_minutes`.
+ */
+alive: boolean, 
+/**
+ * When it was last seen, formatted by `ts::fmt` (UTC).
+ */
+last_seen: string, 
+/**
+ * `rel_age` of `last_seen`.
+ */
+last_seen_age: string, };
+
+export type LeadsClientProject = { 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * The project page, `/p/KEY`.
+ */
+href: string, 
+/**
+ * Tags of the project's `lead.requires` the client lacks; empty when
+ * it has them all.
+ */
+missing: Array<string>, };
 
 export type ActivityData = { 
 /**

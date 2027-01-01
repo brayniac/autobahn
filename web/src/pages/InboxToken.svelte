@@ -93,8 +93,8 @@
     <details class="method">
       <summary>How to issue a token</summary>
       <p class="muted">
-        The inbox answers owner questions with an answer token: a token that
-        can only answer questions and read them. Issue one with
+        The inbox answers owner questions with an answer token: a token that can
+        only answer questions and read them. Issue one with
         <code>autobahn-admin token-create &lt;you&gt; --answer</code>, paste it
         here once, and this browser keeps it in its local storage. It is sent
         only to this server, as a bearer header.

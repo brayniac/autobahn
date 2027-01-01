@@ -176,8 +176,9 @@
         <table class="proposed">
           <thead>
             <tr>
-              <th>Task</th><th>Title</th><th>Project</th><th>By</th><th>Age</th
-              ><th></th>
+              <th>Task</th><th>Title</th><th>Project</th><th>By</th><th>
+                Age
+              </th><th></th>
             </tr>
           </thead>
           <tbody>
@@ -217,8 +218,10 @@
                   <a
                     href={f.href}
                     title="{f.count} of the {f.count +
-                      proposedOf(f.project)} listed there">{f.count}</a
+                      proposedOf(f.project)} listed there"
                   >
+                    {f.count}
+                  </a>
                 </td>
                 <td><Age at={f.oldest} age={f.oldest_age} /></td>
               </tr>

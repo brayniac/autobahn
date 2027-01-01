@@ -40,9 +40,9 @@ describe("Inbox", () => {
     expect(rows).toHaveLength(1);
     const cells = [...rows[0].querySelectorAll("td")];
     expect(cells[0].textContent).toBe("WEB-2");
-    expect(screen.getByRole("link", { name: "view" }).getAttribute("href")).toBe(
-      "/t/WEB-2",
-    );
+    expect(
+      screen.getByRole("link", { name: "view" }).getAttribute("href"),
+    ).toBe("/t/WEB-2");
     expect(screen.getByRole("link", { name: "WEB" }).getAttribute("href")).toBe(
       "/p/WEB",
     );
@@ -148,9 +148,9 @@ describe("Inbox", () => {
     for (const name of ["Projects", "Inbox", "Leads", "Activity", "Usage"]) {
       expect(screen.getByRole("link", { name })).toBeTruthy();
     }
-    expect(screen.getByRole("link", { name: "Leads" }).getAttribute("href")).toBe(
-      "/leads",
-    );
+    expect(
+      screen.getByRole("link", { name: "Leads" }).getAttribute("href"),
+    ).toBe("/leads");
   });
   it("lists failed notifications only when there are some", () => {
     const { container, unmount } = render(Inbox, {
@@ -179,9 +179,9 @@ describe("Inbox", () => {
       },
     });
     expect(screen.getByText("Problems")).toBeTruthy();
-    const heads = [
-      ...document.querySelectorAll("table.notifications th"),
-    ].map((h) => h.textContent!.trim());
+    const heads = [...document.querySelectorAll("table.notifications th")].map(
+      (h) => h.textContent!.trim(),
+    );
     expect(heads).toEqual(["Project", "Task", "Failed", "Error"]);
     const rows = document.querySelectorAll("table.notifications tbody tr");
     expect(rows).toHaveLength(1);
