@@ -7,6 +7,26 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server, autobahn-client: the dispatch prompt says when an
+  earlier attempt was rejected, and `search_knowledge` hits carry the
+  attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,
+  channels 1, 2, 7 and 8). The task's current handoff, as `claim_task` and
+  `get_task` return it, has `review`: the newest review of the attempt it
+  belongs to, counting only reviews by a trusted actor with `can_accept` on.
+  That is the attempt tied to it, or for a handoff tied to none (a lead's
+  send-back) or to a failed or parked attempt with no such review, the attempt
+  of the handoff before it. `review` has `own`, the attempt's commit, the
+  verdict, the findings and the unsupported claims (at most 20 of each, each
+  text cut at 2,000 characters, with the number left out). When it is a
+  reject, the prompt says so before the handoff and lists them, in at most
+  16 KiB. It says that the worktree's code is that attempt's when the handoff
+  names the attempt's commit; for another commit it says that the code may or
+  may not include it and how to check. A handoff hit of `search_knowledge`
+  that is an attempt's own, and a review hit, have `verdict` (`accept` or
+  `reject`) from the same reviews. A prompt with no rejected attempt is
+  unchanged, and so is one built from a server that does not send `review`;
+  the prompt template version changes.
+
 ## 0.1.38 - 2027-01-01
 
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and

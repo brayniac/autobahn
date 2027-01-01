@@ -1266,6 +1266,7 @@ mod tests {
             role: role.map(str::to_string),
             drops_role,
             created_at: String::new(),
+            review: None,
         }
     }
 

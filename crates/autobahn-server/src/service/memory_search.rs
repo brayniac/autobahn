@@ -210,6 +210,7 @@ fn hit(m: Memory, snippet: String, detail: Detail) -> DocHit {
         section_heading: None,
         section_text: String::new(),
         section_truncated: false,
+        verdict: None,
         memory: Some(MemoryHit {
             id: m.id,
             scope: m.scope,

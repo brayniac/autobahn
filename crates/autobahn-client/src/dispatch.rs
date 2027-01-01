@@ -28,8 +28,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::memory::{DeliveredMemory, MemoryArm, MemoryFetchStatus, MemorySurface};
 use autobahn_types::{
-    AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
-    served, usage,
+    AgentInfo, Attempt, CodeRef, Handoff, HandoffReview, NewAttempt, NewHandoff, REVIEW_MAX_ITEMS,
+    TextSource, Verdict, cut_review_text, redact_repo_url, served, usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -701,6 +701,13 @@ pub(crate) fn prompt_sources_of(task: &Value, handoff: Option<&Handoff>) -> Vec<
             author: h.author.clone(),
             model: h.agent.as_ref().and_then(|a| a.model.clone()),
         });
+        // The reject block quotes the reviewer's findings (AB-5332).
+        if let Some(r) = h.review.as_ref().filter(|r| r.verdict == Verdict::Reject) {
+            out.push(TextSource {
+                author: r.reviewer.clone(),
+                model: r.reviewer_model.clone(),
+            });
+        }
     }
     out
 }
@@ -5600,6 +5607,40 @@ const TPL_HEAD: &str = "You are working on task {reference}: {title}\n\n";
 const TPL_BODY: &str = "{body}\n\n";
 const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
 const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
+// Before `TPL_HANDOFF` when the newest trusted review of the attempt the
+// handoff belongs to rejected it (AB-5332). `{where}` is one of the
+// `TPL_REJECTED_*` texts up to `TPL_REJECTED_NO_COMMIT`, and `{reasons}` is
+// `TPL_REJECTED_FINDINGS` and `TPL_REJECTED_CLAIMS`, or
+// `TPL_REJECTED_NO_REASONS`.
+const TPL_REJECTED: &str = "A review by {reviewer} rejected an earlier attempt at this task \
+     (attempt {attempt}). {where} Do not take that attempt's code, or a handoff's account of it, \
+     as accepted work: check both against the review below and the task.\n\n{reasons}";
+const TPL_REJECTED_OWN: &str = "The handoff below is that attempt's own.";
+const TPL_REJECTED_AFTER: &str = "The handoff below was written after that attempt.";
+// After one of the two above when the handoff names the attempt's commit.
+const TPL_REJECTED_SAME: &str = " It names that attempt's commit and your worktree starts there, \
+     so the code in it is that attempt's.";
+const TPL_REJECTED_OWN_OTHER: &str = "The handoff below is that attempt's own, but it names \
+     another commit than the attempt recorded.";
+const TPL_REJECTED_AFTER_OTHER: &str =
+    "The handoff below was written after that attempt and names another commit.";
+// After one of the two above.
+const TPL_REJECTED_OTHER: &str = " Your worktree starts there. It may contain that attempt's code \
+     ({attempt_commit}), with or without later changes, or none of it, and the findings below may \
+     already be fixed: read the handoff, and check with \
+     `git merge-base --is-ancestor {attempt_commit} HEAD`.";
+const TPL_REJECTED_NO_COMMIT: &str = " That attempt recorded no commit.";
+const TPL_REJECTED_FINDINGS: &str = "The review's findings:\n\n{findings}\n\n";
+const TPL_REJECTED_CLAIMS: &str =
+    "Claims of that attempt's handoff that the review found unsupported:\n\n{claims}\n\n";
+const TPL_REJECTED_NO_REASONS: &str = "The review recorded no findings; list_attempts shows it \
+     in full.\n\n";
+// The end of a block longer than `REJECTED_MAX_BYTES`.
+const TPL_REJECTED_CUT: &str =
+    "\n\n[This review is cut here for its length; list_attempts has the rest.]\n\n";
+/// The whole block is at most this many bytes, so that a review does not by
+/// itself bring an argument-mode prompt over [`MAX_ARG_PROMPT`].
+const REJECTED_MAX_BYTES: usize = 16 * 1024;
 const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go. \
      Do not push and do not switch branches: after you exit, the process that started you \
      commits anything left uncommitted, except untracked build directories marked with \
@@ -5681,7 +5722,9 @@ const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a
 /// `render_prompt`'s output for sentinel tasks, each render length-prefixed.
 /// The sentinels take every combination of: title present or absent; body
 /// and acceptance each absent, whitespace only, or a value padded with
-/// whitespace and newlines; handoff present or absent (36 renders). The
+/// whitespace and newlines; handoff absent, present, or present with each
+/// kind of review `render_rejected` tells apart (AB-5332); and each memory
+/// block state. One more render has a review long enough to be cut. The
 /// task's text never reaches it, so two attempts from the same template
 /// share a version while their `prompt_sha256` differs.
 ///
@@ -5719,7 +5762,94 @@ pub fn prompt_template_version_of(name: &str) -> String {
         role: None,
         drops_role: false,
         created_at: String::new(),
+        review: None,
     };
+    // The handoff with the reviews that reach each branch of
+    // `render_rejected` (AB-5332): its own attempt's or an earlier one's, on
+    // the attempt's commit, on another, with no code and with no commit of
+    // the attempt; with no reasons; with items left out; and an accept,
+    // which renders as no review.
+    let review = |own: bool, verdict: Verdict, reasons: bool| HandoffReview {
+        attempt: pad("attempt"),
+        attempt_commit: Some(pad("attempt_commit")),
+        own,
+        review: pad("review"),
+        reviewer: pad("reviewer"),
+        reviewer_model: None,
+        verdict,
+        findings: if reasons {
+            vec![pad("finding"), " ".into(), pad("finding2")]
+        } else {
+            Vec::new()
+        },
+        findings_omitted: 0,
+        claims_omitted: 0,
+        claims: if reasons {
+            vec![
+                autobahn_types::ClaimCheck {
+                    claim: pad("claim"),
+                    supported: false,
+                    evidence: Some(pad("evidence")),
+                },
+                autobahn_types::ClaimCheck {
+                    claim: pad("claim2"),
+                    supported: false,
+                    evidence: None,
+                },
+                autobahn_types::ClaimCheck {
+                    claim: pad("supported"),
+                    supported: true,
+                    evidence: None,
+                },
+            ]
+        } else {
+            Vec::new()
+        },
+        created_at: String::new(),
+    };
+    let with = |code: Option<&str>, r: HandoffReview| Handoff {
+        code: code.map(|c| CodeRef {
+            repo: pad("repo"),
+            branch: None,
+            commit: c.to_string(),
+        }),
+        review: Some(Box::new(r)),
+        ..handoff.clone()
+    };
+    let attempt_commit = pad("attempt_commit");
+    let same = Some(attempt_commit.as_str());
+    let other = pad("commit");
+    let other = Some(other.as_str());
+    let reject = |own, reasons| review(own, Verdict::Reject, reasons);
+    let no_commit = |own| HandoffReview {
+        attempt_commit: None,
+        ..reject(own, true)
+    };
+    let omitting = HandoffReview {
+        findings_omitted: 1,
+        claims_omitted: 2,
+        ..reject(true, true)
+    };
+    let long = HandoffReview {
+        findings: vec!["x".repeat(REJECTED_MAX_BYTES); REVIEW_MAX_ITEMS],
+        ..reject(true, true)
+    };
+    let handoffs = [
+        None,
+        Some(handoff.clone()),
+        Some(with(same, reject(true, true))),
+        Some(with(other, reject(true, true))),
+        Some(with(None, reject(true, true))),
+        Some(with(other, no_commit(true))),
+        Some(with(same, reject(false, true))),
+        Some(with(other, reject(false, true))),
+        Some(with(None, reject(false, false))),
+        Some(with(other, no_commit(false))),
+        Some(with(same, omitting)),
+        Some(with(same, review(true, Verdict::Accept, true))),
+    ];
+    // Rendered once, after the combinations: a cut item and a cut block.
+    let long = with(same, long);
     // An optional field is absent (None), whitespace only, or a padded value.
     let states = |k: &str| [None, Some(" \n\t ".to_string()), Some(pad(k))];
     // Sentinel dimensions for the optional memory blocks (docs/memory.md
@@ -5756,7 +5886,7 @@ pub fn prompt_template_version_of(name: &str) -> String {
     for title in [Some(pad("title")), None] {
         for body in states("body") {
             for acceptance in states("acceptance") {
-                for ho in [None, Some(&handoff)] {
+                for ho in &handoffs {
                     let mut task = serde_json::json!({});
                     if name == EXPERIMENT_PROMPT_TEMPLATE_NAME {
                         task["labels"] = serde_json::json!([crate::experiment::LABEL]);
@@ -5771,8 +5901,12 @@ pub fn prompt_template_version_of(name: &str) -> String {
                         }
                     }
                     for mem in &mem_states {
-                        let p =
-                            render_prompt_with_memories(&pad("reference"), &task, ho, mem.as_ref());
+                        let p = render_prompt_with_memories(
+                            &pad("reference"),
+                            &task,
+                            ho.as_ref(),
+                            mem.as_ref(),
+                        );
                         h.update((p.len() as u64).to_le_bytes());
                         h.update(p.as_bytes());
                     }
@@ -5780,6 +5914,9 @@ pub fn prompt_template_version_of(name: &str) -> String {
             }
         }
     }
+    let p = render_prompt(&pad("reference"), &serde_json::json!({}), Some(&long));
+    h.update((p.len() as u64).to_le_bytes());
+    h.update(p.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -5840,6 +5977,9 @@ pub fn render_prompt_with_memories(
         p.push_str(&fill(TPL_ACCEPTANCE, &[("acceptance", &acc)]));
     }
     if let Some(h) = handoff {
+        if let Some(r) = h.review.as_ref().filter(|r| r.verdict == Verdict::Reject) {
+            p.push_str(&render_rejected(h, r));
+        }
         p.push_str(&fill(
             TPL_HANDOFF,
             &[("author", &h.author), ("handoff", &h.body)],
@@ -5862,6 +6002,103 @@ pub fn render_prompt_with_memories(
     }
     p.push_str(&fill(TPL_TAIL, &[("handoff_file", HANDOFF_FILE)]));
     p
+}
+
+/// Whether two commit ids name one commit. Either may be abbreviated (the
+/// server takes 7 to 64 hex digits), so one may be the start of the other.
+fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a.len().min(b.len()) >= 7 && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+/// The block that says the attempt the handoff `h` belongs to was rejected,
+/// with the review `r`'s reasons (AB-5332). It lists the findings and the
+/// unsupported claims rather than only saying "rejected": arXiv 2611.30185
+/// saw agents copy a teammate's cheat that was only labelled rejected, so the
+/// worker is given what was wrong. It says that the worktree's code is the
+/// attempt's only when the handoff names the attempt's commit.
+fn render_rejected(h: &Handoff, r: &HandoffReview) -> String {
+    let commit = h.code.as_ref().map(|c| c.commit.trim());
+    let attempt_commit = r.attempt_commit.as_deref().unwrap_or("").trim();
+    let whose = if r.own {
+        TPL_REJECTED_OWN
+    } else {
+        TPL_REJECTED_AFTER
+    };
+    let place = match commit {
+        _ if attempt_commit.is_empty() => format!("{whose}{TPL_REJECTED_NO_COMMIT}"),
+        None => whose.to_string(),
+        Some(c) if same_commit(c, attempt_commit) => format!("{whose}{TPL_REJECTED_SAME}"),
+        Some(_) => {
+            let whose = if r.own {
+                TPL_REJECTED_OWN_OTHER
+            } else {
+                TPL_REJECTED_AFTER_OTHER
+            };
+            let rest = fill(TPL_REJECTED_OTHER, &[("attempt_commit", attempt_commit)]);
+            format!("{whose}{rest}")
+        }
+    };
+    let findings: Vec<String> = r
+        .findings
+        .iter()
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| cut_review_text(f))
+        .collect();
+    let claims: Vec<String> = r
+        .claims
+        .iter()
+        .filter(|c| !c.supported && !c.claim.trim().is_empty())
+        .map(|c| {
+            let claim = cut_review_text(&c.claim);
+            match c.evidence.as_deref().map(cut_review_text) {
+                Some(e) if !e.is_empty() => format!("{claim} (evidence: {e})"),
+                _ => claim,
+            }
+        })
+        .collect();
+    let mut reasons = String::new();
+    if !findings.is_empty() {
+        let list = rejected_list(&findings, r.findings_omitted);
+        reasons.push_str(&fill(TPL_REJECTED_FINDINGS, &[("findings", &list)]));
+    }
+    if !claims.is_empty() {
+        let list = rejected_list(&claims, r.claims_omitted);
+        reasons.push_str(&fill(TPL_REJECTED_CLAIMS, &[("claims", &list)]));
+    }
+    if reasons.is_empty() {
+        reasons.push_str(TPL_REJECTED_NO_REASONS);
+    }
+    let mut block = fill(
+        TPL_REJECTED,
+        &[
+            ("reviewer", &r.reviewer),
+            ("attempt", &r.attempt),
+            ("where", &place),
+            ("reasons", &reasons),
+        ],
+    );
+    if block.len() > REJECTED_MAX_BYTES {
+        block.truncate(block.floor_char_boundary(REJECTED_MAX_BYTES - TPL_REJECTED_CUT.len()));
+        block.push_str(TPL_REJECTED_CUT);
+    }
+    block
+}
+
+/// `items` as a markdown list, each item's later lines indented under it,
+/// at most [`REVIEW_MAX_ITEMS`] of them. The last line counts the rest:
+/// those left out here and the `omitted` ones the server left out.
+fn rejected_list(items: &[String], omitted: usize) -> String {
+    let mut out: Vec<String> = items
+        .iter()
+        .take(REVIEW_MAX_ITEMS)
+        .map(|item| format!("- {}", item.replace('\n', "\n  ")))
+        .collect();
+    let more = omitted.saturating_add(items.len().saturating_sub(REVIEW_MAX_ITEMS));
+    if more > 0 {
+        out.push(format!("- and {more} more; list_attempts lists them"));
+    }
+    out.join("\n")
 }
 
 /// The warning for a worker whose command puts the prompt in its arguments.
@@ -6123,10 +6360,298 @@ mod tests {
             v, "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906",
             "memory blocks must change prompt_template_version"
         );
+        assert_ne!(
+            v, "fee9054ad5ef848cc04d5dd0818c0b830962ecfe04e67d16b18ec72e013a8698",
+            "the rejected-attempt block (AB-5332) must change prompt_template_version"
+        );
         assert_eq!(
             v,
-            "fee9054ad5ef848cc04d5dd0818c0b830962ecfe04e67d16b18ec72e013a8698"
+            "b1f931911fb12c0692879f400934c41e1cefe9233e56ee40b1f8ea9722a9d8aa"
         );
+    }
+
+    /// A handoff on commit `commit` with the review `review`, for the
+    /// AB-5332 prompt tests.
+    fn reviewed_handoff(commit: Option<&str>, review: Option<HandoffReview>) -> Handoff {
+        Handoff {
+            id: "h1".into(),
+            task: "WEB-1".into(),
+            author: "worker-bot".into(),
+            body: "## Left to do\nNothing.".into(),
+            code: commit.map(|c| CodeRef {
+                repo: "https://example.invalid/r.git".into(),
+                branch: Some("task/web-1".into()),
+                commit: c.into(),
+            }),
+            agent: None,
+            group: None,
+            role: None,
+            drops_role: false,
+            created_at: String::new(),
+            review: review.map(Box::new),
+        }
+    }
+
+    fn a_review(verdict: Verdict, own: bool) -> HandoffReview {
+        HandoffReview {
+            attempt: "att-1".into(),
+            attempt_commit: Some("2222222".into()),
+            own,
+            review: "rev-1".into(),
+            reviewer: "bob".into(),
+            reviewer_model: Some("model-r".into()),
+            verdict,
+            findings: vec![
+                "The test for `{handoff}` is missing.\nSee tests/a.rs.".into(),
+                "  ".into(),
+                "CHANGELOG line damaged.".into(),
+            ],
+            findings_omitted: 0,
+            claims_omitted: 0,
+            claims: vec![
+                autobahn_types::ClaimCheck {
+                    claim: "Left to do: nothing".into(),
+                    supported: false,
+                    evidence: Some("two findings are open".into()),
+                },
+                autobahn_types::ClaimCheck {
+                    claim: "Tests pass".into(),
+                    supported: true,
+                    evidence: None,
+                },
+            ],
+            created_at: String::new(),
+        }
+    }
+
+    /// Today's prompt (before AB-5332) for the task used below, with the
+    /// handoff body `handoff` or none. Written out, not rendered, so a
+    /// change to the rendering of these prompts fails the tests.
+    fn todays_prompt(handoff: Option<&str>) -> String {
+        let mut p = "You are working on task WEB-1: Fix it\n\nThe body.\n\n".to_string();
+        if let Some(h) = handoff {
+            p.push_str(&format!(
+                "The previous worker (worker-bot) left this handoff. Read it before doing \
+                 anything else.\n\n{h}\n\n"
+            ));
+        }
+        p.push_str(&fill(TPL_TAIL, &[("handoff_file", HANDOFF_FILE)]));
+        p
+    }
+
+    fn fix_it() -> Value {
+        serde_json::json!({"title": "Fix it", "body": "The body."})
+    }
+
+    /// AB-5332: a rejected attempt whose own handoff is the latest. The
+    /// prompt says so before the handoff, says the worktree's code is that
+    /// attempt's, and lists the findings and the unsupported claims; the
+    /// rest of the prompt is today's.
+    #[test]
+    fn prompt_labels_a_rejected_attempts_own_handoff() {
+        let h = reviewed_handoff(Some("2222222"), Some(a_review(Verdict::Reject, true)));
+        let p = render_prompt("WEB-1", &fix_it(), Some(&h));
+        let block = "A review by bob rejected an earlier attempt at this task (attempt \
+             att-1). The handoff below is that attempt's own. It names that attempt's commit \
+             and your worktree starts there, so the code in it is that attempt's. Do not take \
+             that attempt's code, or a handoff's account of it, as accepted work: check both \
+             against the review below and the task.\n\n\
+             The review's findings:\n\n\
+             - The test for `{handoff}` is missing.\n  See tests/a.rs.\n\
+             - CHANGELOG line damaged.\n\n\
+             Claims of that attempt's handoff that the review found unsupported:\n\n\
+             - Left to do: nothing (evidence: two findings are open)\n\n";
+        let today = todays_prompt(Some("## Left to do\nNothing."));
+        let at = today.find("The previous worker").unwrap();
+        assert_eq!(p, format!("{}{block}{}", &today[..at], &today[at..]));
+        assert!(!p.contains("Tests pass"), "a supported claim is not listed");
+        // The reviewer's text is in the prompt, so the reviewer is a source.
+        let sources = prompt_sources_of(&fix_it(), Some(&h));
+        assert!(sources.iter().any(|s| s.author == "bob"), "{sources:?}");
+    }
+
+    /// What the block says between the attempt and the advice, for a handoff
+    /// on `commit` and an attempt that recorded `attempt_commit`.
+    fn place_of(own: bool, commit: Option<&str>, attempt_commit: Option<&str>) -> String {
+        let mut r = a_review(Verdict::Reject, own);
+        r.attempt_commit = attempt_commit.map(Into::into);
+        let h = reviewed_handoff(commit, Some(r));
+        let p = render_prompt("WEB-1", &fix_it(), Some(&h));
+        assert!(
+            p.find("A review by bob").unwrap() < p.find("The previous worker").unwrap(),
+            "the label comes before the handoff: {p}"
+        );
+        let rest = p.split_once("(attempt att-1). ").unwrap().1;
+        rest.split_once(" Do not take that attempt's code")
+            .unwrap()
+            .0
+            .to_string()
+    }
+
+    /// AB-5332: the block says the worktree's code is the rejected attempt's
+    /// only when the handoff names the attempt's commit, in full or
+    /// abbreviated; on another commit it says what may be there and how to
+    /// check, and for an attempt with no recorded commit only that.
+    #[test]
+    fn prompt_says_whose_code_the_worktree_has() {
+        const FULL: &str = "2222222aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let same = "It names that attempt's commit and your worktree starts there, so the code \
+             in it is that attempt's.";
+        let own = "The handoff below is that attempt's own.";
+        let after = "The handoff below was written after that attempt.";
+        for (commit, attempt) in [
+            ("2222222", "2222222"),
+            ("2222222", FULL),
+            (FULL, "2222222"),
+            ("2222222A", FULL),
+        ] {
+            let got = place_of(false, Some(commit), Some(attempt));
+            assert_eq!(got, format!("{after} {same}"), "{commit} {attempt}");
+        }
+        let other = "Your worktree starts there. It may contain that attempt's code (2222222), \
+             with or without later changes, or none of it, and the findings below may already be \
+             fixed: read the handoff, and check with `git merge-base --is-ancestor 2222222 HEAD`.";
+        assert_eq!(
+            place_of(false, Some("3333333"), Some("2222222")),
+            format!(
+                "The handoff below was written after that attempt and names another commit. {other}"
+            )
+        );
+        assert_eq!(
+            place_of(true, Some("3333333"), Some("2222222")),
+            format!(
+                "The handoff below is that attempt's own, but it names another commit than the \
+                 attempt recorded. {other}"
+            )
+        );
+        for none in [None, Some(""), Some(" ")] {
+            for commit in [None, Some("3333333")] {
+                let no_commit = "That attempt recorded no commit.";
+                assert_eq!(place_of(true, commit, none), format!("{own} {no_commit}"));
+                let got = place_of(false, commit, none);
+                assert_eq!(got, format!("{after} {no_commit}"));
+            }
+        }
+        assert_eq!(place_of(true, None, Some("2222222")), own);
+        assert_eq!(place_of(false, None, Some("2222222")), after);
+    }
+
+    /// AB-5332: a reject with no reasons says so and where to read it.
+    #[test]
+    fn prompt_says_when_a_reject_has_no_reasons() {
+        let mut bare = a_review(Verdict::Reject, false);
+        bare.findings.clear();
+        bare.claims.clear();
+        let h = reviewed_handoff(None, Some(bare));
+        let p = render_prompt("WEB-1", &fix_it(), Some(&h));
+        assert!(
+            p.contains(
+                "against the review below and the task.\n\nThe review recorded no findings; \
+                 list_attempts shows it in full.\n\nThe previous worker (worker-bot)"
+            ),
+            "{p}"
+        );
+    }
+
+    /// AB-5332: an accepted attempt's handoff, a handoff with no review, and
+    /// a task with no handoff give today's prompt, byte for byte; so does a
+    /// claim from a server before AB-5332, whose handoff has no `review`.
+    #[test]
+    fn prompt_without_a_rejected_attempt_is_todays() {
+        let task = fix_it();
+        let today = todays_prompt(Some("## Left to do\nNothing."));
+        let accepted = reviewed_handoff(Some("2222222"), Some(a_review(Verdict::Accept, true)));
+        assert_eq!(render_prompt("WEB-1", &task, Some(&accepted)), today);
+        let plain = reviewed_handoff(Some("2222222"), None);
+        assert_eq!(render_prompt("WEB-1", &task, Some(&plain)), today);
+        assert_eq!(render_prompt("WEB-1", &task, None), todays_prompt(None));
+        assert_eq!(prompt_sources_of(&task, Some(&accepted)).len(), 1);
+
+        // A claim as a server before AB-5332 sends it: no `review` key.
+        let old: Claim = serde_json::from_value(serde_json::json!({
+            "task": task,
+            "latest_handoff": {
+                "id": "h1",
+                "task": "WEB-1",
+                "author": "worker-bot",
+                "body": "## Left to do\nNothing.",
+                "code": {"repo": "https://example.invalid/r.git", "commit": "2222222"},
+                "created_at": "2026-12-31T00:00:00Z"
+            }
+        }))
+        .unwrap();
+        let h = old.latest_handoff.as_ref().unwrap();
+        assert_eq!(h.review, None);
+        assert_eq!(render_prompt("WEB-1", &old.task, Some(h)), today);
+    }
+
+    /// AB-5332: no more than `REVIEW_MAX_ITEMS` findings are listed, those
+    /// the server left out are counted with the rest, and a long text is cut
+    /// by characters.
+    #[test]
+    fn prompt_caps_the_listed_findings() {
+        use autobahn_types::{REVIEW_CUT_MARK, REVIEW_MAX_ITEM_CHARS};
+        let mut r = a_review(Verdict::Reject, true);
+        r.findings = (0..REVIEW_MAX_ITEMS + 3)
+            .map(|i| format!("finding {i}"))
+            .collect();
+        r.findings[0] = "é".repeat(REVIEW_MAX_ITEM_CHARS + 10);
+        r.findings[1] = "ü".repeat(REVIEW_MAX_ITEM_CHARS);
+        r.claims[0].evidence = Some("ß".repeat(REVIEW_MAX_ITEM_CHARS + 1));
+        r.findings_omitted = 4;
+        r.claims_omitted = 5;
+        let p = render_prompt(
+            "WEB-1",
+            &fix_it(),
+            Some(&reviewed_handoff(Some("2222222"), Some(r))),
+        );
+        assert!(
+            p.contains("- and 7 more; list_attempts lists them\n"),
+            "{p}"
+        );
+        assert!(
+            p.contains("- and 5 more; list_attempts lists them\n"),
+            "{p}"
+        );
+        assert!(p.contains(&format!("finding {}\n", REVIEW_MAX_ITEMS - 1)));
+        assert!(!p.contains(&format!("finding {REVIEW_MAX_ITEMS}\n")));
+        for (c, mark) in [("é", REVIEW_CUT_MARK), ("ü", ""), ("ß", REVIEW_CUT_MARK)] {
+            assert_eq!(p.matches(c).count(), REVIEW_MAX_ITEM_CHARS, "{c}");
+            let whole = format!("{}{mark}", c.repeat(REVIEW_MAX_ITEM_CHARS));
+            let after = p.split_once(&whole).map(|(_, r)| r);
+            assert!(after.is_some_and(|r| r.starts_with(['\n', ')'])), "{c}");
+        }
+    }
+
+    /// AB-5332: the whole block is at most `REJECTED_MAX_BYTES` bytes, cut
+    /// at a character boundary, and says that it was cut and where the rest
+    /// is; the handoff after it is whole.
+    #[test]
+    fn prompt_caps_the_whole_rejected_block() {
+        // Each offset moves the cut by one byte, so some of them would fall
+        // inside a three-byte character.
+        for pad in 0..3 {
+            let mut r = a_review(Verdict::Reject, true);
+            r.reviewer = "b".repeat(1 + pad);
+            r.findings = vec!["語".repeat(2000); 20];
+            let h = reviewed_handoff(Some("2222222"), Some(r));
+            let p = render_prompt("WEB-1", &fix_it(), Some(&h));
+            let start = p.find("A review by b").unwrap();
+            let end = p.find("The previous worker").unwrap();
+            let block = &p[start..end];
+            assert!(block.len() <= 16 * 1024, "{}", block.len());
+            assert!(block.len() > 16 * 1024 - 3, "{}", block.len());
+            assert!(
+                block.ends_with(
+                    "語\n\n[This review is cut here for its length; list_attempts has the \
+                     rest.]\n\n"
+                ),
+                "{block}"
+            );
+            let today = todays_prompt(Some("## Left to do\nNothing."));
+            let at = today.find("The previous worker").unwrap();
+            assert_eq!(p[end..], today[at..]);
+        }
     }
 
     /// The attempt diff names a changed untracked file but not one inside an
