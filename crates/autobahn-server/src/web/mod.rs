@@ -1523,7 +1523,12 @@ async fn fleet_pipeline_data(
             let attention = FLEET_ATTENTION
                 .iter()
                 .map(|(s, title)| {
-                    rows.column(&all, *s, title, pipeline_href(&p.key, None, Some(s.as_str())))
+                    rows.column(
+                        &all,
+                        *s,
+                        title,
+                        pipeline_href(&p.key, None, Some(s.as_str())),
+                    )
                 })
                 .filter(|c| c.count > 0)
                 .collect();

@@ -959,7 +959,18 @@ async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
         },
     )
     .await;
-    task(&w, "blocked on a machine", TaskState::Blocked, &[]).await;
+    // Blocked with `blocked_on` unset is `needs-you` (row 7 of
+    // docs/pipeline.md section 2); `external` is `blocked` (row 9).
+    let machine = task(&w, "blocked on a machine", TaskState::Blocked, &[]).await;
+    patch(
+        &w,
+        &machine,
+        TaskPatch {
+            blocked_on: Some("external".into()),
+            ..Default::default()
+        },
+    )
+    .await;
     task(&w, "done one", TaskState::Done, &[]).await;
     // API: a few, in other stages.
     task_in(&w, "API", "api ready", TaskState::Ready, &[]).await;
@@ -1019,7 +1030,9 @@ async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
     assert_eq!(counts["measuring"], 1, "{web}");
     assert_eq!(counts["merge"], 1, "{web}");
     assert_eq!(counts["development"], 1, "{web}");
-    assert_eq!(counts["ready"], 3, "{web}");
+    // "ready task" and "label only"; the task with a question is
+    // `needs-you` (row 7).
+    assert_eq!(counts["ready"], 2, "{web}");
     assert_eq!(web["needs_conversion"], 1, "{web}");
     assert_eq!(web["done"], 1, "{web}");
 
@@ -1045,7 +1058,12 @@ async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
     assert_eq!(you["href"], "/p/WEB?stage=needs-you");
     let r = row(you, &closed).expect("closed task with a question");
     assert_eq!(r["stage"], "canceled");
-    assert!(r["question"]["href"].as_str().unwrap().starts_with("/inbox#"));
+    assert!(
+        r["question"]["href"]
+            .as_str()
+            .unwrap()
+            .starts_with("/inbox#")
+    );
     assert!(row(you, &asked).is_some(), "{you}");
     assert!(row(you, &person).is_some(), "{you}");
     assert!(row(fleet_group(web, "development").unwrap(), &dev).is_some());
@@ -1058,7 +1076,14 @@ async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
 
     // Over 20 tasks, a stage links to the rest.
     for n in 0..21 {
-        let t = task_in(&w, "API", &format!("api review {n}"), TaskState::Review, &[]).await;
+        let t = task_in(
+            &w,
+            "API",
+            &format!("api review {n}"),
+            TaskState::Review,
+            &[],
+        )
+        .await;
         let _ = t;
     }
     let fleet = data(&w, "/pipeline").await;
@@ -1068,7 +1093,10 @@ async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
     assert_eq!(review["more"]["count"], 2);
     assert_eq!(review["more"]["href"], "/p/API?stage=review");
     let project = data(&w, "/p/API").await;
-    assert_eq!(fleet_counts(fleet_row(&fleet, "API")), project_counts(&project));
+    assert_eq!(
+        fleet_counts(fleet_row(&fleet, "API")),
+        project_counts(&project)
+    );
 }
 
 #[tokio::test]
@@ -1140,5 +1168,8 @@ async fn the_fleet_pipeline_reads_days_leniently_and_is_in_the_nav() {
     // The askama pages link it from their nav too.
     let resp = reqwest::get(format!("{}/p/NOPE", w.base)).await.unwrap();
     let body = resp.text().await.unwrap();
-    assert!(body.contains(r#"<a href="/pipeline">Pipeline</a>"#), "{body}");
+    assert!(
+        body.contains(r#"<a href="/pipeline">Pipeline</a>"#),
+        "{body}"
+    );
 }
