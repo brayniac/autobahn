@@ -49,6 +49,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         theme: THEME,
+        // A script, not a page: the askama task page links it (AB-5906).
+        "task-intake": "src/task-intake.ts",
         inbox: "inbox.html",
         "inbox-token": "inbox-token.html",
         leads: "leads.html",

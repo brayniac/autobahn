@@ -1,1 +1,0 @@
-import{O as e,V as t,h as n,j as r,k as i,q as a}from"./Layout-DIyNVNyr.js";var o=r(`<time> </time>`);function s(r,s){var c=o(),l=a(c,!0);t(()=>{n(c,`datetime`,s.at),n(c,`title`,s.at),e(l,s.age)}),i(r,c)}export{s as t};

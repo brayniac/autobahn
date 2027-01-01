@@ -1,4 +1,5 @@
 {% extends "web/base.html" %}
+{% block scripts %}{% if intake.is_some() %}<script type="module" src="{{ crate::web::TASK_INTAKE_JS_PATH }}"></script>{% endif %}{% endblock %}
 {% block content %}
 <h1>{{ task.reference }} · {{ task.title }}</h1>
 <p>
@@ -15,6 +16,13 @@
 {% endif %}{% if let Some(a) = task.assignee %}· assignee {{ a }}
 {% endif %}{% if let Some(l) = task.lease_holder %}· lease {{ l }}{% if let Some(e) = lease_expires %}, {% if e.past %}expired{% else %}expires{% endif %} <time datetime="{{ e.stamp.at }}" title="{{ e.stamp.at }}">{{ e.stamp.age }}</time>{% endif %}
 {% endif %}</p>
+
+{% if let Some(read) = intake %}
+<section id="intake">
+<h2>Accept or decline</h2>
+<div id="intake-app" data-task="{{ task.reference }}" data-updated-at="{{ read }}"><noscript>Accepting or declining here needs JavaScript.</noscript></div>
+</section>
+{% endif %}
 
 <section>
 <h2>Body</h2>

@@ -400,6 +400,7 @@ pub(crate) fn system_actor() -> Actor {
         job: None,
         token_id: None,
         answer_only: false,
+        web_session: false,
     }
 }
 
