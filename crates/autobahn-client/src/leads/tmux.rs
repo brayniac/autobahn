@@ -695,7 +695,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_wrapper_says_why_systemd_run_gave_no_scope() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         // 124 is what `timeout` answers when it ended the command.
         for (body, want) in [
@@ -704,8 +703,7 @@ mod tests {
             ("echo no bus >&2; exit 1", "no bus"),
         ] {
             let run = d.path().join("run");
-            std::fs::write(&run, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_exe::write_exe(&run, &format!("#!/bin/sh\n{body}\n"));
             let out = Command::new("sh")
                 .args(["-c", WRAPPER, WRAPPER_NAME])
                 .arg(&run)
@@ -825,11 +823,12 @@ mod tests {
         }
     }
 
+    /// An executable `name` in `dir`, written by [`crate::write_exe`] so
+    /// that no thread of this process holds it open for writing when it
+    /// runs (ETXTBSY, AB-6180).
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_exe::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 
