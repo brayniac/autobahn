@@ -10514,9 +10514,10 @@ session's uuid, start, argv, the wind-down's progress), `launches` (two
 days of launch times), `deaths` (consecutive count, consecutive sessions
 stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
-owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
-counter is in memory, so removing a project from the config and adding it
-back keeps its deaths and launches.
+owner's "disable" answer), `stop` (`leads stop`) and `reserve` (the day's
+last launch kept for new demand, until the next UTC midnight, for `leads`
+to show). Only the debounce and log counters are in memory, so removing a
+project from the config and adding it back keeps its deaths and launches.
 
 Registration: the client's id is a uuid in `<state_dir>/client-id`. Its
 tags are `os:*`, `arch:*`, `worker:<name>` for each worker allowed
