@@ -14,13 +14,12 @@ package when that version is new.
   dispatched with, the warning says where the token is corrected and to
   cancel the job and dispatch the task again once its lease has ended. The
   job still waits; the warning goes when the server answers again or the
-  job ends. A
-  kept release whose lease check gets a 401 says that the token was
-  refused, not that the server did not respond. A worker with both `token`
-  and `token_env` is told to correct `token`, the one it uses. Advice that
-  names a variable adds that the installed service needs `service install`
-  again with the same options, in a shell that has every token, since it
-  reads its variables from the env file that writes. No
+  job ends. A kept release whose lease check gets a 401 says that the
+  token was refused, not that the server did not respond. A worker with
+  both `token` and `token_env` is told to correct `token`, the one it
+  uses. Advice that names a variable adds that the installed service needs
+  `service install` again with the same options, in a shell that has every
+  token, since it reads its variables from the env file that writes. No
   message holds a token.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
@@ -41,6 +40,12 @@ package when that version is new.
   limit, so a lead that only prints the line still reaches the halt.
   `autobahn-client leads` prints why and until when a launch is backed off,
   while it is.
+- client tests: `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN`, `AUTOBAHN_TEST_SYSTEMD`
+  and `AUTOBAHN_TEST_LAUNCHSERVICES` now reach the tests that read them;
+  the test hygiene scrub removed them, so a sandbox or systemd test could
+  skip with the variable set and pass (AB-5451). A skipped sandbox or
+  systemd test prints `test skipped: <test>: <reason>`, also in a plain
+  `cargo test` run.
 - skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
   reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
   docs/design.md name every outcome of a ready-aged task's triage that
@@ -50,12 +55,53 @@ package when that version is new.
   `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
   job claimed from `backlog` goes to `ready` after the break and after a
   failed worker; only a job that never started returns it to `backlog`.
+- autobahn-server: Accept and Decline of a proposed task from the web UI
+  (AB-5906), on each proposed task of `/inbox` and on the task's own page,
+  for a signed-in person whose actor has `can_accept` and is not held.
+  Accept takes a target state (`backlog` or `ready`) and an optional
+  priority; Decline takes a one-line reason, recorded as a `progress` note
+  just before the decline, as a lead's `log_progress` and `update_task`
+  record it. Both send the `updated_at` the page read; a task that changed
+  since is refused with a 409 that carries the task as it is now, which the
+  page shows. New routes `POST /api/tasks/{ref}/accept` and `/decline`
+  take only a web sign-in session; every bearer token (a person's, an
+  agent's, an answer token, a role's or a job's) gets 403 there. They call
+  `Service::accept_task` and `Service::update_task`, the MCP tools' own
+  functions; `update_task` gains `TaskPatch::decline`, which refuses a task
+  that is not proposed or changed since it was read. The reason is at most
+  500 characters, with no control characters or line separators. A task in
+  a project the UI hides is answered as a missing one; a research flag (the
+  `research-flag` label) and a task already done or canceled are refused,
+  and their pages show no controls. `inbox.json` gains `auth.can_accept`,
+  `items[].updated_at` and `items[].research_flag`. The task page links its
+  first script, `web/src/task-intake.ts`.
 - autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
   job through one helper, `wait_job`, with one limit of 600 s instead of
   30 to 300 s per test; it returns as soon as the job ends. A sandboxed
   job's end took over 60 s at a load of about 100, almost all of it in
   starting each sandboxed git command with a ruleset of one rule per
   `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+- autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
+  and `token-list --holders`, to finish a token rotation (AB-4965;
+  docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,
+  `--label` or the token) revokes only a token whose last use, or creation
+  if never used, is at least the duration old (default 30 minutes, at least
+  5), in one write transaction; otherwise it revokes nothing, prints when
+  the token was last used and what holds it, and exits with status 3.
+  `--holders` lists each active token with how long it has been idle and
+  the lead sessions and jobs whose lease it took or extended in the last 30
+  minutes and that still hold it, or `none`. Neither prints a token.
+  Migration 0038 adds `token_leases`, written in each transaction that sets
+  or extends a lead lease or a task lease. To go back, stop the service,
+  then run on the database as root with sqlite3 and install the previous
+  version:
+
+  ```sql
+  BEGIN;
+  DROP TABLE token_leases;
+  DELETE FROM _sqlx_migrations WHERE version = 38;
+  COMMIT;
+  ```
 
 ## 0.1.39 - 2027-01-01
 

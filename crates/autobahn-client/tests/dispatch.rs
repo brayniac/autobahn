@@ -6459,6 +6459,8 @@ wait $!"#,
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+#[path = "../../../test-support/skip.rs"]
+mod skip;
 
 #[path = "../../../test-support/write_exe.rs"]
 mod write_exe;
@@ -8452,23 +8454,24 @@ echo left > left.txt
 printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
 "#;
 
-/// Whether this machine can run the Linux sandbox; when it cannot, a
-/// sandboxed dispatch is refused, which the caller checks instead.
+/// Whether this machine can run the Linux sandbox. When it cannot, the
+/// caller skips; with `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1` the test fails
+/// instead (`test-support/skip.rs`).
 #[cfg(target_os = "linux")]
 fn linux_sandbox_usable() -> bool {
-    let ok = autobahn_client::sandbox::check_sandbox_run(
+    match autobahn_client::sandbox::check_sandbox_run(
         Path::new(env!("CARGO_BIN_EXE_autobahn-client")),
         &[],
-    )
-    .is_ok();
-    if !ok {
-        assert_ne!(
-            std::env::var("AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN").as_deref(),
-            Ok("1"),
-            "sandbox-run is required here"
-        );
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            skip::skip(
+                Some(skip::REQUIRE_SANDBOX_RUN),
+                &format!("sandbox-run refuses on this machine: {e:#}"),
+            );
+            false
+        }
     }
-    ok
 }
 
 /// A scratch HOME with a canary credential and a client.toml holding a
@@ -8791,7 +8794,20 @@ async fn linux_dispatch_refused(hooks: autobahn_client::dispatch::DispatchHooks,
     );
     let mut o = opts(None);
     o.dispatch_hooks = hooks;
-    let usable = linux_sandbox_usable();
+    // Not `linux_sandbox_usable`: an unusable sandbox is checked here, not
+    // skipped, so no skip line.
+    let check = autobahn_client::sandbox::check_sandbox_run(
+        Path::new(env!("CARGO_BIN_EXE_autobahn-client")),
+        &[],
+    );
+    if let Err(e) = &check {
+        assert!(
+            !skip::required(skip::REQUIRE_SANDBOX_RUN),
+            "{}=1, but sandbox-run refuses on this machine: {e:#}",
+            skip::REQUIRE_SANDBOX_RUN
+        );
+    }
+    let usable = check.is_ok();
     let (d, _) = linux_isolated(&s, worker(&probe), o);
     let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
     let err = format!("{err:#}");

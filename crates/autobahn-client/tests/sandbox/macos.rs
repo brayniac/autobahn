@@ -520,7 +520,7 @@ fn the_leads_tmux_socket_is_unreachable_from_a_sandboxed_job() {
     let tmux = match Command::new("tmux").arg("-V").output() {
         Ok(o) if o.status.success() => "tmux",
         _ => {
-            eprintln!("skipped: tmux is not installed");
+            crate::skip::skip(None, "tmux is not installed");
             return;
         }
     };

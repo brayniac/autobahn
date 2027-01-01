@@ -50,7 +50,13 @@ export type SignedIn = {
  * The signed-in person's actor handle, e.g. `alice`; `None` when the
  * browser is not signed in.
  */
-actor: string | null, };
+actor: string | null, 
+/**
+ * Whether the signed-in actor may accept and decline proposed tasks
+ * (`can_accept`, not held), so the inbox shows it Accept and Decline
+ * (AB-5906). False when not signed in.
+ */
+can_accept: boolean, };
 
 export type InboxQuestion = { 
 /**
@@ -237,6 +243,17 @@ created: string,
  * `rel_age` of `created`.
  */
 created_age: string, 
+/**
+ * The task's updated_at (RFC 3339), which Accept and Decline send
+ * back so the server refuses them if the task changed since.
+ */
+updated_at: string, 
+/**
+ * Whether the task carries the research-flag label: an open flag is
+ * not listed here, but one someone edited is. It gets no Accept and
+ * Decline; a lead answers it with the research skill (AB-5906).
+ */
+research_flag: boolean, 
 /**
  * The body's first characters, trimmed (`EXCERPT_CHARS`).
  */

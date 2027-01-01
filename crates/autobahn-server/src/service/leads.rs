@@ -18,6 +18,7 @@ use super::accounting::check_stream_ids;
 use super::clients::{capability, lead_settings};
 use super::projects::{ProjectRef, refuse_merged};
 use super::tasks::MINUTE_MS;
+use super::token_holders::note_lead_lease;
 use super::{EventScope, Service};
 use crate::error::{Error, Result};
 use crate::model::{Actor, ts};
@@ -408,6 +409,7 @@ impl Service {
                         .bind(&scope)
                         .execute(&mut *tx)
                         .await?;
+                        note_lead_lease(&mut tx, actor, &p.id, session, now).await?;
                         let lease = fetch(&mut tx, &p.id, &scope)
                             .await?
                             .and_then(|r| r.lease(&p, &scope))
@@ -472,6 +474,7 @@ impl Service {
         .bind(converted)
         .execute(&mut *tx)
         .await?;
+        note_lead_lease(&mut tx, actor, &p.id, session, now).await?;
         let lease = fetch(&mut tx, &p.id, &scope)
             .await?
             .and_then(|r| r.lease(&p, &scope))
@@ -548,6 +551,7 @@ impl Service {
         .bind(&scope)
         .execute(&mut *tx)
         .await?;
+        note_lead_lease(&mut tx, actor, &p.id, session, now).await?;
         let lease = fetch(&mut tx, &p.id, &scope)
             .await?
             .and_then(|r| r.lease(&p, &scope))
@@ -840,7 +844,7 @@ pub(super) async fn renew_for_usage(
     session: &str,
     now: i64,
 ) -> Result<u64> {
-    Ok(sqlx::query(
+    let n = sqlx::query(
         "UPDATE lead_leases SET expires_at = MAX(expires_at, ?1) \
          WHERE project_id = ?2 AND session_id = ?3 AND reserved = 0 \
          AND expires_at > ?4 \
@@ -851,7 +855,11 @@ pub(super) async fn renew_for_usage(
     .bind(session)
     .bind(now)
     .bind(&actor.user_id)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?
-    .rows_affected())
+    .rows_affected();
+    if n > 0 {
+        note_lead_lease(conn, actor, project_id, session, now).await?;
+    }
+    Ok(n)
 }
