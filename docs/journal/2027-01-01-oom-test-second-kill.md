@@ -45,8 +45,9 @@ scope, and that still fails for the latter.
   second kill (pane ended by SIGKILL, at least two kill lines in the
   scope's journal and no "Failed with result"); failed; or no 200 MB cap
   (the existing skip). Each run also checks that the client's own reader,
-  `Tmux::oom`, says the same of the scope's journal. A stop line is waited for 2 s longer where the shell
-  did not exit 7, because systemd logs it after the kill line.
+  `Tmux::oom`, says the same of the scope's journal. A stop line is waited
+  for 2 s longer where the shell did not exit 7, because systemd logs it
+  after the kill line.
 - `a_lead_scope_outlives_an_oom_kill_of_a_child` runs it at most
   `OOM_TRIES` (3) times while each run is a second kill, and prints a line
   for each retry.
