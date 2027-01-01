@@ -30,10 +30,15 @@ package when that version is new.
   asked at and the content since the last tag, lets the lead carry the
   release out by the repository's own procedure (release PR, recorded
   review, pinned merge, tag, tag check), recording each action on the task.
-  With `allow_release` true no question is needed. `cargo publish` to
-  crates.io stays the owner's; a step needing a machine the lead lacks is
-  asked for by name. An answer is stale once the default branch moves past
-  the asked commit, the version changes, or an agent answered it.
+  With `allow_release` true no question is needed, except for a task that
+  names no version or that an unattended lead filed, promoted or gave its
+  version. Publishing to a registry, by command or by CI, stays the
+  owner's; a step needing a machine the lead lacks is asked for by name,
+  and holds the merge or the tag when it comes before them. An answer is
+  stale once the default branch moves past the asked commit, the version
+  changes, or an agent answered it. The release PR needs a fresh
+  reviewer's accepting review and green CI, and a release that stops half
+  way is finished or reported, never redone.
   `update_project` takes `lead: {allow_release: bool}`, refused for a held
   actor as `allow_merge` is; `get_project`, `list_projects` and
   `lead_demand`'s `settings` return it, and the client parses it. An older

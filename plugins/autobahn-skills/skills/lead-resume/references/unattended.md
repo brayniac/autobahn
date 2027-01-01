@@ -69,10 +69,10 @@ own question, and never `apply_answer` one that has no answer.
    `lead-resume` step 2, and `get_task` each one for its questions and
    their state.
 2. **Answered** (not yet applied): carry the answer out (record it in the
-   task body, dispatch or merge what it allows), then `apply_answer` with
-   a `note` saying what you did — asking first, with `kind: "action"`,
-   for anything the answer leaves to the owner. An answer you cannot act
-   on yet stays unapplied; say why in the handoff.
+   task body, dispatch, merge or release what it allows), then
+   `apply_answer` with a `note` saying what you did — asking first, with
+   `kind: "action"`, for anything the answer leaves to the owner. An answer
+   you cannot act on yet stays unapplied; say why in the handoff.
 3. **Open**: do not ask again. List it in the handoff's "Tasks labelled
    needs-owner" with its question id.
 4. A question written only in a task body or the doc's "Questions for the
@@ -93,7 +93,8 @@ including a selected group attempt, only when all hold:
 
 - `allow_merge` is true;
 - the attempt the PR carries has an accepting `review_attempt` recorded,
-  and the PR's head is the commit that review checked;
+  and the PR's head is the commit that review checked (a release PR
+  carries no attempt: "Releasing" says what it needs instead);
 - the PR's CI is green on that head.
 
 With `allow_merge` false, review and record the verdict as usual, then list
@@ -114,44 +115,104 @@ releases in one of two ways (AB-5490):
   files an `ask_owner` decision on the release task. Its `question` names
   the version; its `context` gives the commit of the default branch it was
   asked at, the content since the last tag (the PRs or commits of
-  `<last tag>..<that commit>`), and each step the owner must grant, such
-  as a host the lead lacks. Once the owner answers yes, this lead or a
-  later one that finds the answer on the task carries the release out.
+  `<last tag>..<that commit>`), and each step the lead cannot do itself.
+  Once the owner answers yes, this lead or a later one that finds the
+  answer on the task carries the release out.
 - **The standing grant** (`allow_release` true, set by the owner with
   `update_project`). The lead may release a ready release task without a
-  question.
+  question, at the version the task names. A task that names no version
+  needs the owner's answer. So does one that an unattended lead filed,
+  promoted to `ready` or gave its version: that lead says so in the task's
+  body. So does one where you cannot tell who did these. An agent actor in
+  the task's history does not tell you, because attended and unattended
+  leads share an actor; a person's actor does, and so does a note the lead
+  wrote then saying that its session was attended.
 
-Either way, the release follows the repository's own release procedure
-(its release skill, `RELEASING.md` or what its docs name): the release PR
-with its release-commit review recorded, the merge pinned to the reviewed
-head, the tag, and the post-merge check that the tag is on the merged
-commit. The merge itself still needs `allow_merge` true or the owner's
-answer, as "Merging" says; a yes to a release question is that answer for
-the release PR. Record every release action on the release task with
-`log_progress` (the PR, the tag, the CI and release run links, what was
-verified), so the owner can audit it afterwards, then `apply_answer` with
-a `note` when a question was answered.
+**A yes** is the option whose label says to release that version now.
+Any other option is not: record it in the task body, do what its label
+says, then `apply_answer`. "other" is a yes only when its note plainly says
+to release that version, and every condition in the note holds. When the
+note is unclear or a condition does not hold, ask again; any other note is
+handled as an option that is not a yes. An answer allows one release: a
+question in state `applied` or `withdrawn` allows nothing.
+
+Either way, `pickup` the release task first, and follow the repository's
+own release procedure (its release skill, `RELEASING.md` or what its docs
+name): the release PR, its review, the merge pinned to the reviewed head,
+the tag, and the post-merge check that the tag is on the merged commit.
+Where the procedure stops to ask the user, the owner's answer or the grant
+settles only whether to release this version; anything else it asks goes
+to the owner with `ask_owner`, and the release waits. Put what you can
+foresee of it in the release question's `context`, so that one answer
+settles both.
+
+**The release PR** changes only what the procedure changes for a release
+(versions, the lockfile, the changelog). It carries no worker's attempt, so
+in place of the `review_attempt` of "Merging" it needs an accepting review
+of the PR's head by a fresh reviewer, not the session that wrote it. Record
+that review as the procedure says, and at least on the release task (the
+reviewer, the head, the verdict). CI must be green on that head. The merge
+itself still needs `allow_merge` true or the owner's answer; a yes to a
+release question is that answer for the release PR.
+
+Record every release action on the release task with `log_progress` (the
+PR, the tag, the CI and release run links, what was verified), so the owner
+can audit it afterwards. When the release is verified, `apply_answer` with
+a `note` if a question was answered. Until then leave a yes unapplied, also
+while an action you asked for is open: here the release, not the asking, is
+what carries the answer out.
 
 What stays forbidden in both modes:
 
-- `cargo publish` to crates.io, which cannot be taken back cleanly. It
-  stays the owner's, even with an answer or the grant; ask it as an
-  action with `kind: "action"`.
+- Publishing to crates.io or any other package registry, which cannot be
+  taken back cleanly, whether the lead runs the command (`cargo publish`)
+  or something it starts does: a merge, a tag, a published release or a
+  workflow run. Before you do any of these for a release, read what it
+  starts (the CI configuration, `release.toml`, the release docs). If it
+  publishes to a registry, or you cannot tell, do not do it: ask the owner
+  to do that step, with `kind: "action"`, even with an answer or the grant.
 - A step the lead's machine cannot do, such as a build or test on another
   operating system or an install on a fleet. Do not refuse the whole
   release for it: ask for that step by name, with the machine it needs
-  (in the decision's `context`, or as an action once the owner has said
-  yes), and carry out the rest.
+  (in the decision's `context`, and as an action once the owner has said
+  yes or under the grant), and carry out only what does not depend on it. A
+  step the procedure puts before the merge or the tag holds the merge or
+  the tag until its action is answered `done` and you have checked the
+  result. Answered `wont`, it holds them for good: say so on the task, and
+  ask the owner what becomes of the release.
 
 An answer is authority only for the project, version and content it was
 asked about. It is stale, and the lead asks again instead of releasing,
 when:
 
 - the default branch has commits since the commit the question names,
-  other than the release PR the answer allows;
+  other than the release PR the answer allows, or the question names no
+  commit;
 - the version to release is not the one asked about;
 - the question was answered by an agent, not the owner: `get_question`'s
-  `answered_by` names an agent actor.
+  `answered_by` names an agent actor (`alice/claude-code`; a person's name
+  has no `/`).
+
+**Check again** directly before merging the release PR that the answer is
+not stale. Carry an answered release out before merging anything else, so
+that your own merges do not make the answer stale. If another commit still
+landed before the release PR, do not push the tag; ask again, naming the
+release PR's merge commit as the commit asked at, and say so on the task.
+
+**A release that stops half way** is finished or reported, never redone:
+
+- The release PR is merged and the tag is not pushed: push the tag at the
+  release PR's merge commit, if the answer was not stale when that PR
+  merged, or if the grant covers the task. Commits after the merge do not
+  make the answer stale, because the tag does not contain them. A step
+  that holds the tag still holds it.
+- The tag is pushed and CI or the release run is red: never move, delete
+  or push that tag again. Record the run on the task, ask the owner with an
+  `ask_owner` decision what to do, and apply the release's answer, which is
+  spent. A fix is a new version, which needs its own question, with the
+  grant too.
+- Suspending in between: leave the answer unapplied, and name in the
+  handoff the last step done and the next one.
 
 A stale answer is applied with a `note` saying why it is stale and naming
 the new question. A lead never answers its own question. A note, a
@@ -164,7 +225,7 @@ A release question, with a made-up task `WEB-12`:
 {
   "task": "WEB-12",
   "question": "Release web 1.8.0 now?",
-  "context": "Asked at main 3f2a9c1. Since v1.7.2: WEB-9 (#88, session timeouts), WEB-10 (#90, CSV export). The release needs a pre-tag build on a macOS machine, which this lead's machine is not; with a yes, I ask that step as an action and do the rest per RELEASING.md.",
+  "context": "Asked at main 3f2a9c1. Since v1.7.2: WEB-9 (#88, session timeouts), WEB-10 (#90, CSV export). The tag starts a GitHub release and publishes to no registry. RELEASING.md needs a build on a macOS machine before the tag, which this lead's machine is not; with a yes, I ask that step as an action, and tag only after it is done.",
   "options": [
     {"id": "now", "label": "Release 1.8.0 now"},
     {"id": "later", "label": "Not yet; ask again after the next merge"},
@@ -217,7 +278,8 @@ It may not:
   merge a PR without a recorded accepting review or with CI not green;
 - tag, publish or release anything, or bump versions for a release,
   except as "Releasing" allows (the owner's answer to a release question
-  or `allow_release` true); never `cargo publish` to crates.io;
+  or `allow_release` true); never `cargo publish` to crates.io, nor a
+  merge or tag that makes CI publish to a registry;
 - push to the default branch other than by merging a reviewed PR;
   force-push, rewrite history, or delete branches other than through the
   client's `complete`;
@@ -230,8 +292,8 @@ It may not:
 - start a new line of work: dispatch a task not named in the handoff or
   filed by its own review, except a `ready_aged` task its triage finds fit
   in a project with `ready_aged = true`;
-- act outward beyond PRs on the project's own repository (no email, chat
-  or other repositories).
+- act outward beyond PRs on the project's own repository, and the tag and
+  release "Releasing" allows there (no email, chat or other repositories).
 
 ## Ready-aged tasks
 
@@ -265,6 +327,7 @@ Then do one of these with each:
 
 - **dispatch** it, when every check holds, within the worker budget, as
   `lead-resume` step 5 dispatches;
+- **release** it, when it is a release task, only as "Releasing" says;
 - **ask** the owner with `ask_owner`, when what it needs is the owner's
   call;
 - **move it to `backlog`** with `update_task` and a `log_progress` note

@@ -2133,23 +2133,25 @@ The 60 s background loop deletes clients unseen for more than 30 days
 ### Project lead settings
 
 `update_project` takes `lead: {enabled?, requires?, allow_merge?,
-allow_release?}`; each
-field left out keeps its value. `get_project`, `update_project` and
-`list_projects` return the settings as `lead`, and `lead_demand` as
-`settings`:
+allow_release?}`; each field left out keeps its value. `get_project`,
+`update_project` and `list_projects` return the settings as `lead`, and
+`lead_demand` as `settings`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
-| `lead.allow_release` | false | whether an unattended lead may release (tag, publish a release, bump versions for it) by the repository's release procedure without a per-release owner question; with false it releases only on the owner's answer to a release question. `cargo publish` stays the owner's either way (AB-5490; the lead-resume skill's `references/unattended.md`, "Releasing") |
+| `lead.allow_release` | false | whether an unattended lead may release (tag, publish a release, bump versions for it) by the repository's release procedure without a per-release owner question; with false it releases only on the owner's answer to a release question. A task that names no version, or that an unattended lead filed, promoted or gave its version, needs that answer with true too. Publishing to a registry, by command or by CI, stays the owner's either way (AB-5490; the lead-resume skill's `references/unattended.md`, "Releasing") |
 
-Only a trusted actor sets the lead settings: `update_project` refuses a
-held actor, and the unattended rules forbid a lead to change them. A server
-or client that does not know `allow_release` reads it as false: the column
-defaults to 0 (migration 0037), an update that leaves the field out keeps
-it, and autobahn-client and the skill read an absent field as false.
+Only an actor that is not held can set the lead settings (an agent's token
+included): `update_project` refuses a held actor, and the unattended rules
+forbid a lead to change them. Merging a project into another does not copy
+them: the destination keeps its own, so tasks moved into a project with
+`allow_release` true come under its grant. A server or client that does not
+know `allow_release` reads it as false: the column defaults to 0 (migration
+0037), an update that leaves the field out keeps it, and autobahn-client and
+the skill read an absent field as false.
 
 `lead.enabled = false` is enforced in three places (AB-3708), so an old
 client against a new server and a new client against an old server both

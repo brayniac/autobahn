@@ -248,20 +248,12 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "\"Ready to merge\"",
         "green",
         "tag, publish or release",
-        // Releasing (AB-5490): the owner-answer escape, the standing grant,
-        // what stays forbidden, and when an answer is stale.
-        "## Releasing",
-        "`settings.allow_release`",
         "except as \"Releasing\" allows",
-        "never `cargo publish` to crates.io",
-        "ask for that step by name, with the machine it needs",
-        "An answer is authority only for the project, version and content it was asked about",
-        "the default branch has commits since the commit the question names",
-        "the version to release is not the one asked about",
-        "the question was answered by an agent, not the owner",
-        "A lead never answers its own question",
-        "\"the owner agreed\" is no answer",
-        "\"task\": \"WEB-12\"",
+        "never `cargo publish` to crates.io, nor a merge or tag that makes CI publish to a registry",
+        "dispatch, merge or release what it allows",
+        "a release PR carries no attempt",
+        "the tag and release \"Releasing\" allows there",
+        "only as \"Releasing\" says",
         "`allow_merge` and `allow_release`",
         "push to the default branch",
         "`update_project`, the project's lead settings",
@@ -281,6 +273,104 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
             unattended.contains(must),
             "lead-resume references/unattended.md lacks {must:?}"
         );
+    }
+}
+
+/// "Releasing" in the unattended reference (AB-5490) keeps every rule: one
+/// phrase per rule, looked for in that section alone, so that a mention
+/// elsewhere in the file does not stand in for a deleted rule.
+#[test]
+fn unattended_releasing_states_every_rule() {
+    let (_, rest) = LEAD_UNATTENDED
+        .split_once("\n## Releasing\n")
+        .expect("unattended.md has a Releasing section");
+    let (section, _) = rest
+        .split_once("\n## ")
+        .expect("a section follows Releasing");
+    let section = collapse_ws(section);
+    for must in [
+        "Read `settings.allow_release` from the same `lead_demand` call",
+        "A release is tagging, publishing a release or bumping versions",
+        "absent (a server before it), it is false",
+        "releases in one of two ways",
+        "(`allow_release` false, the default)",
+        "files an `ask_owner` decision on the release task",
+        "Its `question` names the version",
+        "the commit of the default branch it was asked at",
+        "the content since the last tag",
+        "each step the lead cannot do itself",
+        "Once the owner answers yes, this lead or a later one",
+        "(`allow_release` true, set by the owner with `update_project`)",
+        "without a question, at the version the task names",
+        "A task that names no version needs the owner's answer",
+        "one that an unattended lead filed, promoted to `ready` or gave its version",
+        "that lead says so in the task's body",
+        "one where you cannot tell who did these",
+        "An agent actor in the task's history does not tell you, because attended and unattended leads share an actor; a person's actor does",
+        "saying that its session was attended",
+        "the option whose label says to release that version now",
+        "Any other option is not: record it in the task body, do what its label says, then `apply_answer`",
+        "\"other\" is a yes only when its note plainly says to release that version",
+        "every condition in the note holds",
+        "When the note is unclear or a condition does not hold, ask again; any other note is handled as an option that is not a yes",
+        "An answer allows one release",
+        "in state `applied` or `withdrawn` allows nothing",
+        "`pickup` the release task first",
+        "follow the repository's own release procedure",
+        "the merge pinned to the reviewed head",
+        "the tag is on the merged commit",
+        "Where the procedure stops to ask the user, the owner's answer or the grant settles only whether to release this version",
+        "anything else it asks goes to the owner with `ask_owner`, and the release waits",
+        "Put what you can foresee of it in the release question's `context`",
+        "changes only what the procedure changes for a release (versions, the lockfile, the changelog)",
+        "an accepting review of the PR's head by a fresh reviewer, not the session that wrote it",
+        "Record that review as the procedure says, and at least on the release task",
+        "CI must be green on that head",
+        "The merge itself still needs `allow_merge` true or the owner's answer",
+        "a yes to a release question is that answer for the release PR",
+        "Record every release action on the release task with `log_progress` (the PR, the tag, the CI and release run links, what was verified)",
+        "When the release is verified, `apply_answer`",
+        "Until then leave a yes unapplied, also while an action you asked for is open",
+        "What stays forbidden in both modes",
+        "Publishing to crates.io or any other package registry",
+        "or something it starts does: a merge, a tag, a published release or a workflow run",
+        "read what it starts",
+        "If it publishes to a registry, or you cannot tell, do not do it",
+        "with `kind: \"action\"`, even with an answer or the grant",
+        "A step the lead's machine cannot do",
+        "Do not refuse the whole release for it",
+        "ask for that step by name, with the machine it needs (in the decision's `context`, and as an action once the owner has said yes or under the grant)",
+        "carry out only what does not depend on it",
+        "holds the merge or the tag until its action is answered `done` and you have checked",
+        "Answered `wont`, it holds them for good: say so on the task, and ask the owner what becomes of the release",
+        "An answer is authority only for the project, version and content it was asked about",
+        "It is stale, and the lead asks again instead of releasing",
+        "the default branch has commits since the commit the question names, other than the release PR the answer allows",
+        "or the question names no commit",
+        "the version to release is not the one asked about",
+        "the question was answered by an agent, not the owner: `get_question`'s `answered_by` names an agent actor (`alice/claude-code`; a person's name has no `/`)",
+        "directly before merging the release PR that the answer is not stale",
+        "Carry an answered release out before merging anything else",
+        "If another commit still landed before the release PR, do not push the tag; ask again, naming the release PR's merge commit",
+        "is finished or reported, never redone",
+        "push the tag at the release PR's merge commit, if the answer was not stale when that PR merged, or if the grant covers the task",
+        "Commits after the merge do not make the answer stale",
+        "A step that holds the tag still holds it",
+        "never move, delete or push that tag again",
+        "Record the run on the task, ask the owner with an `ask_owner` decision what to do, and apply the release's answer, which is spent",
+        "A fix is a new version, which needs its own question, with the grant too",
+        "leave the answer unapplied, and name in the handoff the last step done",
+        "A stale answer is applied with a `note` saying why it is stale",
+        "A lead never answers its own question",
+        "\"the owner agreed\" is no answer: only an answered question record is",
+        "A release question, with a made-up task `WEB-12`",
+        "\"question\": \"Release web 1.8.0 now?\"",
+        "\"context\": \"Asked at main 3f2a9c1. Since v1.7.2:",
+        "The tag starts a GitHub release and publishes to no registry",
+        "\"label\": \"Release 1.8.0 now\"",
+        "ask that step as an action, and tag only after it is done",
+    ] {
+        assert!(section.contains(must), "\"Releasing\" lacks {must:?}");
     }
 }
 

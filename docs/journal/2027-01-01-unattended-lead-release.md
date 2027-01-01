@@ -25,22 +25,27 @@ release waited for one (the owner's request on AB-5490).
 Both modes, with the standing grant off by default (the owner's answer to
 AB-5490#q1, as the task's rules record it):
 
-- **Rule text.** `references/unattended.md` gains a "Releasing" section: with
-  `settings.allow_release` false, a release question on the release task
-  (version, the commit of the default branch it was asked at, the content
-  since the last tag, each step the owner must grant) answered yes by the
-  owner is authority; with it true, a ready release task needs no question.
-  Either way the repository's own release procedure is followed (release PR,
-  recorded release-commit review, pinned merge, tag, post-merge tag check),
-  the merge still needs `allow_merge` or the answer, and every action is
-  recorded on the release task. `cargo publish` to crates.io stays the
-  owner's. A step the lead's machine cannot do is asked for by name with the
-  machine it needs, not a reason to refuse the whole release. An answer is
-  stale when the default branch moved since the asked commit (other than the
-  release PR), when the version differs, or when an agent answered. The
-  may-not list now points at the section, and keeps the lead settings,
-  `allow_release` named, off limits. The pattern is shown with a made-up
-  task `WEB-12`. `lead-resume/SKILL.md` carries a one-line summary.
+- **Rule text.** `references/unattended.md` gains a "Releasing" section:
+  with `settings.allow_release` false, a release question on the release
+  task (version, the commit of the default branch it was asked at, the
+  content since the last tag, each step the lead cannot do) answered yes by
+  the owner is authority; with it true, a ready release task needs no
+  question, with the exceptions under "Decisions". Either way the
+  repository's own release procedure is followed (release PR, a fresh
+  reviewer's recorded review of its head, green CI, pinned merge, tag,
+  post-merge tag check), the merge still needs `allow_merge` or the answer,
+  and every action is recorded on the release task. Publishing to a
+  registry, by command or by CI, stays the owner's. A step the lead's
+  machine cannot do is asked for by name with the machine it needs, not a
+  reason to refuse the whole release; one the procedure puts before the
+  merge or the tag holds it. The section says which answers are a yes, when
+  staleness is checked, and how a release that stopped half way is finished
+  or reported. An answer is stale when the default branch moved since the
+  asked commit (other than the release PR), when the version differs, or
+  when an agent answered. The may-not list now points at the section, and
+  keeps the lead settings, `allow_release` named, off limits. The pattern is
+  shown with a made-up task `WEB-12`. `lead-resume/SKILL.md` carries a
+  one-line summary.
 - **Server.** Migration `0037_lead_allow_release.sql` adds
   `projects.lead_allow_release`, default 0. `LeadSettings.allow_release`
   (`crates/autobahn-server/src/model.rs`) is returned by `get_project`,
@@ -54,10 +59,10 @@ AB-5490#q1, as the task's rules record it):
 - **Docs.** `docs/design.md`'s "Project lead settings" table has
   `lead.allow_release` (default false), who may set it and how an older
   side reads it.
-- autobahn-skills 0.4.34 in both `plugin.json` files (0.4.33 is taken by
-  another open change).
+- autobahn-skills 0.4.34 in both `plugin.json` files (0.4.33 is AB-4309's).
 
-Verification: `cargo test --locked --workspace`; the tests added are
+Verification: rack-ci's full suite; the worker's own workspace run did not
+finish green on a loaded machine. The tests added are
 `allow_release_defaults_false_and_round_trips_beside_allow_merge` and
 `lead_settings_without_allow_release_read_as_false`
 (`crates/autobahn-server/tests/clients.rs`),
@@ -66,12 +71,26 @@ Verification: `cargo test --locked --workspace`; the tests added are
 `a_demand_without_allow_release_reads_it_as_false`
 (`crates/autobahn-client/src/leads/decide.rs`), the `allow_release`
 assertion in `demand_parses_the_servers_shape`
-(`crates/autobahn-client/src/leads/server.rs`), and the "Releasing" phrases
-in `crates/autobahn-client/tests/skill.rs`. The documented rollback in
+(`crates/autobahn-client/src/leads/server.rs`), and
+`unattended_releasing_states_every_rule`
+(`crates/autobahn-client/tests/skill.rs`), which looks for one phrase per
+rule inside the "Releasing" section. The documented rollback in
 `crates/autobahn-server/tests/memory_schema.rs` runs 0037's steps.
 
 ## Decisions
 
+- **The grant does not cover a release task an unattended lead filed,
+  promoted to `ready` or gave its version.** Such a task needs the owner's
+  answer, and so does one where the lead cannot tell who did these. Without
+  this rule a lead with the grant could file a release task, pick any
+  version and release it in one session. The tracker cannot tell who filed
+  it, because attended and unattended leads share an actor
+  (`lead-resume/SKILL.md`, step 4), so the lead says so in the task's body.
+  Reopen when the owner says that the grant should cover such tasks.
+- **Publishing is judged by its effect, not by the command.** A merge, a
+  tag, a published release or a workflow run that makes CI publish to a
+  registry is the owner's step, as `cargo publish` is: none of them can be
+  taken back cleanly. Reopen if the owner allows a lead to publish.
 - **Guarded as `allow_merge` is, no more.** `allow_merge` has two guards:
   `update_project` refuses a held actor (`refuse_held_project_write`,
   `service/projects.rs`), and the unattended may-not list forbids a lead to
@@ -112,3 +131,6 @@ in `crates/autobahn-client/tests/skill.rs`. The documented rollback in
 
 - Show `lead.allow_release` on the project page beside `lead_allow_merge`
   (`crates/autobahn-server/src/web/app.rs`, `web/src/lib/types/api.ts`).
+- `docs/design.md` uses `release_operator` "only on a release task whose
+  approval is recorded"; with the grant no approval is recorded, so a later
+  change should say that the grant counts as one.

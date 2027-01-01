@@ -400,7 +400,7 @@ steps above where they differ. In short:
   PR has a recorded accepting review and green CI; otherwise list it under
   "Ready to merge" in the handoff;
 - release only per the reference's "Releasing" (an owner's fresh yes, or
-  `settings.allow_release` true); never `cargo publish`;
+  `settings.allow_release` true); never to a registry;
 - nothing else on the reference's may-not list: no direct push, no
   config, tracker-settings or lead-settings change, no accepting what
   needs an owner, never answering its own questions, no new line of
