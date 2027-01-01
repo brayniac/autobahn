@@ -816,6 +816,68 @@ pub(super) struct Pipeline {
     pub stage_note: Option<String>,
 }
 
+/// `/pipeline` and `/pipeline.json` (docs/pipeline.md section 4): one row
+/// per project the UI shows (active ones first, then by key), with its
+/// stage counts as `/p/KEY` counts them and the tasks of the stages that
+/// need attention.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct FleetPipelineData {
+    /// The count columns, in order: the Waiting band's stages, then the
+    /// strip's. Each row's `counts` follows this order.
+    pub stages: Vec<FleetStage>,
+    pub projects: Vec<FleetPipelineRow>,
+    /// The period of each row's `done`, in days (`?days=`, default 30).
+    pub done_days: i64,
+    /// The offered periods, as `/pipeline?days=N` links.
+    pub period_links: Vec<PeriodLink>,
+}
+
+/// A count column of `/pipeline`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct FleetStage {
+    /// The stage, as `stage` on a task read.
+    pub stage: &'static str,
+    pub title: &'static str,
+}
+
+/// One project of `/pipeline`.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct FleetPipelineRow {
+    pub key: String,
+    pub name: String,
+    pub status: String,
+    /// The project is paused or done.
+    pub inactive: bool,
+    /// `/p/KEY`, the project's pipeline.
+    pub href: String,
+    /// One count per stage of [`FleetPipelineData::stages`], in its order.
+    pub counts: Vec<FleetStageCount>,
+    /// Open tasks labelled `needs-owner` with no open question, as the
+    /// project pipeline counts them.
+    pub needs_conversion: i64,
+    /// Tasks done in the period, by their last change.
+    pub done: i64,
+    /// The stages needs-you, measuring, review, merge and development, in
+    /// that order, each with up to 20 rows and a "+N more" link to
+    /// `/p/KEY?stage=`; a stage with no task is left out.
+    pub attention: Vec<StageColumn>,
+}
+
+/// One stage count of a `/pipeline` row.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct FleetStageCount {
+    pub stage: &'static str,
+    /// As the stage's count on `/p/KEY`: for "Needs you", with the tasks
+    /// that have an open owner question in another stage, closed ones too.
+    pub count: i64,
+    /// `/p/KEY?stage=<stage>`.
+    pub href: String,
+}
+
 /// One stage of the pipeline: a column of the strip or a group of the
 /// Waiting band.
 #[derive(Serialize)]
@@ -1579,6 +1641,10 @@ mod tests {
             ProjectData::decl(&cfg),
             Pipeline::decl(&cfg),
             StageColumn::decl(&cfg),
+            FleetPipelineData::decl(&cfg),
+            FleetStage::decl(&cfg),
+            FleetPipelineRow::decl(&cfg),
+            FleetStageCount::decl(&cfg),
             StageRow::decl(&cfg),
             QuestionLink::decl(&cfg),
             BoardColumn::decl(&cfg),

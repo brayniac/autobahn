@@ -320,11 +320,12 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 10] = [
     "/",
     "/inbox",
     "/inbox/token",
     "/leads",
+    "/pipeline",
     "/activity",
     "/p/WEB",
     "/p/WEB/about",
@@ -1371,7 +1372,14 @@ async fn an_exclusion_survives_a_project_rename() {
         let (status, _) = get_with(&w.base, path, None).await;
         assert_eq!(status, 404, "{path}");
     }
-    for path in ["/", "/inbox", "/activity", "/activity.json"] {
+    for path in [
+        "/",
+        "/inbox",
+        "/activity",
+        "/activity.json",
+        "/pipeline",
+        "/pipeline.json",
+    ] {
         let body = page(&w, path).await;
         assert!(!body.contains("QUIET"), "{path}: {body}");
         assert_no_hidden(path, &body);

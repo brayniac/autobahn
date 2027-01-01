@@ -21,8 +21,15 @@ use crate::model::{
     Actor, AgentInfo, JobOutcome, NewHandoff, Task, TaskDetail, TaskState, session_id, ts,
 };
 
-const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
-    p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
+/// The select of every task read, with `$text` for the `body` and
+/// `acceptance` columns.
+macro_rules! task_select {
+    ($text:literal) => {
+        concat!(
+            "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
+    p.key AS project, t.title, ",
+            $text,
+            ", t.state, t.priority, \
     an.display AS assignee, w.slug AS workstream, \
     (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
     ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, t.lease_session_id, \
@@ -33,7 +40,15 @@ const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.proje
     LEFT JOIN workstreams w ON w.id = t.workstream_id \
     LEFT JOIN actor_names ln ON ln.id = t.lease_actor_id \
     JOIN actor_names cn ON cn.id = t.created_by \
-    WHERE 1=1";
+    WHERE 1=1"
+        )
+    };
+}
+
+const TASK_SELECT: &str = task_select!("t.body, t.acceptance");
+/// [`TASK_SELECT`] with `body` and `acceptance` read as empty strings, for
+/// reads that list many tasks and show neither.
+const TASK_SELECT_NO_TEXT: &str = task_select!("'' AS body, '' AS acceptance");
 
 pub const DEFAULT_LEASE_MINUTES: i64 = 30;
 const MAX_LEASE_MINUTES: i64 = 8 * 60;
@@ -1807,6 +1822,47 @@ impl Service {
             .push(" GROUP BY t.state");
         let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(counts.into_iter().collect())
+    }
+
+    /// The tasks of the fleet pipeline (docs/pipeline.md section 4): every
+    /// open task of the projects `project_ids`, and every closed one with an
+    /// open owner question, with their stages filled. One query, with no row
+    /// limit, that reads `body` and `acceptance` as empty strings.
+    pub async fn pipeline_tasks(&self, actor: &Actor, project_ids: &[String]) -> Result<Vec<Task>> {
+        if project_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(project_ids).map_err(anyhow::Error::from)?;
+        let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT_NO_TEXT);
+        push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" AND t.project_id IN (SELECT value FROM json_each(")
+            .push_bind(ids)
+            .push(
+                ")) AND (t.state NOT IN ('done', 'canceled') OR EXISTS (SELECT 1 \
+                 FROM owner_questions q WHERE q.task_id = t.id AND q.state = 'open'))",
+            );
+        let mut tasks: Vec<Task> = qb.build_query_as().fetch_all(&self.pool).await?;
+        self.fill_stages(&mut tasks).await?;
+        Ok(tasks)
+    }
+
+    /// Tasks in `done` whose last change is at or after `since`, per project
+    /// id, for the fleet pipeline's done counts: one query for every project.
+    /// A project with none is absent.
+    pub async fn done_since_by_project(
+        &self,
+        actor: &Actor,
+        since: i64,
+    ) -> Result<HashMap<String, i64>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT t.project_id, COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id \
+             WHERE t.state = 'done' AND t.updated_at >= ",
+        );
+        qb.push_bind(since);
+        push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" GROUP BY t.project_id");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Tasks of `project` in `done` whose last change is at or after `since`,
