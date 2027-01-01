@@ -56,6 +56,7 @@ recorded for a commit that was not pushed.
 | `create_task` | autobahn | add a task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `search_knowledge` | autobahn | search docs, each task's latest handoff, review findings and synced `docs/journal` entries |
+| `read_doc` | autobahn | read a project doc, such as the `research/<ref>-<slug>` doc a task cites |
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
@@ -130,6 +131,23 @@ before a /clear; the takeover is recorded as a progress note.
 
 The lease lasts 30 minutes by default (`pickup` takes `lease_minutes`, up
 to 480) and `log_progress` extends it.
+
+### A task that comes from research
+
+If the task body, or a doc it links, cites a research doc
+(`research/<ref>-<slug>`) or an arXiv id, start from the research, not
+from the title. Before designing anything:
+
+1. `read_doc` each research doc it cites. Its "What to try" section, with
+   the measurement that would show the change works, is the design's
+   starting point.
+2. `search_knowledge` with the paper's mechanism terms (the technique, the
+   data structure, the measurement), not the task title, to find sibling
+   research docs and journal entries on the same idea.
+
+You may disagree with the doc: its numbers may not transfer, or a sibling
+doc or journal entry may rule the idea out. Then say in the handoff's
+Decisions what you did instead and why, citing what you read.
 
 ## 2. Checkpoint
 

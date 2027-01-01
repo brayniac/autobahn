@@ -346,6 +346,16 @@ Upgrading to version 9 numbers every existing paper, under the database's
 write lock: it took 14.8 s on a copy of the 1,076,102-paper database. A
 command that writes meanwhile waits up to 30 s for the lock.
 
+Upgrading to version 13 builds the abstract search index (`papers_fts`)
+from every stored paper in one transaction under the write lock, and then
+truncates the WAL it grew. On a synthetic corpus of 1,092,380 papers with
+1.55 GB of titles and abstracts, in Python's sqlite3 3.46 on a desktop
+x86 machine, the build took 550 s and the index took 777 MB (about half the
+text); the WAL grew to 781 MB before it was truncated. The VM's real 1.09M
+papers have about 1 GB of text, so expect several minutes and roughly 0.5 to
+0.8 GB more, with the same again in the WAL while it runs. Commands that write
+meanwhile fail after their 30 s wait, so migrate with every timer stopped.
+
 Upgrading an instance that runs from the Debian package means backing the
 database up with `VACUUM INTO`, checking the copy's integrity, and
 installing the new package while no researcher unit is running
@@ -1291,8 +1301,8 @@ the hosts that need it reach the listen address.
 - `GET /api/v1/health`: always `200 OK` (reporting `version`, `schema_version`,
   `model`, `profiles_count`, `profiles_error`, `posting_enabled`, `post_from`,
   and `capabilities: ["overview", "day", "papers", "runs", "paper_detail",
-  "digest", "feedback"]`), even when no model is set or the profiles directory
-  has an error.
+  "digest", "feedback", "paper_search", "paper_text"]`), even when no model
+  is set or the profiles directory has an error.
 - `GET /api/v1/overview`: structured progress data (profiles with nullable
   `project`, posting state, recent judge activity, 7d/30d/all-time totals,
   per-day heatmap rows, and sortable/filterable/paginated flags with latest
@@ -1320,6 +1330,39 @@ the hosts that need it reach the listen address.
 - `GET /api/v1/papers/<id>`, `GET /api/v1/digest`, and `GET /api/v1/feedback`:
   paper detail (supporting old-style `cs/0701001` IDs), digested/pending flags,
   and per-profile precision/feedback summaries.
+
+- `GET /api/v1/papers/search?q=<words>`: full-text search of titles and
+  abstracts (`papers_fts`, FTS5, bm25 with the title weighted 2 to 1,
+  English stemming). `q` is free text: it is split on punctuation, stopwords
+  are dropped and every word is quoted, so FTS5 syntax in it is searched as
+  words and never errors. Each hit has every word (`"matched": "all"`);
+  when no paper has them all, the hits have any of them (`"any"`). Accepts
+  `k` (`1..=100`, default 10), `category` (primary or cross-list, case
+  ignored), `since` and `until` (`YYYY-MM-DD` of the v1 submission,
+  inclusive). Each hit has `id`, `title`, `snippet` (abstract text around
+  the matches, each match between `**`), `categories` (primary first),
+  `submitted`, `link` (arxiv.org abs page) and `score`. Deleted papers are
+  left out.
+- `GET /api/v1/papers/<id>/text`: the paper's text by page (`pages`, split
+  at the form feeds pdftotext writes), with the PDF `version`, `status`
+  (`ok`, or `empty` for a PDF with little text layer), `source` (`stored`
+  or `extracted`) and `extractor`. A paper with no extraction yet has the
+  newest PDF version its bucket listing has (listing the paper first when
+  `gcs_objects` has none) downloaded into the mirror root
+  (`serve --mirror`, or `RESEARCHER_MIRROR`; the root needs its
+  `.researcher-mirror` file), extracted, and recorded in `pdfs` and `texts`
+  as `mirror fetch` and `mirror extract` record them. Only that paper is
+  fetched, one at a time (a second meanwhile is `503 busy`), and PDFs over
+  `--text-max-size-mb` (default 50) are not. Errors: `404 not_found` (not
+  a stored paper, or deleted), `404 not_in_bucket`, `422 too_large`,
+  `422 extraction_failed` (pdftotext's stderr in the message; recorded,
+  so not tried again by later requests), `502 bucket_error`, and
+  `503 no_mirror`, `read_only` (with `--read-only` only stored texts are
+  served), `no_extractor` or `text_missing` (the text file is not under the
+  root: is the share mounted?). The package's `researcher-serve.service`
+  reads `RESEARCHER_MIRROR` from `/etc/researcher/mirror.env` and may write
+  under `/srv/arxiv`. Anyone who reaches the listen address can make
+  `serve` fetch papers this way, as anyone can read the API.
 
 Non-2xx `/api/v1/*` responses return `{ "api_version": 1, "error": { "code",
 "message" } }` (`400 bad_request`, `404 not_found` vs `unknown_route`,

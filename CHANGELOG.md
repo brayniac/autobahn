@@ -7,6 +7,35 @@ package when that version is new.
 
 ## Unreleased
 
+- researcher: `serve` searches titles and abstracts and returns a paper's
+  full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
+  matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
+  hit's id, title, a snippet of the abstract with the matches marked
+  `**`, its categories, its submission time and its arxiv.org link.
+  `k`, `category`, `since` and `until` filter the results, and FTS5
+  syntax in `q` is treated as words. `GET /api/v1/papers/<id>/text`
+  returns the paper's text page by page. The first time a paper is asked
+  for, `serve` mirrors that one PDF into `serve --mirror` (or
+  `RESEARCHER_MIRROR`, which `researcher-serve.service` now reads from
+  `/etc/researcher/mirror.env`), extracts it with pdftotext and records it
+  in `pdfs` and `texts`. It does this one paper at a time and never in
+  bulk. A missing object is `404 not_in_bucket` and a failed extraction
+  is `422 extraction_failed`. Schema 13: the migration builds the index
+  under the write lock, which took 550 s for a 777 MB index on a
+  synthetic corpus of 1.09M papers, so migrate with the timers stopped
+  (crate README). researcher goes to 0.9.11.
+- Skills (au 0.4.31): a task that comes from research starts from the
+  research (AB-5855). The `autobahn` skill's "A task that comes from
+  research": when the body or a linked doc cites a `research/<ref>-<slug>`
+  doc or an arXiv id, `read_doc` it before designing and start from its
+  "What to try" section, and `search_knowledge` with the paper's mechanism
+  terms, not the task title; a design that departs from the doc says why in
+  the handoff. `delegate` step 2: a dispatched research-derived task names
+  its doc and arXiv id in the body, since a worker may run with
+  `--no-skills`, and for a worker without the autobahn MCP tools (pi,
+  `--no-mcp`) pastes the doc's "What to try" section. The `research`
+  skill and its reading-task template: each filed task's body has a
+  `## Research` section with the doc path and the arXiv id.
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
@@ -60,6 +89,18 @@ package when that version is new.
   pipeline now open the pipeline filtered to that workstream, not the
   board; the legend under `?view=board` and the board's cards keep to the
   board.
+- autobahn-client: the leads' `lead tools` preflight reads the
+  `projects` entry Claude Code uses (AB-5290): for a linked git worktree
+  the main checkout's only, for a worktree of a bare repository the bare
+  directory's, for a subdirectory of a checkout the root's. The key's
+  `.claude/settings.local.json` is read after the repo's own, except for a
+  bare repository or the home folder, as in the CLI. A server in
+  `deniedMcpServers`, or a `.mcp.json` server in `disabledMcpjsonServers`,
+  counts as off. A disabled or denied server and a plugin set to `false`
+  are reported as such, with the file and the project key, instead of as
+  missing. An unrelated project entry such as `"mcpServers": []` no longer
+  fails the global config, and a disabled project gets no `lead-tools`
+  notice.
 - autobahn-client: a dispatch refused because no remote of the checkout
   fetches from the repository of the task's latest handoff names the
   handoff (id, author, time), its repository and the project's, and says

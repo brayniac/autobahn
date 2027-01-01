@@ -10,7 +10,7 @@ use crate::oai::Record;
 use crate::plan::{HarvestRow, alias};
 use crate::write::{PaperRow, RecordRow};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = r#"
 CREATE TABLE papers (
@@ -315,6 +315,55 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS runs_kind_id ON runs (kind, id DESC);
 "#;
 
+/// Added in schema version 13, for abstract search (`search.rs`,
+/// `GET /api/v1/papers/search`): an FTS5 index over `papers.title` and
+/// `papers.abstract`, and the triggers that keep it in step with `papers`.
+///
+/// The index is external-content (`content='papers'`): it stores the index
+/// only, and `snippet()` reads the text from `papers` by rowid. `papers` has
+/// a TEXT primary key, so its rowid is implicit; that is safe here because
+/// no write path deletes and re-inserts a paper (every upsert is `ON
+/// CONFLICT DO UPDATE`, rows are never deleted) and nothing runs `VACUUM`,
+/// the one statement documented to renumber such rowids. If either changes,
+/// run `INSERT INTO papers_fts (papers_fts) VALUES ('rebuild')` afterwards.
+///
+/// The update trigger fires only when the title or abstract changes, so the
+/// `seq` triggers' own `UPDATE papers SET seq` and a harvest that restores
+/// the same text do not rewrite the index. The migration fills the index
+/// from every stored row in its own transaction (see the journal entry
+/// `2026-12-31-researcher-paper-search-and-text.md` for its time and size).
+///
+/// The tokenizer stems English (`porter`) over `unicode61` with diacritics
+/// removed, so `caching` finds `cache` and `Erdős` finds `Erdos`.
+const PAPERS_FTS_SCHEMA: &str = r#"
+CREATE VIRTUAL TABLE papers_fts USING fts5 (
+    title,
+    abstract,
+    content = 'papers',
+    content_rowid = 'rowid',
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER papers_fts_insert AFTER INSERT ON papers
+BEGIN
+    INSERT INTO papers_fts (rowid, title, abstract)
+    VALUES (NEW.rowid, NEW.title, NEW.abstract);
+END;
+CREATE TRIGGER papers_fts_update AFTER UPDATE OF title, abstract ON papers
+WHEN OLD.title IS NOT NEW.title OR OLD.abstract IS NOT NEW.abstract
+BEGIN
+    INSERT INTO papers_fts (papers_fts, rowid, title, abstract)
+    VALUES ('delete', OLD.rowid, OLD.title, OLD.abstract);
+    INSERT INTO papers_fts (rowid, title, abstract)
+    VALUES (NEW.rowid, NEW.title, NEW.abstract);
+END;
+CREATE TRIGGER papers_fts_delete AFTER DELETE ON papers
+BEGIN
+    INSERT INTO papers_fts (papers_fts, rowid, title, abstract)
+    VALUES ('delete', OLD.rowid, OLD.title, OLD.abstract);
+END;
+INSERT INTO papers_fts (papers_fts) VALUES ('rebuild');
+"#;
+
 /// The partial index `match post`'s candidate query uses
 /// (`post::CANDIDATES`): one lookup per mapped profile by model, profile
 /// and current prompt hash, over flagged rows only. It is not part of the
@@ -346,6 +395,22 @@ CREATE INDEX IF NOT EXISTS runs_kind_id ON runs (kind, id DESC);
 /// [`post::CANDIDATES`]: crate::post::CANDIDATES
 pub const FLAGS_INDEX: &str = "CREATE INDEX IF NOT EXISTS judgements_flags ON judgements \
      (model, profile, prompt, paper_id, verdict) WHERE verdict IN ('strong', 'weak')";
+
+/// Checkpoint the WAL and truncate it after the version 13 migration, whose
+/// one transaction writes the whole `papers_fts` index (hundreds of MB) to
+/// the WAL. Without this, the file keeps that size for as long as a
+/// connection stays open, and `serve` keeps one open. Waits up to the busy
+/// timeout for readers; a failure or a partial checkpoint is logged, not
+/// returned: the file is only larger than it need be.
+fn shrink_wal(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!("the WAL was not truncated after migrating: a reader held it"),
+        Err(e) => tracing::warn!("truncating the WAL after migrating: {e}"),
+    }
+}
 
 /// Create the `judgements_flags` index if the database lacks it and can be
 /// written. A failure is logged, not returned: the index only affects speed.
@@ -463,7 +528,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let migrating = matches!(version, 0 | 3..=11);
+        let migrating = matches!(version, 0 | 3..=12);
         if migrating {
             // Read the version again under the write lock: another process
             // may have migrated since the read above, and ALTER TABLE ADD
@@ -474,40 +539,43 @@ impl Db {
         }
         match version {
             0 => conn.execute_batch(&format!(
-                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             3 => conn.execute_batch(&format!(
-                "{MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             4 => conn.execute_batch(&format!(
-                "{TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             5 => conn.execute_batch(&format!(
-                "{JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             6 => conn.execute_batch(&format!(
-                "{DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             7 => conn.execute_batch(&format!(
-                "{MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
+                "{MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             8 => conn.execute_batch(&format!(
-                "{SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             9 => conn.execute_batch(&format!(
-                "{SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             10 => conn.execute_batch(&format!(
-                "{FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{FEEDBACK_SCHEMA} {RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             11 => conn.execute_batch(&format!(
-                "{RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{RUNS_SCHEMA} {PAPERS_FTS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            12 => conn.execute_batch(&format!(
+                "{PAPERS_FTS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             SCHEMA_VERSION => {}
             v @ (1 | 2) => anyhow::bail!(
@@ -520,6 +588,9 @@ impl Db {
         }
         if migrating {
             conn.execute_batch("COMMIT")?;
+        }
+        if (3..=12).contains(&version) {
+            shrink_wal(&conn);
         }
         create_flags_index(&conn);
         Ok(Self { conn })
@@ -1590,6 +1661,157 @@ mod tests {
         assert_eq!(v, SCHEMA_VERSION);
         drop(db);
         Db::open(&path).unwrap();
+    }
+
+    /// The ids `papers_fts` matches for `query`, in id order.
+    fn fts_ids(conn: &Connection, query: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id FROM papers_fts JOIN papers p ON p.rowid = papers_fts.rowid
+                 WHERE papers_fts MATCH ?1 ORDER BY p.id",
+            )
+            .unwrap();
+        stmt.query_map([query], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// FTS5's own check that the external-content index matches `papers`.
+    fn fts_consistent(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO papers_fts (papers_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .expect("papers_fts matches papers");
+    }
+
+    /// A version 12 database gains `papers_fts` with its stored papers
+    /// indexed.
+    #[test]
+    fn version_12_indexes_existing_papers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v12.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 {RUNS_SCHEMA} PRAGMA user_version = 12;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO papers (id, datestamp, title, abstract, harvested_at)
+                 VALUES ('2612.00001', '2026-12-01', 'Cache eviction', 'We evict lines.', 'x'),
+                        ('2612.00002', '2026-12-01', NULL, NULL, 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(fts_ids(&db.conn, "eviction"), ["2612.00001"]);
+        // Porter stemming: `evicting` and `evict` share a stem.
+        assert_eq!(fts_ids(&db.conn, "evicting"), ["2612.00001"]);
+        fts_consistent(&db.conn);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    fn record_row(id: &str, datestamp: &str, title: &str, abstract_text: &str) -> RecordRow {
+        RecordRow {
+            id: id.into(),
+            datestamp: datestamp.into(),
+            deleted: false,
+            submitted: Some("2026-12-01T00:00:00Z".into()),
+            latest_version: Some("v1".into()),
+            latest_posted: None,
+            title: Some(title.into()),
+            authors: Some("A. Author".into()),
+            abstract_text: Some(abstract_text.into()),
+            comments: None,
+            license: None,
+            categories: vec!["cs.OS".into()],
+        }
+    }
+
+    /// Harvest inserts and updates keep `papers_fts` in step: an updated
+    /// abstract is found by its new words and not by its old ones, and an
+    /// update with the same text or a deletion leaves the index consistent.
+    #[test]
+    fn harvests_keep_the_search_index_in_sync() {
+        let mut db = Db::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_record_rows(
+            &[record_row(
+                "2612.00001",
+                "2026-12-01",
+                "Paging",
+                "Huge pages for databases.",
+            )],
+            now,
+        )
+        .unwrap();
+        assert_eq!(fts_ids(&db.conn, "huge"), ["2612.00001"]);
+        db.upsert_record_rows(
+            &[record_row(
+                "2612.00001",
+                "2026-12-02",
+                "Paging",
+                "Transparent tiering.",
+            )],
+            now,
+        )
+        .unwrap();
+        assert!(fts_ids(&db.conn, "huge").is_empty());
+        assert_eq!(fts_ids(&db.conn, "tiering"), ["2612.00001"]);
+        // The same text again: the trigger does not fire; still consistent.
+        db.upsert_record_rows(
+            &[record_row(
+                "2612.00001",
+                "2026-12-03",
+                "Paging",
+                "Transparent tiering.",
+            )],
+            now,
+        )
+        .unwrap();
+        fts_consistent(&db.conn);
+        // A deleted record keeps its metadata (and its index entry).
+        let mut deleted = record_row("2612.00001", "2026-12-04", "", "");
+        deleted.deleted = true;
+        db.upsert_record_rows(&[deleted], now).unwrap();
+        assert_eq!(fts_ids(&db.conn, "tiering"), ["2612.00001"]);
+        // RSS and Atom rows go through the same triggers.
+        db.upsert_papers(
+            &[PaperUpsert {
+                id: "2612.00002".into(),
+                datestamp: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+                submitted: None,
+                submitted_is_fallback: false,
+                latest_version: None,
+                latest_posted: None,
+                categories: vec!["cs.DC".into()],
+                title: "Consensus".into(),
+                authors: "B".into(),
+                abstract_text: "Raft under partitions.".into(),
+                comments: None,
+                license: None,
+            }],
+            now,
+        )
+        .unwrap();
+        assert_eq!(fts_ids(&db.conn, "raft"), ["2612.00002"]);
+        fts_consistent(&db.conn);
+        db.conn
+            .execute("DELETE FROM papers WHERE id = '2612.00002'", [])
+            .unwrap();
+        assert!(fts_ids(&db.conn, "raft").is_empty());
+        fts_consistent(&db.conn);
     }
 
     #[test]

@@ -188,6 +188,12 @@ impl Bucket {
         })
     }
 
+    /// Tries per request (at least 1); 5 by default.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries.max(1);
+        self
+    }
+
     pub fn with_retry_base(mut self, retry_base: Duration) -> Self {
         self.retry_base = retry_base;
         self
@@ -474,7 +480,7 @@ fn listed_prefixes(db: &Db) -> Result<HashMap<String, DateTime<Utc>>> {
 }
 
 /// The bucket folder prefix of one paper's versions, `<folder><stem>v`.
-fn paper_prefix(paper_id: &str) -> Option<String> {
+pub(crate) fn paper_prefix(paper_id: &str) -> Option<String> {
     gcs::object_name(paper_id, 1).and_then(|n| n.strip_suffix("1.pdf").map(str::to_string))
 }
 
@@ -491,7 +497,7 @@ fn prefix_end(prefix: &str) -> String {
 /// Store a complete listing of `prefix`: upsert its objects and delete the
 /// stored objects under `prefix` that the listing no longer has. Objects
 /// that are not paper PDFs are counted and left out.
-fn store_listing(
+pub(crate) fn store_listing(
     db: &mut Db,
     prefix: &str,
     objects: &[Object],
@@ -1060,7 +1066,7 @@ fn fetch_round(
     Ok(relisted)
 }
 
-fn record_pdf(db: &Db, paper_id: &str, obj: &Object, now: DateTime<Utc>) -> Result<()> {
+pub(crate) fn record_pdf(db: &Db, paper_id: &str, obj: &Object, now: DateTime<Utc>) -> Result<()> {
     let (_, version) = parse_object_name(&obj.name)
         .with_context(|| format!("{} is not a paper PDF name", obj.name))?;
     db.conn.execute(

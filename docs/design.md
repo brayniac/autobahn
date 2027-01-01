@@ -9740,27 +9740,54 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
   checked" and blocks nothing.
-- Lead tools (AB-4113). A lead claims its lease with the MCP servers
-  `autobahn` and `autobahn-client` and works from the skills plugin; a
-  profile without them starts a lead that cannot claim, which the
-  3-minute timeout kills as a death. The preflight looks for the server
-  names (`preflight::LEAD_MCP_SERVERS`) at user scope (the global
-  config's `mcpServers`), for the repo (its entry under the global
-  config's `projects`, local scope) or in the repo's `.mcp.json` (project
-  scope), and for the plugin enabled under `enabledPlugins` as
-  `autobahn-skills@<marketplace>` or `au@<marketplace>` in the profile's
-  `settings.json` or the repo's `.claude/settings.json` or
-  `.claude/settings.local.json`. These are where Claude Code 2.1.358
-  wrote them for `claude mcp add --scope user|local|project` and `claude
-  plugin install autobahn-skills@autobahn` under a scratch HOME. Only
-  names are read: each server definition and every other settings key is
-  skipped unparsed (`serde::de::IgnoredAny`), since they hold tokens, and
-  a file not of that shape fails without its parse error. A missing one
-  fails the preflight, naming the login, the file and the server or
-  plugin. A lead command with `--mcp-config` or `--plugin-dir` brings its
-  own and is not checked for them. A project server in `.mcp.json` that
-  the owner has not approved still asks at launch, which the screen check
-  below catches.
+- Lead tools (AB-4113, AB-4148, AB-5290). A lead claims its lease with
+  the MCP servers `autobahn` and `autobahn-client` and works from the
+  skills plugin; a profile without them starts a lead that cannot claim,
+  which the 3-minute timeout kills as a death. The check
+  (`preflight::tools`) reads the files Claude Code 2.1.358 reads for a
+  session in the repo, under one project key (`preflight::project_key`):
+  the main checkout for a linked git worktree, the bare directory itself
+  for a worktree of a bare repository, else the root of the git checkout
+  holding the repo (the repo may be a subdirectory), else the repo. A
+  worktree moved without `git worktree repair` is keyed by its own
+  folder, as the CLI did. A worktree's own entry is not read: the CLI
+  ignores it.
+  - Servers (`preflight::LEAD_MCP_SERVERS`): at user scope (the global
+    config's `mcpServers`), under the key's entry in the global config's
+    `projects` (local scope), or in a `.mcp.json` in the repo or any
+    folder above it (project scope). A server is off when the key's entry
+    lists it in `disabledMcpServers`; when it comes only from `.mcp.json`
+    and the key's entry or a settings file below lists it in
+    `disabledMcpjsonServers`; or when a settings file below names it in
+    `deniedMcpServers` (`serverName`; an entry by `serverUrl` or
+    `serverCommand` is not matched, as that needs the definition, and the
+    CLI ignores one that also has a `serverName`).
+  - Plugin: `autobahn-skills@<marketplace>` or `au@<marketplace>` on in
+    `enabledPlugins` after merging by key, each file overriding the ones
+    before: the profile's `settings.json`, the repo's
+    `.claude/settings.json`, the repo's `.claude/settings.local.json`,
+    then the key's `.claude/settings.local.json` when the key is another
+    folder that holds a `.git` and is not the home folder: the CLI does
+    not read that file of a bare repository. The main checkout's
+    `settings.json` is not read.
+  Only names are read: each server definition and every other settings
+  key is skipped unparsed (`serde::de::IgnoredAny`), since they hold
+  tokens. A file that is not JSON, or whose top-level `mcpServers`,
+  `projects` or `enabledPlugins` is not an object, fails without its
+  parse error, and only when a server or the plugin is still missing
+  after every file was read. A project entry, or a field of one, of
+  another shape (`null`, `"mcpServers": []`, `"disabledMcpServers":
+  [null]`) reads as empty, as the CLI accepts it. A failure names the
+  login and, for each server or the plugin, whether it is missing (with
+  the command that adds it), disabled or denied (with the list, the key
+  and the file), and blocks a launch under that login. A lead command
+  with `--mcp-config` or `--plugin-dir` brings its own and is not checked
+  for them. Managed settings, `allowedMcpServers` (an allow list without
+  the lead's servers removes them), servers a plugin brings and plugins
+  enabled via `--settings` are not seen. A project server in `.mcp.json` that the
+  owner has not approved still asks at launch, which the screen check
+  below catches. A project the owner disabled gets no `lead-tools`
+  notice, since nothing launches there.
 - Updates. A launch of `claude` sets `DISABLE_AUTOUPDATER=1`, and
   `CLAUDE_CONFIG_DIR` when the login the preflight checked has one, so the
   session uses that login. When it has none (the default profile), the

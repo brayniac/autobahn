@@ -13,7 +13,8 @@ Acceptance criteria:
 The handoff ends with the Verdict, Doc and Tasks lines. For a relevant
 verdict, the doc research/<flag ref>-<slug> exists (or its full text is in
 the handoff) and has every section of the template, and each task filed (or
-listed in the handoff) has acceptance criteria and cites the doc.
+listed in the handoff) has acceptance criteria and names the doc's path and
+the paper's arXiv id in its body.
 ```
 
 Body:
@@ -69,13 +70,23 @@ Check it; do not assume it.
    file.
    Files you write in the job directory are deleted when the job ends.
 5. File the tasks the doc calls for with `create_task` in <PROJECT>, in
-   `backlog`. Each is self-contained (the reader has not seen the paper),
-   cites the doc, and has acceptance criteria. A measurement is an
-   experiment task: use the `experiment` template (Question, Prediction,
-   Arms, Control, Noise floor, Host class and image, Budget, Deliverable)
-   and the label `experiment`. Do not start the work. If `create_task` is
-   unavailable, list each task's title, body and acceptance criteria in the
-   handoff; the lead files them.
+   `backlog`. Each is self-contained (the reader has not seen the paper)
+   and has acceptance criteria. Each body has a section that names the
+   doc and the paper, so the worker who takes it starts from them:
+
+   ```markdown
+   ## Research
+
+   - Doc: research/<ref>-<slug> (read it before designing; its "What to
+     try" section is the starting point)
+   - arXiv: <ID>
+   ```
+
+   A measurement is an experiment task: use the `experiment` template
+   (Question, Prediction, Arms, Control, Noise floor, Host class and image,
+   Budget, Deliverable) and the label `experiment`. Do not start the work.
+   If `create_task` is unavailable, list each task's title, body and
+   acceptance criteria in the handoff; the lead files them.
 6. There is no code change. Commit nothing unless the task asks for it.
 7. End the handoff with these three lines:
 

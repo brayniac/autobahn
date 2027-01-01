@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-31
 task: AB-4113
 branch: task/ab-4113
 prs: []
@@ -155,7 +155,11 @@ paragraph, the claim timeout, the subscriptions paragraph), CHANGELOG.md.
 
 ## Follow-up (AB-4148)
 
-Review remarks from AB-4113 addressed on `task/ab-4148`:
+Review remarks from AB-4113, addressed by AB-4148 on `task/ab-4148`
+(#341, `adbca640`). Its worktree handling was itself corrected by AB-5290
+(`2026-12-31-lead-tools-project-key.md`): the CLI reads one `projects`
+entry, not the worktree's merged with the main checkout's, and the key of
+a bare repository's worktree is the bare directory, not its parent.
 
 - **Empty or truncated `.mcp.json` or `.claude/settings.local.json`:**
   read errors are collected per side (MCP servers, plugins) and reported

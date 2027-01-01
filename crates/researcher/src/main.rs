@@ -224,6 +224,12 @@ enum Command {
     /// read it on read-only connections. Unless --read-only, serve also
     /// listens on the Unix socket <db>.write.sock (mode 0600, not reachable
     /// from the LAN) and writes the verdicts `match judge` sends there.
+    ///
+    /// GET /api/v1/papers/search?q=<words> searches titles and abstracts
+    /// (k=, category=, since=, until=). GET /api/v1/papers/<id>/text
+    /// returns a paper's extracted text by page; one with none yet has its
+    /// newest PDF fetched into --mirror and extracted, one paper at a time,
+    /// and recorded on a read-write connection (not with --read-only).
     /// Runs until killed.
     Serve {
         /// Address to listen on. Anyone who can reach it can read the
@@ -238,6 +244,19 @@ enum Command {
         /// then writes its verdicts directly.
         #[arg(long)]
         read_only: bool,
+        /// Mirror root (the mounted share), for GET
+        /// /api/v1/papers/<id>/text: a paper with no extracted text has its
+        /// newest PDF fetched into the mirror and extracted on that request,
+        /// one paper at a time. Without it that route answers 503.
+        #[arg(long = "mirror", env = "RESEARCHER_MIRROR")]
+        mirror_root: Option<PathBuf>,
+        /// The pdftotext program the text route runs.
+        #[arg(long, default_value = "pdftotext")]
+        pdftotext: PathBuf,
+        /// PDFs larger than this many MB (10^6 bytes) are not fetched on
+        /// demand.
+        #[arg(long, default_value_t = 50)]
+        text_max_size_mb: u64,
     },
     /// Print the resolved settings of the instance (or of the flags and
     /// defaults without --instance), for scripts.
@@ -871,6 +890,9 @@ fn main() -> Result<()> {
             listen,
             model,
             read_only,
+            mirror_root,
+            pdftotext,
+            text_max_size_mb,
         } => {
             let portal = researcher::portal::Portal {
                 profiles: settings.profiles.clone(),
@@ -878,7 +900,20 @@ fn main() -> Result<()> {
                 post_from: settings.autobahn.as_ref().and_then(|a| a.post_from),
                 autobahn_url: settings.autobahn.as_ref().map(|a| a.url.clone()),
             };
-            let server = stream::Server::start_with(&settings.db, listen, Some(portal))?;
+            // Fewer, shorter retries than a mirror run: a client waits.
+            let bucket = Bucket::new(DEFAULT_LIST_URL, DEFAULT_DOWNLOAD_URL)?
+                .with_max_retries(2)
+                .with_retry_base(std::time::Duration::from_secs(2));
+            let mut text = researcher::fulltext::FullText::new(
+                settings.db.clone(),
+                mirror_root.clone(),
+                bucket,
+            );
+            text.pdftotext = pdftotext.clone();
+            text.max_pdf_bytes = text_max_size_mb.saturating_mul(1_000_000);
+            text.read_only = *read_only;
+            let server =
+                stream::Server::start_full(&settings.db, listen, Some(portal), Some(text))?;
             eprintln!(
                 "serving {} on http://{1}/stream and progress pages on http://{1}/",
                 settings.db.display(),
