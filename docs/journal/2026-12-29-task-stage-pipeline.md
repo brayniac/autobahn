@@ -66,8 +66,11 @@ first end counts. Tests: `task_released_records_blocked_on` in
 The review found that the backfill the design gave (the group's `updated_at`
 for a slot without an attempt) could be earlier than the slot's claim: an
 open group's `updated_at` is when it was created or last reopened. The
-migration now takes the slot's `claimed_at` if that is later, so the value is
-a lower bound for those slots.
+migration now takes the slot's `claimed_at` if that is later. The value is an
+approximation for those slots: too late for one that ended before its group
+was reopened, which the last check of PR #393 reproduced. The migration's
+comment calls it a lower bound; that is wrong, and it stays because sqlx
+checks a migration's text.
 
 ## Decisions
 

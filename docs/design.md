@@ -9095,19 +9095,18 @@ push to the task branch and again before each `release_task`:
    every token, since the service reads its variables from the env file
    that writes and each run rewrites all of it. A worker with both `token`
    and `token_env` acts with `token`, and dispatch drops both from the
-   spec, so the advice names `token` (AB-4852). Recovery's first call, `whoami`, words a 401 the
-   same way ("the server refused the token for whoami (HTTP 401); ...").
-   Every recovery
-   clears `token_refused` when it starts, and an owner that exits here
-   sets it or clears it. Its exit frees `supervisor.lock`, so
-   the next finder (`job_status`, `wait_job` or the client's startup scan)
-   starts a recovery that runs S2 again. This replaces, for these two
-   steps, stage 1's side-branch push and `release.pending.json` ("A
-   release that runs out of budget"), which would send every recovered
-   job's work to its side branch when the server comes up more than 15
-   minutes after the machine (S14, question 6). `release.pending.json` and
-   `complete_pending_release` (`supervisor.rs:826`) stay for pending files a
-   stage-1 owner left.
+   spec, so the advice names `token` (AB-4852). Recovery's first call,
+   `whoami`, words a 401 the same way ("the server refused the token for
+   whoami (HTTP 401); ..."). Every recovery clears `token_refused` when it
+   starts, and an owner that exits here sets it or clears it. Its exit
+   frees `supervisor.lock`, so the next finder (`job_status`, `wait_job` or
+   the client's startup scan) starts a recovery that runs S2 again. This
+   replaces, for these two steps, stage 1's side-branch push and
+   `release.pending.json` ("A release that runs out of budget"), which would
+   send every recovered job's work to its side branch when the server comes
+   up more than 15 minutes after the machine (S14, question 6).
+   `release.pending.json` and `complete_pending_release`
+   (`supervisor.rs:826`) stay for pending files a stage-1 owner left.
 
    Step 5 applies only to an S2 run before a push or a `release_task`, and
    to S3 step 2's calls. It does not apply to the periodic renewals while a
@@ -10586,9 +10585,10 @@ session's uuid, start, argv, the wind-down's progress), `launches` (two
 days of launch times), `deaths` (consecutive count, consecutive sessions
 stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
-owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
-counter is in memory, so removing a project from the config and adding it
-back keeps its deaths and launches.
+owner's "disable" answer), `stop` (`leads stop`) and `reserve` (the day's
+last launch kept for new demand, until the next UTC midnight, for `leads`
+to show). Only the debounce and log counters are in memory, so removing a
+project from the config and adding it back keeps its deaths and launches.
 
 Registration: the client's id is a uuid in `<state_dir>/client-id`. Its
 tags are `os:*`, `arch:*`, `worker:<name>` for each worker allowed
@@ -10649,11 +10649,15 @@ fresh reason that comes first. With a cap of 2 one expired-reason launch
 holds the rest until midnight UTC. When the server reports demand but
 every reason is held back, the round logs one line about it per 60 passes
 (about hourly), with the time the suppression expires ("suppressed,
-expires at T"), so the wait is visible in the journal; the reserve's wait
-is logged the same way, and `leads` names it in the project's row until
-midnight UTC or the next other verdict; a launch whose reasons include
-expired ones says so in its own line. No launch without a successful
-`lead_demand`.
+expires at T", or "does not expire" for a window past the clock's range),
+so the wait is visible in the journal. The reserve's wait is logged the same
+way. `leads` names it in the project's row until midnight UTC, or until the
+reserve no longer binds (a fresh reason, no reason left, a launch) or the
+project's leads are off on the server; another gate's wait leaves it. The
+row is left out while a session runs, and for a project that is not listed,
+not enabled or disabled by the owner, or with `[leads]` off. A launch whose
+reasons include expired ones says so in its own line. No launch without a
+successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket

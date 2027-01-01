@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-30
+updated: 2027-01-01
 task: AB-3041
 branch: task/ab-3041
 prs: []
@@ -114,8 +114,8 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   every worker backed by the same credit (whatever credit the job's spec
   names, or, for an API-billed job, none: AB-3983) or whose spec names this
   credit, even when its worker has moved to another credit or is gone;
-  each is counted whole at
-  its end with the cost its agent reported. A running job is not counted.
+  each is counted whole at its end with the cost its agent reported. A
+  running job is not counted.
   An unreadable ledger, or the unreadable spec of an ended job of a backed
   worker, refuses the dispatch. `credit_entry_of` and
   `record_credit_job` build and write a job's entry; the job's spec
@@ -338,8 +338,9 @@ with these changes:
   call failed, and one the owner's "disable" answer turned off; such a
   project's notice can describe the last pass that evaluated it. A
   project turned off by the owner's answer stays in `enabled_projects()`,
-  so its notices are never cleared. Once the project is unlisted, or
-  `[leads]` is off, they are cleared (AB-3983).
+  so its notices are not cleared while it stays listed and disabled. Once
+  the project is unlisted, or `[leads]` is off, they are cleared
+  (AB-3983).
 - An idle second login whose access token expired reads as unknown, so
   routing skips it, and since no lead then runs under it, nothing
   refreshes the token: the pool stays skipped until the owner runs
@@ -448,6 +449,15 @@ Leftovers from the last review of AB-3041:
   round (`run_every_with_leads_off_clears_the_round_notices`). The budget
   notices are left: dispatch writes them too, and each expires at its
   window's reset. `keeps-dying` is left out here; it is AB-4263's subject.
+- AB-4676: a service that has registered keeps running rounds after
+  `[leads]` goes off, so `clear_idle_notices` does not run, and
+  `credentials_preflight` returned before it touched its notices when no
+  enabled project is led with claude: the `credentials` notice stayed
+  until the next restart. It now clears `credentials` and
+  `credentials-expiring` before that return, and leaves the credentials
+  task and its question as they are (AB-4449's rules own them)
+  (`a_credentials_notice_is_cleared_by_the_round_after_leads_go_off` in
+  `crates/autobahn-client/src/leads/tests.rs`).
 
 ## Left to do
 

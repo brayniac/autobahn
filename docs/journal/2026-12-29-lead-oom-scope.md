@@ -201,9 +201,9 @@ death before the first read. The `leads::tmux` tests skip, printing why,
 where tmux, a user systemd or python3 is missing (the `leads::tests` ones
 use a fake tmux and do not skip); with `AUTOBAHN_TEST_SYSTEMD=1` a skip
 fails (only since AB-5451; before it the scrub removed the variable, see
-"Follow-up (AB-4114)"). No CI configuration in this repository sets it, and whether
-rack-ci's hosts have tmux and a user systemd was not checked, so CI may
-skip them.
+"Follow-up (AB-4114)"). No CI configuration in this repository sets it, and
+whether rack-ci's hosts have tmux and a user systemd was not checked, so CI
+may skip them.
 
 ## Ruled out
 
