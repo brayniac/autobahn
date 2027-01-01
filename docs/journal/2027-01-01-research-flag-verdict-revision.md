@@ -1,10 +1,11 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-4309
 branch: task/ab-4309
 prs: []
+commits: [898de76c]
 ---
 
 # researcher: revising a research flag's recorded verdict
@@ -135,4 +136,19 @@ decline stays in history. Through `serve` (`tests/write.rs`):
 are not revisions (no label, both labels, neither label, `reproposed`), and
 a revision of a flag answered by label and completion.
 
-Results: see the handoff of this branch; updated when the run finishes.
+Results on Linux, on a machine at load average 135 from other jobs:
+
+- `cargo test -p researcher --lib`: 259 passed.
+- `cargo test -p researcher --no-fail-fast --test autobahn --test write
+  --test contract --test missing --test labels`: `contract` 13 passed,
+  `labels` 3, `missing` 2. `autobahn` 124 passed, 3 failed, 1 ignored; the
+  3 that failed are the wall-clock deadline tests of `match post`
+  (`a_run_past_its_deadline_starts_no_pair_and_exits_0`,
+  `no_prepare_is_attempted_after_the_deadline`,
+  `the_task_ref_gets_its_full_retry_past_the_deadline`), and all 3 passed
+  when run alone. `write` 79 passed, 2 failed:
+  `stop_closes_idle_connections_without_the_socket_file` (connection reset)
+  passed alone, and `a_serve_that_never_answers_fails_the_write_after_retry_for`
+  failed alone too. That is the wall-clock test
+  `2026-12-31-researcher-cross-profile-link.md` also saw fail under load,
+  and this change does not touch its code. Every new test passed.
