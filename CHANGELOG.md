@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.39 - 2027-01-01
+
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
