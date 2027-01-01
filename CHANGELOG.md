@@ -7,6 +7,14 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.36): a worker on a task that comes from research is
+  pointed at `search_papers` and `get_paper` (AB-5972), now that the server
+  release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
+  "A task that comes from research" gains a third step, `search_papers` with
+  the mechanism terms for sibling papers and `get_paper` for the cited
+  paper's full text when the doc's summary is not enough, and both tools
+  join its tool table. The reading-task template's `## Research` section
+  gains a bullet naming them.
 - autobahn-server, autobahn-client: the dispatch prompt says when an
   earlier attempt was rejected, and `search_knowledge` hits carry the
   attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,
