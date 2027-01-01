@@ -12,7 +12,10 @@
 //! panics when the variable it is given is `1`. The line is written to the
 //! process's stderr past libtest's output capture, so it shows in a plain
 //! `cargo test` run of a passing test, without `--nocapture` or
-//! `--show-output`.
+//! `--show-output`. It starts its own line when tests run in parallel; with
+//! `--test-threads=1` (or `RUST_TEST_THREADS=1`) it follows libtest's
+//! `test <name> ... ` on that line, so look for `test skipped: ` anywhere
+//! in a line ([`lines_in`]).
 //!
 //! The variables are kept by the scrub in `test-support/hygiene.rs`
 //! (`KEPT_VARS` there); a new one must be added to that list.
@@ -49,6 +52,14 @@ pub fn line(why: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect();
     format!("test skipped: {}: {}", test_name(), why.join(" / "))
+}
+
+/// The skip lines in a test run's output, each from its `test skipped: `.
+pub fn lines_in(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|l| l.find("test skipped: ").map(|i| &l[i..]))
+        .collect()
 }
 
 /// Skips the running test for `why`: panics if `require` names a variable

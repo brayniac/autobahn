@@ -244,10 +244,7 @@ fn a_refusing_sandbox_run_skips_a_test_or_fails_it_where_required() {
     );
     let (ok, text) = run(false);
     assert!(ok, "{text}");
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("test skipped: "))
-        .collect();
+    let lines = crate::skip::lines_in(&text);
     assert_eq!(lines.len(), 1, "{text}");
     assert!(
         lines[0].starts_with(&format!(

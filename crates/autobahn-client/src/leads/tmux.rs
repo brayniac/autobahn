@@ -1045,10 +1045,7 @@ mod tests {
         );
         let (ok, text) = run(false);
         assert!(ok, "{text}");
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|l| l.starts_with("test skipped: "))
-            .collect();
+        let lines = crate::skip::lines_in(&text);
         assert_eq!(
             lines,
             [format!("test skipped: {name}: no tmux or python3")],

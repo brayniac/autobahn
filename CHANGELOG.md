@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- client tests: `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN`, `AUTOBAHN_TEST_SYSTEMD`
+  and `AUTOBAHN_TEST_LAUNCHSERVICES` now reach the tests that read them;
+  the test hygiene scrub removed them, so a sandbox or systemd test could
+  skip with the variable set and pass (AB-5451). A skipped sandbox or
+  systemd test prints `test skipped: <test>: <reason>`, also in a plain
+  `cargo test` run.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly

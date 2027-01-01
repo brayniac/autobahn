@@ -11,6 +11,14 @@ mod hygiene;
 #[path = "../../../test-support/skip.rs"]
 mod skip;
 
+/// The variables the scrub must keep, named here rather than taken from
+/// `hygiene::KEPT_VARS`, so a name dropped from that list fails the test.
+const KEPT: [&str; 3] = [
+    "AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN",
+    "AUTOBAHN_TEST_SYSTEMD",
+    "AUTOBAHN_TEST_LAUNCHSERVICES",
+];
+
 #[test]
 fn leak_probe() {
     let Ok(kind) = std::env::var("HYGIENE_PROBE") else {
@@ -80,12 +88,12 @@ fn leak_probe() {
         "kept" => {
             // Each kept variable reached this binary, and no other
             // `AUTOBAHN_*` did. Names only: values are not printed.
-            for k in hygiene::KEPT_VARS {
+            for k in KEPT {
                 assert_eq!(std::env::var(k).as_deref(), Ok("1"), "{k} was scrubbed");
             }
             let stray: Vec<String> = std::env::vars_os()
                 .filter_map(|(k, _)| k.into_string().ok())
-                .filter(|k| k.starts_with("AUTOBAHN_") && !hygiene::KEPT_VARS.contains(&k.as_str()))
+                .filter(|k| k.starts_with("AUTOBAHN_") && !KEPT.contains(&k.as_str()))
                 .collect();
             assert!(stray.is_empty(), "not scrubbed: {stray:?}");
         }
@@ -210,14 +218,14 @@ fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
 }
 
 /// AB-5451: the scrub keeps the variables that make a skipped test fail or
-/// turn a test on ([`hygiene::KEPT_VARS`]), and still removes every other
+/// turn a test on ([`KEPT`]), and still removes every other
 /// `AUTOBAHN_*`, test hooks included.
 #[test]
 fn the_scrub_keeps_only_the_listed_test_variables() {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "leak_probe", "--test-threads=1"])
         .env("HYGIENE_PROBE", "kept");
-    for k in hygiene::KEPT_VARS {
+    for k in KEPT {
         cmd.env(k, "1");
     }
     // Test hooks of other binaries, and one with no meaning.
@@ -272,10 +280,7 @@ fn a_skip_fails_only_where_its_variable_requires_the_test() {
         );
         let (ok, text) = run(false);
         assert!(ok, "{kind}: failed without {var}\n{text}");
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|l| l.starts_with("test skipped: "))
-            .collect();
+        let lines = skip::lines_in(&text);
         assert_eq!(
             lines,
             ["test skipped: leak_probe: the probe's reason"],
