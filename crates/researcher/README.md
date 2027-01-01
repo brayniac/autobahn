@@ -722,8 +722,14 @@ canceled with neither event is read the old way, so flags answered by label
 keep their answers: the label as the answer (`none` with neither label or
 both, or for a canceled task), the completion summary as the reason, and the
 completing actor as the source. An answer is read once, at the first run
-that sees it, and is final: a decline reversed by `accept_task` afterwards
-stays `not-relevant` in `feedback`. Flags filed before the new body keep the
+that sees it: a decline reversed by `accept_task` afterwards stays
+`not-relevant` in `feedback`. To change a recorded answer, a lead revises
+it: a progress note, then a label edit that swaps `relevant` and
+`not-relevant` and adds `verdict-revised`. Each run searches the projects of
+the recorded tasks for that label, reads each such task changed since its
+answer, and replaces the row with the revised answer, the note as its
+reason (`docs/design-feedback.md`, "Revising an answer"). The summary
+counts them as `answers revised`. Flags filed before the new body keep the
 old text, which asks for a label and a completion.
 Deploy this reading on every instance before any lead declines a flag
 there: the old reading recorded a canceled task as no answer for good. The

@@ -552,6 +552,120 @@ fn accepts_and_declines_are_read_back() {
     assert_eq!(finder.answer(&refs[1]).unwrap().1, "not-relevant");
 }
 
+/// A revision on the real server: a lead's label edit that adds
+/// `verdict-revised` and the other verdict label, after a progress note,
+/// replaces the recorded answer of a declined flag (to relevant) and of an
+/// accepted one (to not relevant), with the note as the reason. The server
+/// refuses the held researcher's label edit of a declined flag, and a flag
+/// with no revision keeps its answer.
+#[test]
+fn a_revision_replaces_a_recorded_answer() {
+    let (server, finder) = (Server::start(), Finder::new());
+    server
+        .rt
+        .block_on(server.svc.set_actor_intake("lead", Some("finder"), "held"))
+        .unwrap();
+    let ids = ["2612.00001", "2612.00002", "2612.00003"];
+    for id in ids {
+        finder.flag(id, "weak");
+    }
+    assert_eq!(finder.post(&server, 0).created, 3);
+    let refs = ids.map(|id| finder.task_ref(id).unwrap());
+    let progress =
+        |r: &str, note: &str| server.lead("log_progress", json!({"task": r, "note": note}));
+    let labels = |r: &str| -> Vec<String> {
+        server.task(r)["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect()
+    };
+    // 0 and 2 declined with the label, as the skill says; 1 accepted.
+    for r in [&refs[0], &refs[2]] {
+        progress(r, "Acts at the scheduler.");
+        let mut l = labels(r);
+        l.push("not-relevant".into());
+        server.lead(
+            "update_task",
+            json!({"task": r, "state": "canceled", "labels": l}),
+        );
+    }
+    progress(&refs[1], "Bears on paging.");
+    let t = server.task(&refs[1]);
+    server.lead(
+        "accept_task",
+        json!({"task": refs[1], "updated_at": t["updated_at"]}),
+    );
+    let f = finder.feedback(&server);
+    assert_eq!((f.relevant, f.not_relevant, f.revised), (1, 2, 0));
+
+    // The held researcher cannot revise a closed flag.
+    let mut l = labels(&refs[0]);
+    l.push("verdict-revised".into());
+    assert!(
+        server
+            .finder()
+            .call("update_task", json!({"task": refs[0], "labels": l}))
+            .is_err()
+    );
+    // The lead revises 0 to relevant and 1 to not relevant.
+    let revise = |r: &str, from: &str, to: &str, note: &str| {
+        progress(r, note);
+        let mut l: Vec<String> = labels(r).into_iter().filter(|x| x != from).collect();
+        l.extend([to.to_string(), "verdict-revised".to_string()]);
+        server.lead("update_task", json!({"task": r, "labels": l}));
+    };
+    revise(
+        &refs[0],
+        "not-relevant",
+        "relevant",
+        "The full reading shows it bears on paging.",
+    );
+    revise(
+        &refs[1],
+        "relevant",
+        "not-relevant",
+        "Its cache needs hardware NET does not run on.",
+    );
+    let f = finder.feedback(&server);
+    assert_eq!((f.read, f.revised, f.failed), (0, 2, 0));
+    let lead = |answer: &str, reason: &str| {
+        Some((
+            "lead/claude-code".to_string(),
+            answer.to_string(),
+            Some(reason.to_string()),
+        ))
+    };
+    assert_eq!(
+        finder.answer(&refs[0]),
+        lead("relevant", "The full reading shows it bears on paging.")
+    );
+    assert_eq!(
+        finder.answer(&refs[1]),
+        lead(
+            "not-relevant",
+            "Its cache needs hardware NET does not run on."
+        )
+    );
+    assert_eq!(
+        finder.answer(&refs[2]),
+        lead("not-relevant", "Acts at the scheduler.")
+    );
+    // The original answers stay in the tasks' history.
+    let history = server.lead("get_task", json!({"task": refs[0]}))["history"].clone();
+    assert!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["data"]["declined"] == true),
+        "{history}"
+    );
+    // Recorded, a revision is not recorded again.
+    assert_eq!(finder.feedback(&server).revised, 0);
+}
+
 /// The server's `not found` is recognised: a task missing from a project the
 /// actor can see is recorded as no answer, and one in a project it cannot
 /// see is a failure to try again.

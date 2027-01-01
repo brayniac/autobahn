@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- researcher: a lead can revise a research flag's recorded answer (AB-4309).
+  A progress note with the reason, then a label edit that swaps `relevant`
+  and `not-relevant` and adds `verdict-revised`. `match feedback` searches
+  each project with recorded answers for that label, reads each such task
+  changed since its answer, and replaces the `feedback` row with the new
+  verdict, the note as its reason and the lead as its source (new write op
+  `feedback.revise`). The first answer stays in the task's history. The
+  summary counts `answers revised`. A shared task's revision changes only
+  its holder's row; a linked profile still has no row. Web answers and
+  `missing` rows are not revised. No autobahn-server change and no schema
+  change. Deploy `match feedback` and `serve` together: an older `serve`
+  refuses `feedback.revise`, and that run exits 1 and tries again next
+  time. The `research` skill documents the revision (autobahn-skills
+  0.4.33).
+
 - autobahn-server: two MCP tools read the researcher's arXiv corpus
   mid-task (AB-5856). `search_papers` searches titles and abstracts and
   returns ranked hits with id, title, abstract snippet, categories,

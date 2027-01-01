@@ -231,6 +231,34 @@ is done or canceled. A label added after that run is not read, and a task
 reopened after it is not read again. So the task body tells the lead to
 add the label before completing the task.
 
+### Revising an answer
+
+A recorded answer is changed by a revision: a trusted actor's `update_task`
+whose labels after the edit carry `verdict-revised` and exactly one of
+`relevant` and `not-relevant`, and that adds `verdict-revised` or changes
+which of the two the task carries, after a one-sentence progress note. An
+edit that made the task proposed again (`reproposed`, a held actor's) is not
+one. The server needs no change for it: a trusted actor may edit the labels
+of a done or canceled task, proposed or not, and the edit is a
+`task_updated` event with `labels` `from` and `to`. An accept of a declined
+flag, or a cancel of an accepted one, is not a revision: the first reopens
+the task into the backlog, the second is not a decline.
+
+`answer` (`post.rs`) takes the newest of the accepts, declines and revisions
+as the answer, with the revising actor as the source and its newest note at
+or before the edit as the reason. After reading the unanswered tasks,
+`match feedback` (`read_revisions`) searches each project that has a task
+with a recorded answer for tasks labelled `verdict-revised`, done and
+canceled included, and reads with `get_task` each one whose `updated_at` is
+after its recorded answer's time. A label edit moves `updated_at` to the
+edit's time or later, and a progress note does not move it. When the answer
+differs from the row, `feedback.revise` replaces the row's source, answer,
+reason and time. The row keeps only the newest answer; the earlier ones are
+in the task's history. A web answer and a `missing` row are not revised. A
+linked pair has no row of its own, so a revision of the shared task changes
+its holder's row only.
+
+
 ## Reading answers back
 
 For each `posted` row with a `task_ref` and no `feedback` row carrying it
@@ -264,7 +292,8 @@ feedback (paper_id, profile, source, answer, reason, task_ref, client,
   fails on every run until its `posted` row is removed by hand.
 - `answer` is `relevant`, `not-relevant` or `none`.
 - `client` is the client address for a web answer, NULL for a task.
-- A pair can be answered more than once (a task and the web form).
+- A pair can be answered more than once (a task and the web form). A
+  revision replaces the task's row in place, so a task still has one.
   `match labels --from-feedback` uses the latest answer that is not
   `none`.
 

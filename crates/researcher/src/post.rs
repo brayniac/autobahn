@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use crate::autobahn::{CallError, Client};
 use crate::db::Db;
 use crate::write::{
-    self, Conflict, Counts, FeedbackRecordArgs, Inserted, PostedLinkArgs, PostedRaiseArgs,
-    PostedRowArgs, PostedSetTaskRefArgs, PostedStampArgs, Retry, Target,
+    self, Conflict, Counts, FeedbackRecordArgs, FeedbackReviseArgs, Inserted, PostedLinkArgs,
+    PostedRaiseArgs, PostedRowArgs, PostedSetTaskRefArgs, PostedStampArgs, Retry, Target,
 };
 
 /// Label every posted task carries.
@@ -639,6 +639,27 @@ pub(crate) fn feedback_record(
         params![a.paper_id, a.profile, a.source, a.answer, a.reason, a.task_ref, a.answered_at],
     )?;
     Ok(Inserted::New)
+}
+
+/// `feedback.revise` on `conn`: replace the answer read from task
+/// `a.task_ref` with its revision. Only a row read from the task changes:
+/// not a web answer (`client` set) and not one recorded [`MISSING_SOURCE`].
+pub(crate) fn feedback_revise(
+    conn: &rusqlite::Connection,
+    a: &FeedbackReviseArgs,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE feedback SET source = ?2, answer = ?3, reason = ?4, answered_at = ?5
+         WHERE task_ref = ?1 AND client IS NULL AND source <> ?6",
+        params![
+            a.task_ref,
+            a.source,
+            a.answer,
+            a.reason,
+            a.answered_at,
+            MISSING_SOURCE
+        ],
+    )
 }
 
 /// The statement that creates the partial index the candidate query uses.
@@ -1865,10 +1886,53 @@ pub fn task_body(
     )
 }
 
+/// The label that marks a flag whose verdict a lead revised after it was
+/// answered. See [`revision`].
+pub const REVISED_LABEL: &str = "verdict-revised";
+
+/// The verdict a history event sets as a revision, or None if it is not one.
+///
+/// A revision is a `task_updated` event whose labels after the update carry
+/// [`REVISED_LABEL`] and exactly one of `relevant` and `not-relevant`, and
+/// that either adds [`REVISED_LABEL`] or changes which of the two the task
+/// carries. An edit that made the task proposed again (`reproposed`) is not
+/// one: it is a held actor's, and only a trusted actor's label edit stands
+/// without a new accept. A held actor cannot edit the labels of a done or
+/// canceled task at all.
+fn revision(e: &Value) -> Option<&'static str> {
+    if e.get("kind").and_then(Value::as_str) != Some("task_updated") {
+        return None;
+    }
+    let data = e.get("data")?;
+    if data.get("reproposed").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let labels = data.get("labels")?;
+    let set = |k: &str| -> Vec<&str> {
+        labels
+            .get(k)
+            .and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    let verdict = |l: &[&str]| match (l.contains(&"relevant"), l.contains(&"not-relevant")) {
+        (true, false) => Some("relevant"),
+        (false, true) => Some("not-relevant"),
+        _ => None,
+    };
+    let (from, to) = (set("from"), set("to"));
+    if !to.contains(&REVISED_LABEL) {
+        return None;
+    }
+    let new = verdict(&to)?;
+    (!from.contains(&REVISED_LABEL) || verdict(&from) != Some(new)).then_some(new)
+}
+
 /// A lead's answer read from a task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// The actor that accepted, declined, completed or canceled the task.
+    /// The actor that accepted, declined, revised, completed or canceled the
+    /// task.
     pub source: String,
     /// `relevant`, `not-relevant` or `none`.
     pub answer: &'static str,
@@ -1884,14 +1948,17 @@ pub struct Answer {
 /// A task that is open and proposed is waiting, even if it was accepted
 /// before an edit by a held actor made it proposed again. Otherwise, if the
 /// history has a `task_accepted` event or a `task_updated` event with
-/// `declined: true`, the newest of them is the answer: an accept is
-/// `relevant`, a decline `not-relevant` (with or without the label). Its
-/// source and time are that event's actor and time, and its reason is the
-/// newest `progress` note by the same actor at or before it.
+/// `declined: true`, or a revision ([`revision`]), the newest of them is the
+/// answer: an accept is `relevant`, a decline `not-relevant` (with or
+/// without the label), and a revision the verdict label it sets. Its source
+/// and time are that event's actor and time, and its reason is the newest
+/// `progress` note by the same actor at or before it. So a revision after an
+/// accept or a decline replaces it, and the earlier answer stays in the
+/// task's history.
 ///
-/// A task with neither event is read the old way. An open one has no answer.
-/// A done task is `relevant` or `not-relevant` by its labels; with both or
-/// neither it is `none`. Its reason is the summary of its last
+/// A task with none of these events is read the old way. An open one has
+/// no answer. A done task is `relevant` or `not-relevant` by its labels;
+/// with both or neither it is `none`. Its reason is the summary of its last
 /// `task_completed` event, and its source that event's actor (else the
 /// actor of the update that moved it to done). A canceled task is `none`,
 /// with no reason, from the actor that canceled it.
@@ -1915,21 +1982,22 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         e.get("kind").and_then(Value::as_str)
     }
     // History is oldest first.
-    let decided = history
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, e)| match kind(e) {
-            Some("task_accepted") => true,
-            Some("task_updated") => {
-                e.get("data")
+    let decided = history.iter().enumerate().rev().find_map(|(at, e)| {
+        let verdict = match kind(e) {
+            Some("task_accepted") => "relevant",
+            Some("task_updated")
+                if e.get("data")
                     .and_then(|d| d.get("declined"))
                     .and_then(Value::as_bool)
-                    == Some(true)
+                    == Some(true) =>
+            {
+                "not-relevant"
             }
-            _ => false,
-        });
-    if let Some((at, e)) = decided {
+            _ => revision(e)?,
+        };
+        Some((at, e, verdict))
+    });
+    if let Some((at, e, verdict)) = decided {
         let actor = str_at(e, "actor");
         let reason = history[..=at]
             .iter()
@@ -1944,11 +2012,7 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
             });
         return Ok(Some(Answer {
             source: actor.unwrap_or_else(|| "unknown".into()),
-            answer: if kind(e) == Some("task_accepted") {
-                "relevant"
-            } else {
-                "not-relevant"
-            },
+            answer: verdict,
             reason,
             answered_at: str_at(e, "at")
                 .or_else(|| str_at(task, "updated_at"))
@@ -2032,6 +2096,8 @@ pub struct FeedbackReport {
     pub none: usize,
     /// Tasks still waiting for an answer.
     pub open: usize,
+    /// Recorded answers replaced by a revision ([`revision`]).
+    pub revised: usize,
     /// Tasks autobahn reports `not found` in a project the actor can see
     /// ([`Projects`]), recorded as no answer from
     /// `missing` and not read again. Not counted in `read` or `none`.
@@ -2121,6 +2187,30 @@ impl FeedbackWrites<'_> {
             Inserted::Conflict(e) => bail!("writing the task's feedback row: {e}"),
         }
     }
+
+    /// Replace a task's recorded answer with its revision, under the same
+    /// budget as [`FeedbackWrites::record`].
+    fn revise(&mut self, args: &FeedbackReviseArgs) -> Result<()> {
+        if self.spent() {
+            bail!(
+                "the run's writes have taken their {} ms",
+                self.budget.as_millis()
+            );
+        }
+        let retry = self.client.retry_for(self.budget - self.spent);
+        let db = self.db;
+        let started = Instant::now();
+        let got = self.client.write(
+            "feedback.revise",
+            args,
+            retry,
+            || Ok(feedback_revise(&db.conn, args).map(drop)?),
+            |_| Ok(()),
+        );
+        self.spent += started.elapsed();
+        got.context("revising the task's feedback row")?;
+        Ok(())
+    }
 }
 
 /// Read every posted task that has no answer recorded under its ref, and
@@ -2191,18 +2281,8 @@ pub fn run_feedback(
         let found = match got {
             Ok(found) => found,
             Err(e) => {
-                tracing::warn!("reading {task_ref}: {e:#}");
-                r.failed += 1;
-                r.last_error = Some(format!("{e:#}"));
-                if matches!(e, CallError::Unreachable(_)) {
-                    unreachable += 1;
-                    if unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
-                        tracing::warn!(
-                            "stopping: autobahn was unreachable for {unreachable} tasks in a row"
-                        );
-                        r.stopped = true;
-                        break;
-                    }
+                if read_failed(&mut r, &mut unreachable, &format!("reading {task_ref}"), &e) {
+                    break;
                 }
                 continue;
             }
@@ -2241,8 +2321,164 @@ pub fn run_feedback(
             _ => r.none += 1,
         }
     }
+    if !r.stopped && !r.budget_spent {
+        read_revisions(client, &mut w, &mut r, &mut unreachable)?;
+    }
     r.writes = w.client.counts();
     Ok(r)
+}
+
+/// Count a failed read or search in `r`, and whether it ends the run: after
+/// [`MAX_CONSECUTIVE_UNREACHABLE`] in a row that did not reach autobahn.
+fn read_failed(r: &mut FeedbackReport, unreachable: &mut usize, what: &str, e: &CallError) -> bool {
+    tracing::warn!("{what}: {e:#}");
+    r.failed += 1;
+    r.last_error = Some(format!("{e:#}"));
+    if matches!(e, CallError::Unreachable(_)) {
+        *unreachable += 1;
+        if *unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+            tracing::warn!("stopping: autobahn was unreachable for {unreachable} calls in a row");
+            r.stopped = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// Read the revised flags among the tasks whose answer is recorded, and
+/// record each revision ([`revision`]) that changes the recorded answer.
+///
+/// In each project with such a task, `search_tasks` lists the tasks labelled
+/// [`REVISED_LABEL`], done and canceled included, in pages. A task whose
+/// `updated_at` is at or before its recorded answer's time has not changed
+/// since (a label edit moves `updated_at` to its own time or later), and is
+/// not read. Each other one is read with `get_task`, and when [`answer`]
+/// gives a verdict whose answer, reason, source or time differs from the row,
+/// the row is replaced (`feedback.revise`). The answer before it stays in the
+/// task's history; the row keeps only the newest.
+///
+/// A web answer (`client` set), and a task recorded [`MISSING_SOURCE`], is
+/// not revised. A linked pair (`posted.kind` = `link:<profile>`) has no row
+/// of its own, so a revision of its holder's task changes the holder's row
+/// only. A search or read that fails is counted in
+/// [`FeedbackReport::failed`] and tried next run, under the same stop rules
+/// as the unanswered tasks.
+fn read_revisions(
+    client: &mut Client,
+    w: &mut FeedbackWrites,
+    r: &mut FeedbackReport,
+    unreachable: &mut usize,
+) -> Result<()> {
+    let recorded: BTreeMap<String, (String, String, Option<String>, String)> = {
+        let mut stmt = w.db.conn.prepare(
+            "SELECT task_ref, source, answer, reason, answered_at FROM feedback
+             WHERE task_ref IS NOT NULL AND client IS NULL AND source <> ?1",
+        )?;
+        stmt.query_map(params![MISSING_SOURCE], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let projects: BTreeSet<&str> = recorded.keys().map(|t| project_of(t)).collect();
+    for project in projects {
+        let mut due = Vec::new();
+        let mut cursor = String::new();
+        let searched = loop {
+            let page = match client.call(
+                "search_tasks",
+                json!({
+                    "project": project,
+                    "label": REVISED_LABEL,
+                    "open_only": false,
+                    "limit": 500,
+                    "cursor": cursor,
+                }),
+            ) {
+                Ok(page) => page,
+                Err(e) => break Err(e),
+            };
+            let Some(items) = page.get("items").and_then(Value::as_array) else {
+                break Err(CallError::from(anyhow!(
+                    "search_tasks returned no items: {page}"
+                )));
+            };
+            for t in items {
+                let Some(task_ref) = t.get("ref").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some((_, _, _, answered_at)) = recorded.get(task_ref) else {
+                    continue;
+                };
+                let updated = time(t.get("updated_at").and_then(Value::as_str).map(Into::into));
+                let unchanged = matches!(
+                    (updated, time(Some(answered_at.clone()))),
+                    (Some(u), Some(a)) if u <= a
+                );
+                if !unchanged {
+                    due.push(task_ref.to_string());
+                }
+            }
+            match page.get("next_cursor").and_then(Value::as_str) {
+                Some(next) if !next.is_empty() => cursor = next.to_string(),
+                _ => break Ok(()),
+            }
+        };
+        if let Err(e) = searched {
+            let what = format!("searching {project} for revised flags");
+            if read_failed(r, unreachable, &what, &e) {
+                return Ok(());
+            }
+            continue;
+        }
+        for task_ref in due {
+            if w.spent() {
+                r.budget_spent = true;
+                return Ok(());
+            }
+            let got = client
+                .call("get_task", json!({"task": task_ref}))
+                .and_then(|v| {
+                    answer(&v)
+                        .with_context(|| format!("get_task {task_ref}"))
+                        .map_err(CallError::from)
+                });
+            let a = match got {
+                Ok(a) => a,
+                Err(e) => {
+                    if read_failed(r, unreachable, &format!("reading {task_ref}"), &e) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            *unreachable = 0;
+            let (source, answer, reason, answered_at) = &recorded[&task_ref];
+            // A task made proposed again, or read without a verdict, keeps
+            // the answer recorded.
+            let Some(a) = a.filter(|a| a.answer != "none") else {
+                continue;
+            };
+            if (&a.source, a.answer, &a.reason, &a.answered_at)
+                == (source, answer.as_str(), reason, answered_at)
+            {
+                continue;
+            }
+            let args = FeedbackReviseArgs {
+                task_ref: task_ref.clone(),
+                source: a.source.clone(),
+                answer: a.answer.to_string(),
+                reason: a.reason.clone(),
+                answered_at: a.answered_at.clone(),
+            };
+            if let Err(e) = w.revise(&args) {
+                feedback_write_failed(r, &task_ref, &e);
+                continue;
+            }
+            tracing::info!("{task_ref}: answer revised from {answer} to {}", a.answer);
+            r.revised += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Count a task whose `feedback` insert failed as failed. It has no row, so
@@ -2548,6 +2784,159 @@ mod tests {
         assert_eq!(answer(&v).unwrap().unwrap().answer, "relevant");
         let v = view("canceled", true, &[accept, decline]);
         assert_eq!(answer(&v).unwrap().unwrap().answer, "not-relevant");
+    }
+
+    /// The labels change of a revision from `from` to `to`.
+    fn relabel(from: &[&str], to: &[&str]) -> Value {
+        json!({"labels": {"from": from, "to": to}})
+    }
+
+    #[test]
+    fn a_revision_after_a_decline_is_relevant_with_its_own_note() {
+        let v = view(
+            "canceled",
+            true,
+            &[
+                ("progress", "lead", note("Acts at the scheduler.")),
+                ("task_updated", "lead", declined()),
+                (
+                    "progress",
+                    "owner",
+                    note("The full reading shows it bears on paging."),
+                ),
+                (
+                    "task_updated",
+                    "owner",
+                    relabel(
+                        &["not-relevant", "research-flag"],
+                        &["relevant", "research-flag", REVISED_LABEL],
+                    ),
+                ),
+            ],
+        );
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!(a.answer, "relevant");
+        assert_eq!(a.source, "owner");
+        assert_eq!(
+            a.reason.as_deref(),
+            Some("The full reading shows it bears on paging.")
+        );
+        assert_eq!(a.answered_at, "2026-12-15T02:00:03Z");
+    }
+
+    #[test]
+    fn a_revision_after_an_accept_is_not_relevant() {
+        let v = view(
+            "done",
+            false,
+            &[
+                ("task_accepted", "lead", accepted()),
+                (
+                    "progress",
+                    "lead",
+                    note("Its cache needs a GPU the project lacks."),
+                ),
+                (
+                    "task_updated",
+                    "lead",
+                    relabel(
+                        &["research-flag"],
+                        &["not-relevant", "research-flag", REVISED_LABEL],
+                    ),
+                ),
+            ],
+        );
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!(a.answer, "not-relevant");
+        assert_eq!(
+            a.reason.as_deref(),
+            Some("Its cache needs a GPU the project lacks.")
+        );
+    }
+
+    #[test]
+    fn a_second_revision_flips_back_and_a_later_edit_keeps_it() {
+        let events = [
+            ("task_accepted", "lead", accepted()),
+            (
+                "task_updated",
+                "lead",
+                relabel(
+                    &["research-flag"],
+                    &["not-relevant", "research-flag", REVISED_LABEL],
+                ),
+            ),
+            (
+                "task_updated",
+                "owner",
+                relabel(
+                    &["not-relevant", "research-flag", REVISED_LABEL],
+                    &["relevant", "research-flag", REVISED_LABEL],
+                ),
+            ),
+            // Another label, the verdict unchanged: not a revision.
+            (
+                "task_updated",
+                "lead",
+                relabel(
+                    &["relevant", "research-flag", REVISED_LABEL],
+                    &["perf", "relevant", "research-flag", REVISED_LABEL],
+                ),
+            ),
+        ];
+        let a = answer(&view("done", false, &events)).unwrap().unwrap();
+        assert_eq!(a.answer, "relevant");
+        assert_eq!(
+            (a.source.as_str(), a.answered_at.as_str()),
+            ("owner", "2026-12-15T02:00:02Z")
+        );
+    }
+
+    #[test]
+    fn a_label_edit_that_is_not_a_revision_leaves_the_answer() {
+        let decline = ("task_updated", "lead", declined());
+        for edit in [
+            // No revised label.
+            relabel(&["not-relevant"], &["relevant"]),
+            // Both verdicts.
+            relabel(
+                &["not-relevant"],
+                &["not-relevant", "relevant", REVISED_LABEL],
+            ),
+            // Neither.
+            relabel(&["not-relevant"], &[REVISED_LABEL]),
+        ] {
+            let v = view(
+                "canceled",
+                true,
+                &[decline.clone(), ("task_updated", "lead", edit)],
+            );
+            assert_eq!(answer(&v).unwrap().unwrap().answer, "not-relevant");
+        }
+        // A held actor's edit makes the task proposed again; the flag waits.
+        let mut edit = relabel(&["research-flag"], &["not-relevant", REVISED_LABEL]);
+        edit["reproposed"] = json!(true);
+        let events = [
+            ("task_accepted", "lead", accepted()),
+            ("task_updated", "finder", edit),
+        ];
+        assert_eq!(answer(&view("backlog", true, &events)).unwrap(), None);
+        // Closed, the reproposed edit is still not a revision.
+        let a = answer(&view("done", true, &events)).unwrap().unwrap();
+        assert_eq!(a.answer, "relevant");
+    }
+
+    #[test]
+    fn a_revision_of_a_flag_answered_by_label_and_completion_is_read() {
+        let mut v = fixture("get_task_done_relevant.sse");
+        v["history"].as_array_mut().unwrap().push(json!({
+            "id": 99, "at": "2026-12-20T00:00:00Z", "actor": "owner",
+            "kind": "task_updated",
+            "data": relabel(&["relevant"], &["not-relevant", REVISED_LABEL]),
+        }));
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!((a.answer, a.source.as_str()), ("not-relevant", "owner"));
+        assert_eq!(a.answered_at, "2026-12-20T00:00:00Z");
     }
 
     #[test]

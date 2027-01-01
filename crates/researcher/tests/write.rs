@@ -2589,6 +2589,71 @@ fn posted_link_is_written_through_serve() {
     );
 }
 
+/// `feedback.revise` through `serve` replaces the answer read from a task,
+/// and leaves a web answer and a `missing` row alone; an answer that is not
+/// a verdict is refused.
+#[test]
+fn feedback_revise_is_written_through_serve() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 2);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let socket = listener.socket().to_path_buf();
+    let c = || Connection::open(&db).unwrap();
+    c().execute_batch(
+        "INSERT INTO feedback VALUES ('2611.00000', 'p', 'lead', 'not-relevant', 'no', 'WEB-12',
+                                      NULL, '2026-12-18T11:00:00Z');
+         INSERT INTO feedback VALUES ('2611.00001', 'p', 'missing', 'none', NULL, 'WEB-13',
+                                      NULL, '2026-12-18T11:00:00Z');
+         INSERT INTO feedback VALUES ('2611.00000', 'p', 'web', 'not-relevant', NULL, NULL,
+                                      '192.0.2.5', '2026-12-18T11:00:00Z');",
+    )
+    .unwrap();
+    let revise = |task_ref: &str| {
+        json!({"task_ref": task_ref, "source": "owner", "answer": "relevant",
+               "reason": "yes", "answered_at": "2026-12-19T00:00:00Z"})
+    };
+    let r = send_op(&socket, &id(1), "feedback.revise", revise("WEB-12"));
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    let r = send_op(&socket, &id(2), "feedback.revise", revise("WEB-13"));
+    assert_eq!(r.result, Some(json!({"changed": 0})), "{r:?}");
+    let rows: Vec<(String, String, Option<String>, String)> = c()
+        .prepare("SELECT source, answer, reason, answered_at FROM feedback ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "owner".into(),
+                "relevant".into(),
+                Some("yes".into()),
+                "2026-12-19T00:00:00Z".into()
+            ),
+            (
+                "missing".into(),
+                "none".into(),
+                None,
+                "2026-12-18T11:00:00Z".into()
+            ),
+            (
+                "web".into(),
+                "not-relevant".into(),
+                None,
+                "2026-12-18T11:00:00Z".into()
+            ),
+        ]
+    );
+    let mut none = revise("WEB-12");
+    none["answer"] = json!("none");
+    assert_eq!(
+        kind_of(&send_op(&socket, &id(3), "feedback.revise", none)),
+        Some("invalid")
+    );
+}
+
 /// The operations of `match post`, `match feedback` and `match digest`,
 /// each written and answered with its result.
 #[test]

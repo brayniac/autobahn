@@ -623,11 +623,15 @@ enum MatchCommand {
     /// completion summary as the reason; one with neither label (or both), and
     /// a canceled task, is recorded as no answer (`none`). Open non-proposed
     /// tasks with neither event are read again next run. A task is read until
-    /// its first answer is recorded and not after: a later change or reopen is
-    /// not read. A task autobahn reports `not found` in a project the token
-    /// can read is recorded as no answer from `missing`. A task that cannot be
-    /// read for another reason, or whose project cannot be read either, or
-    /// whose answer cannot be recorded, is skipped and the command exits 1. Three consecutive tasks that fail
+    /// its first answer is recorded, and after that only when it carries the
+    /// label verdict-revised and changed since: a lead's label edit that adds
+    /// it and swaps relevant and not-relevant replaces the recorded answer,
+    /// with that lead's newest note as the reason. Any other later change or
+    /// reopen is not read. A task autobahn reports `not found` in a project
+    /// the token can read is recorded as no answer from `missing`. A task
+    /// that cannot be read for another reason, or whose project cannot be
+    /// read either, or whose answer cannot be recorded, is skipped and the
+    /// command exits 1. Three consecutive tasks that fail
     /// because autobahn is unreachable end the run. Requires an instance with
     /// [autobahn] url and token_file (post_from is not needed). Takes a lock
     /// on <db>.feedback-lock, so it can run beside match post; if another run
@@ -1603,8 +1607,8 @@ fn main() -> Result<()> {
             )?;
             println!(
                 "read {} tasks: {} relevant, {} not relevant, {} no answer, {} still open; \
-                 {} not found (recorded as no answer); {} failed",
-                r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.failed
+                 {} not found (recorded as no answer); {} answers revised; {} failed",
+                r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.revised, r.failed
             );
             info!("{}", r.writes.summary());
             if let Some(e) = r.error(&ab.url) {
