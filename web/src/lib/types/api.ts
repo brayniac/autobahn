@@ -1147,6 +1147,67 @@ href: string, rows: Array<StageRow>,
  */
 more: MoreLink | null, };
 
+export type FleetPipelineData = { 
+/**
+ * The count columns, in order: the Waiting band's stages, then the
+ * strip's. Each row's `counts` follows this order.
+ */
+stages: Array<FleetStage>, projects: Array<FleetPipelineRow>, 
+/**
+ * The period of each row's `done`, in days (`?days=`, default 30).
+ */
+done_days: number, 
+/**
+ * The offered periods, as `/pipeline?days=N` links.
+ */
+period_links: Array<PeriodLink>, };
+
+export type FleetStage = { 
+/**
+ * The stage, as `stage` on a task read.
+ */
+stage: string, title: string, };
+
+export type FleetPipelineRow = { key: string, name: string, status: string, 
+/**
+ * The project is paused or done.
+ */
+inactive: boolean, 
+/**
+ * `/p/KEY`, the project's pipeline.
+ */
+href: string, 
+/**
+ * One count per stage of [`FleetPipelineData::stages`], in its order.
+ */
+counts: Array<FleetStageCount>, 
+/**
+ * Open tasks labelled `needs-owner` with no open question, as the
+ * project pipeline counts them.
+ */
+needs_conversion: number, 
+/**
+ * Tasks done in the period, by their last change.
+ */
+done: number, 
+/**
+ * The stages needs-you, measuring, review, merge and development, in
+ * that order, each with up to 20 rows and a "+N more" link to
+ * `/p/KEY?stage=`; a stage with no task is left out.
+ */
+attention: Array<StageColumn>, };
+
+export type FleetStageCount = { stage: string, 
+/**
+ * As the stage's count on `/p/KEY`: for "Needs you", with the tasks
+ * that have an open owner question in another stage, closed ones too.
+ */
+count: number, 
+/**
+ * `/p/KEY?stage=<stage>`.
+ */
+href: string, };
+
 export type StageRow = { reference: string, title: string, 
 /**
  * The task's own stage. In the "Needs you" group it may differ from

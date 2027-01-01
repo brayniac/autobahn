@@ -838,3 +838,338 @@ async fn more_than_500_tasks_in_a_stage_are_all_counted() {
          pipeline lists."
     );
 }
+
+// ---- /pipeline (AB-4046) ---------------------------------------------------
+
+async fn project(w: &World, key: &str) {
+    w.svc
+        .create_project(&w.alice, "acme", key, key, "", None)
+        .await
+        .unwrap();
+}
+
+async fn task_in(w: &World, key: &str, title: &str, state: TaskState, labels: &[&str]) -> String {
+    w.svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: key.into(),
+                title: title.into(),
+                state: Some(state),
+                labels: labels.iter().map(|l| l.to_string()).collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference
+}
+
+/// The `/pipeline` row of `key`.
+fn fleet_row<'a>(data: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == key)
+        .unwrap_or_else(|| panic!("no project {key}: {data}"))
+}
+
+/// `(stage, count)` of each count of a `/pipeline` row.
+fn fleet_counts(row: &serde_json::Value) -> Vec<(String, i64)> {
+    row["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["stage"].as_str().unwrap().to_string(),
+                c["count"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `(stage, count)` of each stage of `/p/KEY`'s pipeline, the Waiting band
+/// first, then the strip: the order of `/pipeline`'s columns.
+fn project_counts(data: &serde_json::Value) -> Vec<(String, i64)> {
+    let p = &data["pipeline"];
+    p["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(p["strip"].as_array().unwrap())
+        .map(|c| {
+            (
+                c["stage"].as_str().unwrap().to_string(),
+                c["count"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn fleet_group<'a>(row: &'a serde_json::Value, stage: &str) -> Option<&'a serde_json::Value> {
+    row["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["stage"] == stage)
+}
+
+#[tokio::test]
+async fn the_fleet_pipeline_counts_match_the_project_pipelines() {
+    let w = world().await;
+    project(&w, "API").await;
+    // WEB: a task in every kind of stage, and the cases "Needs you" counts
+    // beside their own stage.
+    let exp = parked(&w, "parked experiment", 1).await;
+    let acc = accepted(&w, "accepted, unmerged", 2).await;
+    task(&w, "ready task", TaskState::Ready, &[]).await;
+    task(&w, "backlog task", TaskState::Backlog, &[]).await;
+    let dev = task(&w, "under development", TaskState::Ready, &[]).await;
+    w.svc.claim_task(&w.lead, &dev, None, None).await.unwrap();
+    let asked = task(&w, "asks the owner", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &asked, &question("which?"))
+        .await
+        .unwrap();
+    let closed = task(&w, "closed but asking", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &closed, &question("still?"))
+        .await
+        .unwrap();
+    patch(
+        &w,
+        &closed,
+        TaskPatch {
+            state: Some(TaskState::Canceled),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    task(&w, "label only", TaskState::Ready, &["needs-owner"]).await;
+    let person = task(&w, "waits on a person", TaskState::Blocked, &[]).await;
+    patch(
+        &w,
+        &person,
+        TaskPatch {
+            blocked_on: Some("person".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // Blocked with `blocked_on` unset is `needs-you` (row 7 of
+    // docs/pipeline.md section 2); `external` is `blocked` (row 9).
+    let machine = task(&w, "blocked on a machine", TaskState::Blocked, &[]).await;
+    patch(
+        &w,
+        &machine,
+        TaskPatch {
+            blocked_on: Some("external".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    task(&w, "done one", TaskState::Done, &[]).await;
+    // API: a few, in other stages.
+    task_in(&w, "API", "api ready", TaskState::Ready, &[]).await;
+    task_in(&w, "API", "api review", TaskState::Review, &[]).await;
+    for n in 0..22 {
+        task_in(&w, "API", &format!("api bulk {n}"), TaskState::Ready, &[]).await;
+    }
+
+    let fleet = data(&w, "/pipeline").await;
+    let json: serde_json::Value = reqwest::get(format!("{}/pipeline.json", w.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json, fleet, "/pipeline.json is the page's data");
+    let columns: Vec<&str> = fleet["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            "needs-you",
+            "blocked",
+            "inbox",
+            "backlog",
+            "research",
+            "ready",
+            "development",
+            "measuring",
+            "review",
+            "merge"
+        ]
+    );
+    for key in ["WEB", "API"] {
+        let row = fleet_row(&fleet, key);
+        let project = data(&w, &format!("/p/{key}")).await;
+        assert_eq!(fleet_counts(row), project_counts(&project), "{key}");
+        assert_eq!(row["done"], project["pipeline"]["done"], "{key}");
+        assert_eq!(
+            row["needs_conversion"], project["pipeline"]["needs_conversion"],
+            "{key}"
+        );
+        // Each count links to the project pipeline at that stage.
+        for c in row["counts"].as_array().unwrap() {
+            let stage = c["stage"].as_str().unwrap();
+            assert_eq!(c["href"], format!("/p/{key}?stage={stage}"));
+        }
+    }
+    let web = fleet_row(&fleet, "WEB");
+    let counts: std::collections::HashMap<String, i64> = fleet_counts(web).into_iter().collect();
+    assert_eq!(counts["needs-you"], 3, "{web}");
+    assert_eq!(counts["blocked"], 1, "{web}");
+    assert_eq!(counts["measuring"], 1, "{web}");
+    assert_eq!(counts["merge"], 1, "{web}");
+    assert_eq!(counts["development"], 1, "{web}");
+    // "ready task" and "label only"; the task with a question is
+    // `needs-you` (row 7).
+    assert_eq!(counts["ready"], 2, "{web}");
+    assert_eq!(web["needs_conversion"], 1, "{web}");
+    assert_eq!(web["done"], 1, "{web}");
+
+    // The attention stages, in their order, each with its tasks.
+    assert_eq!(
+        stages(&web["attention"]),
+        ["needs-you", "measuring", "merge", "development"],
+        "review is empty on WEB, so it is left out: {web}"
+    );
+    let measuring = fleet_group(web, "measuring").unwrap();
+    let r = row(measuring, &exp).expect("parked task under measuring");
+    assert!(
+        r["detail"].as_str().unwrap().contains(&EXP[..8]),
+        "the experiment id: {r}"
+    );
+    let merge = fleet_group(web, "merge").unwrap();
+    let r = row(merge, &acc).expect("accepted task under merge");
+    assert!(
+        r["detail"].as_str().unwrap().contains("task/"),
+        "the branch: {r}"
+    );
+    let you = fleet_group(web, "needs-you").unwrap();
+    assert_eq!(you["href"], "/p/WEB?stage=needs-you");
+    let r = row(you, &closed).expect("closed task with a question");
+    assert_eq!(r["stage"], "canceled");
+    assert!(
+        r["question"]["href"]
+            .as_str()
+            .unwrap()
+            .starts_with("/inbox#")
+    );
+    assert!(row(you, &asked).is_some(), "{you}");
+    assert!(row(you, &person).is_some(), "{you}");
+    assert!(row(fleet_group(web, "development").unwrap(), &dev).is_some());
+    // Ready and backlog are counted, not listed.
+    assert!(fleet_group(web, "ready").is_none());
+
+    // API: 24 ready, one in review; review is listed.
+    let api = fleet_row(&fleet, "API");
+    assert_eq!(stages(&api["attention"]), ["review"], "{api}");
+
+    // Over 20 tasks, a stage links to the rest.
+    for n in 0..21 {
+        let t = task_in(
+            &w,
+            "API",
+            &format!("api review {n}"),
+            TaskState::Review,
+            &[],
+        )
+        .await;
+        let _ = t;
+    }
+    let fleet = data(&w, "/pipeline").await;
+    let review = fleet_group(fleet_row(&fleet, "API"), "review").unwrap();
+    assert_eq!(review["count"], 22);
+    assert_eq!(review["rows"].as_array().unwrap().len(), 20);
+    assert_eq!(review["more"]["count"], 2);
+    assert_eq!(review["more"]["href"], "/p/API?stage=review");
+    let project = data(&w, "/p/API").await;
+    assert_eq!(
+        fleet_counts(fleet_row(&fleet, "API")),
+        project_counts(&project)
+    );
+}
+
+#[tokio::test]
+async fn the_fleet_pipeline_leaves_out_hidden_projects() {
+    let w = world_hiding(&["SEC"]).await;
+    project(&w, "SEC").await;
+    let t = task_in(&w, "SEC", "secret-ready", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &t, &question("secret-question?"))
+        .await
+        .unwrap();
+    let c = task_in(&w, "SEC", "secret-closed", TaskState::Ready, &[]).await;
+    w.svc
+        .ask_owner(&w.lead, &c, &question("secret-closed-question?"))
+        .await
+        .unwrap();
+    patch(
+        &w,
+        &c,
+        TaskPatch {
+            state: Some(TaskState::Done),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    task_in(&w, "SEC", "secret-review", TaskState::Review, &[]).await;
+    task(&w, "visible review", TaskState::Review, &[]).await;
+    for path in ["/pipeline", "/pipeline.json", "/pipeline?days=7"] {
+        let resp = reqwest::get(format!("{}{path}", w.base)).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{path}");
+        let body = resp.text().await.unwrap();
+        for s in ["SEC", "secret"] {
+            assert!(!body.contains(s), "{path} shows {s}: {body}");
+        }
+        assert!(body.contains("visible review"), "{path}: {body}");
+    }
+    let d = data(&w, "/pipeline").await;
+    let keys: Vec<&str> = d["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["WEB"]);
+}
+
+#[tokio::test]
+async fn the_fleet_pipeline_reads_days_leniently_and_is_in_the_nav() {
+    let w = world().await;
+    let d = data(&w, "/pipeline").await;
+    assert_eq!(d["done_days"], 30, "{d}");
+    let d = data(&w, "/pipeline?days=7").await;
+    assert_eq!(d["done_days"], 7, "{d}");
+    assert!(
+        d["period_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["current"] == true && p["href"] == "/pipeline?days=7"),
+        "{d}"
+    );
+    let d = data(&w, "/pipeline?days=soon").await;
+    assert_eq!(d["done_days"], 30, "{d}");
+    // A project with no tasks still has its row, all zeros.
+    let row = fleet_row(&d, "WEB");
+    assert!(fleet_counts(row).iter().all(|(_, n)| *n == 0), "{row}");
+    assert_eq!(row["attention"].as_array().unwrap().len(), 0);
+    // The askama pages link it from their nav too.
+    let resp = reqwest::get(format!("{}/p/NOPE", w.base)).await.unwrap();
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains(r#"<a href="/pipeline">Pipeline</a>"#),
+        "{body}"
+    );
+}
