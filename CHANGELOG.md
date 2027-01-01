@@ -7,6 +7,13 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the credentials task's action (AB-4449). When the
+  server refuses the ask, for example on a task someone closed by hand, the
+  client drops the task and opens another, or reuses the open task of the
+  same title, the next round; a refused token keeps it. When the login
+  passes and withdrawing the action gets no answer, the task stays open
+  until a later round withdraws it, so no action is left open on a done
+  task; a withdrawal the server refuses still lets the task close.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly

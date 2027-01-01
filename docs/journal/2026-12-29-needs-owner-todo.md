@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-29
-updated: 2026-12-29
+updated: 2027-01-01
 task: AB-3986
 branch: task/ab-3986
 prs: []
@@ -108,18 +108,11 @@ label contract explicit in the lead skills.
 
 Known gaps, left on purpose:
 
-- If `withdraw_question` fails while the credentials task closes, the
-  action stays open on a done task: `open_questions` does not filter by
-  task state, so it stays under "Waiting on you" until the owner ticks it
-  off. It takes a withdrawal that fails after its retries and a close
-  right after it that succeeds. The client could keep the task open for
-  that round when the error is not a refusal (`is_refusal`,
-  `crates/autobahn-client/src/tracker.rs`). Reopen if such leftovers are
-  seen.
-- A credentials task without a question that someone closes by hand while
-  the login still fails: the server refuses the ask on a closed task each
-  round, so the log has a warning and the inbox nothing until the login
-  passes. Dropping the held task on a refusal would open a new one.
+- Done in AB-4449 ([its entry](2027-01-01-credentials-question-gaps.md)):
+  a withdrawal with no answer keeps the credentials task open for the
+  round, and a refused ask drops the task, so one closed by hand is
+  replaced. Left there: replies lost after the server applied
+  `apply_answer` or `ask_owner`, with its reopen condition.
 - `ActionRow` (`web/src/lib/ActionRow.svelte`) shows no option `detail`:
   the default done/wont options and the client's credentials action have
   none. Reopen when an asker gives actions options with details.

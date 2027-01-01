@@ -29,6 +29,17 @@ struct FakeServer {
     demand_down: Mutex<bool>,
     /// The next this many `ask_owner` calls fail.
     ask_fails: Mutex<u32>,
+    /// Every `ask_owner` call is refused (a token without the right).
+    ask_refused: Mutex<bool>,
+    /// Every `ask_owner` call is refused with a 401.
+    ask_unauthorized: Mutex<bool>,
+    /// The owner tasks, as `owner_task` opens them: reference, title and
+    /// whether the task is open.
+    tasks: Mutex<Vec<(String, String, bool)>>,
+    /// The next this many `withdraw_question` calls get no answer.
+    withdraw_fails: Mutex<u32>,
+    /// Every `withdraw_question` call is refused (the question is applied).
+    withdraw_refused: Mutex<bool>,
 }
 
 impl FakeServer {
@@ -48,6 +59,18 @@ impl FakeServer {
     }
     fn log(&self, s: String) {
         self.calls.lock().unwrap().push(s);
+    }
+    /// Someone moves `task` to done by hand.
+    fn close_by_hand(&self, task: &str) {
+        for t in self.tasks.lock().unwrap().iter_mut() {
+            if t.0 == task {
+                t.2 = false;
+            }
+        }
+    }
+    /// How many owner tasks were opened.
+    fn opened_tasks(&self) -> usize {
+        self.tasks.lock().unwrap().len()
     }
 }
 
@@ -104,10 +127,19 @@ impl LeadServer for &FakeServer {
     }
     async fn owner_task(&self, project: &str, title: &str, _b: &str) -> Result<String> {
         self.log(format!("owner_task {project} {title}"));
-        Ok(format!("{project}-99"))
+        // The open task of the same title, else a new one, as the server's
+        // `search_tasks` with `open_only` and then `create_task` give it.
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(t) = tasks.iter().find(|t| t.1 == title && t.2) {
+            return Ok(t.0.clone());
+        }
+        let r = format!("{project}-{}", 99 + tasks.len());
+        tasks.push((r.clone(), title.to_string(), true));
+        Ok(r)
     }
     async fn close_owner_task(&self, task: &str) -> Result<()> {
         self.log(format!("close_owner_task {task}"));
+        self.close_by_hand(task);
         Ok(())
     }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
@@ -124,6 +156,24 @@ impl LeadServer for &FakeServer {
                 bail!("ask_owner refused");
             }
         }
+        if *self.ask_unauthorized.lock().unwrap() {
+            return Err(crate::tracker::PostRejected::for_test(401).into());
+        }
+        if *self.ask_refused.lock().unwrap() {
+            return Err(crate::tracker::ToolError("autobahn ask_owner: forbidden".into()).into());
+        }
+        let closed = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.0 == task && !t.2);
+        if closed {
+            return Err(crate::tracker::ToolError(format!(
+                "autobahn ask_owner: {task} is done; ask on an open task"
+            ))
+            .into());
+        }
         // The n-th question asked on a task is `<task>#q<n>`.
         let n = self
             .calls()
@@ -139,6 +189,19 @@ impl LeadServer for &FakeServer {
     }
     async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()> {
         self.log(format!("withdraw_question {id} {reason}"));
+        {
+            let mut f = self.withdraw_fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                bail!("unreachable");
+            }
+        }
+        if *self.withdraw_refused.lock().unwrap() {
+            return Err(crate::tracker::ToolError(format!(
+                "autobahn withdraw_question: {id} is applied"
+            ))
+            .into());
+        }
         Ok(())
     }
 }
@@ -4606,6 +4669,167 @@ async fn a_failed_credentials_ask_is_retried_on_the_same_task() {
         state::credentials_task(w.tmp.path()).and_then(|t| t.question),
         Some("AB-99#q1".into())
     );
+}
+
+/// A credentials task held without a question that someone closes by hand
+/// while the login still fails (AB-4449): the server refuses the ask on the
+/// closed task, the client drops it, and the next round opens another and
+/// asks on it, instead of a refused ask every round.
+#[tokio::test]
+async fn a_credentials_task_closed_by_hand_is_replaced() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_fails.lock().unwrap() = 1;
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+    w.server.close_by_hand("AB-99");
+    for _ in 0..10 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    let on_99 = w
+        .server
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("ask_owner AB-99 "))
+        .count();
+    assert_eq!(on_99, 2, "one failed, one refused: {:?}", w.server.calls());
+    assert_eq!(w.server.opened_tasks(), 2, "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-100".into(), Some("AB-100#q1".into())))
+    );
+    assert!(w.mux.launches().is_empty());
+}
+
+/// An ask the server refuses on an open task, for example for a token
+/// without the right, round after round (AB-4449): each round finds the
+/// same open task by its title, so one task is opened, not one per round.
+#[tokio::test]
+async fn an_ask_refused_on_an_open_task_leaves_one_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_refused.lock().unwrap() = true;
+    for _ in 0..10 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(asks(&w), 10, "{:?}", w.server.calls());
+    assert_eq!(w.server.opened_tasks(), 1, "{:?}", w.server.calls());
+    assert!(!w.server.called("asked "), "{:?}", w.server.calls());
+    // Once the server takes the ask, it lands on that task.
+    *w.server.ask_refused.lock().unwrap() = false;
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), Some("AB-99#q1".into())))
+    );
+    assert_eq!(w.server.opened_tasks(), 1);
+}
+
+/// A refused token (a 401) is not a refusal of the ask: the held task is
+/// kept and asked on again, with no `owner_task` call per round (AB-4449).
+#[tokio::test]
+async fn an_ask_with_a_refused_token_keeps_the_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_unauthorized.lock().unwrap() = true;
+    for _ in 0..4 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert_eq!(asks(&w), 4, "{:?}", w.server.calls());
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+}
+
+/// The login passes and the withdrawal of the action gets no answer
+/// (AB-4449): the task stays open for the round, as on a failed close, and
+/// a later round withdraws the action and then closes the task, so no
+/// action stays open on a done task. A withdrawal the server refuses (the
+/// answer is already applied) still lets the task close.
+#[tokio::test]
+async fn a_failed_credentials_withdrawal_keeps_the_task_open() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-99#q1".into())
+    );
+    login.login_until(w.clock.now() + 30 * DAY);
+    *w.server.withdraw_fails.lock().unwrap() = 1;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("withdraw_question AB-99#q1"));
+    assert!(!w.server.called("close_owner_task"), "{:?}", w.server.calls());
+    assert!(state::credentials_task(w.tmp.path()).is_some());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let calls = w.server.calls();
+    let withdrawals: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("withdraw_question AB-99#q1"))
+        .map(|(i, _)| i)
+        .collect();
+    let close = calls
+        .iter()
+        .position(|c| c == "close_owner_task AB-99")
+        .expect("the task closes");
+    assert_eq!(withdrawals.len(), 2, "{calls:?}");
+    assert!(withdrawals[1] < close, "{calls:?}");
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+}
+
+#[tokio::test]
+async fn a_refused_credentials_withdrawal_still_closes_the_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    login.login_until(w.clock.now() + 30 * DAY);
+    *w.server.withdraw_refused.lock().unwrap() = true;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("withdraw_question AB-99#q1"));
+    assert!(
+        w.server.called("close_owner_task AB-99"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+    assert!(w.mux.exists("AB"));
 }
 
 /// A state file from a client before actions has no question: the task is
