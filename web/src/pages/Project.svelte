@@ -1,6 +1,7 @@
 <script lang="ts">
   import Layout from "../lib/Layout.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
+  import Age from "../lib/Age.svelte";
   import {
     boardWsHref,
     docHref,
@@ -328,15 +329,14 @@
         <table>
           <thead>
             <tr>
-              <th>When</th><th>Who</th><th>Event</th><th>About</th><th>Data</th>
+              <th>When</th><th>Who</th><th>About</th><th>Detail</th>
             </tr>
           </thead>
           <tbody>
             {#each data.events as e, n (n)}
               <tr>
-                <td>{e.at}</td>
+                <td><Age at={e.at} age={e.at_age} /></td>
                 <td>{e.actor}</td>
-                <td>{e.kind}</td>
                 <td>
                   {#if e.task !== null}
                     <a href={taskHref(e.task)}>{e.task}</a>
@@ -346,13 +346,22 @@
                     </a>
                   {/if}
                 </td>
-                <td><code class="data">{e.data}</code></td>
+                <td>
+                  <span class="summary" title={e.kind}>{e.summary}</span>
+                  {#if e.data !== ""}
+                    <details class="event-data">
+                      <summary>{e.kind}</summary>
+                      <code class="data">{e.data}</code>
+                    </details>
+                  {/if}
+                </td>
               </tr>
             {/each}
           </tbody>
         </table>
       </div>
     {/if}
+    <p><a href={data.activity_href}>All activity for {data.key}</a></p>
   </section>
 
   <section>
