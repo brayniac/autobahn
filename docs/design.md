@@ -2896,12 +2896,13 @@ needs every machine's client upgraded first.
 **a. The token comes from the service.** Today every use of a worker's or
 role's token in the stdio client resolves it from the client's own config
 and environment: dispatch (`config.rs:2211`, `dispatch.rs:1386`), attempt
-groups (`groups.rs:786`, `976`, `1088`), and the finder that recovers a
-job whose owner is dead (`worker_token` and `role_tokens` in
-`dispatch.rs`, used by `find` and `start_recovery`), which runs at client
-start, for kept releases (`resume_kept_releases_every`) and for pending
-attempts (`resume_pending_attempts`). A recovery without the token "gives
-up on pushing, releasing and uploading for good" (`dispatch.rs:2585-2591`),
+groups (`groups.rs:786`, `976`, `1088`), and `worker_token`,
+`role_tokens` and `job_auth` in `dispatch.rs`, which the finder of a job
+whose owner is dead (`find`, `start_recovery`; run at client start by
+`recover_dead_jobs`), kept releases (`resume_kept_releases_every`) and
+pending attempts (`resume_pending_attempts`) use. A recovery without the
+token "gives up on pushing, releasing and uploading for good"
+(`dispatch.rs:2586-2593`),
 and only role jobs are guarded against it: `start_recovery`
 (`crates/autobahn-client/src/supervisor.rs:843`) leaves a role job it
 cannot authenticate to another client, and starts a no-role job's recovery
