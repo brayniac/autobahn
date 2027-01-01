@@ -92,21 +92,30 @@ CSRF and session handling of the owner-question answer path (AB-3948,
 
 ## Verification
 
-`cargo test -p autobahn-server --no-fail-fast`: every test binary passed,
-0 failed (`web_login` 23 passed, the 5 new ones among them).
-`npm run ci` in `web/`: this entry first said eslint, prettier and
-svelte-check were clean; svelte-check was not (10 errors, fixed in
-f65d403a: a `state` variable renamed `target` in `IntakeControls.svelte`,
-`can_accept` in three fixtures). The second round's run is below. `cargo test --workspace --exclude
+First round (up to 64994034): `cargo test -p autobahn-server
+--no-fail-fast`: every test binary passed, 0 failed (`web_login` 23
+passed, the 5 new ones among them). `cargo test --workspace --exclude
 researcher --no-fail-fast`: every autobahn-server and autobahn-types test
 passed; three autobahn-client tests failed at a load average of about 82
 (`a_launch_at_the_floor_holds_the_next_for_the_settle_time`,
 `extend_job_just_before_the_idle_deadline_keeps_the_worker`,
 `gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox`, the last
 still `Running` at its 60 s wait) and each passed when run again alone;
-this change touches no autobahn-client file. `.autobahn/pre-handoff`: ok.
-Disabling the session-only check in `authenticate` made
-`only_a_signed_in_session_that_may_accept_uses_the_endpoint` fail.
+this change touches no autobahn-client file. Disabling the session-only
+check in `authenticate` made
+`only_a_signed_in_session_that_may_accept_uses_the_endpoint` fail. This
+entry first said `npm run ci` had eslint, prettier and svelte-check
+clean; svelte-check was not (10 errors, fixed in f65d403a: a `state`
+variable renamed `target` in `IntakeControls.svelte`, `can_accept` in
+three fixtures).
+
+Second round (the review's findings): `cargo test --locked -p
+autobahn-server --test web_login`: 26 passed, the 3 new ones among them;
+`--test intake --test research_flags --test propose_tasks`: 25, 8 and 12
+passed; `--lib web::` (with `ts_bindings_are_current`): 29 passed. In
+`web/`, `scripts/ci-web.sh` before the rebuild: eslint and prettier clean
+after a prettier fix, svelte-check "0 ERRORS 0 WARNINGS", vitest 340
+passed, and web-dist differed, as expected before the rebuild.
 
 ## Decisions
 

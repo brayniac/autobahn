@@ -414,7 +414,10 @@ struct Hidden(HashSet<String>);
 
 /// The keys [`Hidden`] holds for the configured `exclude` list, upper-case.
 /// The web UI's accept and decline (`crate::api`) use the same set.
-pub(crate) async fn hidden_keys(svc: &Service, exclude: &[String]) -> Result<HashSet<String>, Error> {
+pub(crate) async fn hidden_keys(
+    svc: &Service,
+    exclude: &[String],
+) -> Result<HashSet<String>, Error> {
     let mut keys: HashSet<String> = exclude.iter().map(|k| k.to_ascii_uppercase()).collect();
     if !keys.is_empty() {
         let seed: Vec<String> = keys.iter().cloned().collect();

@@ -1449,8 +1449,7 @@ async fn a_hidden_projects_task_is_answered_as_a_missing_one() {
             for (hidden, missing) in pairs {
                 for updated_at in [read.as_str(), stale, "not a time"] {
                     for (action, body) in bodies(updated_at) {
-                        let h =
-                            intake_answer_text(w, &session, hidden, action, body.clone()).await;
+                        let h = intake_answer_text(w, &session, hidden, action, body.clone()).await;
                         let m = intake_answer_text(w, &session, missing, action, body).await;
                         assert_eq!(h, m, "{label} {hidden} {action} {updated_at}");
                         assert_ne!(h.0, 200, "{label} {hidden} {action} {updated_at}");
