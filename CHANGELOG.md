@@ -7,6 +7,22 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: Accept and Decline of a proposed task from the web UI
+  (AB-5906), on each proposed task of `/inbox` and on the task's own page,
+  for a signed-in person whose actor has `can_accept` and is not held.
+  Accept takes a target state (`backlog` or `ready`) and an optional
+  priority; Decline takes a one-line reason, recorded as a `progress` note
+  just before the decline, as a lead's `log_progress` and `update_task`
+  record it. Both send the `updated_at` the page read; a task that changed
+  since is refused with a 409 that carries the task as it is now, which the
+  page shows. New routes `POST /api/tasks/{ref}/accept` and `/decline`
+  take only a web sign-in session; every bearer token (a person's, an
+  agent's, an answer token, a role's or a job's) gets 403 there. They call
+  `Service::accept_task` and `Service::update_task`, the MCP tools' own
+  functions; `update_task` gains `TaskPatch::decline`, which refuses a task
+  that is not proposed or changed since it was read. `inbox.json` gains
+  `auth.can_accept` and `items[].updated_at`. The task page links its first
+  script, `web/src/task-intake.ts`.
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`

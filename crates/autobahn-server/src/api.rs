@@ -3,9 +3,10 @@
 //! `/d`, `/inbox` and `/activity`. The JSON API is mostly read-only; its
 //! writes are `POST /api/attempts`, to record a worker run (too large for an
 //! MCP call, with its trajectory), `POST /api/projects/{key}/journal`, to
-//! sync a repository's journal, the lead lease routes, and the owner
-//! question routes, which the web inbox's answer form posts to with an
-//! answer token.
+//! sync a repository's journal, the lead lease routes, the owner question
+//! routes, which the web inbox's answer form posts to with an answer token,
+//! and the web UI's accept and decline of a proposed task, which take only a
+//! web sign-in session (AB-5906).
 
 use std::sync::Arc;
 

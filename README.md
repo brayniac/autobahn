@@ -1147,9 +1147,9 @@ as Host). Limit access with the listen address or a firewall.
 | `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, the last 5 events as summaries with a link to `/activity?project=KEY`, and docs |
 | `/pipeline?days=N` | Every project's pipeline in one table: its open tasks counted by stage (each count links to that stage on `/p/KEY`) and the tasks done in the period, and under each project the tasks that wait on you, are measuring, in review, to merge or under development |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
-| `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out; open research flags as a count per project |
+| `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out, each with Accept and Decline for a signed-in owner who may accept; open research flags as a count per project |
 | `/leads` | Each project's lead, grouped by state (needs a lead, held, expired, off, quiet), with holder, expiry and demand; the registered clients with their projects, tags, last seen and state |
-| `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
+| `/t/KEY-N` | A task: Accept and Decline when it is proposed and a signed-in owner who may accept reads it; body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
 | `/activity?hours=N&project=KEY` | The catch-up feed for the last N hours (default 24, at most 720; 6 h, 24 h, 3 d, 7 d and 30 d linked), the newest 1000 events, events of proposed tasks left out, grouped under Today, Yesterday and the date, each as an age and a one-line summary with its JSON in a closed box; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so. `?project=KEY` narrows the feed to one project and names the filter with a link that clears it; an unknown or hidden key gives a note and no events. After the feed, the recent memory activations (last 14 days), under `?project=KEY` only that project's |
 | `/usage?days=N&project=KEY` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks; the three heatmaps; the model scorecard; how the figures are counted, in one closed "How these numbers are counted" box. `?project=KEY` narrows every figure to one project, names the filter with a link that clears it, and keeps it in the period links; an unknown or hidden key gives a note and no figures |
@@ -1170,9 +1170,16 @@ that called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
 `/` and `/usage` are drawn by `web/src/lib/Heatmap.svelte`.
 
-The one change the UI can make is answering an owner question on `/inbox`
-(see "Web sign-in" below). Accept or decline a proposed task with the MCP
-tools `accept_task` and `update_task`.
+The UI makes two kinds of change: answering an owner question on `/inbox`
+(see "Web sign-in" below), and, for a signed-in owner whose actor may
+accept (`can_accept`, not held), accepting or declining a proposed task on
+`/inbox` or on its page. Accept takes a target state (`backlog` or `ready`)
+and an optional priority; Decline takes a one-line reason, recorded as a
+progress note before the decline, as a lead records one. Both are refused
+when the task changed since the page was rendered, and the page then shows
+the task as it is now. They call the same code as the MCP tools
+`accept_task` and `update_task`, which agents and tokens keep using: the
+web routes take only a sign-in session.
 
 The server holds every customer's projects, so hide the ones that should not be
 shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
@@ -1184,8 +1191,9 @@ the UI hides the projects in the `/metrics` exclusion list; set
 
 ### Web sign-in
 
-The one write the UI makes is answering an owner question on `/inbox`.
-Without further setup that needs an answer token, minted with
+The UI's writes are answering an owner question on `/inbox`, and, signed in
+only, accepting or declining a proposed task. Answering without further
+setup needs an answer token, minted with
 `autobahn-admin token-create <handle> --answer` and pasted once on
 `/inbox/token`, which keeps it in the browser's `localStorage`. With sign-in
 configured (AB-3948) the browser holds no token: the person signs in with an
