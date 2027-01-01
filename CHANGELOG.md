@@ -7,6 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+- researcher: `serve` searches titles and abstracts and returns a paper's
+  full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
+  matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
+  hit's id, title, a snippet of the abstract with the matches marked
+  `**`, its categories, its submission time and its arxiv.org link.
+  `k`, `category`, `since` and `until` filter the results, and FTS5
+  syntax in `q` is treated as words. `GET /api/v1/papers/<id>/text`
+  returns the paper's text page by page. The first time a paper is asked
+  for, `serve` mirrors that one PDF into `serve --mirror` (or
+  `RESEARCHER_MIRROR`, which `researcher-serve.service` now reads from
+  `/etc/researcher/mirror.env`), extracts it with pdftotext and records it
+  in `pdfs` and `texts`. It does this one paper at a time and never in
+  bulk. A missing object is `404 not_in_bucket` and a failed extraction
+  is `422 extraction_failed`. Schema 13: the migration builds the index
+  under the write lock, which took 550 s for a 777 MB index on a
+  synthetic corpus of 1.09M papers, so migrate with the timers stopped
+  (crate README). researcher goes to 0.9.11.
 - autobahn-client: dispatch checks that the task's latest handoff's commit
   was pushed to the handoff's repository before the job starts (AB-4705).
   A commit that is not in the checkout, or whose history shares nothing
@@ -18,7 +35,6 @@ package when that version is new.
   in the checkout shows it was there. A handoff whose branch was deleted on
   the remote no longer fails at the fetch. An attempt group gets the same
   check when it is made; a `no_push` job is not checked.
-
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`
