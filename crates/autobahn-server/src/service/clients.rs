@@ -93,6 +93,10 @@ pub struct LeadSettingsUpdate {
     /// Whether an unattended lead may merge.
     #[serde(default)]
     pub allow_merge: Option<bool>,
+    /// Whether an unattended lead may release without a per-release owner
+    /// question.
+    #[serde(default)]
+    pub allow_release: Option<bool>,
 }
 
 /// A `register_client` call, after the client id.
@@ -268,16 +272,19 @@ pub(crate) async fn lead_settings(
     conn: &mut SqliteConnection,
     project_id: &str,
 ) -> Result<LeadSettings> {
-    let (enabled, requires, allow_merge): (bool, String, bool) = sqlx::query_as(
-        "SELECT lead_enabled, lead_requires, lead_allow_merge FROM projects WHERE id = ?",
-    )
-    .bind(project_id)
-    .fetch_one(conn)
-    .await?;
+    let (enabled, requires, allow_merge, allow_release): (bool, String, bool, bool) =
+        sqlx::query_as(
+            "SELECT lead_enabled, lead_requires, lead_allow_merge, lead_allow_release \
+             FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_one(conn)
+        .await?;
     Ok(LeadSettings {
         enabled,
         requires: serde_json::from_str(&requires).unwrap_or_default(),
         allow_merge,
+        allow_release,
     })
 }
 

@@ -437,6 +437,20 @@ mod tests {
         assert!(!d.settings.enabled);
     }
 
+    /// A server before `allow_release` (AB-5490) sends settings without it,
+    /// and one before lead settings sends none: both read as false.
+    #[test]
+    fn a_demand_without_allow_release_reads_it_as_false() {
+        let d: Demand = serde_json::from_str(r#"{"needed": true}"#).unwrap();
+        assert!(!d.settings.allow_release);
+        let d: Demand = serde_json::from_str(
+            r#"{"settings": {"enabled": true, "requires": [], "allow_merge": true}}"#,
+        )
+        .unwrap();
+        assert!(d.settings.allow_merge);
+        assert!(!d.settings.allow_release);
+    }
+
     #[test]
     fn debounce_needs_two_consecutive_passes() {
         let d = demand(&[NOW - 20 * MIN]);

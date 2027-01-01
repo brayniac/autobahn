@@ -267,6 +267,11 @@ pub struct LeadSettings {
     /// Whether an unattended lead may merge a reviewed pull request with
     /// green CI. Default true.
     pub allow_merge: bool,
+    /// Whether an unattended lead may release (tag, publish a release and
+    /// bump versions for it) without a per-release owner question. Default
+    /// false. Absent, as from a server before it, reads as false.
+    #[serde(default)]
+    pub allow_release: bool,
 }
 
 impl Default for LeadSettings {
@@ -275,6 +280,7 @@ impl Default for LeadSettings {
             enabled: true,
             requires: Vec::new(),
             allow_merge: true,
+            allow_release: false,
         }
     }
 }

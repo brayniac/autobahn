@@ -68,6 +68,13 @@ Do not call `claim_task`, `release_task` or `write_handoff` on the server
 directly for a task whose work is in a git repository. The client's
 `pickup` and `checkpoint` call them for you after the git step succeeds.
 
+When the person in your session has you file a release task, move one to
+`ready` or name its version, finish with a `log_progress` note on it that
+says which of these you did: "Attended: <person> asked for release
+<version>; filed, moved to ready, version named". An unattended lead with
+`allow_release` releases without a question only a task whose history shows
+this. Never write the note as a worker or in an unattended session.
+
 Write tools return identifiers and state, not what you sent.
 `checkpoint` returns the pushed `code`, the handoff's `id` and, with
 `release`, the task's state and lease. `complete`, `complete_task`,
