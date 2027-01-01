@@ -36,17 +36,18 @@ view, so they belong there.
 
 ### Cost
 
-For each active project, a scan reads the project's silences, its
-`lead_demand` and lead lease (lead-enabled projects only), its lead lease
-again for `attempt_untouched`, and runs three detector queries
+For each active project, a scan reads the project's silences and lead
+lease, its `lead_demand` (lead-enabled projects only), and runs three
+detector queries
 (`ready_undemanded`, `attempt_untouched`, `group_idle`) on indexed columns.
 `demand_unserved` adds the capable-client check only when it is past its
 threshold. Then it opens one write transaction for the project: it reads
-the project's open findings, inserts the new ones, moves `seen_at` of the
+the silences and the lead lease again, the project's open findings, inserts the new ones, moves `seen_at` of the
 rest with one `UPDATE`, clears the gone ones (one `UPDATE` each) and writes
 at most one `stuck_found` and one `stuck_cleared` event. A project with
-nothing open and nothing found commits an empty transaction. Last, one read
-looks for findings not pushed yet. `check_lead_alerts` already calls
+nothing open and nothing found commits an empty transaction. Last, one more
+write transaction looks for findings not pushed yet and, if there are any,
+queues their push. `check_lead_alerts` already calls
 `lead_demand` for every project every minute, so the reads of a scan every
 5 minutes are less than that loop's; the writes are one short transaction
 per project per scan.
@@ -57,30 +58,62 @@ Each detector has a threshold in minutes; the defaults are in
 `DEFAULT_THRESHOLDS` in `stuck.rs`. The first two run only in a project whose
 `lead.enabled` is true.
 
-| Detector | AB-4879 | Default | Stuck shape |
-| --- | --- | --- | --- |
-| `demand_unserved` | 1 | 120 | `lead_demand` (without the client's opt-ins) says `needed`, no lead lease is held, and this has held for the threshold, counted from the later of the oldest reason's `since` and the last lead's end. Filed only while a capable client is alive. |
-| `ready_undemanded` | 2 | 360 | A task that is `ready`, not proposed, held by no one, in no running group and not labelled `needs-owner`, dated as `ready_aged` dates it (`lead_demand.rs`, AB-4157), older than the threshold. Filed only while the project's demand has no reasons and its lead lease is not held. One finding per task. |
-| `attempt_untouched` | 6 | 720 | A task's newest attempt has no review, is in no running group, and its task is not done, canceled or blocked and is held by no one. Nothing but the job's own events is on the task since the attempt, and the later of the attempt and the last lead's end is past the threshold. Filed only while the lead lease is not held. |
-| `group_idle` | 7 | 30 | An `open` or `abandoning` attempt group has no `claimed` slot, its task is held by no one, and nothing has happened on it for the threshold: no creation or update of the group, no slot claim, and no event on its task. |
+| Detector | AB-4879 | Default | Stuck shape (matches) | Since | Filed only while |
+| --- | --- | --- | --- | --- | --- |
+| `demand_unserved` | 1 | 120 | `lead_demand` (without the client's opt-ins) says `needed`, and its oldest reason is older than the threshold. | the oldest reason's `since` | no lead lease is held, none has been for the threshold, and a capable client is alive |
+| `ready_undemanded` | 2 | 360 | A task that is `ready`, not proposed, held by no one, in no running group and not labelled `needs-owner`, dated as `ready_aged` dates it (`lead_demand.rs`, AB-4157), older than the threshold. One finding per task. | that date | the project's demand has no reasons and its lead lease is not held |
+| `attempt_untouched` | 6 | 720 | A task's newest attempt, older than the threshold, has no review and is in no running group; its task is not done, canceled or blocked and is held by no one; and nothing but the job's own events is on the task since the attempt. | the attempt's creation | no lead lease is held and none has been for the threshold, or the attempt is three thresholds old |
+| `group_idle` | 7 | 30 | An `open` or `abandoning` attempt group whose task is held by no one has no running slot, and nothing has happened on it for the threshold: no creation or update of the group, no slot claim, and no event on its task. A `claimed` slot whose task has been unheld for 12 hours is not running. | the last of those | as for `attempt_untouched` |
 
 ### Matching and filing are separate
 
-A detector reports every subject (task, group or project) that matches its
-stuck shape, and says for each whether the scan may file it now. "Filed
-only while" in the table is that second test. A subject that matches but
-may not be filed now keeps its open finding and raises none. A finding
-clears only when its subject no longer matches, when its detector is
-silenced, when leads are turned off for its project (the first two), or
-when its project stops being active.
+The rule for every detector: whether a subject matches depends only on the
+subject, and whether it may be filed now depends on leads, clients and
+time. A detector reports every subject (task, group or project) that
+matches its stuck shape, with a `since` taken from the subject alone, and
+says for each whether the scan may file it now (the last column). A
+subject that matches but may not be filed now keeps its open finding and
+raises none. A finding clears only when its subject no longer matches,
+when its detector is silenced, when leads are turned off for its project
+(the first two), or when its project stops being active.
 
 This is what keeps a finding from flapping. The first version cleared a
 `ready_undemanded` finding whenever a lead ran or other demand appeared,
 and filed it again, with a push, when the lead ended: ten old tasks over
-five lead sessions gave five pushes and 90 events. Now a lead session that
-leaves the tasks as they were changes nothing
-(`ready_undemanded_two_lead_cycles_push_once`,
+five lead sessions gave five pushes and 90 events. The next counted
+`attempt_untouched` and `demand_unserved` from the later of the subject and
+the last lead's end, so each lead session that left the shape alone moved
+`since`, cleared the finding and filed it again 12 hours later: three
+sessions gave four pushes. Now `since` never moves when a lead starts or
+ends, and a lead session that leaves the shape as it was changes nothing
+(`each_detector_pushes_once_across_three_lead_sessions`,
 `crates/autobahn-server/tests/stuck.rs`).
+
+The lead's end is the newest of its release, its recorded expiry, and the
+expiry of a lease past its time that the sweep has not cleared yet, so a
+scan that runs between the expiry and the sweep (at a server restart, say)
+does not read the lead as long gone
+(`a_lease_expired_but_not_swept_counts_as_the_lead_s_end`). Only the
+project's unscoped lead lease counts. A scoped (topic) lead lease holds
+nothing back: it leads one topic, not the project's queue.
+
+Waiting for leads is capped for `attempt_untouched` and `group_idle`: once
+the subject has matched for three thresholds (36 hours and 90 minutes by
+default) it may be filed whenever no lead holds the lease, so leads that
+keep coming and going without touching it do not hide it for good
+(`attempt_untouched_waits_for_leads_three_thresholds_at_most`).
+`demand_unserved` has no cap: leads that keep coming back are serving the
+demand.
+
+When an open finding's subject matches from a later `since` than the one
+filed, the old shape is gone: the finding clears as `resolved` and a new
+one is filed (with a push, when it may be filed now). This is how a project
+that always has some demand does not hold one `demand_unserved` finding for
+good: when its oldest reason goes and the next is past the threshold too,
+it is a new finding. Claiming and releasing a ready task does the same for
+its `ready_undemanded` finding: the claim clears it and the count starts
+again from the release
+(`claiming_and_releasing_a_ready_task_restarts_its_count`).
 
 ### Notes on each
 
@@ -115,20 +148,31 @@ leaves the tasks as they were changes nothing
 - `attempt_untouched` and reviews. A review here often takes more than 3
   hours, and a lead that reviews while attended, without a lease on the
   task, leaves no other sign, so the default is 12 hours, the detector
-  files nothing while the project's lead lease is held, and it counts from
-  the later of the attempt and the last lead's end: a lead that saw the
-  attempt and left it gets 12 hours more.
-- `attempt_untouched` and the job's own events. The job's own events are
-  those its actor records from the attempt up to and including its
-  `task_released`. After that release, any actor's event is a touch, so a
-  send-back by a lead that shares the job's token is seen. With no such
-  release (the job's lease ran out), only another actor's event is a touch.
-  Events with no actor (the lease sweep) never are.
+  files nothing while the project's lead lease is held, and it waits 12
+  hours after the last lead's end (36 hours from the attempt at most): a
+  lead that saw the attempt and left it gets 12 hours more.
+- `attempt_untouched` and the job's own events. A supervisor releases the
+  task before it records the attempt, so the release can be on either side
+  of the `attempt_recorded` event. The job's own events are those its actor
+  records from its last `task_claimed` before the attempt up to and
+  including its first `task_released` after that claim. Every later event
+  with an actor is a touch, so a send-back by a lead that shares the job's
+  token, or an `update_task`, is seen. With no such release (the job's
+  lease ran out), only another actor's event after the attempt is a touch.
+  Events with no actor (the lease sweep) never are. An attempt with no
+  `attempt_recorded` event is placed after the task's last event at or
+  before its creation.
 - `group_idle` is the server's view of the client's `needs_lead`
   (`GroupView::needs_lead`, `crates/autobahn-client/src/groups.rs`). That
   field exists only on the client, which knows why the next slot waits: the
   resume pass stopped, start failures, or `[resume] interval_minutes = 0`.
-  The server knows only that no slot runs and nothing has moved.
+  The server knows only that no slot runs and nothing has moved. It waits
+  for the lead as `attempt_untouched` does: a lead that is pausing groups
+  is working them. A slot the client never ended (its job died and the
+  client with it) stays `claimed`; once the slot's task has been unheld
+  for 12 hours (since its lease ran out or its last event) the slot counts
+  as not running
+  (`group_idle_finds_a_claimed_slot_whose_task_is_unheld_12_hours`).
 
 ## Response ladder
 
@@ -147,22 +191,32 @@ leaves the tasks as they were changes nothing
    that keeps coming back therefore leaves a trail of events. That trail is
    the evidence for filing it as a bug.
 3. **Push.** After each project's filing the scan queues one `lead_alert`
-   notification (`queue_lead_alert_linked`) for that project's open
-   findings with no notification yet and not quiet, and links them to it.
+   notification (`queue_lead_alert_in`) for that project's open findings
+   with no notification yet and not quiet, and links them to it, in one
+   write transaction: a push is never queued without its mark, so a failed
+   mark cannot push again (`a_failed_mark_does_not_push_again`).
    It reads the table, not what the scan just raised, so a push lost to an
    error is sent by the next scan
    (`a_lost_push_is_sent_by_the_next_scan`). The push links to `/activity`,
    which lists the `stuck_found` events (they are catch-up kinds); the
    inbox shows no findings. A finding is filed *quiet*, with no push, in two
    cases:
-   - by the first scan the server runs (no `stuck_scans` row yet). After a
-     deploy, that scan finds every old shape at once, and a push for each
-     project would page the owner about state that was already there.
+   - by the project's first successful scan (no `stuck_scanned_projects`
+     row yet), which files everything that matches, whether or not it may
+     be filed now. After a deploy, that scan finds every old shape at once,
+     and a push for each project would page the owner about state that was
+     already there. A project whose first scan failed gets its quiet scan
+     the next time (`a_project_s_first_successful_scan_files_quietly`).
      `autobahn-server stuck` marks them "not pushed".
    - when a finding with the same detector, subject and `since` was cleared
-     before, in any project: the same stuck shape seen again, after a
-     silence is lifted or a project merge (a merge keeps the task's id and
-     `updated_at`).
+     before, in any project, and was pushed or quiet then: the same stuck
+     shape seen again, after a silence is lifted or a project merge (a
+     merge keeps the task's id, its `updated_at` and its attempts). One
+     whose push was never queued is pushed when filed again
+     (`a_push_that_was_never_queued_does_not_make_a_refiling_quiet`).
+
+   So each stuck shape is pushed once. A new shape on the same subject (a
+   later `since`) is pushed again.
 4. **`ask_owner`**, only when a person must decide. The scan never asks: a
    filed finding is something to look at, not yet a question with options.
 
@@ -191,7 +245,11 @@ always writes its `stuck_scans` row
   project, and its open findings clear at once with reason `silenced`.
   `silenced: false` lifts the silence. Each change records
   `stuck_silenced` or `stuck_unsilenced`. A held actor is refused, as it is
-  for `update_project`, and so is a job's worker.
+  for `update_project`, and so is a job's worker. The scan reads the
+  silences again inside its write transaction, so a silence set while it
+  ran is honored. A project merge carries the source's silences to the
+  destination, keeping the destination's own
+  (`a_merged_project_s_finding_is_not_pushed_again`).
 
 ## Seeing the findings
 

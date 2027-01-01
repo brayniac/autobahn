@@ -330,6 +330,23 @@ impl Service {
         url: &str,
     ) -> Result<String> {
         let mut tx = self.write_tx().await?;
+        let id = self
+            .queue_lead_alert_in(&mut tx, project, task, alert, url)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// [`Service::queue_lead_alert_linked`] inside the caller's transaction,
+    /// so the caller can mark what the alert is for in the same commit.
+    pub(crate) async fn queue_lead_alert_in(
+        &self,
+        tx: &mut SqliteConnection,
+        project: &str,
+        task: Option<&str>,
+        alert: &str,
+        url: &str,
+    ) -> Result<String> {
         let (project_id, key): (String, String) = sqlx::query_as(
             "SELECT id, key FROM projects WHERE key = ? COLLATE NOCASE AND merged_into IS NULL",
         )
@@ -386,7 +403,6 @@ impl Service {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(id)
     }
 

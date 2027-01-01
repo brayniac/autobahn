@@ -2354,7 +2354,7 @@ question is never recorded without one. Kinds: `owner_question` (every
 question, the client's "keeps dying" question included, which is an
 ordinary owner question with `applied_by: "client"`) and `lead_alert`
 (`Service::queue_lead_alert`, for the server's own alerts such as AB-2531's
-no-capable-client alert). An `ask_owner` that returns an open question
+no-capable-client alert and the stuck scan's findings). An `ask_owner` that returns an open question
 instead of asking again queues nothing.
 
 Coalescing. A new `owner_question` notification is due 2 minutes after its
@@ -2400,7 +2400,9 @@ can hold questions on several tasks of the project. `url` points at the
 question's card when the notification holds one question and at `/inbox`
 otherwise. A question's context and its options' details are never sent. A
 `lead_alert` carries `alert` (the text) instead of `questions`, `url`
-`/inbox`, and `task` and `title` when the alert names a task. `minimal`
+`/inbox` (`/activity` for the stuck scan's pushes, whose findings are
+listed there; `docs/stuck-scan.md`), and `task` and `title` when the alert
+names a task. `minimal`
 sends only `kind`, `project`, `task` and `url`. The row stores the full
 payload with paths; `--public-url` and `--notify-payload` apply when it is
 delivered.

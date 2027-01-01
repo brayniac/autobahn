@@ -22,11 +22,12 @@ scan runs, the response ladder, and the threshold and silence settings.
 ## What shipped
 
 - Design note: [docs/stuck-scan.md](../stuck-scan.md).
-- `crates/autobahn-server/migrations/0036_stuck_scan.sql`: three tables.
+- `crates/autobahn-server/migrations/0036_stuck_scan.sql`: four tables.
   `stuck_findings` has at most one open row per (project, detector,
   subject), and `quiet` for a finding filed without a push.
   `stuck_silences` holds the per-project silences. `stuck_scans` keeps the
   newest 100 scans, with `failed`, the projects whose detectors failed.
+  `stuck_scanned_projects` names the projects a scan has finished once.
 - `crates/autobahn-server/src/service/stuck.rs`: `Service::stuck_scan`
   with four detectors, `demand_unserved`, `ready_undemanded`,
   `attempt_untouched` and `group_idle`. The module also holds
@@ -34,7 +35,9 @@ scan runs, the response ladder, and the threshold and silence settings.
   (defaults 120, 360, 720 and 30 minutes) and `format_report`.
   `clients.rs` gains `capable_client_alive`, and `system_actor` and
   `check_text` become `pub(crate)`. `notifications.rs` gains
-  `queue_lead_alert_linked`, a `lead_alert` with its own link.
+  `queue_lead_alert_linked`, a `lead_alert` with its own link, and
+  `queue_lead_alert_in`, the same inside the caller's transaction.
+  `merge.rs` carries the source's silences to the destination.
 - `autobahn-server serve` takes `--stuck-scan-minutes` (default 5, 0 off)
   and `--stuck-threshold DETECTOR=MINUTES`, and runs the scan on its own
   interval (`main.rs`). A new command, `autobahn-server stuck`, prints the
@@ -114,15 +117,24 @@ Verification is recorded under Verification below.
   new attention kind changes the output of `attention` that every client
   reads. Reopen when the attention-feed blocked-kind task lands; it is the
   intended surface.
-- **A finding is pushed once.** Each push reaches the owner's phone. The
-  review of the first version found that `ready_undemanded` read "not
-  evaluated now" (a lead runs, other demand exists) as "gone", so each lead
-  session cleared every finding and filed it again with a push. A detector
-  now reports each matching subject with whether it may be filed now; an
-  open finding stays while its subject matches. A finding whose detector,
-  subject and `since` match a cleared one is filed quiet, as is everything
-  the first scan files. The push is sent from the table (open, not quiet,
-  no notification), so a push lost to an error goes with the next scan.
+- **Each stuck shape is pushed once.** Each push reaches the owner's
+  phone. The review of the first version found that `ready_undemanded`
+  read "not evaluated now" (a lead runs, other demand exists) as "gone", so
+  each lead session cleared every finding and filed it again with a push.
+  A detector now reports each matching subject with whether it may be
+  filed now; an open finding stays while its subject matches. The review
+  of round 3 found the same repeat in `attempt_untouched` and
+  `demand_unserved`, whose `since` moved with the last lead's end (three
+  sessions, four pushes). The rule since round 4: whether a subject
+  matches depends only on the subject, and `since` comes from the subject
+  and never moves when a lead starts or ends; whether it may be filed now
+  depends on leads, clients and time. A finding whose detector, subject
+  and `since` match a cleared one that was pushed or quiet is filed quiet,
+  as is everything a project's first successful scan files. The push is
+  sent from the table (open, not quiet, no notification), in one
+  transaction with the mark, so a push lost to an error goes with the next
+  scan and a failed mark does not push twice. A shape on the same subject
+  with a later `since` is a new shape and is pushed.
 - **The push links to `/activity`.** The inbox shows no findings, and the
   activity page lists the `stuck_found` events, as catch-up kinds. A web
   view of the findings themselves is left to do.
@@ -140,10 +152,19 @@ Verification is recorded under Verification below.
   (default 60, `DEFAULT_LEADS_STALE_DEMAND_MINUTES`,
   `crates/autobahn-client/src/config.rs`) and waits `min_gap_minutes`
   (default 30) between launches; at 60 the scan filed every such hold.
-- **`demand_unserved` counts from the later of the oldest reason and the
-  last lead's end.** A lead that ran and ended clean may have deferred the
-  reason on purpose (AB-3981, AB-4263). The scan waits a full threshold
-  after that end before it calls the demand unserved.
+- **`demand_unserved` matches from the oldest reason and is filed a full
+  threshold after the last lead's end.** A lead that ran and ended clean
+  may have deferred the reason on purpose (AB-3981, AB-4263), so the scan
+  waits a threshold after that end. The wait is a filing rule, not the
+  finding's `since`, so a running lead does not clear an open finding.
+  When the oldest reason goes and the next is past the threshold too, the
+  finding clears and is filed anew, so a project that always has some
+  demand does not hold one finding for good (decided by the lead after
+  round 3's review).
+- **A lead's end includes an expiry the sweep has not cleared.** The scan
+  reads `expired_lease.expires_at` with the recorded ends, so a scan
+  between a lease's expiry and its sweep does not read the lead as long
+  gone. Sweeping first was ruled out: the scan changes no lead lease.
 - **`ready_undemanded` reads demand without `ready_aged`.** The opt-in
   lives in client.toml, which the server does not see. Where `ready_aged`
   works, the lead it starts dispatches the task, asks about it or moves it
@@ -158,14 +179,26 @@ Verification is recorded under Verification below.
 - **`attempt_untouched` leaves out only the job's own events.** The first
   version left out every event by the attempt's actor, so where a lead and
   a worker share a token a send-back was not seen. Now the job's own events
-  run up to its `task_released`; after it, any actor's event is a touch.
-  Events with no actor (lease sweeps) never are. A job whose lease ran out
-  has no release, and then only another actor's event counts.
+  run from its last `task_claimed` before the attempt to its first
+  `task_released` after that claim; after it, any actor's event is a touch.
+  A supervisor releases before it records the attempt, so the release may
+  be on either side of the attempt (round 3 read only a release after it,
+  and so saw no touch by a shared token). Events with no actor (lease
+  sweeps) never are. A job whose lease ran out has no release, and then
+  only another actor's event counts.
 - **`attempt_untouched` waits for the lead and defaults to 12 hours.** A
   review here often takes more than 3 hours, and an attended lead without a
   lease on the task leaves no other sign. It is not filed while the lead
-  lease is held, and it counts from the later of the attempt and the last
-  lead's end.
+  lease is held, nor until 12 hours after the last lead's end, but at most
+  until the attempt is 36 hours old (three thresholds; decided by the lead
+  after round 3's review), so leads that keep coming and going without
+  touching it do not hide it. `group_idle` waits the same way.
+- **A claimed group slot whose task has been unheld for 12 hours is not
+  running.** Round 3's `group_idle` never found a group whose slot's job
+  died without the client ending the slot (decided by the lead).
+- **Only the unscoped lead lease holds filing back.** A scoped (topic)
+  lease leads one topic, not the project's queue. Reopen if topic leads
+  come to work a project's reviews.
 - **Blocked tasks are left out of `attempt_untouched`.** A blocked task
   waits on purpose. A parked experiment, for example, has an attempt and
   can wait for hours.
@@ -194,6 +227,11 @@ Verification is recorded under Verification below.
   just none.
 
 ## Verification
+
+Round 5 (the review of round 4's head, e364e82b, reproduced repeats and
+false pushes through the real `Service`). Each reproduced item has a test
+in `crates/autobahn-server/tests/stuck.rs`; the test names and the
+mutation results are in the section "Round 5 tests" below.
 
 Round 3 (the review of round 2 found 21 of 37 mutations surviving). There
 is no `cargo mutants` on the worker's machine, so a script applied 40

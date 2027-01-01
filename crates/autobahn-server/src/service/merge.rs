@@ -340,6 +340,21 @@ impl Service {
             .execute(&mut *tx)
             .await?;
 
+        // A detector silenced in the source stays silenced for its tasks in
+        // the target (docs/stuck-scan.md); the target's own silence, if it
+        // has one, is kept. The source's open findings are cleared by the
+        // next scan, and the target refiles the same shapes quietly.
+        sqlx::query(
+            "INSERT OR IGNORE INTO stuck_silences \
+             (project_id, detector, actor_id, reason, created_at) \
+             SELECT ?, detector, actor_id, reason, created_at FROM stuck_silences \
+             WHERE project_id = ?",
+        )
+        .bind(&dst.id)
+        .bind(&src.id)
+        .execute(&mut *tx)
+        .await?;
+
         let (journal_entries, journal_entries_deleted) =
             super::journal::merge_journal(&mut tx, &src.id, &dst.id).await?;
 

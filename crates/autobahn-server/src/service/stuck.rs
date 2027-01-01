@@ -12,33 +12,36 @@
 //! (stopping an inert session, relaunching) belongs to the client, which can
 //! see its own sessions.
 //!
-//! Detectors, each with a threshold in minutes ([`StuckConfig`]):
+//! Detectors, each with a threshold in minutes ([`StuckConfig`]). Whether a
+//! subject matches depends only on the subject, and its `since` comes from
+//! the subject alone; whether it may be filed now depends on leads, clients
+//! and time (`LeadGate`):
 //!
-//! - `demand_unserved` (default 120): `lead_demand` says `needed`, no lead
-//!   lease is held, and that has held for the threshold since the later of
-//!   the oldest reason and the last lead's end. It is filed only while a
-//!   capable client is alive; with none alive the no-lead alert
-//!   (`check_lead_alerts`) files it.
+//! - `demand_unserved` (default 120): `lead_demand` says `needed` and its
+//!   oldest reason is past the threshold (since: that reason's). Filed once
+//!   no lead lease has been held for the threshold, while a capable client
+//!   is alive; with none alive the no-lead alert (`check_lead_alerts`)
+//!   files it.
 //! - `ready_undemanded` (default 360): a ready task, not proposed, held by no
 //!   one, in no running group and not labelled `needs-owner`, dated as
 //!   `ready_aged` dates it, past the threshold, in a lead-enabled project.
-//!   It is filed only while the project's demand (without the client's
-//!   opt-ins) is empty and its lead lease is not held.
-//! - `attempt_untouched` (default 720): a task's newest attempt, with no
-//!   review, in no running group, on a task that is not done, canceled or
-//!   blocked and is held by no one, untouched since the job's own events,
-//!   past the threshold counted from the later of the attempt and the last
-//!   lead's end. It is filed only while the lead lease is not held.
+//!   Filed while the project's demand (without the client's opt-ins) is
+//!   empty and its lead lease is not held.
+//! - `attempt_untouched` (default 720): a task's newest attempt past the
+//!   threshold (since: its creation), with no review, in no running group,
+//!   on a task that is not done, canceled or blocked and is held by no one,
+//!   untouched past the job's own events. Filed once no lead lease has been
+//!   held for the threshold, or the attempt is three thresholds old.
 //! - `group_idle` (default 30): an `open` or `abandoning` attempt group with
-//!   no claimed slot whose last activity (its creation or update, a slot
+//!   no running slot whose last activity (its creation or update, a slot
 //!   claim, an event on its task) is past the threshold: the server's view
-//!   of the client's `needs_lead`.
+//!   of the client's `needs_lead`. Filed as `attempt_untouched` is.
 //!
-//! A detector that matches a subject but may not file it now (a lead holds
-//! the lease, other demand exists, no capable client is alive) keeps the
+//! A detector that matches a subject but may not file it now keeps the
 //! subject's open finding and raises none; a finding clears only when its
-//! subject no longer matches, its detector is silenced, or leads are turned
-//! off for the project.
+//! subject no longer matches, matches from a later since (then it is filed
+//! anew), its detector is silenced, or leads are turned off for the
+//! project.
 //!
 //! A detector can be silenced for one project (`stuck_silence`); a silenced
 //! detector is not run for it and its open findings are cleared.
@@ -52,6 +55,7 @@ use sqlx::SqliteConnection;
 
 use super::clients::{capable_client_alive, check_text, system_actor};
 use super::lead_demand::LeadDemandQuery;
+use super::leads::LeadStatus;
 use super::projects::{ProjectRef, refuse_held_project_write};
 use super::questions::NEEDS_OWNER_LABEL;
 use super::{EventScope, Service, new_id, push_visible};
@@ -88,6 +92,14 @@ const MAX_REASON_CHARS: usize = 500;
 const NAMED_IN_TEXT: usize = 10;
 
 const MINUTE_MS: i64 = 60_000;
+
+/// How long a claimed group slot's task must have been unheld before the
+/// slot counts as dead for `group_idle`: 12 hours.
+const DEAD_SLOT_MS: i64 = 12 * 60 * MINUTE_MS;
+
+/// How many thresholds a matching subject waits for leads at most; see
+/// [`LeadGate::may_raise`].
+const LEAD_WAIT_CAP: i64 = 3;
 
 /// The scan's thresholds, in minutes, by detector.
 #[derive(Debug, Clone)]
@@ -195,8 +207,9 @@ pub struct StuckFinding {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub seen_at: i64,
-    /// True when it was filed without a push: by the first scan, or as the
-    /// same stuck shape (detector, subject and since) seen again.
+    /// True when it was filed without a push: by its project's first scan,
+    /// or as the same stuck shape (detector, subject and since) seen again
+    /// that was pushed or quiet then.
     pub quiet: bool,
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
@@ -343,9 +356,6 @@ impl Service {
     pub async fn stuck_scan(&self, cfg: &StuckConfig) -> Result<StuckScan> {
         let started = self.clock.now();
         let mut scan = StuckScan::default();
-        let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM stuck_scans)")
-            .fetch_one(&self.pool)
-            .await?;
         let projects: Vec<ProjectRow> = sqlx::query_as(
             "SELECT id, customer_id, key, lead_enabled FROM projects \
              WHERE status = 'active' AND merged_into IS NULL ORDER BY key",
@@ -365,7 +375,7 @@ impl Service {
                 customer_id: row.customer_id,
                 key: row.key,
             };
-            match self.scan_project(cfg, &p, row.lead_enabled, first).await {
+            match self.scan_project(cfg, &p, row.lead_enabled).await {
                 Ok((raised, cleared)) => {
                     scan.raised += raised;
                     scan.cleared += cleared;
@@ -443,97 +453,78 @@ impl Service {
         cfg: &StuckConfig,
         p: &ProjectRef,
         lead_enabled: bool,
-        first: bool,
     ) -> Result<(i64, i64)> {
-        let silenced: BTreeSet<String> =
-            sqlx::query_scalar("SELECT detector FROM stuck_silences WHERE project_id = ?")
-                .bind(&p.id)
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .collect();
+        let silenced = silences(&self.pool, &p.id).await?;
         let on = |d: &str| !silenced.contains(d);
         let now = self.clock.now();
+        let gate = LeadGate::new(&self.lead_lease(&system_actor(), &p.key, None).await?);
         let mut found: Vec<Candidate> = Vec::new();
         if lead_enabled && (on("demand_unserved") || on("ready_undemanded")) {
-            self.lead_detectors(cfg, p, now, &on, &mut found).await?;
+            self.lead_detectors(cfg, p, now, &gate, &on, &mut found)
+                .await?;
         }
         if on("attempt_untouched") {
-            let lead = self.lead_lease(&system_actor(), &p.key, None).await?;
             let mut conn = self.pool.acquire().await?;
-            attempt_untouched(
-                &mut conn,
-                cfg,
-                p,
-                now,
-                lead.lease.is_none(),
-                lead.last_end.map(|e| e.at),
-                &mut found,
-            )
-            .await?;
+            attempt_untouched(&mut conn, cfg, p, now, &gate, &mut found).await?;
         }
         if on("group_idle") {
             let mut conn = self.pool.acquire().await?;
-            group_idle(&mut conn, cfg, p, now, &mut found).await?;
+            group_idle(&mut conn, cfg, p, now, &gate, &mut found).await?;
         }
 
         let mut tx = self.write_tx().await?;
-        let open: BTreeMap<(String, String), String> =
-            sqlx::query_as::<_, (String, String, String)>(
-                "SELECT detector, subject, id FROM stuck_findings \
+        // What the reads above saw may have changed before this
+        // transaction began: a silence set (stuck_silence clears at once, so
+        // a finding filed now would outlive it) or a lead started. Both are
+        // read again here, where no other writer can change them.
+        let silenced: BTreeSet<String> = silenced
+            .into_iter()
+            .chain(silences(&mut *tx, &p.id).await?)
+            .collect();
+        found.retain(|c| !silenced.contains(c.detector));
+        if lead_held(&mut tx, &p.id, now).await? {
+            for c in &mut found {
+                c.may_raise = false;
+            }
+        }
+        // A project's first scan files what matches quietly, whatever may
+        // be filed now.
+        let first: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM stuck_scanned_projects WHERE project_id = ?)",
+        )
+        .bind(&p.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let open: BTreeMap<(String, String), (String, i64)> =
+            sqlx::query_as::<_, (String, String, String, i64)>(
+                "SELECT detector, subject, id, since FROM stuck_findings \
                  WHERE project_id = ? AND cleared_at IS NULL",
             )
             .bind(&p.id)
             .fetch_all(&mut *tx)
             .await?
             .into_iter()
-            .map(|(d, s, id)| ((d, s), id))
+            .map(|(d, s, id, since)| ((d, s), (id, since)))
             .collect();
         let mut matched = BTreeSet::new();
         let mut seen_ids = Vec::new();
-        let mut raised: Vec<(String, bool, Candidate)> = Vec::new();
+        let mut fresh: Vec<Candidate> = Vec::new();
+        // Open findings whose subject now matches from a later since (the
+        // oldest demand reason went and the next is past the threshold too):
+        // the old shape is gone, so it clears, and the new one is filed.
+        let mut restarted: BTreeSet<(String, String)> = BTreeSet::new();
         for c in found {
             let key = (c.detector.to_string(), c.subject.clone());
             if !matched.insert(key.clone()) {
                 continue;
             }
             match open.get(&key) {
-                Some(id) => seen_ids.push(id.clone()),
-                None if c.may_raise => {
-                    let id = new_id();
-                    // The same stuck shape seen before, in any project (a
-                    // merge moves a task and keeps its id), is filed quietly.
-                    let again: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM stuck_findings WHERE detector = ? \
-                         AND subject = ? AND since = ? AND cleared_at IS NOT NULL)",
-                    )
-                    .bind(c.detector)
-                    .bind(&c.subject)
-                    .bind(c.since)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    let quiet = first || again;
-                    sqlx::query(
-                        "INSERT INTO stuck_findings (id, project_id, detector, subject, task_id, \
-                         group_id, text, since, found_at, seen_at, quiet) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    )
-                    .bind(&id)
-                    .bind(&p.id)
-                    .bind(c.detector)
-                    .bind(&c.subject)
-                    .bind(&c.task_id)
-                    .bind(&c.group_id)
-                    .bind(&c.text)
-                    .bind(c.since)
-                    .bind(now)
-                    .bind(now)
-                    .bind(quiet)
-                    .execute(&mut *tx)
-                    .await?;
-                    raised.push((id, quiet, c));
+                Some((id, since)) if c.since <= *since => seen_ids.push(id.clone()),
+                Some(_) => {
+                    restarted.insert(key);
+                    fresh.push(c);
                 }
-                None => {}
+                None => fresh.push(c),
             }
         }
         if !seen_ids.is_empty() {
@@ -546,10 +537,14 @@ impl Service {
             .execute(&mut *tx)
             .await?;
         }
-        let labels = self.finding_labels(&mut tx, &open).await?;
+        let ids: BTreeMap<(String, String), String> = open
+            .iter()
+            .map(|(k, (id, _))| (k.clone(), id.clone()))
+            .collect();
+        let labels = self.finding_labels(&mut tx, &ids).await?;
         let mut clears: Vec<Clearing> = Vec::new();
-        for (key, id) in &open {
-            if matched.contains(key) {
+        for (key, id) in &ids {
+            if matched.contains(key) && !restarted.contains(key) {
                 continue;
             }
             let reason = if silenced.contains(&key.0) {
@@ -563,6 +558,46 @@ impl Service {
             clears.push((id.clone(), key.0.clone(), label, reason));
         }
         let cleared = self.clear_findings(&mut tx, p, &clears).await?;
+        let mut raised: Vec<(String, bool, Candidate)> = Vec::new();
+        for c in fresh {
+            if !(c.may_raise || first) {
+                continue;
+            }
+            let id = new_id();
+            // The same stuck shape seen before, in any project (a merge
+            // moves a task and keeps its id), is filed quietly if it was
+            // pushed or quiet then. One whose push was never queued is not.
+            let again: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM stuck_findings WHERE detector = ? \
+                 AND subject = ? AND since = ? AND cleared_at IS NOT NULL \
+                 AND (notification_id IS NOT NULL OR quiet = 1))",
+            )
+            .bind(c.detector)
+            .bind(&c.subject)
+            .bind(c.since)
+            .fetch_one(&mut *tx)
+            .await?;
+            let quiet = first || again;
+            sqlx::query(
+                "INSERT INTO stuck_findings (id, project_id, detector, subject, task_id, \
+                 group_id, text, since, found_at, seen_at, quiet) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&p.id)
+            .bind(c.detector)
+            .bind(&c.subject)
+            .bind(&c.task_id)
+            .bind(&c.group_id)
+            .bind(&c.text)
+            .bind(c.since)
+            .bind(now)
+            .bind(now)
+            .bind(quiet)
+            .execute(&mut *tx)
+            .await?;
+            raised.push((id, quiet, c));
+        }
         if !raised.is_empty() {
             let refs: Vec<&str> = raised.iter().map(|(_, _, c)| c.label.as_str()).collect();
             let text = match raised.as_slice() {
@@ -600,6 +635,15 @@ impl Service {
             )
             .await?;
         }
+        if first {
+            sqlx::query(
+                "INSERT OR IGNORE INTO stuck_scanned_projects (project_id, first_at) VALUES (?, ?)",
+            )
+            .bind(&p.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok((raised.len() as i64, cleared))
     }
@@ -633,6 +677,7 @@ impl Service {
         cfg: &StuckConfig,
         p: &ProjectRef,
         now: i64,
+        gate: &LeadGate,
         on: &impl Fn(&str) -> bool,
         found: &mut Vec<Candidate>,
     ) -> Result<()> {
@@ -640,48 +685,43 @@ impl Service {
         let demand = self
             .lead_demand(&sys, &p.key, &LeadDemandQuery::default())
             .await?;
-        let lead_free = demand.lead_lease.is_none();
-        let last_end = demand.last_end.as_ref().map(|e| e.at);
-        if on("demand_unserved") && demand.needed && lead_free {
-            let since = demand
-                .oldest_since
-                .into_iter()
-                .chain(last_end)
-                .max()
-                .unwrap_or(now);
-            if now - since >= cfg.ms("demand_unserved") {
-                let mut conn = self.pool.acquire().await?;
-                let alive = capable_client_alive(&mut conn, p, now).await?;
-                drop(conn);
-                let first = &demand.reasons[0];
-                let end = match &demand.last_end {
-                    Some(e) => format!("the last lead {} at {}", e.kind, ts::fmt(e.at)),
-                    None => "no lead has run".to_string(),
-                };
-                found.push(Candidate {
-                    detector: "demand_unserved",
-                    subject: p.id.clone(),
-                    task_id: None,
-                    label: p.key.clone(),
-                    group_id: None,
-                    text: format!(
-                        "{} needs a lead ({} reason(s), first {} {} since {}) and none has \
-                         run since {} ({} at filing) while a capable client is alive; {end}",
-                        p.key,
-                        demand.reasons.len(),
-                        first.kind,
-                        first.task,
-                        ts::fmt(first.since),
-                        ts::fmt(since),
-                        ago(now - since),
-                    ),
-                    since,
-                    may_raise: alive,
-                });
-            }
+        let thr = cfg.ms("demand_unserved");
+        if let (true, true, Some(since)) =
+            (on("demand_unserved"), demand.needed, demand.oldest_since)
+            && now - since >= thr
+        {
+            let mut conn = self.pool.acquire().await?;
+            let alive = capable_client_alive(&mut conn, p, now).await?;
+            drop(conn);
+            let first = &demand.reasons[0];
+            let end = match gate.last_end {
+                Some(at) => format!("the last lead ended at {}", ts::fmt(at)),
+                None => "no lead has run".to_string(),
+            };
+            found.push(Candidate {
+                detector: "demand_unserved",
+                subject: p.id.clone(),
+                task_id: None,
+                label: p.key.clone(),
+                group_id: None,
+                text: format!(
+                    "{} has needed a lead since {} ({} at filing; {} reason(s), first {} {}) \
+                     and no lead has served it while a capable client is alive; {end}",
+                    p.key,
+                    ts::fmt(since),
+                    ago(now - since),
+                    demand.reasons.len(),
+                    first.kind,
+                    first.task,
+                ),
+                since,
+                // Filed once no lead has run for the threshold: a lead that
+                // keeps ending and starting again is serving the demand.
+                may_raise: alive && gate.free_for(now, thr),
+            });
         }
         if on("ready_undemanded") {
-            let may_raise = lead_free && demand.reasons.is_empty();
+            let may_raise = !gate.held && demand.reasons.is_empty();
             let age = cfg.ms("ready_undemanded");
             // Dated as ready_aged dates a task (lead_demand.rs, AB-4157).
             let sql = format!(
@@ -798,13 +838,16 @@ impl Service {
     }
 
     async fn try_notify_findings(&self, p: &ProjectRef) -> Result<()> {
+        // One transaction: a push is queued only with the mark that says
+        // which findings it carries, so a failed mark cannot push again.
+        let mut tx = self.write_tx().await?;
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT id, detector, text FROM stuck_findings WHERE project_id = ? \
              AND cleared_at IS NULL AND notification_id IS NULL AND quiet = 0 \
              ORDER BY found_at, id",
         )
         .bind(&p.id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let text = match rows.as_slice() {
             [] => return Ok(()),
@@ -817,7 +860,7 @@ impl Service {
             ),
         };
         let n = self
-            .queue_lead_alert_linked(&p.key, None, &text, STUCK_PUSH_URL)
+            .queue_lead_alert_in(&mut tx, &p.key, None, &text, STUCK_PUSH_URL)
             .await?;
         let ids: Vec<&String> = rows.iter().map(|r| &r.0).collect();
         sqlx::query(
@@ -826,8 +869,9 @@ impl Service {
         )
         .bind(&n)
         .bind(serde_json::to_string(&ids).expect("ids serialize"))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1098,27 +1142,31 @@ fn is_lead(detector: &str) -> bool {
     matches!(detector, "demand_unserved" | "ready_undemanded")
 }
 
-/// `attempt_untouched`. `may_raise` is false while the lead lease is held;
-/// `last_end` is when the last lead session ended, if one has.
+/// `attempt_untouched`.
 ///
-/// The job's own events are those its actor records from the attempt up to
-/// and including its `task_released`. After that release any actor's event
-/// is a touch, so a lead that shares the job's token is seen; with no such
-/// release (the lease ran out) only another actor's event is. An event with
-/// no actor (the lease sweep, the scan) is never a touch.
+/// The job's own events are those its actor records from its last
+/// `task_claimed` before the attempt up to and including its first
+/// `task_released` after that claim, whichever side of the attempt the
+/// release falls on (a supervisor releases before it records the attempt).
+/// Every later event with an actor is a touch, so a lead that shares the
+/// job's token is seen; with no such release (the lease ran out) only
+/// another actor's event after the attempt is. An event with no actor (the
+/// lease sweep, the scan) is never a touch. An attempt with no
+/// `attempt_recorded` event is placed after the task's last event at or
+/// before its creation.
 async fn attempt_untouched(
     conn: &mut SqliteConnection,
     cfg: &StuckConfig,
     p: &ProjectRef,
     now: i64,
-    may_raise: bool,
-    last_end: Option<i64>,
+    gate: &LeadGate,
     found: &mut Vec<Candidate>,
 ) -> Result<()> {
+    let thr = cfg.ms("attempt_untouched");
     let sql = format!(
         "SELECT tid, task, aid, outcome, since FROM \
          (SELECT t.id AS tid, p.key || '-' || t.number AS task, a.id AS aid, a.outcome, \
-             MAX(a.created_at, ?4) AS since, a.actor_id AS aactor, \
+             a.created_at AS since, a.actor_id AS aactor, \
              COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
                  AND r.kind = 'attempt_recorded' \
                  AND json_extract(r.data, '$.attempt_id') = a.id), \
@@ -1137,16 +1185,17 @@ async fn attempt_untouched(
              AND e.actor_id IS NOT NULL \
              AND (e.actor_id != x.aactor OR e.id > COALESCE( \
                  (SELECT MIN(rl.id) FROM events rl WHERE rl.task_id = x.tid \
-                     AND rl.id > x.rec AND rl.kind = 'task_released' \
-                     AND rl.actor_id = x.aactor), \
+                     AND rl.kind = 'task_released' AND rl.actor_id = x.aactor \
+                     AND rl.id > COALESCE((SELECT MAX(c.id) FROM events c \
+                         WHERE c.task_id = x.tid AND c.kind = 'task_claimed' \
+                         AND c.actor_id = x.aactor AND c.id <= x.rec), 0)), \
                  9223372036854775807))) \
          ORDER BY since"
     );
     let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&p.id)
         .bind(now)
-        .bind(cfg.ms("attempt_untouched"))
-        .bind(last_end.unwrap_or(0))
+        .bind(thr)
         .fetch_all(conn)
         .await?;
     for (id, task, attempt, outcome, since) in rows {
@@ -1158,44 +1207,52 @@ async fn attempt_untouched(
             group_id: None,
             text: format!(
                 "{task}'s newest attempt {attempt} ({outcome}) has had no review and no \
-                 touch since {} ({} at filing), counted from the later of the attempt and \
-                 the last lead's end; no one holds the task",
+                 touch since {} ({} at filing); no one holds the task",
                 ts::fmt(since),
                 ago(now - since)
             ),
             since,
-            may_raise,
+            may_raise: gate.may_raise(now, since, thr),
         });
     }
     Ok(())
 }
 
-/// `group_idle`.
+/// `group_idle`. A claimed slot counts as a running job until its task has
+/// been unheld for [`DEAD_SLOT_MS`]: past that its job is gone and the
+/// slot was never ended.
 async fn group_idle(
     conn: &mut SqliteConnection,
     cfg: &StuckConfig,
     p: &ProjectRef,
     now: i64,
+    gate: &LeadGate,
     found: &mut Vec<Candidate>,
 ) -> Result<()> {
+    let thr = cfg.ms("group_idle");
     let sql = format!(
         "SELECT gid, tid, task, state, at FROM \
          (SELECT g.id AS gid, t.id AS tid, p.key || '-' || t.number AS task, g.state, \
              MAX(g.created_at, g.updated_at, \
                  COALESCE((SELECT MAX(j.claimed_at) FROM group_jobs j \
                      WHERE j.group_id = g.id), 0), \
-                 COALESCE((SELECT MAX(e.at) FROM events e WHERE e.task_id = t.id), 0)) AS at \
+                 COALESCE((SELECT MAX(e.at) FROM events e WHERE e.task_id = t.id), 0)) AS at, \
+             MAX(COALESCE(t.lease_expires_at, 0), \
+                 COALESCE((SELECT MAX(e.at) FROM events e WHERE e.task_id = t.id), 0)) \
+                 AS unheld_since \
          FROM attempt_groups g JOIN tasks t ON t.id = g.task_id \
          JOIN projects p ON p.id = t.project_id \
-         WHERE t.project_id = ?1 AND g.state IN ('open', 'abandoning') AND {UNHELD} \
-         AND NOT EXISTS (SELECT 1 FROM group_jobs j WHERE j.group_id = g.id \
-             AND j.state = 'claimed')) \
-         WHERE at + ?3 <= ?2 ORDER BY at"
+         WHERE t.project_id = ?1 AND g.state IN ('open', 'abandoning') AND {UNHELD}) \
+         WHERE at + ?3 <= ?2 \
+         AND (unheld_since + ?4 <= ?2 OR NOT EXISTS (SELECT 1 FROM group_jobs j \
+             WHERE j.group_id = gid AND j.state = 'claimed')) \
+         ORDER BY at"
     );
     let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&p.id)
         .bind(now)
-        .bind(cfg.ms("group_idle"))
+        .bind(thr)
+        .bind(DEAD_SLOT_MS)
         .fetch_all(conn)
         .await?;
     for (gid, tid, task, state, at) in rows {
@@ -1213,10 +1270,75 @@ async fn group_idle(
                 ago(now - at)
             ),
             since: at,
-            may_raise: true,
+            may_raise: gate.may_raise(now, at, thr),
         });
     }
     Ok(())
+}
+
+/// The detectors silenced for the project `project_id`.
+async fn silences<'c, E>(conn: E, project_id: &str) -> Result<BTreeSet<String>>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
+    Ok(
+        sqlx::query_scalar("SELECT detector FROM stuck_silences WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Whether the project's unscoped lead lease is held now. A scoped (topic)
+/// lead lease holds nothing back: it leads one topic, not the project.
+async fn lead_held(conn: &mut SqliteConnection, project_id: &str, now: i64) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM lead_leases WHERE project_id = ? AND scope = '' \
+         AND actor_id IS NOT NULL AND expires_at > ?)",
+    )
+    .bind(project_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// What the project's unscoped lead lease says about filing now.
+struct LeadGate {
+    /// A lead holds the lease (or its launch reservation).
+    held: bool,
+    /// When the last lead session ended: its release, its recorded expiry,
+    /// or the expiry of a lease the sweep has not cleared yet.
+    last_end: Option<i64>,
+}
+
+impl LeadGate {
+    fn new(s: &LeadStatus) -> Self {
+        Self {
+            held: s.lease.is_some(),
+            last_end: s
+                .last_end
+                .as_ref()
+                .map(|e| e.at)
+                .into_iter()
+                .chain(s.expired_lease.as_ref().map(|l| l.expires_at))
+                .max(),
+        }
+    }
+
+    /// No lead holds the lease, and none has for `thr` ms.
+    fn free_for(&self, now: i64, thr: i64) -> bool {
+        !self.held && self.last_end.is_none_or(|e| now - e >= thr)
+    }
+
+    /// Whether a subject matching since `since` may be filed now: no lead
+    /// holds the lease, and none has for `thr` ms or the subject has
+    /// matched for [`LEAD_WAIT_CAP`] times `thr` (leads that keep coming
+    /// and going without touching it do not hide it for good).
+    fn may_raise(&self, now: i64, since: i64, thr: i64) -> bool {
+        self.free_for(now, thr) || (!self.held && now - since >= LEAD_WAIT_CAP * thr)
+    }
 }
 
 #[cfg(test)]

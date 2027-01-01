@@ -8,9 +8,10 @@
 -- shape began, as near as the tables say; found_at when the scan first saw
 -- it, seen_at the last scan that still saw it. notification_id is the
 -- lead_alert notification that pushed it, once one is queued. quiet is 1
--- for a finding filed without a push: one filed by the first scan, or one
--- whose (detector, subject) was cleared before with the same since (the
--- same stuck shape seen again, as after a project merge).
+-- for a finding filed without a push: one filed by the project's first
+-- scan, or one whose (detector, subject) was cleared before with the same
+-- since and was pushed or quiet then (the same stuck shape seen again, as
+-- after a project merge).
 CREATE TABLE stuck_findings (
     id               TEXT PRIMARY KEY,
     project_id       TEXT NOT NULL REFERENCES projects(id),
@@ -58,6 +59,14 @@ CREATE TABLE stuck_scans (
     failed       INTEGER NOT NULL DEFAULT 0
 );
 
--- Rollback without restoring a backup: stop autobahn-server, drop the three
+-- The projects a scan has finished once. A project's first scan files what
+-- it finds quietly, so turning the scan on (or a project failing its first
+-- scans) does not push a backlog of old shapes.
+CREATE TABLE stuck_scanned_projects (
+    project_id  TEXT PRIMARY KEY REFERENCES projects(id),
+    first_at    INTEGER NOT NULL
+);
+
+-- Rollback without restoring a backup: stop autobahn-server, drop the four
 -- tables, delete this migration's row from _sqlx_migrations (version 36),
 -- then start the previous version. The statements are in CHANGELOG.md.

@@ -249,8 +249,8 @@ enum Cmd {
         )]
         stuck_scan_minutes: u32,
         /// A stuck detector's threshold in minutes, as DETECTOR=MINUTES
-        /// (demand_unserved 60, ready_undemanded 360, attempt_untouched 180,
-        /// group_idle 30 by default). Repeat for several.
+        /// (demand_unserved 120, ready_undemanded 360, attempt_untouched
+        /// 720, group_idle 30 by default). Repeat for several.
         #[arg(
             long = "stuck-threshold",
             env = "AUTOBAHN_STUCK_THRESHOLDS",

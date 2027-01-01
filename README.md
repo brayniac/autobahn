@@ -1397,6 +1397,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/memories/context?surface=&task=&project=&repo=&max_bytes=&max_items=` | The shared memories to deliver for a task (`surface` `pickup` or `dispatch`) or a checkout (`sync`, with `project` or `repo`) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
+| `GET /api/stuck?project=&include_cleared=` | The stuck-state scan's last run, open findings and silences (`docs/stuck-scan.md`) |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `GET /api/projects/{KEY}/journal` | The project's `repo`, the repository and commit of its last journal sync, and each stored entry's path and sha256 |
 | `POST /api/projects/{KEY}/journal` | Replace the project's journal entries (`autobahn-client journal-sync` calls this; refused for a held actor; body up to 48 MiB) |
