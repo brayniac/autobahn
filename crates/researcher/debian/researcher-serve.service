@@ -15,6 +15,10 @@ WorkingDirectory=/var/lib/researcher
 # LISTEN=<address>:<port>. Not shipped by the package. The leading - lets the
 # check below report a missing file.
 EnvironmentFile=-/etc/researcher/serve.env
+# RESEARCHER_MIRROR, the mirror root, for GET /api/v1/papers/<id>/text, which
+# fetches and extracts one paper's PDF into it on demand. The file
+# researcher-mirror.service reads; without it that route answers 503.
+EnvironmentFile=-/etc/researcher/mirror.env
 # There is no default address: without LISTEN the start fails here. $$ is a
 # literal $ for the shell.
 ExecStartPre=/bin/sh -c 'test -n "$$LISTEN" || { echo "researcher-serve: LISTEN is not set; put LISTEN=<address>:<port> in /etc/researcher/serve.env" >&2; exit 1; }'
@@ -29,7 +33,9 @@ ProtectSystem=strict
 # socket, and creates that socket (researcher.db.write.sock) and its lock
 # beside the database.
 # SQLite also writes researcher.db-wal and -shm there, even for a reader.
-ReadWritePaths=/var/lib/researcher
+# The text route writes one PDF and its text under the mirror root; the
+# leading - skips a missing /srv/arxiv, and another root needs a drop-in.
+ReadWritePaths=/var/lib/researcher -/srv/arxiv
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

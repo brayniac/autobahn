@@ -21,6 +21,7 @@ use crate::model::{
     NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, SelectionAck, Task, TaskState,
     Workstream, WorkstreamState,
 };
+use crate::papers::{GetPaperArgs, PaperHits, PaperText, SearchPapersArgs};
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
@@ -36,6 +37,7 @@ use crate::service::{
     NewMemory, NewSelection, NewTask, NewWorkstream, Service, TaskFilter, TaskPatch,
     WorkstreamPatch,
 };
+use crate::web::research_client::ResearchClient;
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
 
@@ -60,6 +62,9 @@ Tasks are referenced as KEY-N, e.g. WEB-12. Priority: 0 urgent, 1 high, 2 normal
 #[derive(Clone)]
 pub struct Mcp {
     svc: Service,
+    /// The paper corpus `search_papers` and `get_paper` proxy, from
+    /// `serve --researcher-url`; `None` when it is not set.
+    research: Option<ResearchClient>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -67,8 +72,16 @@ impl Mcp {
     pub fn new(svc: Service) -> Self {
         Self {
             svc,
+            research: None,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// The same server with `search_papers` and `get_paper` answered from
+    /// `research`.
+    pub fn with_research(mut self, research: Option<ResearchClient>) -> Self {
+        self.research = research;
+        self
     }
 }
 
@@ -1769,6 +1782,34 @@ impl Mcp {
                 )
                 .await,
         )
+    }
+
+    #[tool(
+        description = "Search the arXiv corpus of the researcher (titles and abstracts of the papers it harvests) for papers on a topic, mid-task. query is free text: common English words are dropped and each hit has every remaining word (matched all), or, when no paper has them all, any of them (matched any). Ranked best first by BM25, title weighted above abstract. k is 1 to 25 (default 10); category (an arXiv category such as cs.DC, primary or cross-listed) and since (YYYY-MM-DD of first submission) filter. Each hit has id, title, snippet (abstract text around the matches, each between **), categories (primary first), submitted (RFC 3339) and link (the arxiv.org abstract page). Read a hit's full text with get_paper. Errors start with a code: not_configured (this server has no corpus), researcher_unavailable, researcher_timeout, busy, bad_request."
+    )]
+    async fn search_papers(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<SearchPapersArgs>,
+    ) -> Out<PaperHits> {
+        actor(&parts)?;
+        crate::papers::search(self.research.as_ref(), &p)
+            .await
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Read a paper's full text, extracted from its PDF, from the researcher's arXiv corpus. The first request for a paper fetches and extracts its PDF, which can take a minute; later ones are quick. id is an arXiv id (2612.00001 or cs/0701001; an arXiv: prefix and a vN suffix are accepted, and the text is of the newest version). The text comes in parts of at most max_chars characters (default 20000, at most 50000) from offset (default 0), with a [page N/M] line before each page; while next_offset is present, call again with offset next_offset for the next part, and read only as far as you need. Returns id, version, link, status (ok, or empty for a PDF with little text layer), pages, total_chars, offset, text and next_offset. Errors start with a code: not_found (not in the corpus), not_in_bucket (no PDF to fetch), extraction_failed, too_large, bucket_error, busy (another paper is being fetched; retry shortly), no_mirror, no_extractor, read_only, text_missing, not_configured, researcher_unavailable, researcher_timeout."
+    )]
+    async fn get_paper(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<GetPaperArgs>,
+    ) -> Out<PaperText> {
+        actor(&parts)?;
+        crate::papers::get(self.research.as_ref(), &p)
+            .await
+            .map(Json)
     }
 
     #[tool(

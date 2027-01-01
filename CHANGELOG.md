@@ -7,6 +7,34 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: two MCP tools read the researcher's arXiv corpus
+  mid-task (AB-5856). `search_papers` searches titles and abstracts and
+  returns ranked hits with id, title, abstract snippet, categories,
+  submission time and arxiv.org link (`k` up to 25, `category`, `since`).
+  `get_paper` returns a paper's text in parts of at most 50,000
+  characters, with `next_offset` for the next part; the researcher fetches
+  and extracts the PDF the first time. Both use the researcher of
+  `--researcher-url`, which needs researcher 0.9.11 with `--mirror` for
+  full text. A failure is a tool error that starts with a code naming the
+  cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
+  `researcher_unavailable` or `not_configured`.
+- researcher: `serve` searches titles and abstracts and returns a paper's
+  full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
+  matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
+  hit's id, title, a snippet of the abstract with the matches marked
+  `**`, its categories, its submission time and its arxiv.org link.
+  `k`, `category`, `since` and `until` filter the results, and FTS5
+  syntax in `q` is treated as words. `GET /api/v1/papers/<id>/text`
+  returns the paper's text page by page. The first time a paper is asked
+  for, `serve` mirrors that one PDF into `serve --mirror` (or
+  `RESEARCHER_MIRROR`, which `researcher-serve.service` now reads from
+  `/etc/researcher/mirror.env`), extracts it with pdftotext and records it
+  in `pdfs` and `texts`. It does this one paper at a time and never in
+  bulk. A missing object is `404 not_in_bucket` and a failed extraction
+  is `422 extraction_failed`. Schema 13: the migration builds the index
+  under the write lock, which took 550 s for a 777 MB index on a
+  synthetic corpus of 1.09M papers, so migrate with the timers stopped
+  (crate README). researcher goes to 0.9.11.
 - Skills (au 0.4.31): a task that comes from research starts from the
   research (AB-5855). The `autobahn` skill's "A task that comes from
   research": when the body or a linked doc cites a `research/<ref>-<slug>`

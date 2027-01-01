@@ -52,7 +52,9 @@ pub struct Config {
     /// `metrics_exclude_projects`.
     pub ui_exclude_projects: Vec<String>,
     /// Optional base URL of a `researcher serve` instance. When `Some`,
-    /// `/research*` routes are mounted and the `Research` nav tab is shown.
+    /// `/research*` routes are mounted, the `Research` nav tab is shown,
+    /// and the `search_papers` and `get_paper` MCP tools proxy its paper
+    /// corpus.
     pub researcher_url: Option<String>,
     /// Web sign-in, from `serve --config` (AB-3948). When `Some`, the
     /// sign-in routes are mounted and a session cookie authenticates
@@ -65,8 +67,14 @@ pub fn router(svc: Service, config: Config) -> Router {
     hosts.extend(config.allowed_hosts);
     let metrics_hosts = hosts.clone();
     let mcp_svc = svc.clone();
+    // search_papers and get_paper proxy the same researcher as /research.
+    let research = config.researcher_url.as_deref().and_then(|u| {
+        crate::web::research_client::ResearchClient::new(u)
+            .inspect_err(|e| tracing::error!(error = %e, "paper corpus tools disabled"))
+            .ok()
+    });
     let mcp = StreamableHttpService::new(
-        move || Ok(Mcp::new(mcp_svc.clone())),
+        move || Ok(Mcp::new(mcp_svc.clone()).with_research(research.clone())),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
     );
