@@ -1078,8 +1078,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // Registered after the budget is read, so the summary it carries
         // is this round's readings and reads nothing more (AB-5349).
         let projects = self.registered_projects(cfg);
-        let (report, notes) =
-            accounts::report(cfg, &self.budget, &standings, &projects, now).await;
+        let (report, notes) = accounts::report(cfg, &self.budget, &standings, &projects, now).await;
         if notes != self.budget_notes {
             // Once per change, not every round.
             for n in &notes {

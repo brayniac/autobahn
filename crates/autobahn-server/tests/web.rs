@@ -6694,7 +6694,11 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
                         "resets_at",
                         t(now - 5 * LEAD_MIN).into(),
                     ),
-                    with(sub("zero-share", "over_spent", now), "automatic_share", 0.0.into()),
+                    with(
+                        sub("zero-share", "over_spent", now),
+                        "automatic_share",
+                        0.0.into(),
+                    ),
                     with(sub("expired-old", "under", t0), "unread", "expired".into()),
                 ]),
             ),
@@ -6748,7 +6752,10 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
     assert_eq!(reset["stale"], true);
     assert_eq!(reset["stale_reason"], "the window reset since the reading");
     let zero = &mac["subscriptions"][3];
-    assert_eq!((&zero["badge"], &zero["reason"]), (&"paused".into(), &"share is 0".into()));
+    assert_eq!(
+        (&zero["badge"], &zero["reason"]),
+        (&"paused".into(), &"share is 0".into())
+    );
     let expired = &mac["subscriptions"][4];
     assert_eq!(
         expired["stale_reason"],
@@ -6763,7 +6770,10 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
         .execute(w.svc.pool())
         .await
         .unwrap();
-    let mut r = reg("mac-studio", serde_json::json!([sub("team-max", "under", now)]));
+    let mut r = reg(
+        "mac-studio",
+        serde_json::json!([sub("team-max", "under", now)]),
+    );
     r.budget.as_mut().unwrap().left_out = Some(autobahn_types::budget::LeftOut {
         subscriptions: 2,
         routes: 3,

@@ -1330,7 +1330,12 @@ async fn a_job_worker_token_and_a_held_actor_do_not_get_the_budget() {
         .unwrap();
     let list = w.svc.list_clients(&held, "WEB").await.unwrap();
     assert_eq!(list[0].budget, None);
-    assert!(serde_json::to_value(&list[0]).unwrap().get("budget").is_none());
+    assert!(
+        serde_json::to_value(&list[0])
+            .unwrap()
+            .get("budget")
+            .is_none()
+    );
     // alice herself still does.
     let list = w.svc.list_clients(&w.alice, "WEB").await.unwrap();
     assert_eq!(list[0].budget, Some(budget_report()));

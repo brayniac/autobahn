@@ -2372,7 +2372,9 @@ fn account_row(
     } else if resets.is_some_and(|t| t <= now) {
         Some(why("the window reset since the reading".to_string()))
     } else if read.is_some_and(|t| now - t > READING_STALE_MINUTES * MINUTE_MS) {
-        Some(why(format!("reading older than {READING_STALE_MINUTES} min")))
+        Some(why(format!(
+            "reading older than {READING_STALE_MINUTES} min"
+        )))
     } else {
         None
     };

@@ -3161,7 +3161,10 @@ async fn a_project_turned_off_here_is_not_in_the_budget_routes() {
     let regs = w.server.registrations.lock().unwrap().clone();
     let r = regs.last().unwrap();
     assert_eq!(r.lead_projects, ["AB"]);
-    assert_eq!(r.budget.as_ref().unwrap().subscriptions[0].lead_projects, ["AB"]);
+    assert_eq!(
+        r.budget.as_ref().unwrap().subscriptions[0].lead_projects,
+        ["AB"]
+    );
 }
 
 /// The budget notice's message carries the live percentage, which moves
