@@ -177,6 +177,7 @@ undo: back up the database first. Below, SOURCE is
 | `lead_leases` | OLD's rows are deleted: a merged project has no leads, and NEW keeps its own lease and last release per scope. See "Lead leases". |
 | `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
 | `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
+| `stuck_silences` | OLD's are copied to NEW, which keeps its own for a detector both silence. A silence covers the whole project, so a detector silenced in OLD is off for NEW's own tasks from then on. OLD's `stuck_findings` stay with it and are cleared by the next scan. See `docs/stuck-scan.md`. |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
@@ -187,8 +188,9 @@ docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal ent
 `memories_fts` and `attempt_memories` to memories (and attempts) by id. They
 follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `lead_leases`, `memories`,
-`workstreams`, `journal_syncs`, `journal_entries` and `project_key_aliases`
-are the only tables with a `project_id`.
+`workstreams`, `journal_syncs`, `journal_entries`, `project_key_aliases`,
+`notifications`, `lead_alerts`, `stuck_findings`, `stuck_silences` and
+`stuck_scanned_projects` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -2361,8 +2363,8 @@ question is never recorded without one. Kinds: `owner_question` (every
 question, the client's "keeps dying" question included, which is an
 ordinary owner question with `applied_by: "client"`) and `lead_alert`
 (`Service::queue_lead_alert`, for the server's own alerts such as AB-2531's
-no-capable-client alert). An `ask_owner` that returns an open question
-instead of asking again queues nothing.
+no-capable-client alert and the stuck scan's findings). An `ask_owner` that
+returns an open question instead of asking again queues nothing.
 
 Coalescing. A new `owner_question` notification is due 2 minutes after its
 first question (`COALESCE_MS`). A question asked on the same project while
@@ -2407,10 +2409,11 @@ can hold questions on several tasks of the project. `url` points at the
 question's card when the notification holds one question and at `/inbox`
 otherwise. A question's context and its options' details are never sent. A
 `lead_alert` carries `alert` (the text) instead of `questions`, `url`
-`/inbox`, and `task` and `title` when the alert names a task. `minimal`
-sends only `kind`, `project`, `task` and `url`. The row stores the full
-payload with paths; `--public-url` and `--notify-payload` apply when it is
-delivered.
+`/inbox` (`/activity` for the stuck scan's pushes, whose findings are
+listed there; `docs/stuck-scan.md`), and `task` and `title` when the alert names
+a task. `minimal` sends only `kind`, `project`, `task` and `url`. The row stores
+the full payload with paths; `--public-url` and `--notify-payload` apply when it
+is delivered.
 
 Retries and states. A row is `pending` until delivered. A failed attempt is
 retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
@@ -17853,6 +17856,7 @@ a copy of a live database rather than the live file.
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+| `stuck_findings`, `stuck_silence` | The server's stuck-state scan: the last scan, open findings and silenced detectors; silence a detector for a project. See `docs/stuck-scan.md`. |
 | `search_papers` | Full-text search of the researcher's arXiv corpus (titles and abstracts): ranked hits with id, title, abstract snippet, categories, submission time and arxiv.org link. `k` 1 to 25 (default 10), `category`, `since`. See "Paper corpus tools". |
 | `get_paper` | A paper's extracted text from the researcher, mirrored and extracted on first demand, in parts of at most 50,000 characters (`max_chars`, default 20,000) from `offset`, with `next_offset` for the next part. See "Paper corpus tools". |
 
