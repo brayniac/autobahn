@@ -391,7 +391,29 @@ impl Server {
         portal: Option<Portal>,
         text: Option<FullText>,
     ) -> Result<Self> {
-        Self::start_with_limits(db_path, addr, portal, text, RequestLimits::default())
+        Self::start_with_token(db_path, addr, portal, text, None)
+    }
+
+    /// As [`Server::start_full`], and with `api_token`, every `/api/v1/*`
+    /// route but `/api/v1/health` answers `401 unauthorized` unless the
+    /// request carries `Authorization: Bearer <api_token>`. Without it the
+    /// API is open to anyone who can reach `addr`. `/stream` and the HTML
+    /// pages are not covered.
+    pub fn start_with_token(
+        db_path: &Path,
+        addr: &str,
+        portal: Option<Portal>,
+        text: Option<FullText>,
+        api_token: Option<String>,
+    ) -> Result<Self> {
+        Self::start_with_limits(
+            db_path,
+            addr,
+            portal,
+            text,
+            api_token,
+            RequestLimits::default(),
+        )
     }
 
     fn start_with_limits(
@@ -399,6 +421,7 @@ impl Server {
         addr: &str,
         portal: Option<Portal>,
         text: Option<FullText>,
+        api_token: Option<String>,
         limits: RequestLimits,
     ) -> Result<Self> {
         // Fail at start, not on the first request, if the database is unusable.
@@ -409,6 +432,7 @@ impl Server {
         );
         let portal = Arc::new(portal);
         let text = Arc::new(text);
+        let api_token = Arc::new(api_token);
         let slots = Arc::new(HeavySlots::new(limits.heavy_limit));
         let mut threads = Vec::new();
         for _ in 0..SERVE_THREADS {
@@ -416,6 +440,7 @@ impl Server {
             let http = Arc::clone(&http);
             let portal = Arc::clone(&portal);
             let text = Arc::clone(&text);
+            let api_token = Arc::clone(&api_token);
             let slots = Arc::clone(&slots);
             threads.push(std::thread::spawn(move || {
                 for request in http.incoming_requests() {
@@ -430,6 +455,7 @@ impl Server {
                             &mut db,
                             portal.as_ref().as_ref(),
                             text.as_ref().as_ref(),
+                            api_token.as_deref(),
                             &slots,
                             limits,
                             request,
@@ -526,6 +552,11 @@ fn send_json(
             .expect("numeric Retry-After header is valid");
         http_resp = http_resp.with_header(retry);
     }
+    if resp.status == 401 {
+        let auth = tiny_http::Header::from_bytes(&b"WWW-Authenticate"[..], &b"Bearer"[..])
+            .expect("static header is valid");
+        http_resp = http_resp.with_header(auth);
+    }
     request.respond(http_resp)
 }
 
@@ -559,6 +590,7 @@ fn respond(
     db: &mut Db,
     portal: Option<&Portal>,
     text_cfg: Option<&FullText>,
+    api_token: Option<&str>,
     slots: &HeavySlots,
     limits: RequestLimits,
     request: tiny_http::Request,
@@ -610,7 +642,14 @@ fn respond(
         tiny_http::Response::from_string(msg + "\n").with_status_code(code)
     };
     let is_api = portal.is_some() && api::is_api_v1_path(path);
-    let result = if *request.method() != tiny_http::Method::Get {
+    // Checked before the method, so a request without the token learns
+    // nothing about the routes but health.
+    let result = if is_api
+        && path != "/api/v1/health"
+        && api_token.is_some_and(|t| !bearer_matches(&request, t))
+    {
+        send_json(request, &url, started, api::unauthorized())
+    } else if *request.method() != tiny_http::Method::Get {
         if is_api {
             send_json(request, &url, started, api::method_not_allowed())
         } else {
@@ -727,6 +766,25 @@ fn respond(
     if let Err(e) = result {
         warn!("GET {url}: writing the response: {e}");
     }
+}
+
+/// Whether `request` carries `Authorization: Bearer <token>`. The compare
+/// takes the same time wherever the tokens first differ.
+fn bearer_matches(request: &tiny_http::Request, token: &str) -> bool {
+    let Some(given) = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| {
+            let v = h.value.as_str();
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        })
+    else {
+        return false;
+    };
+    let (a, b) = (given.as_bytes(), token.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Apply one page in one transaction: each paper replaces the stored row
@@ -1232,7 +1290,8 @@ mod tests {
             ..RequestLimits::default()
         };
         let server =
-            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, limits).unwrap();
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, None, limits)
+                .unwrap();
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1293,6 +1352,7 @@ mod tests {
                 post_from: None,
                 autobahn_url: None,
             }),
+            None,
             None,
             short_only_limits,
         )
@@ -1471,7 +1531,8 @@ mod tests {
             ..RequestLimits::default()
         };
         let server =
-            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, limits).unwrap();
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), None, None, limits)
+                .unwrap();
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()

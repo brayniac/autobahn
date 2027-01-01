@@ -644,6 +644,17 @@ pub(crate) fn method_not_allowed() -> JsonResponse {
     error_response(405, "method_not_allowed", "only GET is supported", None)
 }
 
+/// `401 unauthorized`, for a request without the serve's bearer token. The
+/// message names neither the token nor what was sent.
+pub(crate) fn unauthorized() -> JsonResponse {
+    error_response(
+        401,
+        "unauthorized",
+        "this API requires Authorization: Bearer <token>",
+        None,
+    )
+}
+
 pub(crate) fn busy(message: impl Into<String>) -> JsonResponse {
     error_response(503, "busy", message, Some(1))
 }

@@ -232,10 +232,16 @@ enum Command {
     /// and recorded on a read-write connection (not with --read-only).
     /// Runs until killed.
     Serve {
-        /// Address to listen on. Anyone who can reach it can read the
-        /// paper metadata, verdicts and task refs; it has no authentication.
+        /// Address to listen on. Anyone who can reach it can read /stream
+        /// and the HTML pages, and, without --token-file, the JSON API.
         #[arg(long, default_value = stream::DEFAULT_LISTEN)]
         listen: String,
+        /// File holding the API's bearer token, read once at start. With
+        /// it, every /api/v1 route but /api/v1/health answers 401 unless
+        /// the request sends Authorization: Bearer <token>. Without it the
+        /// API has no authentication.
+        #[arg(long, env = "RESEARCHER_API_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
         /// Model whose verdicts the progress pages count. Default: the
         /// instance's [judge] model.
         #[arg(long, env = "RESEARCHER_LLM_MODEL")]
@@ -900,6 +906,7 @@ fn main() -> Result<()> {
         }
         Command::Serve {
             listen,
+            token_file,
             model,
             read_only,
             mirror_root,
@@ -924,8 +931,20 @@ fn main() -> Result<()> {
             text.pdftotext = pdftotext.clone();
             text.max_pdf_bytes = text_max_size_mb.saturating_mul(1_000_000);
             text.read_only = *read_only;
-            let server =
-                stream::Server::start_full(&settings.db, listen, Some(portal), Some(text))?;
+            let api_token = token_file
+                .as_deref()
+                .map(instance::read_token)
+                .transpose()?;
+            let server = stream::Server::start_with_token(
+                &settings.db,
+                listen,
+                Some(portal),
+                Some(text),
+                api_token,
+            )?;
+            if let Some(f) = token_file {
+                eprintln!("the API requires the bearer token in {}", f.display());
+            }
             eprintln!(
                 "serving {} on http://{1}/stream and progress pages on http://{1}/",
                 settings.db.display(),
