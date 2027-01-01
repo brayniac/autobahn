@@ -545,11 +545,12 @@ mod tests {
         pd.set_current(Some(&c)).unwrap();
     }
 
+    /// A `tmux` stand-in in `dir`. [`crate::write_exe`] writes it, so no
+    /// thread of this process holds it open for writing when it runs
+    /// (ETXTBSY, AB-6180).
     fn script(dir: &Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("tmux");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_exe::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 

@@ -837,30 +837,42 @@ any other error (no such active token, an ambiguous label, a threshold under
 5 minutes). The check and the revocation are one write transaction. Because
 `last used` can be a minute behind, a use in the minute before the command
 may not count; the 5-minute floor keeps that inside the threshold.
+An expired token is not in the `--holders` report, so for one the lines are
+left out; the status is the same.
 `--when-idle` with no value is `--when-idle=30m`. Durations are like `45m`,
 `2h` or `1h30m`; write the value with `=`.
 
 Why 30 minutes, bounded from the code, not measured: an automatic lead's
-autobahn-client records its usage with `record_lead_usage` every 10 minutes
-(`LEAD_USAGE_INTERVAL`, `crates/autobahn-client/src/lead_usage.rs`), also
-while the lead waits on a background agent, for as long as the lead or one of
-its subagents wrote a message in the last 2 hours (`LEAD_QUIET_LIMIT`).
+autobahn-client calls the server every 10 minutes (`LEAD_USAGE_INTERVAL`,
+`crates/autobahn-client/src/lead_usage.rs`), also while the lead waits on a
+background agent. That starts at the session's first `record_lead_usage`
+call, which the `lead-resume` skill makes first; a session that never makes
+it has no such timer.
 `wait_job` on a job calls only the client, not the server. A dispatched job's
 supervisor renews its task lease every 10 minutes (`RENEW_EVERY`,
-`crates/autobahn-client/src/dispatch.rs`) with the same token its worker has.
+`crates/autobahn-client/src/dispatch.rs`), with the same token its worker has
+unless the job has a role.
 So a running lead's or job's token is used at least every 10 minutes plus the
 time one call takes, and `last used` is at most a minute behind that: about
 11 minutes. 30 minutes is well over that and is the lead lease's length, so a
-lead that made no call for that long has lost its lease as well. Two cases it
-does not cover:
+lead that made no call for that long has lost its lease as well. Three cases
+to know:
 
-- A lead quiet for more than 2 hours makes no call, and the server cannot
-  tell it from one that ended; its lease has lapsed by then.
+- A lead quiet for more than 2 hours (`LEAD_QUIET_LIMIT`) no longer renews
+  its lease, so `--holders` stops naming it, but its client still calls the
+  server (`lead_usage_mark`) every 10 minutes while the session is open. Its
+  token shows holder `none` with a small idle time, and is not revoked until
+  the session ends.
 - If a profile's `autobahn` server has a different token from its
   `autobahn-client` server, the first is used only by the lead's own calls,
   which stop while its turn waits on a background agent, for an hour or
   more. For such a token, wait for `--holders` to show no lead, or use a
   threshold above 2 hours 30 minutes.
+- A role's token only mints the tokens of its jobs, which then use their
+  own. It shows `none` while they run, so 30 minutes can revoke it under a
+  running job. The job goes on, but its supervisor cannot mint another token
+  if its own is refused. Wait until `job_status` shows no unfinished job of
+  the role.
 
 To measure the gap on a server, sample the leases' renewals, which are a
 subset of the calls, so the gaps between them bound the gaps between calls:
@@ -880,10 +892,11 @@ token; the longest interval between two changes is the gap.
 
 1. Mint the new token with `token-create`, with a label of its own.
 2. Put it everywhere the old one is: for a lead token the service's env file
-   and each Claude Code profile's `autobahn` and `autobahn-client` servers
-   (`scripts/connect-agent` writes a profile's); for a worker token the
-   `token_env` variable of the worker in client.toml. Restart the client
-   service. Sessions and jobs started from now use the new token; those
+   and each Claude Code profile's `autobahn` and `autobahn-client` servers,
+   edited by hand; for a worker token the `token_env` variable of the worker
+   in client.toml. Do not use `scripts/connect-agent` for a profile here: it
+   mints a token of its own and revokes the profile's previous token at once,
+   under every session still on it. Restart the client service. Sessions and jobs started from now use the new token; those
    started before hold the old one in their environment until they end.
 3. See what still holds the old token:
    `token-list --holders --id <old id>`. Leads and jobs are named; `none`

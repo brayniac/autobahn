@@ -1017,7 +1017,7 @@ Automatic work can be held to a share of the account's weekly quota
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # the default; 0 pauses automatic work, 1 only when the account is spent
 # pacing = "linear"            # the default: the share accrues over the week
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
@@ -1040,14 +1040,22 @@ no lead (a notice says which limit: ahead of pace, share spent, or burn
 window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
 proceeds. While the usage cannot be read (or the reading is stale) the
-service launches no lead either, and a `dispatch` warns and proceeds. On
+service launches no lead either, and a `dispatch` warns and proceeds.
+With `automatic_share = 1` nothing is paced: the service launches no lead
+once the account's own weekly limit is used up, until its reset, also when
+the account could go on with paid extra usage. While the usage cannot be
+read it launches leads as usual, and a notice says that the account is not
+checked. Only the weekly limit is read, so a spent 5-hour window still
+gets a launch: that lead stops at Claude Code's usage-limit banner, and
+the service kills it, backs off (30 minutes, doubling to 4 hours) and, from
+the second in a row, raises a notice that names the subscription. On
 macOS the token is read from the keychain item Claude Code keeps its login
 in as well as from the profile's credentials file, and the one with a live
 token is used (the later expiry when both are live), so a stale file beside
 a live keychain login stops nothing; `leads check` names the file or item
-each subscription's usage was read with. An open burn window and an unreadable
-or stale budget raise notices of their own; a budget notice that names its
-window's reset expires there.
+each subscription's usage was read with. An open burn window and an
+unreadable or stale budget raise notices of their own; a budget notice that
+names its window's reset expires there.
 
 An unattended lead dispatches only workers naming the subscription it
 was launched under or `billing = "local"` ones; `dispatch` refuses any
@@ -1147,9 +1155,9 @@ as Host). Limit access with the listen address or a firewall.
 | `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, the last 5 events as summaries with a link to `/activity?project=KEY`, and docs |
 | `/pipeline?days=N` | Every project's pipeline in one table: its open tasks counted by stage (each count links to that stage on `/p/KEY`) and the tasks done in the period, and under each project the tasks that wait on you, are measuring, in review, to merge or under development |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
-| `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out; open research flags as a count per project |
+| `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out, each with Accept and Decline for a signed-in owner who may accept; open research flags as a count per project |
 | `/leads` | Each project's lead, grouped by state (needs a lead, held, expired, off, quiet), with holder, expiry and demand; the registered clients with their projects, tags, last seen and state |
-| `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
+| `/t/KEY-N` | A task: Accept and Decline when it is proposed and a signed-in owner who may accept reads it; body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
 | `/activity?hours=N&project=KEY` | The catch-up feed for the last N hours (default 24, at most 720; 6 h, 24 h, 3 d, 7 d and 30 d linked), the newest 1000 events, events of proposed tasks left out, grouped under Today, Yesterday and the date, each as an age and a one-line summary with its JSON in a closed box; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so. `?project=KEY` narrows the feed to one project and names the filter with a link that clears it; an unknown or hidden key gives a note and no events. After the feed, the recent memory activations (last 14 days), under `?project=KEY` only that project's |
 | `/usage?days=N&project=KEY` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks; the three heatmaps; the model scorecard; how the figures are counted, in one closed "How these numbers are counted" box. `?project=KEY` narrows every figure to one project, names the filter with a link that clears it, and keeps it in the period links; an unknown or hidden key gives a note and no figures |
@@ -1170,9 +1178,18 @@ that called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
 `/` and `/usage` are drawn by `web/src/lib/Heatmap.svelte`.
 
-The one change the UI can make is answering an owner question on `/inbox`
-(see "Web sign-in" below). Accept or decline a proposed task with the MCP
-tools `accept_task` and `update_task`.
+The UI makes two kinds of change: answering an owner question on `/inbox`
+(see "Web sign-in" below), and, for a signed-in owner whose actor may
+accept (`can_accept`, not held), accepting or declining a proposed task on
+`/inbox` or on its page. Accept takes a target state (`backlog` or `ready`)
+and an optional priority; Decline takes a one-line reason, recorded as a
+progress note before the decline, as a lead records one. Both are refused
+when the task changed since the page was rendered, and the page then shows
+the task as it is now. They call the same code as the MCP tools
+`accept_task` and `update_task`, which agents and tokens keep using: the
+web routes take only a sign-in session. A research flag has no controls (a
+lead answers it with the `research` skill), nor has a task already done or
+declined.
 
 The server holds every customer's projects, so hide the ones that should not be
 shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
@@ -1184,8 +1201,9 @@ the UI hides the projects in the `/metrics` exclusion list; set
 
 ### Web sign-in
 
-The one write the UI makes is answering an owner question on `/inbox`.
-Without further setup that needs an answer token, minted with
+The UI's writes are answering an owner question on `/inbox`, and, signed in
+only, accepting or declining a proposed task. Answering without further
+setup needs an answer token, minted with
 `autobahn-admin token-create <handle> --answer` and pasted once on
 `/inbox/token`, which keeps it in the browser's `localStorage`. With sign-in
 configured (AB-3948) the browser holds no token: the person signs in with an

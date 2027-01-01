@@ -80,7 +80,9 @@ pub struct TokenHolders {
 
 /// Record that `actor`'s token set or extended the lease on `task_id`. Run
 /// in the transaction that wrote the lease, after the write. A call with no
-/// token (the web UI's session) records nothing.
+/// token (the web UI's session) records nothing, and neither does a
+/// `log_progress` by an actor that does not hold the lease: it adds a note
+/// and extends nothing.
 pub(crate) async fn note_task_lease(
     conn: &mut SqliteConnection,
     actor: &Actor,
@@ -93,13 +95,14 @@ pub(crate) async fn note_task_lease(
     sqlx::query(
         "INSERT INTO token_leases (token_id, kind, project_id, scope, task_id, session_id, \
          last_at) SELECT ?1, 'task', t.project_id, '', t.id, COALESCE(t.lease_session_id, ''), ?3 \
-         FROM tasks t WHERE t.id = ?2 AND t.lease_actor_id IS NOT NULL \
+         FROM tasks t WHERE t.id = ?2 AND t.lease_actor_id = ?4 \
          ON CONFLICT (token_id, kind, project_id, scope, task_id, session_id) \
          DO UPDATE SET last_at = MAX(last_at, excluded.last_at)",
     )
     .bind(token)
     .bind(task_id)
     .bind(now)
+    .bind(&actor.id)
     .execute(conn)
     .await?;
     Ok(())

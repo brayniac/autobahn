@@ -1120,6 +1120,32 @@ async fn token_revoke_when_idle_refuses_a_token_in_use_and_revokes_an_idle_one()
             .success()
     );
 
+    // Idle for an hour is over the default and under 2h: the threshold given
+    // decides. An expired token in use is refused with status 3 as well,
+    // though the holder report leaves it out.
+    let set = async |column: &str, ago: i64| {
+        let svc = open(&db).await;
+        let at = svc.clock().now() - ago;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tokens SET {column} = ? WHERE id = ?"
+        )))
+        .bind(at)
+        .bind(&id)
+        .execute(svc.pool())
+        .await
+        .unwrap();
+        svc.pool().close().await;
+    };
+    set("last_used_at", 3_600_000).await;
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle=2h"]);
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    set("expires_at", 60_000).await;
+    let o = run(&db, &["token-revoke", "--id", &id, "--when-idle=2h"]);
+    assert_eq!(o.status.code(), Some(3), "{}", no_value(&o));
+    let out = no_value(&o);
+    assert!(out.starts_with(&format!("not revoked {id} ")), "{out}");
+    assert!(!out.contains("not found"), "{out}");
+
     // Last used two hours ago: revoked, exit status 0.
     {
         let svc = open(&db).await;

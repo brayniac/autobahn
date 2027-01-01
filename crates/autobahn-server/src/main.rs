@@ -1140,8 +1140,14 @@ async fn main() -> anyhow::Result<()> {
                         fmt_duration(now - last_active),
                         fmt_duration(idle_ms)
                     );
-                    let report = svc.token_holders(None, Some(&token.id)).await?;
-                    print!("{}", format_holders(&report, now));
+                    // A token that has expired, or that someone else just
+                    // revoked, is not in the report: it is still not
+                    // revoked by this call, so the status stays 3.
+                    match svc.token_holders(None, Some(&token.id)).await {
+                        Ok(report) => print!("{}", format_holders(&report, now)),
+                        Err(autobahn_server::error::Error::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     use std::io::Write;
                     std::io::stdout().flush()?;
                     std::process::exit(EXIT_IN_USE);

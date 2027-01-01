@@ -290,7 +290,7 @@ describe("Waiting-on-you actions (AB-3986)", () => {
       notifications: [],
       leads: [],
       alerts: [],
-      auth: { actor: "alice" },
+      auth: { actor: "alice", can_accept: false },
     };
     render(Inbox, {
       data,
@@ -320,7 +320,7 @@ describe("Waiting-on-you actions (AB-3986)", () => {
     );
     render(ActionRow, {
       w: W,
-      auth: { actor: "alice" },
+      auth: { actor: "alice", can_accept: false },
       fetchImpl: fetchImpl as unknown as typeof fetch,
       store: memStore(),
     });
@@ -413,7 +413,7 @@ describe("Web sign-in (AB-3948)", () => {
     );
     const { container } = render(QuestionCard, {
       q: Q,
-      auth: { actor: "alice" },
+      auth: { actor: "alice", can_accept: false },
       fetchImpl: fetchImpl as unknown as typeof fetch,
       // A token left from before sign-in is not sent.
       store: memStore({ [TOKEN_KEY]: "old-answer-token" }),
@@ -438,7 +438,7 @@ describe("Web sign-in (AB-3948)", () => {
       const fetchImpl = vi.fn();
       const { container, unmount } = render(QuestionCard, {
         q: Q,
-        auth: { actor: null },
+        auth: { actor: null, can_accept: false },
         fetchImpl: fetchImpl as unknown as typeof fetch,
         store,
       });
@@ -461,7 +461,7 @@ describe("Web sign-in (AB-3948)", () => {
     );
     const { container } = render(QuestionCard, {
       q: Q,
-      auth: { actor: "alice" },
+      auth: { actor: "alice", can_accept: false },
       fetchImpl: fetchImpl as unknown as typeof fetch,
       store: memStore(),
     });
@@ -518,7 +518,10 @@ describe("Web sign-in (AB-3948)", () => {
       alerts: [],
       auth,
     });
-    for (const auth of [{ actor: null }, { actor: "alice" }]) {
+    for (const auth of [
+      { actor: null, can_accept: false },
+      { actor: "alice", can_accept: false },
+    ]) {
       const store = memStore({ [TOKEN_KEY]: "old-answer-token" });
       const { unmount } = render(Inbox, { data: data(auth), store });
       expect(getToken(store), JSON.stringify(auth)).toBeNull();
@@ -531,7 +534,10 @@ describe("Web sign-in (AB-3948)", () => {
   });
 
   it("the token page deletes a stored token when sign-in is on", () => {
-    for (const auth of [{ actor: null }, { actor: "alice" }]) {
+    for (const auth of [
+      { actor: null, can_accept: false },
+      { actor: "alice", can_accept: false },
+    ]) {
       const store = memStore({ [TOKEN_KEY]: "old-answer-token" });
       const { unmount } = render(InboxToken, { data: { auth }, store });
       expect(getToken(store), JSON.stringify(auth)).toBeNull();
@@ -554,7 +560,7 @@ describe("Web sign-in (AB-3948)", () => {
       notifications: [],
       leads: [],
       alerts: [],
-      auth: { actor: "alice" },
+      auth: { actor: "alice", can_accept: false },
     };
     const store = memStore();
     const { container } = render(Inbox, {
@@ -593,7 +599,7 @@ describe("Web sign-in (AB-3948)", () => {
         notifications: [],
         leads: [],
         alerts: [],
-        auth: { actor: null },
+        auth: { actor: null, can_accept: false },
       },
     });
     const link = container.querySelector("#signin-state a")!;
@@ -606,7 +612,7 @@ describe("Web sign-in (AB-3948)", () => {
     const reload = vi.fn();
     const store = memStore();
     const signedIn = render(InboxToken, {
-      data: { auth: { actor: "alice" } },
+      data: { auth: { actor: "alice", can_accept: false } },
       fetchImpl: fetchImpl as unknown as typeof fetch,
       store,
       reload,
@@ -622,7 +628,7 @@ describe("Web sign-in (AB-3948)", () => {
     signedIn.unmount();
 
     const signedOut = render(InboxToken, {
-      data: { auth: { actor: null } },
+      data: { auth: { actor: null, can_accept: false } },
     });
     expect(
       signedOut.container.querySelector("#signin-state")!.textContent,
@@ -698,7 +704,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
       string
     >[]) {
       const { container, unmount } = render(Inbox, {
-        data: data({ actor: "dana" }),
+        data: data({ actor: "dana", can_accept: false }),
         store: memStore(init),
       });
       const line = container.querySelector("#signin-state")!;
@@ -720,7 +726,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
       string
     >[]) {
       const { container, unmount } = render(Inbox, {
-        data: data({ actor: null }),
+        data: data({ actor: null, can_accept: false }),
         store: memStore(init),
       });
       const line = container.querySelector("#signin-state")!;
@@ -762,7 +768,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
       waiting: [],
     });
     const signedIn = render(Inbox, {
-      data: empty({ actor: "dana" }),
+      data: empty({ actor: "dana", can_accept: false }),
       store: memStore(),
     });
     const lines = signedIn.container.querySelectorAll("#signin-state");
@@ -771,7 +777,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
     expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
     signedIn.unmount();
 
-    for (const auth of [{ actor: null }, null]) {
+    for (const auth of [{ actor: null, can_accept: false }, null]) {
       const { container, unmount } = render(Inbox, {
         data: empty(auth),
         store: memStore(),
@@ -808,7 +814,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
 
   it("puts the line above the first card, or above Waiting on you", () => {
     const withQ = render(Inbox, {
-      data: data({ actor: null }),
+      data: data({ actor: null, can_accept: false }),
       store: memStore(),
     });
     const line = withQ.container.querySelector("#signin-state")!;
@@ -819,7 +825,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
     withQ.unmount();
 
     const noQ = render(Inbox, {
-      data: data({ actor: null }, []),
+      data: data({ actor: null, can_accept: false }, []),
       store: memStore(),
     });
     const line2 = noQ.container.querySelector("#signin-state")!;
@@ -833,7 +839,7 @@ describe("Answering modes on the inbox (section 4.3)", () => {
 describe("The token page per mode (section 4.3 item 6)", () => {
   it("signed in: the person, Sign out, one line, no form", () => {
     const { container } = render(InboxToken, {
-      data: { auth: { actor: "dana" } },
+      data: { auth: { actor: "dana", can_accept: false } },
       store: memStore(),
     });
     expect(container.querySelector("#signin-state")!.textContent).toContain(
@@ -852,7 +858,7 @@ describe("The token page per mode (section 4.3 item 6)", () => {
 
   it("signed out: Not signed in and a Sign in link, no form", () => {
     const { container } = render(InboxToken, {
-      data: { auth: { actor: null } },
+      data: { auth: { actor: null, can_accept: false } },
       store: memStore(),
     });
     expect(container.querySelector("#signin-state")!.textContent).toContain(

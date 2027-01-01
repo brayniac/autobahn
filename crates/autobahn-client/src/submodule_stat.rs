@@ -760,13 +760,10 @@ mod tests {
         stage(&sub, &["add", "f"]);
         let marker = t.path().join("ran");
         let filter = t.path().join("filter.sh");
-        std::fs::write(
+        crate::write_exe::write_exe(
             &filter,
-            format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&filter, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+            &format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+        );
         std::fs::write(sub.join(".git/info/attributes"), "* filter=x diff=x\n").unwrap();
         git(
             &sub,

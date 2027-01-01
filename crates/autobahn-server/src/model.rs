@@ -62,6 +62,11 @@ pub struct Actor {
     /// ([`Actor::refuse_answer_only`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub answer_only: bool,
+    /// True when the caller is a web sign-in session (the session cookie,
+    /// AB-3948) rather than a bearer token. It is `answer_only` too; the
+    /// web UI's accept and decline routes take only this (AB-5906).
+    #[serde(skip)]
+    pub web_session: bool,
 }
 
 /// The dispatched job a job token authenticates.

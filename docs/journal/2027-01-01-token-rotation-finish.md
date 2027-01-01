@@ -28,7 +28,8 @@ way to finish a rotation without watching (AB-4965).
   In one `BEGIN IMMEDIATE` transaction it reads the unrevoked token, and
   revokes it only if its `last_used_at`, or `created_at` if never used, is
   at least the duration old. Otherwise it prints when it was last used and
-  the token's `--holders` lines, and exits 3. 0 is revoked, 1 any error. The
+  the token's `--holders` lines (none for an expired token, which the report
+  leaves out), and exits 3. 0 is revoked, 1 any error. The
   default is 30 minutes; under 5 minutes is refused, since `last_used_at`
   can be a minute behind.
 - `token-list --holders [--user] [--id]`: each active token's last use, idle
@@ -75,10 +76,11 @@ way to finish a rotation without watching (AB-4965).
   on the token renews within it, and a session resumed in a new process
   under the same id with the new token drops off the old one.
 - The 30-minute default threshold is bounded from the code, not measured
-  (no live server was read): a running automatic lead's client calls
-  `record_lead_usage` every 10 minutes while the lead or a subagent wrote a
-  message in the last 2 hours (`LEAD_QUIET_LIMIT`), `wait_job` on a job
-  calls only the client, and a job's supervisor renews every 10 minutes;
+  (no live server was read): a running automatic lead's client calls the
+  server every 10 minutes from the session's first `record_lead_usage` on
+  (past 2 quiet hours, `LEAD_QUIET_LIMIT`, only `lead_usage_mark`, which
+  renews no lease), `wait_job` on a job calls only the client, and a job's
+  supervisor renews every 10 minutes;
   with the minute of lag that is about 11 minutes. 30 minutes is also the
   lead lease's length. docs/agents.md gives a `sqlite3 -readonly` loop over
   `token_leases` that measures the gap on a server.
@@ -109,6 +111,16 @@ output contains a token value where it runs the binary). With the
 `record_lead_usage` note disabled the last one fails at its second holder
 assertion. The rest of the workspace was left to CI.
 
+The review of PR #387 found three errors, fixed before the merge:
+`log_progress` by an actor that does not hold the lease recorded its token
+as a holder (`note_task_lease` now requires the lease's actor;
+`a_job_holds_only_the_token_that_renews_its_lease`), an expired token in use
+exited 1 instead of 3, and docs/agents.md sent the owner to
+`scripts/connect-agent`, which revokes a profile's previous token at once.
+It also found mutations that no test caught: the threshold ignored, and no
+record in `log_progress`, `write_handoff` and a repeated `claim_lead`. Each
+has a test now.
+
 ## Left to do
 
 - A lead whose profile's two servers have different tokens: the HTTP
@@ -116,5 +128,7 @@ assertion. The rest of the workspace was left to CI.
   waits on a background agent; 30 minutes can revoke it under a live lead.
   docs/agents.md says to wait for `--holders` to show no lead, or to use a
   threshold above 2 hours 30 minutes.
+- A role's token only mints its jobs' tokens, so it looks idle while they
+  run. docs/agents.md says to wait for the role's jobs to end.
 - AB-5982's `--with-children` and `parent` column, when built, sit beside
   these flags.
