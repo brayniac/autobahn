@@ -8,12 +8,15 @@
     auth = null,
     fetchImpl = fetch,
     store = localStorage,
+    disabled = false,
   }: {
     w: InboxWaiting;
     /** The signed-in state; null when web sign-in is not configured. */
     auth?: SignedIn | null;
     fetchImpl?: typeof fetch;
     store?: Storage;
+    /** Answering is off in this browser (docs/web-ui-redesign.md 4.3). */
+    disabled?: boolean;
   } = $props();
 
   let note = $state("");
@@ -52,7 +55,7 @@
   {#if done !== null}
     <p class="answered">Answered: {done}.</p>
   {:else}
-    <fieldset disabled={sending} class="answers">
+    <fieldset disabled={sending || disabled} class="answers">
       {#each w.options as o (o.id)}
         <button type="button" onclick={() => answer(o.id)}>{o.label}</button>
       {/each}

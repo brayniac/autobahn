@@ -7,6 +7,24 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the inbox is the owner's queue, and leads have their
+  own page, `/leads` (AB-4429; `docs/web-ui-redesign.md` sections 4.3
+  and 4.4). `/inbox` drops its intro paragraphs and the Leads section.
+  Above the first question it shows one line for how this browser
+  answers: `Signed in as NAME · Sign out`, `Answering is off: not signed
+  in. Sign in.`, or `Answering is off: no answer token in this browser.
+  Set one.`; in the two "off" modes the question forms and the "Waiting
+  on you" buttons are disabled. Alerts and failed notifications become
+  one "Problems" section, shown only when there is one. Proposed tasks
+  read Task, Title, Project, By, Age and a `view` link. `/inbox/token`
+  shows each sign-in mode on its own, with the token how-to in a closed
+  `<details>`. `/leads` and `/leads.json` list each project's lead
+  grouped by state (needs a lead, held, expired, off, quiet) with its
+  holder, expiry, demand and oldest demand as ages, and the registered
+  clients with their projects, tags, last seen and state. The navigation
+  links it. `/inbox.json` keeps its `leads` field and adds
+  `items[].created_age`.
+
 - autobahn-server: two MCP tools read the researcher's arXiv corpus
   mid-task (AB-5856). `search_papers` searches titles and abstracts and
   returns ranked hits with id, title, abstract snippet, categories,

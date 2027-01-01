@@ -1,10 +1,10 @@
 <script lang="ts">
   import ActionRow from "../lib/ActionRow.svelte";
+  import Age from "../lib/Age.svelte";
   import Layout from "../lib/Layout.svelte";
-  import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
   import { onMount } from "svelte";
-  import { SIGNIN_PATH, clearToken, logout } from "../lib/answer";
+  import { SIGNIN_PATH, clearToken, getToken, logout } from "../lib/answer";
   import { projectHref, taskHref } from "../lib/data";
   import type { InboxData } from "../lib/types/api";
 
@@ -26,6 +26,26 @@
     if (data.auth !== null) clearToken(store);
   });
 
+  // The answering mode (docs/web-ui-redesign.md section 4.3): sign-in
+  // configured or not, then signed in or holding a token. A signed-in
+  // owner answers with the session whatever the local storage holds.
+  let mode: "signed-in" | "signed-out" | "token" | "no-token" = $derived(
+    data.auth !== null
+      ? data.auth.actor !== null
+        ? "signed-in"
+        : "signed-out"
+      : getToken(store) !== null
+        ? "token"
+        : "no-token",
+  );
+  let answerOff = $derived(mode === "signed-out" || mode === "no-token");
+
+  // A proposed-task count per project, for the research flags' titles:
+  // the board's `?proposed=true` lists the flags and these together.
+  function proposedOf(project: string): number {
+    return data.items.filter((i) => i.project === project).length;
+  }
+
   async function signOut() {
     clearToken(store);
     await logout(fetchImpl);
@@ -36,38 +56,42 @@
 <Layout>
   <h1>Inbox</h1>
 
+  {#snippet stateLine()}
+    {#if mode === "signed-in" && data.auth !== null}
+      <p class="muted" id="signin-state">
+        Signed in as {data.auth.actor} ·
+        <button type="button" onclick={signOut}>Sign out</button>
+      </p>
+    {:else if mode === "signed-out"}
+      <p class="muted" id="signin-state">
+        Answering is off: not signed in. <a href={SIGNIN_PATH}>Sign in.</a>
+      </p>
+    {:else if mode === "no-token"}
+      <p class="muted" id="signin-state">
+        Answering is off: no answer token in this browser.
+        <a href="/inbox/token">Set one.</a>
+      </p>
+    {/if}
+  {/snippet}
+
   <section>
     <h2>Questions</h2>
-    {#if data.auth !== null}
-      {#if data.auth.actor !== null}
-        <p class="muted" id="signin-state">
-          Signed in as {data.auth.actor}.
-          <button type="button" onclick={signOut}>Sign out</button>
-        </p>
-      {:else}
-        <p class="muted" id="signin-state">
-          <a href={SIGNIN_PATH}>Sign in</a> to answer.
-        </p>
-      {/if}
-    {/if}
     {#if data.questions.length === 0}
-      <p class="muted">No open owner questions.</p>
+      <p class="muted">None.</p>
     {:else}
-      {#if data.auth === null}
-        <p class="muted">
-          Owner questions from leads, newest first. Answering needs an answer
-          token in this browser: set it on the <a href="/inbox/token">
-            token page
-          </a>.
-        </p>
-      {:else}
-        <p class="muted">Owner questions from leads, newest first.</p>
-      {/if}
+      {@render stateLine()}
       {#each data.questions as q (q.id)}
-        <QuestionCard {q} auth={data.auth} {fetchImpl} {store} />
+        <QuestionCard
+          {q}
+          auth={data.auth}
+          {fetchImpl}
+          {store}
+          disabled={answerOff}
+        />
       {/each}
     {/if}
     {#if data.waiting.length > 0}
+      {#if data.questions.length === 0}{@render stateLine()}{/if}
       <h3>Waiting on you</h3>
       <p class="muted">
         Things only you can do, each one line. Tick one off with Done, or
@@ -75,7 +99,13 @@
       </p>
       <ul class="waiting">
         {#each data.waiting as w (w.id)}
-          <ActionRow {w} auth={data.auth} {fetchImpl} {store} />
+          <ActionRow
+            {w}
+            auth={data.auth}
+            {fetchImpl}
+            {store}
+            disabled={answerOff}
+          />
         {/each}
       </ul>
     {/if}
@@ -89,125 +119,89 @@
     {/if}
   </section>
 
-  <section class="alerts">
-    <h2>Alerts</h2>
-    {#if data.alerts.length === 0}
-      <p class="muted">No alerts.</p>
-    {:else}
-      <p class="muted">
-        Projects that need a lead while no client that can lead them is alive.
-        Start or fix a client, change the project's lead requires, or turn its
-        automatic lead off. An alert clears itself.
-      </p>
-      <ul class="alerts">
-        {#each data.alerts as a (a.project)}
-          <li>
-            <a href={a.href}>{a.project}</a>
-            {a.text}
-            <span class="muted" title={a.raised}>({a.raised_age})</span>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </section>
+  {#if data.alerts.length > 0 || data.notifications.length > 0}
+    <section class="problems">
+      <h2>Problems</h2>
+      {#if data.alerts.length > 0}
+        <ul class="alerts">
+          {#each data.alerts as a (a.project)}
+            <li>
+              <a href={a.href}>{a.project}</a>
+              {a.text}
+              <span class="muted">
+                (<Age at={a.raised} age={a.raised_age} />)
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if data.notifications.length > 0}
+        <div class="scroll-x">
+          <table class="notifications">
+            <thead>
+              <tr>
+                <th>Project</th><th>Task</th><th>Failed</th><th>Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each data.notifications as n (n.id)}
+                <tr
+                  title="{n.kind} · {n.about} · {n.attempts} attempt{n.attempts ===
+                  1
+                    ? ''
+                    : 's'}"
+                >
+                  <td><a href={projectHref(n.project)}>{n.project}</a></td>
+                  <td>
+                    {#if n.task}<a href={taskHref(n.task)}>{n.task}</a>{/if}
+                  </td>
+                  <td><Age at={n.failed} age={n.failed_age} /></td>
+                  <td>{n.error}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+  {/if}
 
-  <section class="leads">
-    <h2>Leads</h2>
-    <p class="muted">
-      Each project's lead lease and the demand for a lead. Projects that need a
-      lead and have none come first, then held leases, then expired ones, then
-      projects whose demand lead.enabled = false suppresses, then quiet
-      projects.
-    </p>
-    {#each data.leads as row (row.project)}
-      <LeadStatus {row} />
+  <section>
+    <h2>Proposed tasks</h2>
+    {#if data.items.length === 0}
+      <p class="muted">None.</p>
     {:else}
-      <p class="muted">No projects.</p>
-    {/each}
-  </section>
-
-  {#if data.notifications.length > 0}
-    <section>
-      <h2>Failed notifications</h2>
-      <p class="muted">
-        Push notifications that failed after their last retry in the last week.
-        The questions are still open above; check the server's --notify-command
-        or --notify-url.
-      </p>
+      <p class="muted">Accept or decline with accept_task / update_task.</p>
       <div class="scroll-x">
-        <table class="notifications">
+        <table class="proposed">
           <thead>
             <tr>
-              <th>Project</th><th>Task</th><th>Kind</th><th>About</th><th
-                class="n"
-              >
-                Attempts
-              </th><th>Failed</th><th>Error</th>
+              <th>Task</th><th>Title</th><th>Project</th><th>By</th><th>Age</th
+              ><th></th>
             </tr>
           </thead>
           <tbody>
-            {#each data.notifications as n (n.id)}
-              <tr>
-                <td><a href={projectHref(n.project)}>{n.project}</a></td>
-                <td>
-                  {#if n.task}<a href={taskHref(n.task)}>{n.task}</a>{/if}
-                </td>
-                <td>{n.kind}</td>
-                <td>{n.about}</td>
-                <td class="n">{n.attempts}</td>
-                <td title={n.failed}>{n.failed_age}</td>
-                <td>{n.error}</td>
+            {#each data.items as i (i.reference)}
+              <tr title={i.excerpt}>
+                <td>{i.reference}</td>
+                <td>{i.title}</td>
+                <td><a href={projectHref(i.project)}>{i.project}</a></td>
+                <td>{i.creator}</td>
+                <td><Age at={i.created} age={i.created_age} /></td>
+                <td><a href={taskHref(i.reference)}>view</a></td>
               </tr>
             {/each}
           </tbody>
         </table>
       </div>
-    </section>
-  {/if}
-
-  <h2>Proposed tasks</h2>
-  <p class="muted">
-    Proposed tasks, newest first, research flags counted below. Accept one with
-    the accept_task MCP tool; decline it by setting its state to canceled with
-    update_task.
-  </p>
-  {#if data.items.length === 0}
-    <p class="muted">No proposed tasks.</p>
-  {:else}
-    <div class="scroll-x">
-      <table>
-        <thead>
-          <tr>
-            <th>Task</th><th>Project</th><th>Title</th><th>Created by</th><th>
-              Created
-            </th><th>Body</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each data.items as i (i.reference)}
-            <tr>
-              <td><a href={taskHref(i.reference)}>{i.reference}</a></td>
-              <td><a href={projectHref(i.project)}>{i.project}</a></td>
-              <td>{i.title}</td>
-              <td>{i.creator}</td>
-              <td>{i.created}</td>
-              <td>{i.excerpt}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
+    {/if}
+  </section>
 
   <section>
     <h2>Research flags</h2>
     {#if data.flags.length === 0}
-      <p class="muted">No open research flags.</p>
+      <p class="muted">None.</p>
     {:else}
-      <p class="muted">
-        Open research flags per project. List them with search_tasks and
-        proposed true, or on the project's board.
-      </p>
       <div class="scroll-x">
         <table class="flags">
           <thead>
@@ -218,9 +212,15 @@
           <tbody>
             {#each data.flags as f (f.project)}
               <tr>
-                <td><a href={f.href}>{f.project}</a></td>
-                <td class="n">{f.count}</td>
-                <td title={f.oldest}>{f.oldest_age}</td>
+                <td><a href={projectHref(f.project)}>{f.project}</a></td>
+                <td class="n">
+                  <a
+                    href={f.href}
+                    title="{f.count} of the {f.count +
+                      proposedOf(f.project)} listed there">{f.count}</a
+                  >
+                </td>
+                <td><Age at={f.oldest} age={f.oldest_age} /></td>
               </tr>
             {/each}
           </tbody>
