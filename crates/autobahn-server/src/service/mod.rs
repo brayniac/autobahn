@@ -31,6 +31,7 @@ mod selections;
 pub mod stage;
 pub mod stuck;
 mod tasks;
+pub mod token_holders;
 mod training;
 mod workstreams;
 
