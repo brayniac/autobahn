@@ -281,7 +281,10 @@ Two values were not recorded before task 1 (AB-4043), which adds them:
 - `group_jobs.ended_at`, because a group's finish writes no event.
 
 Migration 0039 fills `ended_at` for slots already `ended`, `canceled` or
-`replaced`: the attempt's `created_at`, else the group's `updated_at`. New
+`replaced`: the attempt's `created_at`, else the later of the group's
+`updated_at` and the slot's `claimed_at`. An open group's `updated_at` is
+when it was created or last reopened, so for its slots without an attempt
+this is the earliest time the slot can have ended, not the time it did. New
 writes set it when a slot first leaves `planned` or `claimed` for one of
 those states. A slot exists from its `group_created` or `group_jobs_added`
 event.

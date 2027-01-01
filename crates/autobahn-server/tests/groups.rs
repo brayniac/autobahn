@@ -3205,8 +3205,9 @@ async fn a_reopened_group_keeps_its_earlier_slots_end_times() {
 }
 
 /// Migration 0039's backfill: a slot already `ended`, `canceled` or
-/// `replaced` gets its attempt's `created_at`, else the group's
-/// `updated_at`; a planned or claimed slot gets none. The database is taken
+/// `replaced` gets its earliest attempt's `created_at`, else the later of
+/// the group's `updated_at` and its own `claimed_at`; a planned or claimed
+/// slot gets none. The database is taken
 /// back to before 0039 with CHANGELOG.md's rollback statements, and opening
 /// it again applies 0039 to the existing rows.
 #[tokio::test]
@@ -3226,6 +3227,11 @@ async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
         .await
         .unwrap();
     w.clock.advance(MINUTE);
+    // A later attempt of the same job does not count.
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
     release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
     // Slot 1 ends with a handoff and no attempt; slot 2 is canceled; slot 3
     // is claimed and replaced. Slot 4 stays claimed (its lease swept) and
@@ -3233,11 +3239,18 @@ async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
     claim(&w, &w.pi, &t, &g, 1, &job(2)).await.unwrap();
     w.clock.advance(MINUTE);
     release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+    // The group's updated_at, set below: after slot 1's claim and before
+    // those of slots 2 and 3, as when the group was reopened in between.
+    w.clock.advance(MINUTE);
+    let group_updated = w.clock.now();
+    w.clock.advance(MINUTE);
+    let claimed_2 = w.clock.now();
     claim(&w, &w.pi, &t, &g, 2, &job(3)).await.unwrap();
     w.clock.advance(MINUTE);
     release(&w, &w.pi, &t, &job(3), Some(JobOutcome::Canceled), false)
         .await
         .unwrap();
+    let claimed_3 = w.clock.now();
     claim(&w, &w.pi, &t, &g, 3, &job(4)).await.unwrap();
     sweep_after_expiry(&w).await;
     w.svc
@@ -3246,9 +3259,6 @@ async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
         .unwrap();
     claim(&w, &w.pi, &t, &g, 4, &job(5)).await.unwrap();
     sweep_after_expiry(&w).await;
-    // A different updated_at from every slot's own end, so the backfill's
-    // source shows.
-    let group_updated = w.clock.now() + 7;
     sqlx::query("UPDATE attempt_groups SET updated_at = ? WHERE id = ?")
         .bind(group_updated)
         .bind(&g)
@@ -3291,8 +3301,8 @@ async fn migration_0039_backfills_ended_at_from_the_attempt_else_the_group() {
         [
             Some(t_attempt),
             Some(group_updated),
-            Some(group_updated),
-            Some(group_updated),
+            Some(claimed_2),
+            Some(claimed_3),
             None,
             None,
             None

@@ -17,9 +17,9 @@ package when that version is new.
   when an ended or canceled slot is replaced or its group is reopened. The
   migration fills it for the slots already ended, canceled or replaced:
   the creation time of the slot job's attempt, else the group's
-  `updated_at`. No tool output changes. The migration is numbered 0039;
-  0038 is left for another change, and sqlx applies it when it lands. To
-  go back, stop the service, then run on the database as root with sqlite3
+  `updated_at` or the slot's `claimed_at`, whichever is later. `get_task`
+  and `catch_up` return the new key in the event's data; no tool returns
+  `ended_at`. To go back, stop the service, then run on the database as root with sqlite3
   and install the previous version:
 
   ```sql

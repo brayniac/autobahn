@@ -61,7 +61,13 @@ first end counts. Tests: `task_released_records_blocked_on` in
 `a_reopened_group_keeps_its_earlier_slots_end_times` and
 `migration_0039_backfills_ended_at_from_the_attempt_else_the_group` in
 `tests/groups.rs`. The migration is 0039, not the 0033 the design names:
-0033 to 0037 were taken by other work, and 0038 by an open PR.
+0033 to 0038 were taken by other work.
+
+The review found that the backfill the design gave (the group's `updated_at`
+for a slot without an attempt) could be earlier than the slot's claim: an
+open group's `updated_at` is when it was created or last reopened. The
+migration now takes the slot's `claimed_at` if that is later, so the value is
+a lower bound for those slots.
 
 ## Decisions
 

@@ -15337,6 +15337,9 @@ Where the implementation adds to or settles the design text below:
   `abandoned_by` (the actor whose `abandon_group` a pending abandon came
   from, recorded on `group_abandoned` when the lease clears) and
   `updated_at`. `group_jobs.request` names the request that added a slot.
+  `group_jobs.ended_at` (migration 0039, AB-4043) is when a slot first
+  moved to `ended`, `canceled` or `replaced`, null while it is planned or
+  claimed.
   A partial unique index keeps one `open` or `abandoning` group per task,
   and another keeps a job id in at most one slot.
 - A group id is `g` followed by a job id's form (`autobahn_types::is_group_id`;
@@ -15768,7 +15771,7 @@ fills is recorded in its claim event's data, not in an event of its own.
 - `group_jobs`: one row per planned job: `group_id`, `slot` (0, 1, ...),
   `worker`, `job_id` (null until claimed), `claimed_at`, `replaces_job_id`,
   `start_failures`, `state` (`planned`, `claimed`, `ended`, `canceled`,
-  `replaced`).
+  `replaced`), `ended_at`.
 - `group_selections`: `id`, `group_id`, `actor_id`, `agent`, `model`,
   `chosen_attempt_id` (nullable), `ranking` (JSON), `reason`,
   `handoff_id` (the selection handoff), `created_at`.
