@@ -7256,6 +7256,7 @@ mod tests {
             role: None,
             drops_role: false,
             created_at: "2026-12-07T00:00:00Z".into(),
+            review: None,
         };
         assert_eq!(
             kept_handoff_id(newest("## Done\nwork", "abc"), &kept).as_deref(),

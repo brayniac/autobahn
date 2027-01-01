@@ -157,6 +157,47 @@ pub struct Handoff {
     pub drops_role: bool,
     /// RFC 3339.
     pub created_at: String,
+    /// The newest review of the attempt this handoff belongs to (AB-5332).
+    /// Set only on the task's current handoff as `claim_task` and `get_task`
+    /// return it, and only when that attempt has a review. None from a
+    /// server before AB-5332, which the dispatch prompt treats as no review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<HandoffReview>,
+}
+
+/// The newest review of the attempt a handoff belongs to (AB-5332).
+///
+/// A handoff belongs to the attempt tied to it (the attempt's own handoff,
+/// the handoff of its job, or the handoff `select_attempt` wrote for it). A
+/// handoff tied to no attempt, such as a lead's send-back handoff, belongs
+/// to the attempt of the task's previous current handoff, and so on back;
+/// then `own` is false.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandoffReview {
+    /// The attempt's id.
+    pub attempt: String,
+    /// The commit the attempt produced, if it recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_commit: Option<String>,
+    /// True when the handoff is the attempt's own; false when it was written
+    /// after the attempt by someone else, such as a lead sending it back.
+    pub own: bool,
+    /// The review's id.
+    pub review: String,
+    /// Display name of the reviewer's actor.
+    pub reviewer: String,
+    /// The reviewer's model, if the review gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+    pub verdict: Verdict,
+    /// The review's findings, as recorded.
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// The handoff claims the review checked, as recorded.
+    #[serde(default)]
+    pub claims: Vec<ClaimCheck>,
+    /// RFC 3339.
+    pub created_at: String,
 }
 
 /// How much a read tool returns. Each read tool documents its default.

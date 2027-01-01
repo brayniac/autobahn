@@ -171,6 +171,7 @@ mod tests {
                 role: None,
                 drops_role: false,
                 created_at: "t".into(),
+                review: None,
             }),
             base_commit: "def5678".into(),
             attempt: Some("att1".into()),

@@ -20,6 +20,7 @@ use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
+    HandoffReview,
     NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, session_id,
     ts,
 };
@@ -202,6 +203,139 @@ impl From<ReviewRow> for Review {
             created_at: ts::fmt(r.created_at),
         }
     }
+}
+
+/// How many handoffs [`handoff_review`] walks back through before it gives
+/// up. A task has a handful; the cap only bounds a pathological history.
+const HANDOFF_REVIEW_WALK: usize = 64;
+
+/// The newest review of the attempt the handoff `handoff_id` of task
+/// `task_id` belongs to (AB-5332), or None when it belongs to no attempt or
+/// that attempt has no review.
+///
+/// The handoff belongs to the newest attempt tied to it under the
+/// attempt-to-handoff tie rule of [`super::docs::index_review_in_tx`]
+/// (the attempt's `handoff_id`, its job's session, a selection of it, or
+/// the base handoff a selection of none copies), without that rule's
+/// review-age condition: a verdict is the attempt's, whenever it was
+/// given. A handoff tied to no attempt, such as a lead's send-back
+/// handoff, belongs to the attempt of the task's previous non-group
+/// handoff, and so on back; the result then has `own` false.
+pub(crate) async fn handoff_review(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+) -> Result<Option<HandoffReview>> {
+    let mut current = handoff_id.to_string();
+    let mut own = true;
+    for _ in 0..HANDOFF_REVIEW_WALK {
+        let mut source: (String, Option<String>, String) =
+            sqlx::query_as("SELECT id, session_id, actor_id FROM handoffs WHERE id = ?")
+                .bind(&current)
+                .fetch_one(&mut *conn)
+                .await?;
+        // A selection of none copies the group's base handoff.
+        while let Some(base) = sqlx::query_as(
+            "SELECT b.id, b.session_id, b.actor_id FROM group_selections gs \
+             JOIN attempt_groups g ON g.id = gs.group_id \
+             JOIN handoffs b ON b.id = g.handoff_id \
+             WHERE gs.handoff_id = ? AND gs.chosen_attempt_id IS NULL",
+        )
+        .bind(&source.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            source = base;
+        }
+        let (id, session_id, actor_id) = &source;
+        let attempt: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT a.id, a.commit_sha FROM attempts a \
+             WHERE a.task_id = ?1 \
+               AND ( \
+                   a.handoff_id = ?2 \
+                   OR ( \
+                       a.handoff_id IS NULL \
+                       AND a.job_id IS NOT NULL \
+                       AND ?3 IS NOT NULL \
+                       AND a.job_id = ?3 \
+                       AND a.actor_id = ?4 \
+                   ) \
+                   OR EXISTS ( \
+                       SELECT 1 FROM group_selections gs \
+                       WHERE gs.handoff_id = ?2 AND gs.chosen_attempt_id = a.id \
+                   ) \
+               ) \
+             ORDER BY a.created_at DESC, a.id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(id)
+        .bind(session_id)
+        .bind(actor_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((attempt, attempt_commit)) = attempt {
+            let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
+            qb.push(" AND r.attempt_id = ")
+                .push_bind(attempt.clone())
+                .push(" ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1");
+            let row: Option<ReviewRow> = qb.build_query_as().fetch_optional(&mut *conn).await?;
+            return Ok(row.map(|r| {
+                let r = Review::from(r);
+                HandoffReview {
+                    attempt,
+                    attempt_commit,
+                    own,
+                    review: r.id,
+                    reviewer: r.reviewer,
+                    reviewer_model: r.agent.and_then(|a| a.model),
+                    verdict: r.verdict,
+                    findings: r.findings,
+                    claims: r.claims,
+                    created_at: r.created_at,
+                }
+            }));
+        }
+        // Tied to no attempt: the handoff before it on the task.
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT p.id FROM handoffs p JOIN handoffs c ON c.id = ?2 \
+             WHERE p.task_id = ?1 AND p.group_id IS NULL \
+               AND (p.created_at < c.created_at \
+                    OR (p.created_at = c.created_at AND p.id < c.id)) \
+             ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(&current)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match previous {
+            Some(p) => current = p,
+            None => return Ok(None),
+        }
+        own = false;
+    }
+    Ok(None)
+}
+
+/// The verdict of the attempt the review `review_id` is of: the verdict of
+/// that attempt's newest review, which may be a later one (AB-5332).
+pub(crate) async fn review_attempt_verdict(
+    conn: &mut SqliteConnection,
+    review_id: &str,
+) -> Result<Option<Verdict>> {
+    let v: Option<String> = sqlx::query_scalar(
+        "SELECT n.verdict FROM reviews r JOIN reviews n ON n.attempt_id = r.attempt_id \
+         WHERE r.id = ? ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1",
+    )
+    .bind(review_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(v.map(|v| {
+        if v == "accept" {
+            Verdict::Accept
+        } else {
+            Verdict::Reject
+        }
+    }))
 }
 
 fn parse_outcome(s: &str) -> AttemptOutcome {

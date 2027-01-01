@@ -102,6 +102,8 @@ struct DocHitRow {
     created_at: Option<i64>,
     commit_sha: Option<String>,
     status: Option<String>,
+    source_id: String,
+    task_id: Option<String>,
     heading: String,
     body: String,
     snippet: String,
@@ -1273,7 +1275,8 @@ impl Service {
                        js.commit_sha AS commit_sha, \
                        je.status AS status, \
                        dd.score AS score, \
-                       dd.source_id AS sort_id \
+                       dd.source_id AS sort_id, \
+                       dd.task_id AS task_id \
                 FROM deduped dd \
                 LEFT JOIN docs d ON dd.source = 'doc' AND d.id = dd.source_id \
                 LEFT JOIN customers dc ON dc.id = d.customer_id \
@@ -1296,6 +1299,7 @@ impl Service {
             ") \
             SELECT ch.source, ch.customer, ch.project, ch.path, ch.title, \
                    ch.task, ch.task_state, ch.author, ch.created_at, ch.commit_sha, ch.status, \
+                   ch.sort_id AS source_id, ch.task_id, \
                    doc_sections_fts.heading, doc_sections_fts.body, \
                    COALESCE(NULLIF(snippet(doc_sections_fts, 6, '[', ']', '…', 16), ''), \
                             snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet \
@@ -1308,13 +1312,24 @@ impl Service {
             " AND ch.rowid = +doc_sections_fts.rowid \
             ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC, ch.task ASC, ch.source ASC, ch.sort_id ASC",
         );
-        let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(conn).await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let (section_text, section_truncated) = cap_section_text(&r.body);
-                let source = KnowledgeSource::parse(&r.source).unwrap_or(KnowledgeSource::Doc);
-                DocHit {
+        let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(&mut *conn).await?;
+        let mut hits = Vec::with_capacity(rows.len());
+        for r in rows {
+            let (section_text, section_truncated) = cap_section_text(&r.body);
+            let source = KnowledgeSource::parse(&r.source).unwrap_or(KnowledgeSource::Doc);
+            // The verdict of the attempt the text belongs to (AB-5332).
+            let verdict = match (source, r.task_id.as_deref()) {
+                (KnowledgeSource::Handoff, Some(task_id)) => {
+                    super::training::handoff_review(conn, task_id, &r.source_id)
+                        .await?
+                        .map(|rv| rv.verdict)
+                }
+                (KnowledgeSource::Review, _) => {
+                    super::training::review_attempt_verdict(conn, &r.source_id).await?
+                }
+                _ => None,
+            };
+            hits.push(DocHit {
                     source,
                     customer: r.customer,
                     project: r.project,
@@ -1328,12 +1343,13 @@ impl Service {
                     status: r.status,
                     snippet: r.snippet,
                     section_heading: cap_section_heading(&r.heading),
-                    section_text,
-                    section_truncated,
-                    memory: None,
-                }
-            })
-            .collect())
+                section_text,
+                section_truncated,
+                verdict,
+                memory: None,
+            });
+        }
+        Ok(hits)
     }
 
     /// Every doc's current version, for export. Not access-checked; CLI only.

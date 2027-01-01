@@ -205,7 +205,8 @@ pub use autobahn_types::memory::{
     MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
 };
 pub use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck, JobSide,
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck, HandoffReview,
+    JobSide,
     JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck,
     SiblingRef, TaskState, TextSource, Verdict,
 };
@@ -667,6 +668,15 @@ pub struct DocHit {
     /// a split section is not marked as cut unless that piece itself exceeds
     /// the cap.
     pub section_truncated: bool,
+    /// For `handoff` and `review` hits: the verdict (`accept` or `reject`)
+    /// of the newest review of the attempt the text belongs to. A handoff
+    /// tied to no attempt, such as a lead's send-back handoff, belongs to the
+    /// attempt of the task's handoff before it. Omitted when that attempt
+    /// has no review, when the handoff belongs to no attempt, and for the
+    /// other sources. Unlike `task_state`, it says whether the work was
+    /// accepted (AB-5332).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
     /// For `memory` hits only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHit>,

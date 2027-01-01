@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server, autobahn-client: the dispatch prompt says when the
+  previous attempt was rejected, and `search_knowledge` hits carry the
+  attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,
+  channels 1, 2, 7 and 8). The task's current handoff, as `claim_task` and
+  `get_task` return it, has `review`: the newest review of the attempt it
+  belongs to (the attempt tied to it, or for a handoff tied to none, such as
+  a lead's send-back, the attempt of the handoff before it), with `own`, the
+  attempt's commit, the verdict, the findings and the claims. When that
+  review is a reject, the prompt says so before the handoff, says the code
+  in the worktree is that attempt's, and lists the findings and the
+  unsupported claims (at most 20 of each, each cut at 2,000 characters).
+  Handoff and review hits of `search_knowledge` have `verdict` (`accept` or
+  `reject`) when the attempt has a review. A prompt with no rejected attempt
+  is unchanged, and so is one built from a server that does not send
+  `review`; the prompt template version changes.
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace

@@ -63,6 +63,7 @@ impl From<HandoffRow> for Handoff {
             role: r.role,
             drops_role: r.drops_role,
             created_at: ts::fmt(r.created_at),
+            review: None,
         }
     }
 }
@@ -457,13 +458,19 @@ impl Service {
     }
 
     /// The newest handoff for a task id that is not a group handoff: the
-    /// task's current handoff. Visibility is the caller's job.
+    /// task's current handoff, with the newest review of the attempt it
+    /// belongs to (AB-5332). Visibility is the caller's job.
     pub(crate) async fn latest_handoff(&self, task_id: &str) -> Result<Option<Handoff>> {
+        let mut conn = self.pool.acquire().await?;
         let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
         qb.push(" AND h.task_id = ")
             .push_bind(task_id.to_string())
             .push(" AND h.group_id IS NULL ORDER BY h.created_at DESC, h.id DESC LIMIT 1");
-        let row: Option<HandoffRow> = qb.build_query_as().fetch_optional(&self.pool).await?;
-        Ok(row.map(Into::into))
+        let row: Option<HandoffRow> = qb.build_query_as().fetch_optional(&mut *conn).await?;
+        let Some(mut h) = row.map(Handoff::from) else {
+            return Ok(None);
+        };
+        h.review = super::training::handoff_review(&mut conn, task_id, &h.id).await?;
+        Ok(Some(h))
     }
 }
