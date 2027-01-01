@@ -7,8 +7,8 @@
 use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
 use autobahn_server::model::{
-    Actor, AgentInfo, AttemptOutcome, ClaimCheck, CodeRef, NewAttempt, NewHandoff, NewReview,
-    Role, TaskState, Verdict,
+    Actor, AgentInfo, AttemptOutcome, ClaimCheck, CodeRef, NewAttempt, NewHandoff, NewReview, Role,
+    TaskState, Verdict,
 };
 use autobahn_server::service::clients::{LeadSettingsUpdate, NewClientRegistration};
 use autobahn_server::service::lead_demand::LeadDemandQuery;
@@ -583,13 +583,7 @@ async fn ready_undemanded_leaves_out_what_is_not_waiting_ready_work() {
         ),
     )
     .await;
-    task_with(
-        &w,
-        "owner's",
-        TaskState::Ready,
-        vec!["needs-owner".into()],
-    )
-    .await;
+    task_with(&w, "owner's", TaskState::Ready, vec!["needs-owner".into()]).await;
     task_with(&w, "backlog", TaskState::Backlog, vec![]).await;
     let grouped = task(&w, "grouped").await;
     create_group(&w, &grouped, "g19a2b3c4-100-9-0a1b2c3d", 1).await;
@@ -629,6 +623,20 @@ async fn attempt_untouched_files_a_finished_job_nobody_reviewed() {
     let w = world().await;
     let t = task(&w, "worked").await;
     job_run(&w, &t, "job-1", TaskState::Review).await;
+    // An event with no actor after the release is not a touch.
+    let acme: String = sqlx::query_scalar("SELECT id FROM customers WHERE slug = 'acme'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    sql(
+        &w,
+        &format!(
+            "INSERT INTO events (at, actor_id, customer_id, task_id, kind, data) \
+             VALUES ({T0}, NULL, '{acme}', '{}', 'lease_expired', '{{}}')",
+            task_id(&w, &t).await
+        ),
+    )
+    .await;
     w.clock.advance(719 * MIN);
     assert!(scan(&w, "attempt_untouched").await.is_empty());
     w.clock.advance(MIN);
@@ -660,10 +668,7 @@ async fn attempt_untouched_waits_for_the_lead_and_counts_from_its_end() {
     // Past the threshold, but the lead holds the lease: not filed.
     for m in [25, 25, 11] {
         w.clock.advance(m * MIN);
-        w.svc
-            .renew_lead(&w.lead, "WEB", None, "s1")
-            .await
-            .unwrap();
+        w.svc.renew_lead(&w.lead, "WEB", None, "s1").await.unwrap();
     }
     client_alive(&w).await;
     assert!(scan(&w, "attempt_untouched").await.is_empty());
@@ -693,6 +698,19 @@ async fn attempt_untouched_is_quiet_once_reviewed_or_touched() {
     let shared = task(&w, "shared").await;
     job_run(&w, &shared, "job-4", TaskState::Review).await;
     set_state_as(&w, &w.pi, &shared, TaskState::Ready).await;
+    // A job whose lease ran out, sent back by another actor.
+    let lapsed = task(&w, "lapsed").await;
+    w.svc
+        .claim_task(&w.pi, &lapsed, None, Some(&agent("job-8")))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&lapsed, "job-8"))
+        .await
+        .unwrap();
+    w.clock.advance(31 * MIN);
+    w.svc.sweep_expired_leases().await.unwrap();
+    set_state(&w, &lapsed, TaskState::Review).await;
     // Blocked on purpose; canceled.
     let blocked = task(&w, "blocked").await;
     job_run(&w, &blocked, "job-3", TaskState::Blocked).await;
@@ -752,7 +770,10 @@ async fn attempt_untouched_reads_the_newest_attempt_and_ignores_the_sweep() {
         .record_attempt(&w.pi, &attempt(&lapsed, "job-3"))
         .await
         .unwrap();
-    w.svc.log_progress(&w.pi, &lapsed, "wrapping up").await.unwrap();
+    w.svc
+        .log_progress(&w.pi, &lapsed, "wrapping up")
+        .await
+        .unwrap();
     w.clock.advance(31 * MIN);
     w.svc.sweep_expired_leases().await.unwrap();
     w.clock.advance(12 * HOUR);
@@ -945,8 +966,9 @@ async fn the_first_scan_files_quietly_in_one_event() {
         .filter(|e| e.kind.starts_with("stuck"))
         .count();
     assert_eq!(stuck, 1);
-    assert!(format_report(&w.svc.stuck_report_admin(None, false).await.unwrap())
-        .contains("not pushed"));
+    assert!(
+        format_report(&w.svc.stuck_report_admin(None, false).await.unwrap()).contains("not pushed")
+    );
     // A later finding is pushed.
     let t = task(&w, "new").await;
     w.clock.advance(7 * HOUR);
@@ -1054,7 +1076,11 @@ async fn a_merged_project_s_finding_is_not_pushed_again() {
         .await
         .unwrap();
     w.svc.stuck_scan(&w.cfg).await.unwrap();
-    let r = w.svc.stuck_report(&w.alice, Some("APP"), false).await.unwrap();
+    let r = w
+        .svc
+        .stuck_report(&w.alice, Some("APP"), false)
+        .await
+        .unwrap();
     assert_eq!(r.open.len(), 1, "{r:?}");
     assert!(r.open[0].quiet);
     assert_eq!(pushes(&w).await, 1);
@@ -1173,7 +1199,10 @@ async fn a_held_actor_or_a_job_worker_cannot_silence() {
         .stuck_silence(&worker, "WEB", "group_idle", true, Some("x"))
         .await
     {
-        Err(Error::Forbidden(m)) => assert!(m.contains("stuck_silence"), "{m}"),
+        Err(Error::Forbidden(m)) => assert!(
+            m.contains("a job's worker cannot call stuck_silence"),
+            "{m}"
+        ),
         other => panic!("expected forbidden, got {other:?}"),
     }
 }
@@ -1182,7 +1211,11 @@ async fn a_held_actor_or_a_job_worker_cannot_silence() {
 async fn the_report_shows_the_last_scan_to_those_who_see_the_project() {
     let w = world().await;
     let cold = cold_world().await;
-    let r = cold.svc.stuck_report(&cold.alice, None, false).await.unwrap();
+    let r = cold
+        .svc
+        .stuck_report(&cold.alice, None, false)
+        .await
+        .unwrap();
     assert!(r.last_scan.is_none());
     assert!(format_report(&r).contains("no stuck scan has run"));
     task(&w, "ready").await;
@@ -1194,7 +1227,10 @@ async fn the_report_shows_the_last_scan_to_those_who_see_the_project() {
     // A member sees the open count over what it can see, and no counts over
     // every project.
     assert_eq!(last.open, 1);
-    assert_eq!((last.projects, last.raised, last.cleared), (None, None, None));
+    assert_eq!(
+        (last.projects, last.raised, last.cleared),
+        (None, None, None)
+    );
     assert_eq!(r.open.len(), 1);
     let text = format_report(&r);
     assert!(text.contains("WEB ready_undemanded"), "{text}");

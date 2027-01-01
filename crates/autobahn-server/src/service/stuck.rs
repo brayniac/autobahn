@@ -415,9 +415,12 @@ impl Service {
         .await?;
         let mut by: BTreeMap<(String, String), Vec<Clearing>> = BTreeMap::new();
         for (id, d, subject, project_id, customer_id) in stale {
-            by.entry((project_id, customer_id))
-                .or_default()
-                .push((id, d, subject, "project_inactive"));
+            by.entry((project_id, customer_id)).or_default().push((
+                id,
+                d,
+                subject,
+                "project_inactive",
+            ));
         }
         let mut n = 0;
         for ((id, customer_id), clears) in by {
