@@ -2836,7 +2836,9 @@ authentication"), read on 2027-01-01:
     the helper again, about 3, 6 and 12 s later (the MCP page, "Failed
     first connections"), and the session connects by itself once a run
     returns a good token. No discovery is made and nothing is written.
-    RETRY_ALWAYS
+    When every run is rejected, the helper runs four times in all, the
+    last about 9 to 13 s after the first, and not again in the next 60 s;
+    the server then stays failed until `/mcp`.
   - After a 401 from a tool call, the helper's re-run decides: a good
     token and the call is retried and succeeds (the page); a failure, no
     output, a run past 10 s or a header the server rejects again, and the
@@ -2854,8 +2856,8 @@ authentication"), read on 2027-01-01:
   does not answer (below), or a placeholder the server rejects when the
   service does not answer or refuses the peer. At session start that
   keeps the server in Claude Code's retries, so a session started while
-  the service restarts connects once the service answers; a failure
-  would need `/mcp`. After a 401 neither helps: a session whose helper
+  the service restarts connects if the service answers within about 10 s;
+  a failure would need `/mcp` at once. After a 401 neither helps: a session whose helper
   cannot get a good token at that moment is disconnected until `/mcp`.
   For an attended session the user sees the error and types `/mcp`.
 - It runs the command "in a shell and gives up on it after 10 seconds".

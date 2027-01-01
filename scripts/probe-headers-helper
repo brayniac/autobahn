@@ -287,22 +287,32 @@ what=$(echo "$seq" | tr ',' '\n' | sed -n "${n}p")
 out="$dir/helper.log"
 {
   now=$(@PY@ -c 'import time; print("%.3f" % time.time())')
-  pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+  if [ -z "$PROBE_FORCE_PS" ] && [ -r /proc/$$/stat ]; then
+    pgid=$(sed 's/.*) //' /proc/$$/stat | awk '{print $3}')
+    all=
+  else
+    # One listing for pid, ppid, pgid and name; a `ps` call costs up to
+    # 0.3 s on a busy Linux host, and a helper past 10 s is connected
+    # without its header.
+    all=$(ps -A -o pid= -o ppid= -o pgid= -o ucomm=)
+    pgid=$(echo "$all" | awk -v p=$$ '$1 == p {print $3}')
+  fi
   echo "run n=$n pid=$$ pgid=$pgid what=$what start=$now cwd=$(pwd)"
   pid=$$
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
-    if [ -z "$PROBE_FORCE_PS" ] && [ -r "/proc/$pid/comm" ]; then
+    if [ -z "$all" ]; then
       name=$(cat "/proc/$pid/comm")
       argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)
       exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
       ppid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")
     else
-      name=$(ps -o ucomm= -p "$pid" | sed 's/^ *//; s/ *$//')
+      line=$(echo "$all" | awk -v p="$pid" '$1 == p')
+      ppid=$(echo "$line" | awk '{print $2}')
+      name=$(echo "$line" | sed 's/^ *[0-9]* *[0-9]* *[0-9]* *//; s/ *$//')
       argv0=$(ps -o args= -p "$pid" | sed 's/^ *//' | awk '{print $1}')
       # On macOS `comm` is the executable's path. No lsof: it can take
-      # seconds, and a helper past 10 s is connected without its header.
+      # seconds.
       exe=$(ps -o comm= -p "$pid" | sed 's/^ *//; s/ *$//')
-      ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
     fi
     printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" "$exe"
     [ "$pid" = "@ROOT@" ] && break
