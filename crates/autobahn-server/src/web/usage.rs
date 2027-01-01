@@ -478,13 +478,13 @@ pub(super) struct UsageData {
 
 /// What `?project=` selects: every visible project, the one it names, or
 /// none when it names no visible project.
-enum ProjectSel {
+pub(super) enum ProjectSel {
     All,
     One(Visible),
     Unknown(String),
 }
 
-async fn project_sel(
+pub(super) async fn project_sel(
     svc: &Service,
     v: &Actor,
     hidden: &Hidden,
