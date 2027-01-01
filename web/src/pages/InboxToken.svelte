@@ -69,28 +69,18 @@
   <h1>Answer token</h1>
   {#if data.auth !== null}
     {#if data.auth.actor !== null}
-      <p id="signin-state">Signed in as {data.auth.actor}.</p>
-      <p class="muted">
-        This server uses sign-in: the inbox answers owner questions as the
-        signed-in person, and no answer token is needed in this browser.
+      <p id="signin-state">
+        Signed in as {data.auth.actor}.
+        <button type="button" onclick={signOut}>Sign out</button>
       </p>
-      <button type="button" onclick={signOut}>Sign out</button>
+      <p class="muted">No answer token is needed.</p>
     {:else}
-      <p id="signin-state">Not signed in.</p>
-      <p class="muted">
-        This server uses sign-in instead of a pasted answer token.
+      <p id="signin-state">
+        Not signed in. <a href={SIGNIN_PATH}>Sign in</a>
       </p>
-      <p><a href={SIGNIN_PATH}>Sign in</a></p>
     {/if}
   {:else}
-    <p class="muted">
-      The inbox answers owner questions with an answer token: a token that can
-      only answer questions and read them. Issue one with
-      <code>autobahn-admin token-create &lt;you&gt; --answer</code>, paste it
-      here once, and this browser keeps it in its local storage. It is sent only
-      to this server, as a bearer header.
-    </p>
-    <p>
+    <p id="token-state">
       {has ? "This browser has an answer token." : "No answer token is set."}
     </p>
     <label>
@@ -100,6 +90,16 @@
     <button type="button" onclick={save}>Check and save</button>
     {#if has}<button type="button" onclick={forget}>Forget</button>{/if}
     {#if status !== null}<p role="status">{status}</p>{/if}
+    <details class="method">
+      <summary>How to issue a token</summary>
+      <p class="muted">
+        The inbox answers owner questions with an answer token: a token that can
+        only answer questions and read them. Issue one with
+        <code>autobahn-admin token-create &lt;you&gt; --answer</code>, paste it
+        here once, and this browser keeps it in its local storage. It is sent
+        only to this server, as a bearer header.
+      </p>
+    </details>
   {/if}
   <p><a href="/inbox">Back to the inbox</a></p>
 </Layout>

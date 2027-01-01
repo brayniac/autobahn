@@ -30,6 +30,7 @@ vi.mock("chart.js", () => {
 
 import Project from "../src/pages/Project.svelte";
 import type {
+  LeadRow,
   Pipeline,
   ProjectData,
   Spend,
@@ -263,7 +264,84 @@ describe("Project page", () => {
     expect(row.textContent).toContain("alice/claude-code");
     expect(row.textContent).toContain("in 20 min");
     expect(row.textContent).toContain("1 review");
-    expect(row.querySelector("a.lead-project")).toBeNull();
+  });
+
+  const leadRow = (lead: Partial<LeadRow>): Element => {
+    const { container } = render(Project, {
+      data: {
+        ...DATA,
+        lead: {
+          ...DATA.lead,
+          status: "quiet",
+          lease: null,
+          demand: [],
+          demand_text: "",
+          oldest: null,
+          oldest_age: null,
+          ...lead,
+        },
+      },
+    });
+    return container.querySelector("section.lead .lead-row")!;
+  };
+  const TWO_REVIEWS = {
+    demand: [{ kind: "review", count: 2, label: "2 reviews" }],
+    demand_text: "2 reviews",
+    oldest: "2026-12-10T07:00:00Z",
+    oldest_age: "3 h ago",
+  };
+
+  it("highlights a needed lead and says how the last session ended", () => {
+    const row = leadRow({
+      ...TWO_REVIEWS,
+      status: "needed",
+      last_end: {
+        kind: "expired",
+        by: "alice/claude-code",
+        session: "lead-1",
+        at: "2026-12-10T08:00:00Z",
+        at_age: "2 h ago",
+      },
+    });
+    expect(row.classList.contains("lead-needed")).toBe(true);
+    expect(row.textContent).toContain("Needs a lead");
+    expect(row.textContent).toContain("2 reviews");
+    expect(row.textContent).toContain("died (lease expired)");
+  });
+
+  it("says a quiet project has no lead and no demand", () => {
+    const row = leadRow({});
+    expect(row.classList.contains("lead-quiet")).toBe(true);
+    expect(row.textContent).toContain("No lead and no demand.");
+  });
+
+  it("names lead.enabled = false when it suppresses demand", () => {
+    const row = leadRow({ ...TWO_REVIEWS, status: "off" });
+    expect(row.classList.contains("lead-off")).toBe(true);
+    expect(row.textContent).toContain("Off: lead.enabled = false");
+    expect(row.textContent).toContain("2 reviews");
+    expect(row.textContent).not.toContain("No lead and no demand.");
+  });
+
+  it("shows an expired, unswept lease as expired, not held", () => {
+    const row = leadRow({
+      status: "expired",
+      expired_lease: {
+        holder: "bob/claude-code",
+        session: "s9",
+        client: null,
+        reserved: false,
+        claimed: "2026-12-10T07:00:00Z",
+        claimed_age: "3 h ago",
+        renewed: "2026-12-10T08:00:00Z",
+        renewed_age: "2 h ago",
+        expires: "2026-12-10T08:30:00Z",
+        expires_in: "90 min ago",
+      },
+    });
+    expect(row.textContent).toContain("Lease expired");
+    expect(row.textContent).not.toContain("Lead held");
+    expect(row.textContent).toContain("bob/claude-code");
   });
 
   it("shows no filter heading or note when unfiltered", () => {

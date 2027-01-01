@@ -41,7 +41,7 @@
 
   <section class="lead">
     <h2>Lead</h2>
-    <LeadStatus row={data.lead} showProject={false} />
+    <LeadStatus row={data.lead} />
     <p class="muted lead-settings">
       Automatic lead {data.lead_enabled ? "on" : "off"} · requires {data
         .lead_requires.length > 0
