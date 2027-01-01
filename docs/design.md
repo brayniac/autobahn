@@ -16895,7 +16895,9 @@ if it gains one, it belongs beside `--researcher-url` in the server's config.
   `too_large`, `bucket_error`, `busy`, `no_mirror`, `no_extractor`,
   `read_only`, `text_missing`) with text written by the server, because the
   researcher's messages can name paths on its host; those messages go to the
-  server log. The server adds `not_configured` (no `--researcher-url`),
+  server log only. The exception is a `400`: its message is passed on after
+  `bad_request: `, cut to 300 characters, because it describes the caller's
+  arguments. The server adds `not_configured` (no `--researcher-url`),
   `researcher_unavailable` (no connection), `researcher_timeout` (20 s for a
   search, 150 s for a text, which covers a first fetch and the researcher's
   60 s pdftotext limit, or a researcher `504`), `researcher_outdated` (a 404

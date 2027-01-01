@@ -5,9 +5,11 @@
 //! researcher's host.
 //!
 //! The researcher's base URL is `serve --researcher-url`, the one the
-//! `/research` pages read. Nothing the tools return names it, and the
-//! researcher's error messages, which can name its paths, go to the server
-//! log only: a tool error is written here from the researcher's error code.
+//! `/research` pages read. Nothing the tools return names it. A 400's
+//! message is passed on, cut to 300 characters, because it describes the
+//! caller's arguments; every other researcher message, which can name its
+//! paths, goes to the server log only: that tool error is written here from
+//! the researcher's error code.
 
 use chrono::NaiveDate;
 use schemars::JsonSchema;
@@ -455,5 +457,25 @@ mod tests {
             assert!(text.starts_with(&format!("{want}:")), "{e:?}: {text}");
             assert!(!text.contains("/srv"), "{text}");
         }
+    }
+
+    #[test]
+    fn a_bad_request_passes_its_message_on_cut_to_300_chars() {
+        let echo = "invalid k \"abc\": not a number";
+        let bad = |message: String| CorpusError::Status {
+            status: 400,
+            code: "bad_request".into(),
+            message,
+        };
+        let text = corpus_error(&bad(echo.into()), None);
+        assert_eq!(text, format!("bad_request: {echo}"));
+
+        let long = format!("{echo}{}", "x".repeat(400));
+        let text = corpus_error(&bad(long.clone()), None);
+        let kept: String = long.chars().take(300).collect();
+        assert_eq!(text, format!("bad_request: {kept}"));
+
+        let text = corpus_error(&bad(String::new()), None);
+        assert_eq!(text, "bad_request: the paper corpus refused the arguments");
     }
 }

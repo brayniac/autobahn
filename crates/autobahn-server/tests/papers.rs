@@ -32,12 +32,21 @@ struct Fake {
     seen: Arc<Mutex<Vec<String>>>,
 }
 
+/// The message of a fake 400: a parser error echoing the caller's
+/// argument, as every researcher 400 on these routes is.
+const BAD_REQUEST_MESSAGE: &str = "invalid id 2612.00001: not an arXiv id";
+
 fn envelope(status: u16, code: &str) -> Response {
-    // The message names a path on the researcher's host, as the real
-    // researcher's messages can; it must not reach the tool result.
+    // Every other message names a path on the researcher's host, as the
+    // real researcher's messages can; it must not reach the tool result.
+    let message = if status == 400 {
+        BAD_REQUEST_MESSAGE
+    } else {
+        "/srv/arxiv/secret-root/pdf: failed"
+    };
     let body = json!({
         "api_version": 1,
-        "error": { "code": code, "message": "/srv/arxiv/secret-root/pdf: failed" },
+        "error": { "code": code, "message": message },
     });
     (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
 }
@@ -333,11 +342,17 @@ async fn get_paper_names_why_a_text_is_not_retrievable() {
         (503, "read_only", "read_only:"),
         (503, "text_missing", "text_missing:"),
         (404, "unknown_route", "researcher_outdated:"),
+        (400, "bad_request", "bad_request: invalid id"),
     ] {
         *fake.text.lock().unwrap() = TextMode::Error(status, code);
         let e = err(&call(&c, "get_paper", json!({"id": "2612.00001"})).await);
         assert!(e.contains(want), "{code}: {e}");
         assert!(!e.contains("/srv/arxiv") && !e.contains(&fake_url), "{e}");
+        if status == 400 {
+            // A 400's message describes the caller's arguments and is
+            // passed on whole.
+            assert!(e.contains(BAD_REQUEST_MESSAGE), "{e}");
+        }
     }
 }
 
