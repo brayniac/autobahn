@@ -126,6 +126,17 @@ Verification:
   does not touch their code. They were not run on the base commit.
 - `.autobahn/pre-handoff`: ok.
 
+Round 2 verification:
+
+- `cargo test --locked -p autobahn-client --lib leads::`: 209 passed.
+- Ten mutants of `mod.rs`, each run against the leads tests, and each
+  killed by a new test: a failed demand read taken as an expiry; a failed
+  `list_docs` taken as a doc; the `converted` condition dropped, in
+  `watch` and in `finish`; `finish` with every session suspended; the
+  reclaim rule removed; the `finish` expiry rule removed; the doc's
+  expiry bound removed, in `watch` and in `finish`; a lease held by
+  another session taken as not held.
+
 ## Decisions
 
 - **The leads service does not renew the lead lease.** The recorder AB-4294
