@@ -367,6 +367,30 @@ mod tests {
         }
     }
 
+    /// AB-4676: the reserve is the one launch left under a cap over 1. With
+    /// the cap reached (lowered during the day, say) none is left to keep.
+    #[test]
+    fn the_reserve_binds_only_with_one_launch_left() {
+        let reason = Reason {
+            kind: "review".into(),
+            task: "AB-1".into(),
+            since: 0,
+        };
+        let sorted = Sorted {
+            expired: vec![&reason],
+            ..Default::default()
+        };
+        for cap in 0..=6 {
+            for today in 0..=8 {
+                assert_eq!(
+                    reserve_binds(&sorted, today, cap),
+                    cap > 1 && today == cap - 1,
+                    "{today} of {cap}"
+                );
+            }
+        }
+    }
+
     struct Case {
         project: LeadProject,
         launches: Launches,

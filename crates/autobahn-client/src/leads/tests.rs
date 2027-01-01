@@ -1322,13 +1322,13 @@ async fn at_the_reserve(w: &World, lp: &mut L<'_>, c: &Config) {
     assert!(w.mux.launches().is_empty());
 }
 
-/// AB-4676: the reserve row of `leads` is shown only for a project the
-/// launch pass would launch: not with `[leads]` off, not for a project that
-/// is not listed or is listed with `enabled = false`, not for one the owner
-/// disabled, and not while a session runs. The record ends at the next UTC
-/// midnight, and is not shown from then on.
+/// AB-4676: the reserve row of `leads` is not shown for a project the
+/// launch pass skips: with `[leads]` off, for a project that is not listed
+/// or is listed with `enabled = false`, and for one the owner disabled; nor
+/// while a session runs. The record ends at the next UTC midnight, and is
+/// not shown from then on.
 #[tokio::test]
-async fn the_reserve_row_is_shown_only_for_a_project_that_would_launch() {
+async fn the_reserve_row_is_not_shown_for_a_project_the_launch_pass_skips() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -1384,6 +1384,23 @@ async fn the_reserve_row_is_shown_only_for_a_project_that_would_launch() {
     assert!(!super::cli::list(&c, sd, midnight).contains(RESERVE_ROW));
 }
 
+/// AB-4676: with leads turned off in the project's settings on the server,
+/// which still lists its reasons, the next round removes the record, so the
+/// row does not promise a launch to new demand.
+#[tokio::test]
+async fn the_reserve_goes_when_the_server_turns_leads_off() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    at_the_reserve(&w, &mut lp, &c).await;
+    w.server.set("AB", |d| d.settings.enabled = false);
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let now = w.clock.now();
+    assert!(w.pd("AB").reserve(now).is_none());
+    assert!(!super::cli::list(&c, w.tmp.path(), now).contains(RESERVE_ROW));
+}
+
 /// AB-4676: a restart keeps the reserve's `since`: the new loop's first
 /// pass waits on the debounce while the reserve still binds, and leaves the
 /// record as it is.
@@ -1405,8 +1422,8 @@ async fn a_restart_keeps_the_reserve_since() {
     assert!(w.mux.launches().is_empty());
 }
 
-/// AB-4676: the reserve's line is said about once an hour while the
-/// reserve binds, though another gate's wait comes between its passes; once
+/// AB-4676: the reserve's line is said once per 60 passes that it holds
+/// back, though another gate's wait comes between them; once
 /// the reserve stops binding (the demand went), its record goes, and the
 /// next reserve is said on its first pass.
 #[tokio::test]

@@ -114,7 +114,8 @@ package when that version is new.
   (or when no enabled project is led with claude); the credentials task and
   its question are left as they are. `leads` shows the row "the day's last
   launch is kept for new demand" only while `[leads]` is on and the project
-  is listed, enabled and not disabled by the owner. The reserve keeps its
+  is listed, enabled and not disabled by the owner, and the row goes when
+  the project's leads are turned off on the server. The reserve keeps its
   "since" time across a restart, and its hourly log line keeps its count
   when another gate's wait comes between reserved passes. With a huge
   `stale_demand_minutes` the log says the suppression does not expire,

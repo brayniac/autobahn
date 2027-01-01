@@ -915,8 +915,9 @@ pub struct Loop<S, M, C> {
     /// Consecutive passes per project on which the server reported demand
     /// but every reason was filtered (AB-3981), for the periodic log line.
     filtered: HashMap<String, u32>,
-    /// Consecutive passes per project held back by the day's reserve
-    /// (AB-4263), for the same periodic log line.
+    /// Passes per project held back by the day's reserve since it began to
+    /// bind (AB-4263), for the same periodic log line. Another gate's wait
+    /// neither counts nor resets it (AB-4676).
     reserved: HashMap<String, u32>,
     screens: HashMap<String, Seen>,
     registered: Option<(Vec<String>, Vec<String>, i64)>,
@@ -1376,9 +1377,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 host_gate: host_gate.as_deref(),
                 preflight: blocked.as_deref(),
             });
-            // The reserve is said on its first pass and then about once an
-            // hour, as the filtered line is (AB-4263): it can bind from the
-            // morning to midnight.
+            // The reserve is said on its first pass and then once per 60
+            // passes it holds back, about an hour when no other gate's wait
+            // comes between, as the filtered line is (AB-4263): it can bind
+            // from the morning to midnight.
             if let Verdict::Reserved(why) = &v {
                 let c = self.reserved.entry(k.clone()).or_insert(0);
                 if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
@@ -1395,12 +1397,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         tracing::warn!("leads {k}: recording the reserve: {e:#}");
                     }
                 }
-            } else if !decide::reserve_binds(&sorted, launches.today(now), p.max_sessions_per_day())
+            } else if !d.settings.enabled
+                || !decide::reserve_binds(&sorted, launches.today(now), p.max_sessions_per_day())
             {
                 // Another gate's wait (the debounce after a restart, the
                 // budget, the host gate) leaves the record, its `since` and
                 // the log counter as they are while the reserve still binds
-                // (AB-4676).
+                // (AB-4676). With leads off in the project's settings on the
+                // server no demand launches, new or not, so they go.
                 self.reserved.remove(k);
                 let _ = pd.set_reserve(None);
             }

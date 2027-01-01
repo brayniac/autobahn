@@ -147,7 +147,8 @@ pub struct Ended {
 /// The loop's last word that the day's last launch is kept for new demand
 /// (AB-4263): written when that holds a launch back, kept through another
 /// gate's wait while the reserve still binds (AB-4676), removed once it does
-/// not, and stale past `until_ms`, the UTC midnight it ends.
+/// not or the project's leads are off on the server, and stale past
+/// `until_ms`, the UTC midnight it ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reserve {
     pub since_ms: i64,

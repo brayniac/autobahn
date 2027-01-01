@@ -10578,11 +10578,15 @@ fresh reason that comes first. With a cap of 2 one expired-reason launch
 holds the rest until midnight UTC. When the server reports demand but
 every reason is held back, the round logs one line about it per 60 passes
 (about hourly), with the time the suppression expires ("suppressed,
-expires at T"), so the wait is visible in the journal; the reserve's wait
-is logged the same way, and `leads` names it in the project's row until
-midnight UTC or the next other verdict; a launch whose reasons include
-expired ones says so in its own line. No launch without a successful
-`lead_demand`.
+expires at T", or "does not expire" for a window past the clock's range),
+so the wait is visible in the journal. The reserve's wait is logged the same
+way. `leads` names it in the project's row until midnight UTC, or until the
+reserve no longer binds (a fresh reason, no reason left, a launch) or the
+project's leads are off on the server; another gate's wait leaves it. The
+row is left out while a session runs, and for a project that is not listed,
+not enabled or disabled by the owner, or with `[leads]` off. A launch whose
+reasons include expired ones says so in its own line. No launch without a
+successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
