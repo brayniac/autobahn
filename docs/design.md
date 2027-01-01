@@ -2701,9 +2701,11 @@ a lead lease.
   A service down for longer fails its sessions' calls with 401 until it
   runs again; then an attended session's next request to the socket, or
   the first pass for an automatic lead's token file, renews the token or
-  replaces it. An attended session makes that request only if its helper
-  did not fail meanwhile: a failed helper leaves the server disconnected
-  until `/mcp` (section 3, AB-5981). A longer expiry lengthens the life
+  replaces it. An attended session makes that request only if no helper
+  run failed or returned a rejected token meanwhile: after a 401 either
+  leaves the server disconnected until `/mcp` (section 3, AB-5981). An
+  automatic lead has nobody to type `/mcp`; section 3 says when that
+  happens to it and what recovers it. A longer expiry lengthens the life
   of a token printed by a session that ended while the service was down.
 - An expired token that is not revoked can be renewed:
   `renew_session_token` takes it as it takes a live one. After a sleep or
@@ -2819,28 +2821,53 @@ authentication"), read on 2027-01-01:
   by hand, as long as the service and the server answer: the socket renews
   or replaces the token before it returns it (below). AB-5981 saw this
   with a 401.
-- A helper that fails is not run again by itself (AB-5981, Claude Code
-  2.1.358). When it exits non-zero, prints nothing or runs past 10 s, at
-  session start or after a 401, Claude Code connects with no
-  `Authorization` header, runs OAuth discovery against the server (the
-  `/.well-known/oauth-protected-resource`, `oauth-authorization-server`
-  and `openid-configuration` paths, then a POST to `/register`), and the
-  server is failed. The call that got the 401 returns an error that says
-  to run `/mcp`; later calls fail at once ("is not connected") with no
-  helper run, until the user reconnects in `/mcp`. So `mcp-header` prints
-  a header whenever it has a token: the socket returns the stored one when
-  the server does not answer (below), and `mcp-header` exits non-zero only
-  when the service does not answer or refuses the peer, which then needs
-  `/mcp` once it is fixed. The server's answers to the discovery paths
-  decide what `/mcp` offers then; AB-5981 did not check the autobahn
-  server's.
+- A helper that fails and a header the server rejects are not the same
+  to Claude Code (AB-5981, Claude Code 2.1.358 on Linux):
+  - At session start, a helper that exits non-zero, prints nothing or runs
+    past 10 s makes Claude Code connect with no `Authorization` header and
+    run OAuth discovery against the server (the
+    `/.well-known/oauth-protected-resource`, `oauth-authorization-server`
+    and `openid-configuration` paths, then a POST to `/register`); the
+    server is failed and the helper is not run again (40 s in the probe,
+    75 s in the review), so the server stays failed until `/mcp`. Claude
+    Code also writes an `mcpOAuth` entry for the server to its credential
+    store.
+  - At session start, a header the server rejects makes Claude Code run
+    the helper again, about 3, 6 and 12 s later (the MCP page, "Failed
+    first connections"), and the session connects by itself once a run
+    returns a good token. No discovery is made and nothing is written.
+    RETRY_ALWAYS
+  - After a 401 from a tool call, the helper's re-run decides: a good
+    token and the call is retried and succeeds (the page); a failure, no
+    output, a run past 10 s or a header the server rejects again, and the
+    call returns an error that says to run `/mcp`. The server is then
+    disconnected: later calls fail at once ("is not connected") with no
+    helper run, however long the session waits.
+  - `/mcp reconnect <name>` runs the helper again and, with a good token,
+    connects. AB-5981 probed it against a server that answers 401 on the
+    discovery paths and `/register`, as the autobahn server does (its
+    fallback sits inside the authentication layer,
+    `crates/autobahn-server/src/api.rs:130-143`).
+
+  So `mcp-header` always prints an `Authorization` header and exits 0:
+  the token the socket returns, which is the stored one when the server
+  does not answer (below), or a placeholder the server rejects when the
+  service does not answer or refuses the peer. At session start that
+  keeps the server in Claude Code's retries, so a session started while
+  the service restarts connects once the service answers; a failure
+  would need `/mcp`. After a 401 neither helps: a session whose helper
+  cannot get a good token at that moment is disconnected until `/mcp`.
+  For an attended session the user sees the error and types `/mcp`.
 - It runs the command "in a shell and gives up on it after 10 seconds".
   The shell is `/bin/sh` (with `SHELL=/bin/bash` too), whose parent is
   `claude`; the session lookup below skips shells. AB-5981 found, on
   Linux, process name `claude`, `argv[0]` ending in `claude`, and the
-  executable `versions/2.1.358`. Claude Code does not kill a helper that
-  runs past the limit (AB-5981), so `mcp-header` bounds itself: one call
-  to the service, which makes at most two to the server (a renewal, then a
+  executable `versions/2.1.358`. On Linux `/bin/sh` (dash) stays the
+  helper's parent, and at the limit the shell ends while the helper runs
+  on to its end (AB-5981). On macOS, where `/bin/sh` may replace itself
+  with a single command, the helper may be the process that is killed;
+  this is not probed. Either way `mcp-header` bounds itself: one call to
+  the service, which makes at most two to the server (a renewal, then a
   mint if the token was revoked), each bounded so that the helper answers
   and exits inside 10 s.
 - It sets `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
@@ -2855,8 +2882,9 @@ authentication"), read on 2027-01-01:
   `mcp-header` by the token order above.
 - The trust dialog gates the helper of a project or local-scope server
   only. A user-scope helper has no prompt of its own, with `-p` or
-  interactively (AB-5981); in a folder not yet trusted it runs only after
-  the folder trust dialog is answered yes.
+  interactively (AB-5981). Interactively, in a folder not yet trusted, it
+  runs only after the folder trust dialog is answered yes; `claude -p` in
+  such a folder shows no dialog and runs it at once.
 - `${VAR}` in a remote server's `headers` is expanded, except for known
   credentials such as `ANTHROPIC_AUTH_TOKEN`, which read as empty; the
   page says a name outside that set "expands as written", and AB-5981
@@ -2877,6 +2905,45 @@ run is open. If neither could be used, the HTTP entry of an attended
 profile would keep a long-lived token and the owner would decide whether
 that is enough.
 
+**An automatic lead after a 401.** An automatic lead's helper reads its
+token file, and nobody is at the pane to type `/mcp`. One tool call that
+gets a 401 while the file holds a token the server refuses disconnects the
+session's `autobahn` HTTP server for the rest of the session (above); its
+stdio `autobahn-client` re-reads the file on each 401 and recovers by
+itself. That happens when:
+
+- the service is down, or the machine asleep, past the token's 2 hour
+  life, and the lead makes a call before the service's first pass renews
+  the token. The renewal keeps the token's value, but the session stays
+  disconnected;
+- the owner revokes the lead's token, by id or with its parent in a
+  compromise rotation (`--with-children`, "Revoking a compromised
+  token"), and the lead makes a call before the pass that writes the new
+  token to its file, up to about 11 minutes.
+
+The session process lives on, so the service's watch still sees it. What
+can recover it:
+
+- a. The watch types `/mcp reconnect autobahn` into the lead's pane after
+  it renews a lead token that had expired, or writes a new one to its
+  file. The session keeps its context. A reconnect of a server that is
+  connected reconnects it again, so the watch need not know whether a 401
+  came. Open: what Claude Code does with a slash command typed while a
+  turn runs; a probe like AB-5981's answers it.
+- b. The watch restarts the lead: it ends the pane and relaunches, as for
+  a lead that exited. The session's context is lost; the lead lease and
+  the lead's handoff carry on as after a crash.
+- c. The lead's `mcp-header` asks the socket first, as an attended
+  session's does, with the file only when the service does not answer.
+  That closes the revocation window but not an outage, and the socket
+  would have to key a lead's `claude` process to the token the launch
+  minted.
+
+Recommended: a, with b when the reconnect does not bring the server back
+(the server sees no call with the new token within some minutes of the
+reconnect while the pane is busy). Nothing of this is built before the
+owner decides (question 1).
+
 **The socket.** The service answers a socket request from a peer of its
 own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
 macOS). It finds the session from the peer's pid: the nearest ancestor
@@ -2889,7 +2956,11 @@ a token it refuses, and says why, when:
   element) of a `[leads.projects.<KEY>].command` in client.toml. It
   compares the process name or the file name of `argv[0]`, not the
   executable's file name, which for an installed `claude` can be its
-  version number. An MCP server left running after its CLI exited has
+  version number. A `claude` started by its versions path
+  (`~/.local/share/claude/versions/2.1.358`) has the version number as
+  its process name and `argv[0]` too, and is refused (AB-5981); the
+  installer's `claude` link, which `PATH` finds, gives `claude`. An MCP
+  server left running after its CLI exited has
   init, `systemd` or `launchd` as its nearest such ancestor, and
   `mcp-header` run in a plain terminal has the terminal or `sshd`; without
   this rule each would get a token the service renews for as long as that
@@ -3194,8 +3265,9 @@ What ends:
   session, and the session gets it at its next 401 (the token file for an
   automatic lead; the helper's re-run, or the stdio client's socket
   request, for an attended one). An automatic lead reads its token from a
-  file, so its calls fail until that pass has replaced it, and its
-  `autobahn` server may then need a reconnect in `/mcp`.
+  file, so its calls fail until that pass has replaced it, and a call
+  that got a 401 meanwhile leaves its `autobahn` server disconnected until
+  a reconnect (section 3, "An automatic lead after a 401").
 - The job tokens the old role token minted, for a role token. A running
   role job's supervisor gets the new role token from the socket, as its
   job's live `owner`, and re-mints with it; its worker's MCP configuration
@@ -3212,8 +3284,8 @@ A session token that was printed, with its parent safe, is revoked by id
 alone (`token-revoke --id <session token id>`); the service mints that
 session a new one, at an attended session's next request to the socket and
 otherwise at the token's next renewal, up to about 11 minutes later, and
-nothing else changes. Until then an automatic lead's calls fail, and it
-may need the same reconnect.
+nothing else changes. Until then an automatic lead's calls fail, and one
+that got a 401 needs the same reconnect.
 
 ### Compared with signal-and-restart
 
@@ -3305,6 +3377,14 @@ review; the others wait until the owner accepts it.
 1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
    it; run AB-5981 now and decide on the rest when its result is in
    (recommended: the attended half depends on it); reject it, and build
+   signal-and-restart instead. With AB-5981's result in
+   (section 3: the helper can be used at user scope, a failed or rejected
+   helper run after a 401 disconnects the server until `/mcp`), the lead
+   asks again. Options: accept it, with an automatic lead recovered by a
+   reconnect the watch types, and a restart when that does not work
+   (recommended; "An automatic lead after a 401", options a and b); accept
+   it with automatic leads restarted only (b); accept it with a lead's
+   helper asking the socket first (c) as well; reject it, and build
    signal-and-restart instead.
 2. The expiry. Options: 2 hours with renewal every 10 minutes
    (recommended: it covers a restart and a short outage, and bounds a

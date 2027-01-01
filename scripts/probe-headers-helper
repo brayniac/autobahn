@@ -39,8 +39,11 @@ An interrupted run (Ctrl-C, SIGTERM) kills every process group it started
 and waits for them before it removes the temp dir.
 
 PROBE_PLATFORM=Darwin on Linux picks the macOS scenario set, and
-PROBE_FORCE_PS=1 makes the helper read the chain with `ps` and `lsof` as on
-macOS; neither makes Claude Code behave as on macOS.
+PROBE_FORCE_PS=1 makes the helper read the chain with `ps` as on macOS;
+neither makes Claude Code behave as on macOS. When the failure scenarios are
+off and a run still sends a request with no `Authorization` header (a slow
+helper does that), every later scenario is skipped, so that Claude Code
+does not write to the keychain again.
 
 Runs on Linux and macOS with python3 (stdlib only). Exits 0 when it ran to
 the end, whatever it found; 2 when `claude` cannot be run.
@@ -296,9 +299,9 @@ out="$dir/helper.log"
     else
       name=$(ps -o ucomm= -p "$pid" | sed 's/^ *//; s/ *$//')
       argv0=$(ps -o args= -p "$pid" | sed 's/^ *//' | awk '{print $1}')
-      exe=$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' \
-        | head -n 1)
-      [ -n "$exe" ] || exe=$(ps -o comm= -p "$pid" | sed 's/^ *//')
+      # On macOS `comm` is the executable's path. No lsof: it can take
+      # seconds, and a helper past 10 s is connected without its header.
+      exe=$(ps -o comm= -p "$pid" | sed 's/^ *//; s/ *$//')
       ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
     fi
     printf 'proc\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$name" "$argv0" "$exe"
@@ -359,6 +362,7 @@ class Probe:
         os.chmod(self.helper, 0o755)
         self.groups = set()  # process groups started, killed at the end
         self.creds = []  # (scenario, file) a run left in the profile
+        self.abort = None  # why later scenarios are skipped
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -473,9 +477,30 @@ class Probe:
                     os.remove(path)
         return found
 
+    def guard(self, res):
+        """With the failure scenarios off, a request with no header means
+        Claude Code may have written to its credential store: skip the rest.
+        """
+        if not FAILURES and self.abort is None and any(
+                r["kind"] == "mcp" and r.get("auth") is None
+                for r in res["log"]):
+            self.abort = "%s sent a request with no Authorization header" \
+                % res["name"]
+        return res
+
+    def skipped(self, name):
+        res = {"name": name, "rc": None, "end": time.time(), "elapsed": 0,
+               "status": None, "killed": False, "log": [], "helper": [],
+               "stderr": "", "result": None, "creds": [], "trusted": None,
+               "answered": False, "runs_before_answer": None, "typed": False,
+               "reconnect_at": None, "screen": "", "skipped": self.abort}
+        return res
+
     def run_p(self, name, seq="ok", call401=0, entry=None, extra_env=None,
               limit=90, calls=1, sleeps=3, trusted=True, claude=None):
         """One `claude -p` run. Returns a dict with what was seen."""
+        if self.abort:
+            return self.skipped(name)
         self.reset(seq, call401, calls, sleeps)
         self.profile(entry or self.helper_entry(), trusted=trusted)
         cmd = [claude or self.claude, "-p", "call the probe tool",
@@ -517,7 +542,7 @@ class Probe:
         res["creds"] = self.check_creds(name)
         if VERBOSE:
             show(res)
-        return res
+        return self.guard(res)
 
     def run_interactive(self, name, trusted=True, seq="ok", call401=0,
                         other401=False, wait=20, prompt=None, reconnect=False,
@@ -528,6 +553,8 @@ class Probe:
         at `wait`. With a `prompt`, type it once the server is connected,
         watch for `watch` seconds after the first 401, and with `reconnect`
         then type `/mcp reconnect probe` and watch again."""
+        if self.abort:
+            return self.skipped(name)
         self.reset(seq, call401, other401=other401)
         self.profile(self.helper_entry(), trusted=trusted)
         env = self.env({"COLUMNS": "120", "LINES": "40"})
@@ -647,7 +674,7 @@ class Probe:
         res["creds"] = self.check_creds(name)
         if VERBOSE:
             show(res)
-        return res
+        return self.guard(res)
 
 
 def strip_ansi(s):
@@ -658,7 +685,19 @@ def strip_ansi(s):
     return re.sub(r"[ \t]+", " ", s)
 
 
+SCRUB = []  # the temp dir, set by main, for --verbose output
+
+
 def show(res):
+    out = []
+
+    def print(line):  # noqa: A001 - scrub each line as privacy() does
+        for t in SCRUB:
+            line = line.replace(t, "<tmp>")
+        home = os.path.expanduser("~")
+        if home and home != "/":
+            line = line.replace(home, "~")
+        out.append(line)
     print("---- scenario %s" % res["name"])
     for k in ("rc", "elapsed", "status", "result", "stderr", "trusted"):
         if k in res:
@@ -669,6 +708,8 @@ def show(res):
         print("  helper: %s" % json.dumps(h["head"]))
     if "screen" in res:
         print("  screen: %s" % res["screen"][-1500:])
+    sys.stdout.write("\n".join(out) + "\n")
+    sys.stdout.flush()
 
 
 # ----------------------------------------------------------------------------
@@ -799,6 +840,7 @@ def main():
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGHUP, on_term)
     pr = Probe(claude)
+    SCRUB.append(pr.tmp)
     real = os.path.realpath(claude)
     out = []
     print(privacy("claude: %s -> %s" % (claude, real), pr))
@@ -1065,6 +1107,11 @@ def main():
                 "AUTOBAHN_TOKEN_FILE included", miss, f5))
 
     print()
+    if pr.abort:
+        print("SKIPPED every scenario after the first request with no header "
+              "(%s): the helper was too slow or failed, and Claude Code may "
+              "have written to its credential store" % pr.abort)
+        print()
     for title, miss, lines in out:
         if miss:
             print("OPEN: %s" % title)
