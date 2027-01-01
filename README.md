@@ -1017,7 +1017,7 @@ Automatic work can be held to a share of the account's weekly quota
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # the default; 0 pauses automatic work, 1 only when the account is spent
 # pacing = "linear"            # the default: the share accrues over the week
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
@@ -1040,14 +1040,22 @@ no lead (a notice says which limit: ahead of pace, share spent, or burn
 window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
 proceeds. While the usage cannot be read (or the reading is stale) the
-service launches no lead either, and a `dispatch` warns and proceeds. On
+service launches no lead either, and a `dispatch` warns and proceeds.
+With `automatic_share = 1` nothing is paced: the service launches no lead
+once the account's own weekly limit is used up, until its reset, also when
+the account could go on with paid extra usage. While the usage cannot be
+read it launches leads as usual, and a notice says that the account is not
+checked. Only the weekly limit is read, so a spent 5-hour window still
+gets a launch: that lead stops at Claude Code's usage-limit banner, and
+the service kills it, backs off (30 minutes, doubling to 4 hours) and, from
+the second in a row, raises a notice that names the subscription. On
 macOS the token is read from the keychain item Claude Code keeps its login
 in as well as from the profile's credentials file, and the one with a live
 token is used (the later expiry when both are live), so a stale file beside
 a live keychain login stops nothing; `leads check` names the file or item
-each subscription's usage was read with. An open burn window and an unreadable
-or stale budget raise notices of their own; a budget notice that names its
-window's reset expires there.
+each subscription's usage was read with. An open burn window and an
+unreadable or stale budget raise notices of their own; a budget notice that
+names its window's reset expires there.
 
 An unattended lead dispatches only workers naming the subscription it
 was launched under or `billing = "local"` ones; `dispatch` refuses any

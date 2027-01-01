@@ -1112,6 +1112,79 @@ pub fn stopped_at_prompt(cli: &Cli, screen: &str) -> bool {
         .any(|l| PROMPT_MARKS.iter().any(|m| l.contains(m)))
 }
 
+/// The limits whose end stops a session, as Claude Code names them after
+/// "You've hit your " (AB-4996): the weekly one as an incident's pane
+/// showed it, the others as the 2.1.358 binary holds the whole sentence. Not
+/// here: the fast mode limit, which leaves the model usable, and the limits
+/// of one model, which no lead's pane has shown.
+const LIMITS: [&str; 5] = [
+    "weekly limit",
+    "session limit",
+    "usage limit",
+    "monthly spend limit",
+    "limit",
+];
+
+/// The usage-limit banner in `screen`, the visible pane of a lead that has
+/// not claimed its lease, if one is there (AB-4996). Once the account's
+/// limit is hit, Claude Code answers the prompt with a line of its own, and
+/// may add a status line and a footer:
+///
+/// ```text
+///   ⎿  You've hit your weekly limit · resets 8am (UTC)
+/// ∷ Usage limit reached · set to continue automatically at 8am
+///   ⚠ Usage limit reached · limit resets 8am
+/// ```
+///
+/// Only those lines count, each with its mark at the CLI's own indent (at
+/// most 2 columns; the later lines of a tool result are at 5), since a lead
+/// may print or read text about limits. A tool result's first line follows
+/// the same `⎿`, so the sentence there must be followed by a reset or
+/// credits part, or have one of the other two lines on the pane. Returns the
+/// `⎿` line if there is one, else the newest of the others, without the
+/// mark. Always `None` for a CLI other than Claude Code.
+pub fn usage_limit_banner(cli: &Cli, screen: &str) -> Option<String> {
+    if *cli != Cli::Claude {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(20)..];
+    // The text after one of `marks`, on a line at the CLI's own indent.
+    let after = |line: &str, marks: &[char]| {
+        let t = line.trim_start();
+        let indent = line.chars().count() - t.chars().count();
+        t.strip_prefix(marks)
+            .filter(|_| indent <= 2)
+            .map(|r| r.trim_start_matches('\u{fe0f}').trim().to_string())
+    };
+    let status = tail.iter().rev().find_map(|l| {
+        after(l, &['⚠', '∷']).filter(|t| t.starts_with("Usage limit reached \u{b7}"))
+    });
+    tail.iter()
+        .rev()
+        .find_map(|l| after(l, &['⎿']).filter(|t| limit_sentence(t, status.is_some())))
+        .or(status)
+}
+
+/// Whether `text` is Claude Code's "You've hit your … limit" line.
+/// `status`: another of the CLI's limit lines is on the pane, so the
+/// sentence need not name a reset or `/usage-credits` itself.
+fn limit_sentence(text: &str, status: bool) -> bool {
+    let text = text.replace('\u{2019}', "'");
+    let Some(rest) = text.strip_prefix("You've hit your ") else {
+        return false;
+    };
+    LIMITS.iter().filter_map(|l| rest.strip_prefix(l)).any(|r| {
+        match r.trim_start().strip_prefix('\u{b7}') {
+            Some(part) => {
+                let part = part.trim_start();
+                status || part.starts_with("resets ") || part.starts_with("/usage-credits")
+            }
+            None => status && r.is_empty(),
+        }
+    })
+}
+
 /// Write `v` to `file` through a temporary file and a rename, keeping the
 /// file's mode (it can hold secrets). The keys come out sorted, which the
 /// CLI does not mind. The CLI writes this file too: a write of its between

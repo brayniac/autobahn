@@ -10451,7 +10451,8 @@ at the next launch and does not touch a running session.
 
 State, under `<state_dir>/leads/<KEY>/` (`leads::state`): `current` (the
 session's uuid, start, argv, the wind-down's progress), `launches` (two
-days of launch times), `deaths` (consecutive count, next allowed launch),
+days of launch times), `deaths` (consecutive count, consecutive sessions
+stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
 owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
 counter is in memory, so removing a project from the config and adding it
@@ -10615,7 +10616,8 @@ Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is
   saved, the session killed and counted as died (a prompt the preflight
-  did not foresee);
+  did not foresee), or not counted when the screen shows the usage-limit
+  banner ("First-run prompts", below);
 - a session that released its lease and sits idle at its prompt gets
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
@@ -10672,7 +10674,9 @@ which it compares with the end: the doc's listing of such a task again
 launches no lead until `stale_demand_minutes` after that end (AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
-holds it, and backs off 30 minutes, doubling to 4 hours. The server's
+holds it, and backs off 30 minutes, doubling to 4 hours. A session that
+stopped at its subscription's usage limit backs off the same way on a count
+of its own (AB-4996; "First-run prompts", below). The server's
 times are whole seconds, so comparisons with the session's start are made
 at second precision.
 
@@ -10897,6 +10901,33 @@ screen, to answer it once by hand in the lead's login and reset
 (recommended) or disable. A prompt drawn any other way is a death like any
 other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
+Before the dialog, the same screen is searched for Claude Code's
+usage-limit banner (`preflight::usage_limit_banner`, AB-4996,
+`docs/journal/2027-01-01-spent-share-one-subscription.md`): `⎿` and
+"You've hit your weekly limit · resets …" (also the session, usage and
+monthly spend limits), or `⚠` or `∷` and "Usage limit reached ·", at the
+CLI's own indent. With it, the death's reason names the subscription's
+limit, and the death is the subscription's state rather than the lead's:
+
+- `Deaths.limit_count` goes up instead of `count`, so it is no step toward
+  the keeps-dying halt. The backoff is that of `limit_count` (30 minutes, 1,
+  2, then 4 hours) and does not shorten a longer one. A clean end or a
+  death without the banner sets `limit_count` to 0.
+- From the second in a row, the project's `usage-limit` notice names the
+  subscription and the next launch. It goes with the count, is hidden while
+  a lead that claimed its lease runs, and gives way to the keeps-dying
+  notice.
+- The banner can be false: a lead may print the same line. So from the fifth
+  in a row (`LIMIT_DEATHS_UNCOUNTED` is 4, and the four backoffs are 7.5
+  hours, longer than the 5-hour window that the weekly reading does not show)
+  the death is counted as well, if the account reads under 90% of its weekly
+  limit. A broken lead with a false banner is halted after 7 launches in about
+  16 hours; a spent 5-hour window costs at most 4. An account that reads 90%
+  or more, or cannot be read then (a cached reading that stands in for a
+  failed read does not count), never has one counted, and neither does a lead
+  that runs under no subscription: the launches go on at the 4-hour backoff,
+  with the notice.
+
 #### The automatic-work budget (AB-2514)
 
 Owner decision (2026-12-27): automatic work gets a share, default half, of
@@ -10937,7 +10968,22 @@ launches no unattended lead on the subscription until a reading is in,
 while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
 on a client that can never read the usage (a macOS login in the keychain,
 before AB-3693) that left the share unenforced for every unattended
-launch. A budget notice carries the
+launch. A last reading with no `resets_at` serves failed reads for one hour
+only (`UNDATED_TTL`, AB-4996), since nothing says when its window ends.
+
+With `automatic_share = 1` (AB-4996) there is no pace and no burn window,
+and nothing below the account's own limit to enforce. Automatic work pauses
+when the reading is at 100% or more (`Over::Limit`), until the reset. An
+account that may go on past 100% on paid extra usage is paused too:
+automatic work does not start spending extra money by itself. When the
+usage cannot be read, the leads loop launches as before, and the notice,
+the budget line and a dispatch's warning give the reason and say that
+nothing is checked. A vendor with no usage reader is never paused. The
+budget reads the weekly limit only, so a spent 5-hour window is not seen
+before a launch; the usage-limit banner handling under "First-run prompts"
+bounds what that costs.
+
+A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -10945,7 +10991,7 @@ Configuration (`SubscriptionConfig`; unknown keys refused):
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 only when the account is spent
 pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
@@ -11033,11 +11079,13 @@ At or past the allowance (used percent at or above it × 100):
 
 The warning and the notice name which limit applies, each state its own
 notice kind: `budget-<name>-paced` (ahead of pace, the share not spent),
-`budget-<name>-spent` (the share spent), `budget-<name>-burn-spent` (the
+`budget-<name>-spent` (the share spent or, with a share of 1, the
+account's own weekly limit used up), `budget-<name>-burn-spent` (the
 burn window open and its allowance spent too). `budget-<name>-burn` is
 raised while the burn window is open and automatic work is under it, a
 pause lifted rather than imposed, and `budget-<name>-unknown` while the
-usage is unreadable or stale. Entering a state clears the others; within a
+usage is unreadable or stale (with a share of 1 its text says that
+automatic work is not paused). Entering a state clears the others; within a
 state the message moves with the percentage and the notice keeps its
 `since_ms`, so each transition notifies once.
 
