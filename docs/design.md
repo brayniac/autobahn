@@ -8963,8 +8963,9 @@ push to the task branch and again before each `release_task`:
    `service install` again, since the service reads its variables from the
    env file that writes. A worker with both `token` and `token_env` acts
    with `token`, and dispatch drops both from the spec, so the advice names
-   `token` (AB-4852). Recovery's first call, `whoami`, words a 401 the same way ("the
-   server refused the token for whoami (HTTP 401); ..."). Every recovery
+   `token` (AB-4852). Recovery's first call, `whoami`, words a 401 the
+   same way ("the server refused the token for whoami (HTTP 401); ...").
+   Every recovery
    clears `token_refused` when it starts, and an owner that exits here
    sets it or clears it. Its exit frees `supervisor.lock`, so
    the next finder (`job_status`, `wait_job` or the client's startup scan)

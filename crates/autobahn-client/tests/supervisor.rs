@@ -5533,7 +5533,9 @@ async fn a_queued_job_whose_token_is_refused_says_so_once_and_waits() {
 /// token was refused, not that the server did not respond, and is kept.
 #[tokio::test]
 async fn a_kept_release_whose_token_is_refused_says_so() {
-    use autobahn_client::supervisor::{PendingRelease, complete_pending_release, pending_release_in};
+    use autobahn_client::supervisor::{
+        PendingRelease, complete_pending_release, pending_release_in,
+    };
     use autobahn_client::tracker::RetryPolicy;
     let mut s = setup().await;
     let proxy = behind_proxy(&mut s).await;
