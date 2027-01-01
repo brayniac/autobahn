@@ -2623,14 +2623,14 @@ rest of that session; it can be revoked alone, without touching the
 long-lived token or any other session.
 
 The socket's `role-token` request (section 4) returns a role's long-lived
-token, which can only mint and revoke job tokens, to a job's supervisor or
-to a session's client that recovers a job. Its `worker-token` request
-returns a worker's long-lived token to a session's `autobahn-client`
-process, for a worker with no role (pi and Antigravity until AB-5987, and
-Claude Code until step 4b). The client passes it to the job's supervisor on stdin and holds
-it in no environment and no file, so a print of the session's environment
-or configuration does not show it; a session that sets out to can still
-have it. Question 5 asks whether the socket answers this at all.
+token, which can only mint and revoke job tokens, to a job's supervisor or to a
+session's client that recovers a job. Its `worker-token` request returns a
+worker's long-lived token to a session's `autobahn-client` process, for a
+worker with no role (pi and Antigravity until AB-5987, and Claude Code until
+step 4b). The client passes it to the job's supervisor on stdin and holds it in
+no environment and no file, so a print of the session's environment or
+configuration does not show it; a session that sets out to can still have it.
+Question 5 asks whether the socket answers this at all.
 
 ### What job tokens do today when their parent is revoked
 
