@@ -2286,6 +2286,18 @@ async fn accounts_reader(
     svc.human_actor(&handle).await.ok()
 }
 
+/// [`rel_age`] of a time that may be ahead: "in 2 d", "in under a
+/// minute"; a passed one reads as its age.
+fn rel_in(now: i64, at: i64) -> String {
+    if at <= now {
+        return rel_age(now, at);
+    }
+    match rel_age(at, now).strip_suffix(" ago") {
+        Some(span) => format!("in {span}"),
+        None => "in under a minute".to_string(),
+    }
+}
+
 fn parse_ms(t: Option<&str>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(t?)
         .ok()
@@ -2377,7 +2389,7 @@ fn account_row(
         used_percent: s.used_percent,
         allowed_percent: s.allowed_percent,
         resets_at: resets.map(ts::fmt),
-        resets_in: resets.map(|t| rel_age(now, t)),
+        resets_in: resets.map(|t| rel_in(now, t)),
         read_at: read.map(ts::fmt),
         read_age: read.map(|t| rel_age(now, t)),
         workers: s.workers.clone(),

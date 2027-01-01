@@ -6622,6 +6622,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
     use autobahn_server::service::clients::NewClientRegistration;
     let w = lead_world().await;
     let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let t0 = w.svc.clock().now();
     let t = |ms: i64| {
         chrono::DateTime::from_timestamp_millis(ms)
             .unwrap()
@@ -6632,7 +6633,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
             "name": name, "vendor": "claude", "automatic_share": 0.5,
             "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
             "state": state, "phase": "paced", "used_percent": 40.0,
-            "allowed_percent": 28.6, "resets_at": t(LEAD_T0 + 3 * 24 * 60 * LEAD_MIN),
+            "allowed_percent": 28.6, "resets_at": t(t0 + 3 * 24 * 60 * LEAD_MIN),
             "read_at": t(read), "workers": ["claude"], "leads": true,
             "lead_projects": ["WEB", "SECRET"],
         })
@@ -6642,7 +6643,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
         version: "0.1.40".into(),
         lead_projects: vec!["WEB".into()],
         budget: Some(
-            serde_json::from_value(serde_json::json!({"at": t(LEAD_T0), "subscriptions": subs}))
+            serde_json::from_value(serde_json::json!({"at": t(t0), "subscriptions": subs}))
                 .unwrap(),
         ),
         ..Default::default()
@@ -6653,7 +6654,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
         .register_client(
             &alice,
             "c2",
-            &reg("linux-box", serde_json::json!([sub("spare", "under", LEAD_T0)])),
+            &reg("linux-box", serde_json::json!([sub("spare", "under", t0)])),
         )
         .await
         .unwrap();
@@ -6672,7 +6673,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
         .await
         .unwrap();
     w.svc.clock().advance(20 * LEAD_MIN);
-    let now = LEAD_T0 + 20 * LEAD_MIN;
+    let now = t0 + 20 * LEAD_MIN;
     w.svc
         .register_client(
             &alice,
@@ -6681,7 +6682,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
                 "mac-studio",
                 serde_json::json!([
                     sub("team-max", "over_paced", now),
-                    sub("old-reading", "under", LEAD_T0),
+                    sub("old-reading", "under", t0),
                 ]),
             ),
         )
@@ -6716,7 +6717,7 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
     assert_eq!(team["name"], "team-max");
     assert_eq!(team["badge"], "paused");
     assert_eq!(team["reason"], "ahead of pace");
-    assert_eq!(team["stale"], false);
+    assert_eq!(team["stale"], false, "{team}");
     assert_eq!(team["share_percent"], 50.0);
     assert_eq!(team["burn_share_percent"], 100.0);
     assert_eq!(team["used_percent"], 40.0);

@@ -1361,8 +1361,13 @@ async fn register_client_takes_a_budget_and_ignores_unknown_fields() {
     assert!(r.structured_content.unwrap().get("budget").is_none());
 
     // list_clients: the owner reads the budget, bob (who shares WEB) not.
+    // A list comes back as text content, not structured content.
+    let body = |r: &CallToolResult| -> Value {
+        let content = serde_json::to_value(&r.content).unwrap();
+        serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap()
+    };
     let r = call(&c, "list_clients", json!({"project": "WEB"})).await;
-    let list = r.structured_content.unwrap();
+    let list = body(&r);
     let c1 = |v: &Value| {
         v["items"]
             .as_array()
@@ -1376,7 +1381,7 @@ async fn register_client_takes_a_budget_and_ignores_unknown_fields() {
     assert_eq!(c1(&list)["budget"]["subscriptions"][0]["state"], "under");
     let bob = connect(&base, &bob_tok).await;
     let r = call(&bob, "list_clients", json!({"project": "WEB"})).await;
-    let seen = c1(&r.structured_content.unwrap());
+    let seen = c1(&body(&r));
     assert!(seen.get("budget").is_none(), "{seen}");
 
     // The REST route, the same.
