@@ -233,7 +233,18 @@ Round 1's mutations, at 73c7b55, as recorded then:
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+Round 2, on Linux, at b0bdab0c, on an 8-core machine with a load average
+above 150 from other jobs. The worker reached its time limit before it had
+rerun every failure, so the lead took these figures from its logs:
+
+- `cargo test --locked -p autobahn-client --no-fail-fast`: every target
+  passed (`--lib`: 701 passed, 1 ignored) except two. `dispatch` had 219
+  passed and 10 failed; `supervisor` had 317 passed, 12 failed and 1
+  ignored. All the tests of this change passed, the sandboxed one included.
+- The 22 failures are in tests that this change does not touch. Five of the
+  `dispatch` ones were rerun alone: four passed, and
+  `a_claude_worker_alive_after_its_result_is_stopped_and_succeeds` failed
+  again, on a time limit. The other 17 were not rerun here.
 
 ## Left to do
 
