@@ -2701,8 +2701,10 @@ a lead lease.
   A service down for longer fails its sessions' calls with 401 until it
   runs again; then an attended session's next request to the socket, or
   the first pass for an automatic lead's token file, renews the token or
-  replaces it. A longer expiry lengthens the life of a token printed by a
-  session that ended while the service was down.
+  replaces it. An attended session makes that request only if its helper
+  did not fail meanwhile: a failed helper leaves the server disconnected
+  until `/mcp` (section 3, AB-5981). A longer expiry lengthens the life
+  of a token printed by a session that ended while the service was down.
 - An expired token that is not revoked can be renewed:
   `renew_session_token` takes it as it takes a live one. After a sleep or
   an outage of more than 2 hours the service's next pass renews the tokens
@@ -2815,40 +2817,65 @@ authentication"), read on 2027-01-01:
   needing authentication in `/mcp`. So an attended session whose token
   expired or was revoked gets a good one at its next call, with no `/mcp`
   by hand, as long as the service and the server answer: the socket renews
-  or replaces the token before it returns it (below).
+  or replaces the token before it returns it (below). AB-5981 saw this
+  with a 401.
+- A helper that fails is not run again by itself (AB-5981, Claude Code
+  2.1.358). When it exits non-zero, prints nothing or runs past 10 s, at
+  session start or after a 401, Claude Code connects with no
+  `Authorization` header, runs OAuth discovery against the server (the
+  `/.well-known/oauth-protected-resource`, `oauth-authorization-server`
+  and `openid-configuration` paths, then a POST to `/register`), and the
+  server is failed. The call that got the 401 returns an error that says
+  to run `/mcp`; later calls fail at once ("is not connected") with no
+  helper run, until the user reconnects in `/mcp`. So `mcp-header` prints
+  a header whenever it has a token: the socket returns the stored one when
+  the server does not answer (below), and `mcp-header` exits non-zero only
+  when the service does not answer or refuses the peer, which then needs
+  `/mcp` once it is fixed. The server's answers to the discovery paths
+  decide what `/mcp` offers then; AB-5981 did not check the autobahn
+  server's.
 - It runs the command "in a shell and gives up on it after 10 seconds".
-  The helper's parent is that shell, whose parent is `claude`; the session
-  lookup below skips shells. `mcp-header` makes one call to the service,
-  which makes at most two to the server (a renewal, then a mint if the
-  token was revoked), each bounded so that the helper answers inside 10 s.
+  The shell is `/bin/sh` (with `SHELL=/bin/bash` too), whose parent is
+  `claude`; the session lookup below skips shells. AB-5981 found, on
+  Linux, process name `claude`, `argv[0]` ending in `claude`, and the
+  executable `versions/2.1.358`. Claude Code does not kill a helper that
+  runs past the limit (AB-5981), so `mcp-header` bounds itself: one call
+  to the service, which makes at most two to the server (a renewal, then a
+  mint if the token was revoked), each bounded so that the helper answers
+  and exits inside 10 s.
 - It sets `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
   for the helper; for a user-scope server the working directory is the
   configuration directory. Variables whose name looks like a credential
   (with `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `AUTH` in it) are removed
   from the helper's environment for project `.mcp.json` and plugin
-  servers, not at user scope. The page does not say that the helper
-  inherits the rest of the session's environment; an automatic lead's
-  helper needs `AUTOBAHN_TOKEN_FILE` from it, so AB-5981 checks that.
+  servers, not at user scope. The helper inherits the rest of the
+  session's environment (AB-5981): `AUTOBAHN_TOKEN_FILE`, so an automatic
+  lead's helper finds its file, and `AUTOBAHN_TOKEN` too, so a session
+  started from a shell that exports it gets the long-lived token from
+  `mcp-header` by the token order above.
 - The trust dialog gates the helper of a project or local-scope server
-  only; the page names no rule for user scope.
+  only. A user-scope helper has no prompt of its own, with `-p` or
+  interactively (AB-5981); in a folder not yet trusted it runs only after
+  the folder trust dialog is answered yes.
 - `${VAR}` in a remote server's `headers` is expanded, except for known
   credentials such as `ANTHROPIC_AUTH_TOKEN`, which read as empty; the
-  page says a name outside that set "expands as written". So a wrapper,
+  page says a name outside that set "expands as written", and AB-5981
+  found that `${AUTOBAHN_SESSION_TOKEN}` expands in a user-scope entry,
+  although the name contains `TOKEN`. So a wrapper,
   `autobahn-client session -- claude ...`, which starts `claude` with a
   session token in a variable of its own name, is the fallback if the
-  helper cannot be used. AB-5981 checks it in a user-scope entry. It is
-  second choice: a variable cannot change while the session runs, so a
-  session whose token was revoked has to be restarted, and the wrapper,
-  started from a shell, would need its own rule on the socket.
+  helper cannot be used. It is second choice: a variable cannot change
+  while the session runs, so a session whose token was revoked has to be
+  restarted, and the wrapper, started from a shell, would need its own
+  rule on the socket.
 
-AB-5981 checks, with the Claude Code in use on Linux and macOS, what the
-page leaves open: that a user-scope entry runs the helper without a trust
-prompt, the process chain from the helper to `claude` and the names in it,
-what a session does when the helper fails or the socket is down, whether
-the helper sees `AUTOBAHN_TOKEN_FILE`, and whether `${VAR}` with a name of
-our own expands in a user-scope entry's `headers`. If neither can be used,
-the HTTP entry of an attended profile keeps a long-lived token and the
-owner decides whether that is enough.
+AB-5981 checked, with Claude Code 2.1.358 on Linux, what the page leaves
+open (`scripts/probe-headers-helper`;
+`docs/journal/2027-01-01-headers-helper-probe.md`): the helper can be used
+at user scope, with the limits above; the fallback works too. The macOS
+run is open. If neither could be used, the HTTP entry of an attended
+profile would keep a long-lived token and the owner would decide whether
+that is enough.
 
 **The socket.** The service answers a socket request from a peer of its
 own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on

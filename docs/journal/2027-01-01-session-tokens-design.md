@@ -19,7 +19,11 @@ after the AB-3967 rotation (AB-3967, progress notes of 2026-12-30 and
 
 Outcome open: the design is in `docs/design.md`, "Session tokens
 (AB-4964)". It passed review, and the owner chose to run AB-5981 first and
-to decide on the rest with its result (AB-4964#q2, 2027-01-01).
+to decide on the rest with its result (AB-4964#q2, 2027-01-01). AB-5981
+has run on Linux ([its entry](2027-01-01-headers-helper-probe.md)):
+`headersHelper` can be used at user scope, a failed helper leaves the
+server disconnected until `/mcp`, and the `${VAR}` fallback works; section
+3 is updated with it. The macOS run is open.
 
 ## What the design says
 
@@ -103,8 +107,9 @@ in every session.
 
 ## Left to do
 
-- AB-5981, then the owner's decision on the design, and after that the
-  design's questions 2 to 5, asked by the lead with `ask_owner`.
+- AB-5981's macOS run, and the owner's decision on the design with
+  AB-5981's result, and after that the design's questions 2 to 5, asked
+  by the lead with `ask_owner`.
 - Tasks AB-5982 (server), AB-5983 (socket), AB-5984 (automatic leads),
   AB-5985 (dispatch), AB-5986 (`connect-agent`, docs) and AB-5987 (other
   agents) wait in `backlog` for that decision. Order: AB-5982, then AB-5983
