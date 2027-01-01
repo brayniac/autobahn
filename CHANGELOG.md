@@ -18,6 +18,17 @@ package when that version is new.
   full text. A failure is a tool error that starts with a code naming the
   cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
   `researcher_unavailable` or `not_configured`.
+- autobahn-server: the task page `/t/{ref}` shows its metadata as one
+  line and its usage as one line (AB-4427; `docs/web-ui-redesign.md`
+  section 4.5 items 2-3). The Created by / Updated / Workstream / Assignee
+  / Lease table becomes `created by alice 3 d ago · updated 26 h ago · ws
+  obs · assignee alice/pi · lease alice/pi, expires in 20 min`, each time
+  an age in a `<time datetime>`. Usage reads `2 rounds · $4.50 (1 of 2
+  records costed)` (", accepted" after the rounds once an attempt is
+  accepted; "no usage recorded" or "cost unknown" otherwise), with links
+  to the attempts and the project's spend; the per-kind table and the
+  counting note are in a closed `<details class="method">`, and the
+  Rounds / Accepted table is gone.
 - researcher: `serve` searches titles and abstracts and returns a paper's
   full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
   matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
@@ -78,6 +89,19 @@ package when that version is new.
   place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
   unchanged. A repeated `?project=` answers 400. The task page's usage
   section links the project's spend to `/usage?project=KEY` alone.
+- researcher: when two profiles post to one autobahn project and both flag a
+  paper, `match post` creates one task, also when the first profile's
+  `create_task` response was lost or its run stopped halfway. The second
+  profile's `posted` row is kind `link:<profile>` with no `task_ref`
+  (`posted.link`), the task gets a progress note naming the second profile,
+  and a stronger verdict raises it. A task autobahn reports gone does not
+  hold the paper. A second profile on its first attempt that finds no task
+  while another profile's row with no ref is under 30 minutes old creates
+  none and is tried again 30 minutes later, since that `create_task` may
+  still commit. The summary counts `linked` and waiting pairs, and
+  `--dry-run` counts `link` and `wait` apart from `create`, also for two new
+  flags of one paper in one run (AB-5484). Pairs already posted twice are
+  unchanged.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
