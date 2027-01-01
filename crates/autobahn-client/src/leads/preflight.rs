@@ -1292,7 +1292,10 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
             format!("{what}; {} before then", env.relogin()),
         );
     }
-    ok(format!("the login in {} is valid until {at}", path.display()))
+    ok(format!(
+        "the login in {} is valid until {at}",
+        path.display()
+    ))
 }
 
 #[cfg(test)]

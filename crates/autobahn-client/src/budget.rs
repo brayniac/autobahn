@@ -678,6 +678,8 @@ pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Runs `cmd` with stdin closed and its output captured, and kills and
 /// reaps it when it has not exited within `limit`, which is then an error.
 /// Blocking: call it off the async runtime.
+// Used by the macOS keychain lookup and by the tests elsewhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn output_within(
     mut cmd: std::process::Command,
     limit: Duration,
@@ -701,17 +703,33 @@ pub(crate) fn output_within(
             buf
         })
     };
-    let out = pipe(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
-    let err = pipe(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
-        if let Some(status) = child.try_wait().with_context(|| format!("waiting for {program}"))? {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {program}"))?
+        {
             break status;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{program} did not finish within {}s and was stopped", limit.as_secs());
+            bail!(
+                "{program} did not finish within {}s and was stopped",
+                limit.as_secs()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -1975,7 +1993,10 @@ mod file_and_keychain {
 
         std::fs::write(&other, login("fake-other-token", NOW + MIN)).unwrap();
         let (tok, src) = read_with(&w, &s, &w.keychain).unwrap();
-        assert!(tok == "fake-other-token", "the configured file was not used");
+        assert!(
+            tok == "fake-other-token",
+            "the configured file was not used"
+        );
         assert_eq!(src, Source::File(other.clone()));
 
         std::fs::write(&other, login("fake-other-token", NOW - MIN)).unwrap();
@@ -1991,11 +2012,8 @@ mod file_and_keychain {
         );
         assert!(w.asked.lock().unwrap().is_empty());
 
-        let named: SubscriptionConfig = toml::from_str(&format!(
-            "{configured}\nkeychain_service = {:?}",
-            w.service
-        ))
-        .unwrap();
+        let named: SubscriptionConfig =
+            toml::from_str(&format!("{configured}\nkeychain_service = {:?}", w.service)).unwrap();
         let (_, src) = read_with(&w, &named, &w.keychain).unwrap();
         assert!(matches!(src, Source::Keychain { .. }));
     }
@@ -2032,7 +2050,10 @@ mod file_and_keychain {
             e,
             format!("parsing the credentials file {}", w.file().display())
         );
-        assert!(!full.contains("refreshes") && !full.contains("fake-"), "{full}");
+        assert!(
+            !full.contains("refreshes") && !full.contains("fake-"),
+            "{full}"
+        );
     }
 
     /// The advice on a refused token, by source and platform.
