@@ -6222,18 +6222,35 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let deadline = st.deadline_ms.unwrap();
-    // `extend` waits up to 5 s for the supervisor to remove the request,
-    // which it does after the deadline branch's write. The deadline is at
-    // most `idle_timeout_ms` (4 s) away, inside that 5 s.
-    let v = d.extend(&job.id, 1).await.unwrap();
-    assert!(but_argv(&v.warnings).is_empty(), "{:?}", v.warnings);
+    // The request `extend` writes, written here so the wait for the
+    // supervisor to remove it is not `extend`'s 5 s: the deadline is up to
+    // `idle_timeout_ms` (4 s) away, and on a loaded machine the deadline
+    // branch ran after those 5 s (AB-5680). It removes the request after
+    // writing the new deadline.
+    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    let until_ms = autobahn_client::jobfiles::now_ms() + 60_000;
+    assert!(
+        autobahn_client::jobfiles::now_ms() < deadline,
+        "the request must be sent before the deadline"
+    );
+    let req = autobahn_client::jobfiles::request_extend(
+        &ctl,
+        autobahn_client::jobfiles::ExtendRequest { until_ms },
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    while req.exists() && t.elapsed() < Duration::from_secs(60) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!req.exists(), "the supervisor did not apply the request");
+    let v = d.job(&job.id).await.unwrap();
+    assert_eq!(v.state, JobState::Running, "{v:?}");
     assert!(
         v.deadline_ms.unwrap() > deadline + 50_000,
         "deadline_ms {:?}, was {deadline}",
         v.deadline_ms
     );
-    // Written before the request file is removed, which `extend` waits for.
-    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    // Written before the request file is removed.
     let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
     assert!(
         log.contains("extend_job applied at the deadline"),
@@ -6552,9 +6569,12 @@ async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
         "work"
     );
     // The grace period of 1 s, plus a check interval and the time to start.
+    // The bound rules out the slow ends: a SIGKILL after the 10 s
+    // `term_grace_ms`, at 11 s or later, and the 30 s cap. It was 5 s,
+    // which a loaded machine passed at 5.2 s (AB-5680).
     let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
     let ms = attempts[0].duration_ms.unwrap_or(0);
-    assert!((1000..5000).contains(&ms), "duration_ms {ms}");
+    assert!((1000..11_000).contains(&ms), "duration_ms {ms}");
 }
 
 /// A result event with `is_error: true` ends the job `failed` with the
