@@ -3604,8 +3604,8 @@ it.
   The second calls `Service::update_task` with state `canceled` and
   `TaskPatch::decline`, which adds two checks and one write inside the
   same transaction: it refuses a task that is not proposed (rather than
-  cancel an accepted one) or whose `updated_at` differs from the one the
-  page read, as `accept_task` does, and it records the reason as a
+  cancel an accepted one), one already declined, or one whose `updated_at`
+  differs from the one the page read, as `accept_task` does, and it records the reason as a
   `progress` event by the same actor just before the `task_updated` event.
   So a web decline leaves the events a lead's `log_progress` and
   `update_task` leave ("Answering a flag"), and the gate, the held and

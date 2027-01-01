@@ -770,6 +770,12 @@ impl Service {
                     before.reference
                 )));
             }
+            if before.state == TaskState::Canceled.as_str() {
+                return Err(Error::Conflict(format!(
+                    "{} is already declined",
+                    before.reference
+                )));
+            }
             check_read(&before, *read, "decline")?;
         }
         if let Some(s) = patch.state

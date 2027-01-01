@@ -30,8 +30,8 @@ CSRF and session handling of the owner-question answer path (AB-3948,
   answers 409 with `{"error", "task"}`, the task as it is now.
 - `crates/autobahn-server/src/service/tasks.rs`: `TaskPatch::decline` and
   `Decline`. Inside `update_task`'s transaction, after the existing gate
-  checks, it refuses a task that is not proposed and one whose `updated_at`
-  second differs from the one read (`check_read`, now shared with
+  checks, it refuses a task that is not proposed, one already declined,
+  and one whose `updated_at` second differs from the one read (`check_read`, now shared with
   `accept_task`, as is `read_updated_at`), and records the reason as a
   `progress` event (`{"note": reason}`) just before the update and its
   `task_updated` event. The reason must be one non-empty line.

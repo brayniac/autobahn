@@ -917,6 +917,22 @@ async fn a_signed_in_owner_accepts_and_declines_from_the_web() {
         json!({ "from": "backlog", "to": "canceled" })
     );
 
+    // A second decline is refused, not recorded again.
+    let (s, b) = w
+        .post(
+            &intake_path(&decline, "decline"),
+            &session,
+            Some(PUBLIC_ORIGIN),
+            Some(json!({ "updated_at": t["updated_at"], "reason": "again" })),
+        )
+        .await;
+    assert_eq!(s, 409, "{b}");
+    assert!(
+        b["error"].as_str().unwrap().contains("already declined"),
+        "{b}"
+    );
+    assert_eq!(events_after_creation(&w, &decline).await.len(), 2);
+
     // Neither is in the inbox any more.
     let refs = inbox_refs(&w, Some(&session)).await;
     assert!(
