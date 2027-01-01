@@ -2934,6 +2934,26 @@ async fn activity_json(
 }
 
 #[cfg(test)]
+mod day_heading_tests {
+    use super::day_heading;
+
+    const HOUR: i64 = 3_600_000;
+    /// 2026-12-10T00:30:00Z, just past a UTC midnight.
+    const NOW: i64 = 1_796_862_600_000;
+
+    #[test]
+    fn labels_by_utc_day() {
+        assert_eq!(day_heading(NOW, NOW), "Today");
+        assert_eq!(day_heading(NOW, NOW - HOUR / 4), "Today");
+        // An hour ago is before midnight: yesterday, though under 24 h.
+        assert_eq!(day_heading(NOW, NOW - HOUR), "Yesterday");
+        assert_eq!(day_heading(NOW, NOW - 24 * HOUR), "Yesterday");
+        assert_eq!(day_heading(NOW, NOW - 25 * HOUR), "2026-12-08");
+        assert_eq!(day_heading(NOW, NOW - 30 * 24 * HOUR), "2026-11-10");
+    }
+}
+
+#[cfg(test)]
 mod rel_age_tests {
     use super::rel_age;
 

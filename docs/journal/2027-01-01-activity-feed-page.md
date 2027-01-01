@@ -28,7 +28,8 @@ page shows its last 5 events the same way and links
   an empty project list, so no event is read. `ACTIVITY_WINDOWS` gives the
   five window links, which keep a known key only. `day_heading` labels
   each item `Today`, `Yesterday` or `YYYY-MM-DD` by UTC day; `feed_item`
-  adds it and `at_age` (`rel_age`).
+  adds it and `at_age` (`rel_age`); `day_heading_tests` pins the
+  midnight cases.
 - `memory_activation_rows` is the overview's activation code moved into
   one function, so `/` and `/activity` list the same rows under the same
   hidden-project rules. Under `?project=KEY` the activity page keeps only
