@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
+  `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
+  project the UI shows, with its open tasks counted by stage as `/p/KEY`
+  counts them (needs you, blocked, inbox, backlog, research, ready,
+  development, measuring, review, merge), each count linking to
+  `/p/KEY?stage=`, and the tasks done in the period (`?days=`). Under each
+  project, the tasks that wait on you, are measuring, in review, to merge
+  or under development, 20 per stage with "+N more". The tasks are read in
+  one query across the projects, without their body and acceptance text.
+  "Pipeline" is in the nav; hidden projects are left out, as on `/`.
 - autobahn-server, skills (au 0.4.35): a `ready_dispatch` in `lead_demand`
   dates from the latest of the lead handoff doc, the task's last update and
   the end of its newest attempt group, as `ready_aged` does since AB-4157
