@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- client tests: tests only (AB-5504).
+  `a_lead_scope_outlives_an_oom_kill_of_a_child` tries its scenario again,
+  at most three runs in all, when a run ends with the scope's shell killed
+  by SIGKILL, two OOM kills in the scope's journal and no "Failed with
+  result 'oom-kill'": the kernel killed the shell too, which is not the
+  scope's policy. A new test,
+  `the_oom_check_fails_a_scope_with_oom_policy_stop`, checks that a scope
+  with `OOMPolicy=stop` still fails the check and is not tried again.
+  `exit_status_and_signals_pass_through` names the program's exit status
+  when its output ends before the `trap-set` line. docs/pipeline.md 3.2: a
+  finished group's `updated_at` is when it finished.
+
 - autobahn-client: a queued job whose token the server refuses (401) says
   so (AB-4852). Its lease check on leaving the queue adds one warning,
   "the server refused the token for the queue's lease check (HTTP 401)",
