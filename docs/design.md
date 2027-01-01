@@ -543,10 +543,12 @@ The tool reads answers by calling `get_task` on each task ref it recorded. A
 task is answered only when `state` is `done` or `canceled`, compared as a
 string; any other state is open. A canceled task is recorded as no answer.
 Once an answer is recorded, including no answer, the task is not read again
-(`run_feedback` in its `src/post.rs`). If the ref of a task it created was
-lost, it recovers it with `search_tasks` given `query` (the paper id),
-`open_only: false`, `detail: "full"`, no label or state filter and `limit:
-500` (`find` in its `src/post.rs`). It also calls `search_tasks` with only
+(`run_feedback` in its `src/post.rs`), unless a lead revises it by adding
+the label `verdict-revised` (AB-4309, "Research-tool changes", change 2).
+If the ref of a task it created was lost, it recovers it with
+`search_tasks` given `query` (the paper id), `open_only: false`, `detail:
+"full"`, no label or state filter and `limit: 500` (`find` in its
+`src/post.rs`). It also calls `search_tasks` with only
 `project` and `limit: 1` to check the project is readable.
 
 ### Effect on the brief, the board, activity and maintain
@@ -954,19 +956,21 @@ so steps 1 and 2 apply on each server it posts to.
      before that event; with none, the answer is recorded with no reason.
    - A task that is `done` or `canceled` and has neither event is read as
      today, so the flags answered the old way keep their answers.
-   - An answer once read is final. `run_feedback` reads only tasks with no
-     `feedback` row, so a later change is not seen: a decline reversed by
-     `accept_task` after the read stays not relevant, and an accepted flag
-     canceled later stays relevant. Decided here as accepted: a reversal is
-     a lead correcting its own answer, and a re-read would add a
-     `search_tasks` per project per hour (paged, which needs task 8) to find
-     answered flags whose `updated_at` is newer than their `feedback` row,
-     then a `get_task` for each of those, since a search returns no event
-     history. Cost: the tool's records keep a wrong answer that autobahn
-     shows corrected, and the weekly audit under "Cadence" can measure such
-     errors but not correct them. Reopen if the audit or a lead reports
-     wrong answers in the tool's records; the change then is a re-read of
-     flags whose autobahn `updated_at` is newer than their `feedback` row.
+   - An answer once read was final at first: `run_feedback` read only
+     tasks with no `feedback` row, so a decline reversed by `accept_task`
+     after the read stayed not relevant. The reopen condition set here,
+     wrong answers reported in the tool's records, was met (AB-4309: leads
+     declined flags on the abstract that full readings found relevant), and
+     a recorded answer can now be revised. A lead adds a progress note with
+     the reason, then a label edit that swaps `relevant` and `not-relevant`
+     and adds `verdict-revised`. Each run, for each project with recorded
+     answers, the tool pages `search_tasks` for that label (`detail:
+     "full"`, for `updated_at`) and reads with `get_task` each such task
+     changed since its answer; the newest accept, decline or revision is
+     then the answer, and the `feedback` row is replaced. A plain second
+     accept or decline, with no `verdict-revised`, is still not read once
+     an answer is recorded. See
+     `docs/journal/2027-01-01-research-flag-verdict-revision.md`.
 
    Precedence in the two cases where answers and edits cross:
 
@@ -975,7 +979,7 @@ so steps 1 and 2 apply on each server it posts to.
      accepted. The edit re-proposes it (`update_task` re-proposes a task
      that is not proposed, has no live lease and is not in `review` or
      `blocked`, and moves it to `backlog`). If the tool read the
-     accept first, the accept is final; if not, the flag is waiting again,
+     accept first, the accept stands; if not, the flag is waiting again,
      the lead step lists it, and the lead's next accept or decline is the
      newest answer. Cost: one more lead read of that flag. The pass reads
      `proposed` before writing, so only a write inside that gap hits it.
@@ -1149,9 +1153,9 @@ question 3; the owner chose the first form (decision 8):
   gate exists to prevent. The research tool reads the model's answers as
   the leads' (`feedback.source` records the pass's actor, so they can be
   told apart and left out), so its feedback stops measuring its judge
-  against a lead. A wrong decline is final once the tool reads it
-  ("Research-tool changes", change 2); the audit measures such errors and
-  corrects none.
+  against a lead. A wrong decline stays once the tool reads it unless a
+  lead revises it with `verdict-revised` ("Research-tool changes", change
+  2); the audit measures such errors and corrects none.
 
 Measuring agreement before a sweep is trusted (implementation task 7, an
 ordinary AB task; not labelled `experiment`, which would dispatch it with
@@ -1233,8 +1237,9 @@ the SystemsLab experiment prompt, `LABEL` in
   "judges" the audit is the unanchored check on the model; the lead's
   own reading corrects each wrong verdict before the research tool reads
   it. Under "answers" the audit is the only check, and it measures wrong
-  answers without correcting them: an answer is final once the research
-  tool reads it, which is within the hour.
+  answers without correcting them: an answer stays once the research
+  tool reads it, which is within the hour, unless a lead revises it with
+  `verdict-revised`.
 
 ### Paging `search_tasks`
 
@@ -1693,8 +1698,9 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
   measured above), answer or decline every open flag it filed, then turn
   the setting off. Removing the column later is a migration and needs the
   same order.
-- Answers are final once the research tool reads them (research-tool
-  change 2): a lead's later correction stays in autobahn only.
+- Answers stay once the research tool reads them (research-tool change
+  2), unless a lead revises one with `verdict-revised` (AB-4309); any other
+  later correction stays in autobahn only.
 
 Easy to reverse: the server's own readers leaving proposed tasks out of the
 brief's lists, the board and the activity views; no caller passes anything
@@ -1746,8 +1752,9 @@ Answered on 2026-12-14 (owner decisions 6 to 8); kept as asked.
      trusted reader; the research tool's feedback becomes the model's
      output instead of a lead's (`feedback.source` names the pass's actor,
      so those rows can be left out of the tool's evaluation); a wrong
-     decline is final once the tool reads it, so the weekly audit measures
-     such errors but corrects none; and the token can accept any proposed
+     decline stays once the tool reads it unless a lead revises it with
+     `verdict-revised`, so the weekly audit measures such errors but
+     corrects none; and the token can accept any proposed
      task its user can see.
 
 ## Task leases
