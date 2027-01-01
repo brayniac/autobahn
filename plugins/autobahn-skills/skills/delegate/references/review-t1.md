@@ -37,14 +37,15 @@ one delay or load before calling it failed. A changed fixture counts as a
 changed test: mutate what the fixture feeds.
 
 Then check where each test's expected values come from, tests that expect
-an error first. A test that asserts a fault as expected fails on the base,
-passes on the head and fails when the behaviour is broken, so the mutation
-run does not catch it. Trace each asserted value to the task body, the
-acceptance criteria, a project doc or a derivation by hand. A value that only
-the new code supports is a finding: blocking when it contradicts the task
-text, else a question to the worker. For a test that existed at the base and
-the diff edits or deletes, check against the task body that the test was
-wrong and not the code; the handoff should say why it changed.
+an error first. A test that asserts a fault as expected passes on the head
+and fails when the behaviour is broken, so the mutation run does not catch
+it. Trace each asserted value to the task body, the acceptance criteria, a
+project doc or a derivation by hand that does not start from the code. A
+value that only the code under test supports is a finding: blocking when it
+contradicts the task text, else a question to the worker. For a test that
+existed at the base and the diff edits or deletes, check against the task
+body that the test was wrong and not the code; the handoff should say why it
+changed.
 
 A doc-only diff has no tests to mutate or trace; say so.
 

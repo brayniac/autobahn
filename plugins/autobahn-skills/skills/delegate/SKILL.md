@@ -204,11 +204,12 @@ T2). Whatever the tier, the pull request still needs its recorded
    Then check where each added or changed test's expected values come
    from, tests that expect an error first. Trace each asserted value to
    the task body, the acceptance criteria, a project doc or a derivation
-   by hand. A value that only the new code supports is a finding:
-   blocking when it contradicts the task text, else a question to the
-   worker. For a test that existed at the base and the diff edits or
-   deletes, check against the task body that the test was wrong and not
-   the code; the handoff should say why it changed.
+   by hand that does not start from the code. A value that only the new
+   code supports is a finding: blocking when it contradicts the task
+   text, else a question to the worker. For a test that existed at the
+   base and the diff edits or deletes, check against the task body that
+   the test was wrong and not the code; the handoff should say why it
+   changed.
 4. Read the Open questions section of the worker's handoff, and of every
    earlier handoff on the task that the worker did not answer. Sort each
    question into one of three kinds:

@@ -37,10 +37,11 @@ autobahn-skills 0.4.32
   or deleted test that existed at the base is checked against the task body
   (the test was wrong, not the code), and the handoff should say why it
   changed.
-- `references/review-t1.md` step 2: the same paragraph after the mutation
-  runs, with one sentence on why mutation does not catch such a test. The
-  heading becomes "Mutation-check every changed or added test and trace its
-  values", so the brief still does "three things and nothing else".
+- `references/review-t1.md` step 2: the same check after the mutation runs,
+  worded for a diff with no code change ("only the code under test
+  supports"), with one sentence on why mutation does not catch such a test.
+  The heading becomes "Mutation-check every changed or added test and trace
+  its values", so the brief still does "three things and nothing else".
 
 Verification: `cargo test --locked -p autobahn-client --test skill` passes;
 `.autobahn/pre-handoff` clean.
