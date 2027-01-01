@@ -118,36 +118,37 @@ package when that version is new.
   `--dry-run` counts `link` and `wait` apart from `create`, also for two new
   flags of one paper in one run (AB-5484). Pairs already posted twice are
   unchanged.
-- autobahn-server: a periodic stuck-state scan (AB-4879; `docs/stuck-scan.md`).
-  `serve` runs it every `--stuck-scan-minutes` (default 5; 0 turns it off)
-  over every active project, with four detectors that read tracker state
-  only: `demand_unserved` (lead demand needed for 2 hours, filed once no
-  lead has run for 2 hours while a capable client is alive),
+- autobahn-server: a periodic stuck-state scan (AB-4879;
+  `docs/stuck-scan.md`). `serve` runs it every `--stuck-scan-minutes` (default
+  5; 0 turns it off) over every active project, with four detectors that read
+  tracker state only: `demand_unserved` (lead demand needed for 2 hours, filed
+  once no lead has run for 2 hours while a capable client is alive),
   `ready_undemanded` (a ready, unheld task for 6 hours in a lead-enabled
-  project, filed while it has no demand and no lead runs),
-  `attempt_untouched` (a task's newest attempt unreviewed and untouched
-  past the job's own events for 12 hours) and `group_idle` (an open
-  attempt group with no job running and no activity for 30 minutes; a
-  claimed slot whose task has been unheld for 12 hours counts as not
-  running). The last two are filed once no lead has run for their
-  threshold, or once they have matched for three thresholds.
-  `--stuck-threshold DETECTOR=MINUTES` overrides a threshold. A finding
-  stays open while its subject matches, whatever leads do, and clears when
-  it does not; one that matches again from a later start is cleared and
-  filed anew. Each scan records one `stuck_found` and one `stuck_cleared`
-  event per project, on the project, never on a task, and queues one
-  `lead_alert` push per project for the findings not pushed yet, linking
-  to `/activity`, in the transaction that marks them pushed. A project's
-  first successful scan files what it finds quietly (no push), and so does
-  a shape seen again with the same start that was pushed or quiet before
-  (after a silence is lifted or a project merge). A merge carries the
-  source's silences to the destination. A project whose detectors fail is
-  logged and counted, and the scan goes on. The scan changes no task. New
-  MCP tools `stuck_findings` (the last scan, open findings, silences; the
-  counts over every project only for an admin) and `stuck_silence`
-  (silence one detector for a project, with a reason; refused for a held
-  actor and a job's worker), the route `GET /api/stuck`, and the command
-  `autobahn-server stuck`.
+  project, filed while it has no demand and no lead runs), `attempt_untouched`
+  (a task's newest attempt unreviewed and untouched past the job's own events
+  for 12 hours) and `group_idle` (an open attempt group with no job running
+  and no activity for 30 minutes; a claimed slot whose task has been unheld
+  for 12 hours counts as not running). The last two are filed once no lead has
+  run for their threshold, or once they have matched for three thresholds.
+  `--stuck-threshold DETECTOR=MINUTES` overrides a threshold. A finding stays
+  open while its subject matches, whatever leads do, and clears when it does
+  not; one that matches again from a later start is cleared and filed anew
+  (`demand_unserved` only for demand that began after it was filed, so a
+  backlog finished task by task is pushed once). Each scan records one
+  `stuck_found` and one `stuck_cleared` event per project, on the project,
+  never on a task, and queues one `lead_alert` push per project for the
+  findings not pushed yet, linking to `/activity`, in the transaction that
+  marks them pushed. A project's first successful scan files what it finds
+  quietly (no push), and so does a shape seen again with the same start that
+  was pushed or quiet before (after a silence is lifted or a project merge).
+  Editing a task, or claiming and releasing it, is a new start and can be
+  pushed again. A merge carries the source's silences to the destination,
+  where they cover the whole project. A project whose detectors fail is logged
+  and counted, and the scan goes on. The scan changes no task. New MCP tools
+  `stuck_findings` (the last scan, open findings, silences; the counts over
+  every project only for an admin) and `stuck_silence` (silence one detector
+  for a project, with a reason; refused for a held actor and a job's worker),
+  the route `GET /api/stuck`, and the command `autobahn-server stuck`.
   Migration 0036 adds `stuck_findings`, `stuck_silences`, `stuck_scans` and
   `stuck_scanned_projects`.
   To roll it back without restoring a backup, stop the server and run:

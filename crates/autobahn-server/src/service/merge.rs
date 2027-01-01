@@ -341,9 +341,10 @@ impl Service {
             .await?;
 
         // A detector silenced in the source stays silenced for its tasks in
-        // the target (docs/stuck-scan.md); the target's own silence, if it
-        // has one, is kept. The source's open findings are cleared by the
-        // next scan, and the target refiles the same shapes quietly.
+        // the target (docs/stuck-scan.md). A silence is per project, so it
+        // then covers the target's own tasks too. The target's own silence,
+        // if it has one, is kept. The source's open findings are cleared by
+        // the next scan, and the target refiles the same shapes quietly.
         sqlx::query(
             "INSERT OR IGNORE INTO stuck_silences \
              (project_id, detector, actor_id, reason, created_at) \

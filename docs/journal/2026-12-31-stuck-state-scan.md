@@ -49,7 +49,7 @@ scan runs, the response ladder, and the threshold and silence settings.
   and have summaries (`event_summary.rs`).
 - `docs/design.md` MCP tools table row; CHANGELOG.
 
-Tests, in `crates/autobahn-server/tests/stuck.rs` (45). Each detector has
+Tests, in `crates/autobahn-server/tests/stuck.rs` (63). Each detector has
 a test with the stuck shape, checked one minute before and at its
 threshold:
 
@@ -72,7 +72,10 @@ the detector's query each, so that removing the condition fails a test:
 - `attempt_untouched_reads_either_order_of_release_and_record`,
   `attempt_untouched_is_quiet_while_the_same_token_holds_a_second_job`,
   `only_the_job_s_own_release_ends_its_own_events`,
-  `an_attempt_with_no_event_is_placed_by_its_time`
+  `an_attempt_with_no_event_is_placed_by_its_time`,
+  `an_earlier_job_s_release_does_not_end_the_next_job_s_events`,
+  `only_the_job_s_own_claim_starts_its_own_events`,
+  `a_claim_after_the_attempt_is_not_the_job_s`
 - `group_idle_waits_for_a_running_lead`,
   `group_idle_finds_a_claimed_slot_whose_task_is_unheld_12_hours`
 - `attempt_untouched_is_quiet_once_reviewed_or_touched` (send-back by
@@ -102,6 +105,21 @@ Pushes, failures, silences and the report:
 - `a_merged_project_s_finding_is_not_pushed_again`
 - `a_lost_push_is_sent_by_the_next_scan`
 - `a_failing_project_is_counted_and_the_scan_goes_on`
+- `a_backlog_finished_one_by_one_is_pushed_once`,
+  `demand_unserved_is_pushed_once_while_each_lead_rewrites_its_handoff`,
+  `a_handoff_naming_an_old_task_is_filed_two_hours_after_it_was_written`,
+  `demand_after_all_of_it_was_served_is_pushed_whatever_its_task_s_age`,
+  `demand_unserved_waits_for_leads_without_a_cap`,
+  `demand_seen_again_after_a_silence_is_quiet_up_to_its_filing`
+- `merged_demand_is_not_pushed_again`,
+  `merged_demand_is_not_pushed_again_down_a_chain_of_merges`,
+  `a_merge_while_both_projects_have_open_demand_pushes_nothing`,
+  `a_merge_after_the_demand_restarted_pushes_only_what_is_new`,
+  `a_merge_keeps_the_destination_s_own_silence`
+- `a_shape_the_first_scan_filed_quietly_stays_quiet_when_seen_again`,
+  `a_silence_a_lead_or_a_claim_during_the_scan_is_honored`,
+  `a_topic_lead_s_lease_holds_nothing_back`,
+  `group_idle_waits_for_leads_three_thresholds_at_most`
 - `a_silenced_detector_is_honored_per_project` (with the control-character
   refusal) and `a_silence_the_scan_finds_clears_as_silenced`
 - `a_held_actor_or_a_job_worker_cannot_silence`
@@ -133,7 +151,9 @@ Verification is recorded under Verification below.
   new attention kind changes the output of `attention` that every client
   reads. Reopen when the attention-feed blocked-kind task lands; it is the
   intended surface.
-- **Each stuck shape is pushed once.** Each push reaches the owner's
+- **Each stuck shape is pushed once**, with the exceptions that
+  `docs/stuck-scan.md` lists ("What is pushed again, and what is not
+  pushed"). Each push reaches the owner's
   phone. The review of the first version found that `ready_undemanded`
   read "not evaluated now" (a lead runs, other demand exists) as "gone", so
   each lead session cleared every finding and filed it again with a push.
@@ -151,6 +171,30 @@ Verification is recorded under Verification below.
   transaction with the mark, so a push lost to an error goes with the next
   scan and a failed mark does not push twice. A shape on the same subject
   with a later `since` is a new shape and is pushed.
+- **`demand_unserved` restarts only with demand that began after the open
+  finding was filed.** Its `since` is the oldest reason's, so it moves later
+  each time one is served. The review of round 5 finished six waiting tasks one
+  at a time and got six pushes: progress set off the alarm. The owner was told
+  of everything that waited at the filing, so the finding stays open and quiet
+  until the oldest reason left is later than its `found_at`, also while that
+  reason is younger than the threshold. This replaces the rule of round 4 that
+  any later `since` past the threshold is filed anew.
+- **The scan dates a `ready_dispatch` reason from its task's `updated_at`.**
+  `lead_demand` uses the later of that and the handoff doc, which each lead
+  writes anew: four lead sessions naming one waiting task gave four pushes.
+  `lead_demand` itself is unchanged, because clients compare its dates with a
+  lead's end. The scan files only once that answer is past the threshold too, or
+  a doc written outside a lead lease would be filed at once when it names an old
+  task.
+- **Demand of a merged project counts as told of.** The subject of
+  `demand_unserved` is the project, so a merge made it a new subject and pushed
+  it again. A cleared finding of any project merged into this one, through a
+  chain too, now counts when its `since` is the same. The same `since` alone was
+  not enough: with the oldest reason served just before the merge or the
+  silence, the next one has another `since` and was pushed again. So a finding
+  cleared for another reason than `resolved` also counts for demand that began
+  by its `found_at`, and the quiet finding keeps that `found_at`, so that demand
+  which began later is still pushed.
 - **The push links to `/activity`.** The inbox shows no findings, and the
   activity page lists the `stuck_found` events, as catch-up kinds. A web
   view of the findings themselves is left to do.
@@ -173,10 +217,9 @@ Verification is recorded under Verification below.
   may have deferred the reason on purpose (AB-3981, AB-4263), so the scan
   waits a threshold after that end. The wait is a filing rule, not the
   finding's `since`, so a running lead does not clear an open finding.
-  When the oldest reason goes and the next is past the threshold too, the
-  finding clears and is filed anew, so a project that always has some
-  demand does not hold one finding for good (decided by the lead after
-  round 3's review).
+  A project that always has some demand does not hold one finding for good:
+  demand that began after the filing is filed anew once it is the oldest
+  (decided by the lead after the reviews of rounds 3 and 5).
 - **A lead's end includes an expiry the sweep has not cleared.** The scan
   reads `expired_lease.expires_at` with the recorded ends, so a scan
   between a lease's expiry and its sweep does not read the lead as long
@@ -205,10 +248,11 @@ Verification is recorded under Verification below.
 - **`attempt_untouched` waits for the lead and defaults to 12 hours.** A
   review here often takes more than 3 hours, and an attended lead without a
   lease on the task leaves no other sign. It is not filed while the lead
-  lease is held, nor until 12 hours after the last lead's end, but at most
-  until the attempt is 36 hours old (three thresholds; decided by the lead
-  after round 3's review), so leads that keep coming and going without
-  touching it do not hide it. `group_idle` waits the same way.
+  lease is held, nor until 12 hours after the last lead's end. Once the
+  attempt is 36 hours old (three thresholds; decided by the lead after round
+  3's review) it is filed as soon as no lead holds the lease, so leads that
+  keep coming and going without touching it do not hide it. `group_idle`
+  waits the same way.
 - **A claimed group slot whose task has been unheld for 12 hours is not
   running.** Round 3's `group_idle` never found a group whose slot's job
   died without the client ending the slot (decided by the lead).
@@ -222,6 +266,19 @@ Verification is recorded under Verification below.
   matches the task ("threshold in config with a default, and a way to
   silence one per project"). Reopen if a project needs a different
   threshold, not just none.
+- **A task claimed while the scan runs is not filed.** The write transaction
+  reads the leases of the matched tasks again, as it does the silences and the
+  lead lease; it is one query by id. The rest of what matched is not read again
+  (a task finished in that moment, or demand whose only task was claimed then).
+  The next scan clears such a finding. Reopen if a push for finished work is
+  seen.
+- **A silence carried by a merge covers the whole destination.** Silences are
+  per project, so the source's turns the detector off for the destination's own
+  tasks too. This is documented (`docs/stuck-scan.md`, `docs/design.md`), not
+  reported by the merge.
+- **`attempt_untouched` materializes the attempt's event and the job's
+  release.** SQLite computed both again for each later event of a task. See
+  Verification for the times.
 - **The scan's events go on the project, never on a task.** The first
   version attached an event to a task when no live lease held it, checked
   in the same transaction. With one event per project per scan there is
@@ -244,6 +301,58 @@ Verification is recorded under Verification below.
 
 ## Verification
 
+Round 6 (the review of round 5's head, 30ecc1f6, found three more repeats in
+`demand_unserved`: six pushes for a backlog finished by hand, four for four
+lead sessions, two across a merge). `cargo test --locked -p autobahn-server
+--test stuck`: 63 passed. `cargo clippy --locked -p autobahn-server
+--all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
+
+Each fix and each condition below was undone alone, with a switch in one build,
+and the tests run without the three slowest ones. The unchanged control passed
+all 60; every mutation failed a test:
+
+| Undone | Failing test |
+| --- | --- |
+| `demand_unserved` restarts on any later since | `a_backlog_finished_one_by_one_is_pushed_once`, `demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it_restarts` |
+| demand younger than the threshold does not keep the finding | `a_backlog_finished_one_by_one_is_pushed_once` |
+| demand never restarts | `a_merge_after_the_demand_restarted_pushes_only_what_is_new`, `demand_seen_again_after_a_silence_is_quiet_up_to_its_filing`, `demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it_restarts` |
+| `lead_demand`'s own `oldest_since` | `a_handoff_naming_an_old_task_is_filed_two_hours_after_it_was_written`, `demand_unserved_is_pushed_once_while_each_lead_rewrites_its_handoff` |
+| no wait for that answer to pass the threshold | `a_handoff_naming_an_old_task_is_filed_two_hours_after_it_was_written` |
+| `demand_unserved` capped at 3 thresholds | `demand_unserved_waits_for_leads_without_a_cap` |
+| merged projects not counted | `a_merge_after_the_demand_restarted_pushes_only_what_is_new`, `a_merge_while_both_projects_have_open_demand_pushes_nothing`, `merged_demand_is_not_pushed_again`, `merged_demand_is_not_pushed_again_down_a_chain_of_merges` |
+| only directly merged projects counted | `merged_demand_is_not_pushed_again_down_a_chain_of_merges` |
+| only the same since counted | `demand_seen_again_after_a_silence_is_quiet_up_to_its_filing`, `merged_demand_is_not_pushed_again` |
+| a quiet finding gets a new `found_at` | `a_merge_after_the_demand_restarted_pushes_only_what_is_new`, `demand_seen_again_after_a_silence_is_quiet_up_to_its_filing` |
+| a `resolved` finding covers later demand | `demand_after_all_of_it_was_served_is_pushed_whatever_its_task_s_age` |
+| quiet rows not counted as told of | `a_shape_the_first_scan_filed_quietly_stays_quiet_when_seen_again` |
+| claim boundary: none | `an_earlier_job_s_release_does_not_end_the_next_job_s_events` |
+| claim boundary: any event kind | `a_claim_after_the_attempt_is_not_the_job_s`, `attempt_untouched_is_quiet_once_reviewed_or_touched`, `only_the_job_s_own_claim_starts_its_own_events` |
+| claim boundary: any actor | `only_the_job_s_own_claim_starts_its_own_events` |
+| claim boundary: claims after the record | `a_claim_after_the_attempt_is_not_the_job_s` |
+| a scoped lease holds filing back | `a_topic_lead_s_lease_holds_nothing_back` |
+| silences, lead lease or task leases not read again (three mutations) | `a_silence_a_lead_or_a_claim_during_the_scan_is_honored` |
+| `group_idle` with no cap | `group_idle_waits_for_leads_three_thresholds_at_most` |
+| a merge overwrites the destination's silence | `a_merge_keeps_the_destination_s_own_silence` |
+
+The race test needs no hook in the scan: a second connection holds the write
+lock with the change uncommitted, so the scan reads the state before it and then
+waits. It gives the reads one second. On a machine too slow for that the scan
+reads the change at first, and the test passes while testing less.
+
+The `attempt_untouched` query was timed before and after in SQLite 3.46.1
+(Python's, not the server's bundled one), in memory, over 20,000 tasks in 20
+projects with one unreviewed attempt and 50 events each (1,000,000 events), for
+one project (1,000 attempts). Both gave the same rows. CPU seconds, typical of 5
+runs each (wall times varied with a load over 100):
+
+| Events after the attempt | Before | After |
+| --- | --- | --- |
+| 48, by the job's own actor, with no release | 1.53 | 0.12 |
+| one, by the lease sweep | 0.009 | 0.064 |
+
+`AS MATERIALIZED` on the inner query alone gave 0.80 and 0.012. The second step,
+the job's release, was kept as well because it bounds the slow case; the fast
+case costs 55 ms more per 1,000 unreviewed attempts.
 Round 5 (the review of round 4's head, e364e82b, reproduced repeats and
 false pushes through the real `Service`). Each reproduced item has a test
 in `crates/autobahn-server/tests/stuck.rs`, and
@@ -276,9 +385,6 @@ mutation failed a test (the tests named are the ones that failed):
 | N23, the silences not filtered by customer | `the_report_shows_the_last_scan_to_those_who_see_the_project` |
 | N26, a release by any actor ends the job's events | `only_the_job_s_own_release_ends_its_own_events` |
 | N28, no time fallback for an attempt with no event | `an_attempt_with_no_event_is_placed_by_its_time` |
-
-The silences and the lead lease read again inside the write transaction
-have no test: the race needs a writer between two statements of the scan.
 
 Round 3 (the review of round 2 found 21 of 37 mutations surviving). There
 is no `cargo mutants` on the worker's machine, so a script applied 40

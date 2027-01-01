@@ -45,10 +45,12 @@ async fn world() -> World {
 
 /// A world no scan has run in.
 async fn cold_world() -> World {
+    cold_world_at("sqlite::memory:").await
+}
+
+async fn cold_world_at(url: &str) -> World {
     let clock = Clock::manual(T0);
-    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
-        .await
-        .unwrap();
+    let svc = Service::open_with_clock(url, clock.clone()).await.unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     let bob = svc.create_user("bob", "Bob", false).await.unwrap();
     let (lead, _) = svc
@@ -82,8 +84,16 @@ async fn cold_world() -> World {
     w
 }
 
-/// Register (or re-register) client-1, leading WEB: alive for 5 minutes.
+/// Register (or re-register) client-1, leading every project of acme (WEB,
+/// unless the test makes more): alive for 5 minutes.
 async fn client_alive(w: &World) {
+    let lead_projects: Vec<String> = sqlx::query_scalar(
+        "SELECT p.key FROM projects p JOIN customers c ON c.id = p.customer_id \
+         WHERE c.slug = 'acme' AND p.merged_into IS NULL",
+    )
+    .fetch_all(w.svc.pool())
+    .await
+    .unwrap();
     w.svc
         .register_client(
             &w.lead,
@@ -91,7 +101,7 @@ async fn client_alive(w: &World) {
             &NewClientRegistration {
                 display: "mac".into(),
                 version: "0.1.36".into(),
-                lead_projects: vec!["WEB".into()],
+                lead_projects,
                 ..Default::default()
             },
         )
@@ -104,11 +114,21 @@ async fn task(w: &World, title: &str) -> String {
 }
 
 async fn task_with(w: &World, title: &str, state: TaskState, labels: Vec<String>) -> String {
+    task_in(w, "WEB", title, state, labels).await
+}
+
+async fn task_in(
+    w: &World,
+    project: &str,
+    title: &str,
+    state: TaskState,
+    labels: Vec<String>,
+) -> String {
     w.svc
         .create_task(
             &w.alice,
             NewTask {
-                project: "WEB".into(),
+                project: project.into(),
                 title: title.into(),
                 state: Some(state),
                 labels,
@@ -146,6 +166,13 @@ async fn sql(w: &World, q: &str) {
         .unwrap();
 }
 
+/// A task of `project` that goes to review now.
+async fn in_review(w: &World, project: &str, title: &str) -> String {
+    let t = task_in(w, project, title, TaskState::Ready, vec![]).await;
+    set_state(w, &t, TaskState::Review).await;
+    t
+}
+
 /// Run a scan and return the open findings of `detector` in WEB.
 async fn scan(w: &World, detector: &str) -> Vec<StuckFinding> {
     w.svc.stuck_scan(&w.cfg).await.unwrap();
@@ -153,8 +180,12 @@ async fn scan(w: &World, detector: &str) -> Vec<StuckFinding> {
 }
 
 async fn open(w: &World, detector: &str) -> Vec<StuckFinding> {
+    open_in(w, "WEB", detector).await
+}
+
+async fn open_in(w: &World, project: &str, detector: &str) -> Vec<StuckFinding> {
     w.svc
-        .stuck_report(&w.alice, Some("WEB"), false)
+        .stuck_report(&w.alice, Some(project), false)
         .await
         .unwrap()
         .open
@@ -1045,6 +1076,80 @@ async fn the_same_shape_seen_again_is_not_pushed_again() {
 }
 
 #[tokio::test]
+async fn a_shape_the_first_scan_filed_quietly_stays_quiet_when_seen_again() {
+    let w = cold_world().await;
+    task(&w, "old").await;
+    w.clock.advance(7 * HOUR);
+    assert!(scan(&w, "ready_undemanded").await[0].quiet);
+    silence_and_lift(&w, "ready_undemanded").await;
+    let f = scan(&w, "ready_undemanded").await;
+    assert_eq!(f.len(), 1);
+    assert!(f[0].quiet);
+    assert_eq!(pushes(&w).await, 0);
+}
+
+/// What another writer commits between a scan's reads and its write
+/// transaction is seen by the scan. A second connection holds the write
+/// lock with `change` uncommitted: the scan reads the state before it, then
+/// waits for the lock. Returns the WEB findings of `detector` after it.
+async fn scan_overtaken_by(detector: &str, change: &str) -> Vec<StuckFinding> {
+    let dir = tempfile::tempdir().unwrap();
+    let w = cold_world_at(&format!("sqlite://{}", dir.path().join("ab.db").display())).await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    // WEB is the only project scanned, so the first lock the scan waits for
+    // is the one after WEB's reads.
+    sql(
+        &w,
+        "UPDATE projects SET status = 'paused' WHERE key = 'OPS'",
+    )
+    .await;
+    stuck_shape(&w, detector).await;
+    w.clock.advance(13 * HOUR);
+    let mut tx = w.svc.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        change
+            .replace("{web}", "(SELECT id FROM projects WHERE key = 'WEB')")
+            .replace("{actor}", &w.alice.id)
+            .replace("{until}", &(T0 + 100 * HOUR).to_string()),
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let release = async {
+        // Long enough for the scan's reads. If a slow machine needs more,
+        // the scan reads the change at first and this tests less.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tx.commit().await.unwrap();
+    };
+    let (s, ()) = tokio::join!(w.svc.stuck_scan(&w.cfg), release);
+    assert_eq!(s.unwrap().failed, 0);
+    open(&w, detector).await
+}
+
+#[tokio::test]
+async fn a_silence_a_lead_or_a_claim_during_the_scan_is_honored() {
+    for d in ["ready_undemanded", "attempt_untouched"] {
+        // The control: the scan waits for the lock, then files.
+        let f = scan_overtaken_by(d, "UPDATE tasks SET title = 'renamed'").await;
+        assert_eq!(f.len(), 1, "{d}");
+        for change in [
+            format!(
+                "INSERT INTO stuck_silences (project_id, detector, actor_id, reason, \
+                 created_at) VALUES ({{web}}, '{d}', '{{actor}}', 'parked', {T0})"
+            ),
+            format!(
+                "INSERT INTO lead_leases (project_id, scope, actor_id, session_id, \
+                 since, expires_at) VALUES ({{web}}, '', '{{actor}}', 's1', {T0}, {{until}})"
+            ),
+            "UPDATE tasks SET lease_actor_id = '{actor}', lease_expires_at = {until}".to_string(),
+        ] {
+            let f = scan_overtaken_by(d, &change).await;
+            assert!(f.is_empty(), "{d}, {change}: {f:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_failing_project_is_counted_and_the_scan_goes_on() {
     let w = world().await;
     // OPS is scanned first; its filing fails.
@@ -1144,6 +1249,165 @@ async fn a_merged_project_s_finding_is_not_pushed_again() {
         ["demand_unserved"]
     );
     assert_eq!(pushes(&w).await, 1);
+}
+
+/// A world with a second project APP, scanned once, where only
+/// demand_unserved runs in both.
+async fn two_projects() -> World {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "APP", "App", "", None)
+        .await
+        .unwrap();
+    for p in ["WEB", "APP"] {
+        silence_others_in(&w, p, "demand_unserved").await;
+    }
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    w
+}
+
+async fn merge(w: &World, source: &str, dest: &str) {
+    w.svc
+        .merge_project(source, dest, &Default::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_merge_keeps_the_destination_s_own_silence() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "APP", "App", "", None)
+        .await
+        .unwrap();
+    for (p, d) in [
+        ("WEB", "ready_undemanded"),
+        ("WEB", "group_idle"),
+        ("APP", "group_idle"),
+    ] {
+        w.svc
+            .stuck_silence(&w.alice, p, d, true, Some(&format!("by {p}")))
+            .await
+            .unwrap();
+    }
+    merge(&w, "WEB", "APP").await;
+    let r = w
+        .svc
+        .stuck_report(&w.alice, Some("APP"), false)
+        .await
+        .unwrap();
+    let got: Vec<_> = r
+        .silenced
+        .iter()
+        .map(|s| (s.detector.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [("group_idle", "by APP"), ("ready_undemanded", "by WEB")]
+    );
+    // The source's silence covers the destination's own tasks too.
+    task_in(&w, "APP", "app ready", TaskState::Ready, vec![]).await;
+    w.clock.advance(7 * HOUR);
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    assert!(open_in(&w, "APP", "ready_undemanded").await.is_empty());
+}
+
+#[tokio::test]
+async fn merged_demand_is_not_pushed_again() {
+    // The oldest reason unchanged, and the oldest served just before the
+    // merge.
+    for served in [false, true] {
+        let w = two_projects().await;
+        let t1 = in_review(&w, "WEB", "first").await;
+        w.clock.advance(HOUR);
+        in_review(&w, "WEB", "second").await;
+        scans_over(&w, HOUR).await;
+        let f = open(&w, "demand_unserved").await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(pushes(&w).await, 1);
+        if served {
+            set_state(&w, &t1, TaskState::Done).await;
+        }
+        merge(&w, "WEB", "APP").await;
+        scans_over(&w, 3 * HOUR).await;
+        let g = open_in(&w, "APP", "demand_unserved").await;
+        assert_eq!(g.len(), 1, "{served}");
+        assert!(g[0].quiet, "{served}");
+        assert_eq!(pushes(&w).await, 1, "{served}");
+    }
+}
+
+#[tokio::test]
+async fn merged_demand_is_not_pushed_again_down_a_chain_of_merges() {
+    let w = two_projects().await;
+    w.svc
+        .create_project(&w.alice, "acme", "TOP", "Top", "", None)
+        .await
+        .unwrap();
+    silence_others_in(&w, "TOP", "demand_unserved").await;
+    w.svc.stuck_scan(&w.cfg).await.unwrap();
+    in_review(&w, "WEB", "review").await;
+    scans_over(&w, 2 * HOUR).await;
+    assert_eq!(pushes(&w).await, 1);
+    // No scan between the two merges, so APP never has the finding.
+    merge(&w, "WEB", "APP").await;
+    merge(&w, "APP", "TOP").await;
+    scans_over(&w, HOUR).await;
+    assert!(open_in(&w, "TOP", "demand_unserved").await[0].quiet);
+    assert_eq!(pushes(&w).await, 1);
+}
+
+#[tokio::test]
+async fn a_merge_while_both_projects_have_open_demand_pushes_nothing() {
+    // The source's demand older than the destination's, then younger.
+    for (first, second) in [("WEB", "APP"), ("APP", "WEB")] {
+        let w = two_projects().await;
+        in_review(&w, first, "early").await;
+        scans_over(&w, 2 * HOUR + 5 * MIN).await;
+        in_review(&w, second, "late").await;
+        scans_over(&w, 2 * HOUR + 5 * MIN).await;
+        assert_eq!(pushes(&w).await, 2, "{first}");
+        merge(&w, "WEB", "APP").await;
+        scans_over(&w, 15 * MIN).await;
+        assert_eq!(open_in(&w, "APP", "demand_unserved").await.len(), 1);
+        // Served oldest first: what is left was pushed for its project.
+        for title in ["early", "late"] {
+            assert_eq!(open_in(&w, "APP", "demand_unserved").await.len(), 1);
+            sql(
+                &w,
+                &format!("UPDATE tasks SET state = 'done' WHERE title = '{title}'"),
+            )
+            .await;
+            scans_over(&w, 15 * MIN).await;
+            assert_eq!(pushes(&w).await, 2, "{first}, {title} served");
+        }
+        assert!(open_in(&w, "APP", "demand_unserved").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_merge_after_the_demand_restarted_pushes_only_what_is_new() {
+    let w = two_projects().await;
+    let t1 = in_review(&w, "WEB", "first").await;
+    scans_over(&w, 2 * HOUR + 5 * MIN).await;
+    in_review(&w, "WEB", "second").await;
+    scans_over(&w, 2 * HOUR).await;
+    assert_eq!(pushes(&w).await, 1);
+    // The demand restarts: a second finding, a second push.
+    set_state(&w, &t1, TaskState::Done).await;
+    scans_over(&w, 5 * MIN).await;
+    assert_eq!(pushes(&w).await, 2);
+    // A third review begins after that filing, then the merge.
+    w.clock.advance(MIN);
+    in_review(&w, "WEB", "third").await;
+    merge(&w, "WEB", "APP").await;
+    scans_over(&w, 3 * HOUR).await;
+    assert!(open_in(&w, "APP", "demand_unserved").await[0].quiet);
+    assert_eq!(pushes(&w).await, 2);
+    // The second served: the third was never told of, and is pushed once.
+    sql(&w, "UPDATE tasks SET state = 'done' WHERE title = 'second'").await;
+    scans_over(&w, 3 * HOUR).await;
+    assert_eq!(pushes(&w).await, 3);
 }
 
 #[tokio::test]
@@ -1385,10 +1649,14 @@ async fn a_paused_project_has_its_findings_cleared() {
 
 /// Silence every detector in WEB but `keep`, so pushes count `keep` alone.
 async fn silence_others(w: &World, keep: &str) {
+    silence_others_in(w, "WEB", keep).await;
+}
+
+async fn silence_others_in(w: &World, project: &str, keep: &str) {
     for d in STUCK_DETECTORS {
         if d != keep {
             w.svc
-                .stuck_silence(&w.alice, "WEB", d, true, Some("one detector at a time"))
+                .stuck_silence(&w.alice, project, d, true, Some("one detector at a time"))
                 .await
                 .unwrap();
         }
@@ -1500,14 +1768,22 @@ async fn demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it
         assert_eq!(open(&w, "demand_unserved").await[0].id, f[0].id);
     }
     assert_eq!(pushes(&w).await, 1);
-    // The oldest reason goes and the next is past the threshold too: the
-    // old finding clears and a new one, from the later since, is filed.
+    // The oldest reason goes. The next one began before the filing, so the
+    // owner was told of it: the finding stays, quiet.
     set_state(&w, &t1, TaskState::Done).await;
+    let t3 = in_review(&w, "WEB", "third review").await;
+    let t3_at = w.clock.now();
+    scans_over(&w, 3 * HOUR).await;
+    assert_eq!(open(&w, "demand_unserved").await[0].id, f[0].id);
+    assert_eq!(pushes(&w).await, 1);
+    // That goes too, and the one left began after the filing: the old
+    // finding clears and a new one is filed.
+    set_state(&w, &t2, TaskState::Done).await;
     client_alive(&w).await;
     let g = scan(&w, "demand_unserved").await;
     assert_eq!(g.len(), 1);
     assert_ne!(g[0].id, f[0].id);
-    assert_eq!(g[0].since, T0 + HOUR);
+    assert_eq!(g[0].since, t3_at);
     assert_eq!(pushes(&w).await, 2);
     let r = w
         .svc
@@ -1519,6 +1795,184 @@ async fn demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it
             .iter()
             .any(|c| c.id == f[0].id && c.cleared_reason.as_deref() == Some("resolved"))
     );
+    // Demand that began after that filing and is still young when it is
+    // the oldest: cleared now, filed at its own threshold.
+    w.clock.advance(5 * MIN);
+    in_review(&w, "WEB", "fourth review").await;
+    set_state(&w, &t3, TaskState::Done).await;
+    assert!(scan(&w, "demand_unserved").await.is_empty());
+    scans_over(&w, 2 * HOUR).await;
+    assert_eq!(open(&w, "demand_unserved").await.len(), 1);
+    assert_eq!(pushes(&w).await, 3);
+}
+
+#[tokio::test]
+async fn a_backlog_finished_one_by_one_is_pushed_once() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    // Six reviews begin 20 minutes apart, so the later ones are younger
+    // than the threshold when the first is filed and when they become the
+    // oldest.
+    let mut tasks = Vec::new();
+    for n in 0..6 {
+        tasks.push(in_review(&w, "WEB", &format!("review {n}")).await);
+        scans_over(&w, 20 * MIN).await;
+    }
+    let f = open(&w, "demand_unserved").await;
+    assert_eq!(f.len(), 1);
+    assert_eq!(pushes(&w).await, 1);
+    for (n, t) in tasks.iter().enumerate() {
+        assert_eq!(open(&w, "demand_unserved").await[0].id, f[0].id, "{n}");
+        set_state(&w, t, TaskState::Done).await;
+        scans_over(&w, 5 * MIN).await;
+        assert_eq!(pushes(&w).await, 1, "{n} finished");
+    }
+    assert!(open(&w, "demand_unserved").await.is_empty());
+    assert_eq!(found_events(&w).await.len(), 1);
+}
+
+/// Write WEB's lead handoff doc naming `t`, as version `n + 1`.
+async fn lead_doc(w: &World, n: i64, t: &str) {
+    w.svc
+        .write_doc(
+            &w.lead,
+            &DocScope {
+                customer: None,
+                project: Some("WEB".into()),
+            },
+            "handoffs/lead-2026-12-25",
+            "Lead handoff",
+            &format!("## Next dispatches\n1. {t} (session {n})\n"),
+            "",
+            (n > 0).then_some(n),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn demand_unserved_is_pushed_once_while_each_lead_rewrites_its_handoff() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    let t = task(&w, "gated").await;
+    for n in 0..4 {
+        client_alive(&w).await;
+        claim_lead(&w).await;
+        scans_over(&w, 20 * MIN).await;
+        lead_doc(&w, n, &t).await;
+        // lead_demand's own answer is dated from the doc, as clients read it.
+        let d = w
+            .svc
+            .lead_demand(&w.alice, "WEB", &LeadDemandQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(d.oldest_since, Some(w.clock.now()));
+        scans_over(&w, 15 * MIN).await;
+        w.svc.sweep_expired_lead_leases().await.unwrap();
+        scans_over(&w, 2 * HOUR + 10 * MIN).await;
+        let f = open(&w, "demand_unserved").await;
+        assert_eq!(f.len(), 1, "session {n}");
+        assert_eq!(f[0].since, T0, "session {n}");
+        assert_eq!(pushes(&w).await, 1, "session {n}");
+    }
+    assert_eq!(found_events(&w).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_handoff_naming_an_old_task_is_filed_two_hours_after_it_was_written() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    let t = task(&w, "old").await;
+    w.clock.advance(10 * HOUR);
+    // Written with no lead lease, as an attended session may.
+    lead_doc(&w, 0, &t).await;
+    scans_over(&w, 2 * HOUR - 5 * MIN).await;
+    assert!(open(&w, "demand_unserved").await.is_empty());
+    scans_over(&w, 5 * MIN).await;
+    let f = open(&w, "demand_unserved").await;
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].since, T0);
+    assert_eq!(pushes(&w).await, 1);
+}
+
+#[tokio::test]
+async fn demand_after_all_of_it_was_served_is_pushed_whatever_its_task_s_age() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    // Ready since T0, and named by no one yet: not demand.
+    let old = task(&w, "old").await;
+    w.clock.advance(HOUR);
+    let t = in_review(&w, "WEB", "review").await;
+    scans_over(&w, 2 * HOUR).await;
+    assert_eq!(pushes(&w).await, 1);
+    set_state(&w, &t, TaskState::Done).await;
+    assert!(scan(&w, "demand_unserved").await.is_empty());
+    // The demand was over. A handoff names the old task: new demand, though
+    // the task is older than the filing.
+    lead_doc(&w, 0, &old).await;
+    scans_over(&w, 2 * HOUR).await;
+    let f = open(&w, "demand_unserved").await;
+    assert_eq!(f.len(), 1);
+    assert!(!f[0].quiet);
+    assert_eq!(pushes(&w).await, 2);
+}
+
+#[tokio::test]
+async fn demand_unserved_waits_for_leads_without_a_cap() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    in_review(&w, "WEB", "review").await;
+    // A lead every 1 h 50 min, past three thresholds.
+    for _ in 0..5 {
+        lead_session_scanning(&w, 75 * MIN).await;
+    }
+    assert!(w.clock.now() > T0 + 9 * HOUR);
+    assert!(open(&w, "demand_unserved").await.is_empty());
+    assert_eq!(pushes(&w).await, 0);
+}
+
+/// Silence and lift `detector` in WEB.
+async fn silence_and_lift(w: &World, detector: &str) {
+    for on in [true, false] {
+        w.svc
+            .stuck_silence(&w.alice, "WEB", detector, on, on.then_some("a while"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn demand_seen_again_after_a_silence_is_quiet_up_to_its_filing() {
+    let w = world().await;
+    silence_others(&w, "demand_unserved").await;
+    let t1 = in_review(&w, "WEB", "first").await;
+    w.clock.advance(HOUR);
+    let t2 = in_review(&w, "WEB", "second").await;
+    scans_over(&w, HOUR).await;
+    let f = open(&w, "demand_unserved").await;
+    assert_eq!(pushes(&w).await, 1);
+    // The reason it was filed for goes, and one that began before the
+    // filing is left when the silence is lifted: told of already.
+    set_state(&w, &t1, TaskState::Done).await;
+    w.clock.advance(HOUR);
+    let t3 = in_review(&w, "WEB", "third").await;
+    w.clock.advance(HOUR);
+    silence_and_lift(&w, "demand_unserved").await;
+    client_alive(&w).await;
+    let g = scan(&w, "demand_unserved").await;
+    assert_eq!(g.len(), 1);
+    assert!(g[0].quiet);
+    assert_ne!(g[0].id, f[0].id);
+    assert_eq!(g[0].found_at, f[0].found_at);
+    assert_eq!(pushes(&w).await, 1);
+    // The third began after the filing and before the quiet one: pushed
+    // once it is the oldest.
+    set_state(&w, &t2, TaskState::Done).await;
+    scans_over(&w, HOUR).await;
+    assert_eq!(pushes(&w).await, 2);
+    assert!(!open(&w, "demand_unserved").await[0].quiet);
+    set_state(&w, &t3, TaskState::Done).await;
+    assert!(scan(&w, "demand_unserved").await.is_empty());
 }
 
 #[tokio::test]
@@ -1866,6 +2320,125 @@ async fn only_the_job_s_own_release_ends_its_own_events() {
     .await;
     w.clock.advance(13 * HOUR);
     assert_eq!(scan(&w, "attempt_untouched").await.len(), 1);
+}
+
+/// An event of `actor` on `t` now, written as SQL.
+async fn event(w: &World, t: &str, actor: &Actor, kind: &str) {
+    let (tid, acme) = (task_id(w, t).await, customer_id(w, "acme").await);
+    sql(
+        w,
+        &format!(
+            "INSERT INTO events (at, actor_id, customer_id, task_id, kind, data) \
+             VALUES ({}, '{}', '{acme}', '{tid}', '{kind}', '{{}}')",
+            w.clock.now(),
+            actor.id
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_earlier_job_s_release_does_not_end_the_next_job_s_events() {
+    let w = world().await;
+    let t = task(&w, "twice").await;
+    // Job 1 by the token claims, records and releases.
+    job_run_recorded_first(&w, &t, "job-1", TaskState::Ready).await;
+    w.clock.advance(MIN);
+    // Job 2, the same token, records its attempt, logs progress and lapses.
+    w.svc
+        .claim_task(&w.pi, &t, None, Some(&agent("job-2")))
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, "job-2"))
+        .await
+        .unwrap();
+    w.svc.log_progress(&w.pi, &t, "wrapping up").await.unwrap();
+    w.clock.advance(31 * MIN);
+    w.svc.sweep_expired_leases().await.unwrap();
+    w.clock.advance(12 * HOUR);
+    let f = scan(&w, "attempt_untouched").await;
+    assert_eq!(f.len(), 1, "job 2's progress is not a touch");
+    assert_eq!(f[0].since, T0 + MIN);
+}
+
+#[tokio::test]
+async fn only_the_job_s_own_claim_starts_its_own_events() {
+    let w = world().await;
+    let t = task(&w, "worked").await;
+    w.svc
+        .claim_task(&w.pi, &t, None, Some(&agent("job-1")))
+        .await
+        .unwrap();
+    release(&w, &t, "job-1", TaskState::Review).await;
+    // Another actor's claim between the job's release and its record does
+    // not move the job's start past that release.
+    event(&w, &t, &w.alice, "task_claimed").await;
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, "job-1"))
+        .await
+        .unwrap();
+    // So a send-back with the job's token is a touch.
+    set_state_as(&w, &w.pi, &t, TaskState::Ready).await;
+    w.clock.advance(13 * HOUR);
+    assert!(scan(&w, "attempt_untouched").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_claim_after_the_attempt_is_not_the_job_s() {
+    let w = world().await;
+    let t = task(&w, "worked").await;
+    job_run(&w, &t, "job-1", TaskState::Review).await;
+    // A lead that shares the token claims the task, writes a handoff and
+    // releases it: a touch, and its release ends nothing of the job's.
+    w.clock.advance(MIN);
+    w.svc
+        .claim_task(&w.pi, &t, None, Some(&agent("lead")))
+        .await
+        .unwrap();
+    release(&w, &t, "lead", TaskState::Review).await;
+    w.clock.advance(13 * HOUR);
+    assert!(scan(&w, "attempt_untouched").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_topic_lead_s_lease_holds_nothing_back() {
+    let w = world().await;
+    silence_others(&w, "attempt_untouched").await;
+    let t = task(&w, "worked").await;
+    job_run(&w, &t, "job-1", TaskState::Review).await;
+    w.clock.advance(12 * HOUR - MIN);
+    client_alive(&w).await;
+    w.svc
+        .claim_lead(
+            &w.lead,
+            "WEB",
+            &NewLeadClaim {
+                session: "s1".into(),
+                client: Some("client-1".into()),
+                scope: Some("memory".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    w.clock.advance(MIN);
+    assert_eq!(scan(&w, "attempt_untouched").await.len(), 1);
+    assert_eq!(pushes(&w).await, 1);
+}
+
+#[tokio::test]
+async fn group_idle_waits_for_leads_three_thresholds_at_most() {
+    let w = world().await;
+    silence_others(&w, "group_idle").await;
+    stuck_shape(&w, "group_idle").await;
+    // A lead every 45 minutes, so none is ever 30 minutes gone.
+    lead_session_scanning(&w, 10 * MIN).await;
+    assert!(open(&w, "group_idle").await.is_empty());
+    lead_session_scanning(&w, 10 * MIN).await;
+    let f = open(&w, "group_idle").await;
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].found_at, T0 + 90 * MIN);
 }
 
 #[tokio::test]

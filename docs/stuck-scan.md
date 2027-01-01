@@ -10,7 +10,8 @@ what was ruled out are in
 [journal/2026-12-31-stuck-state-scan.md](journal/2026-12-31-stuck-state-scan.md).
 
 Each push reaches the owner's phone, so the scan is built to push a stuck
-shape once, and not to push what is not stuck.
+shape once, and not to push what is not stuck. "What is pushed again, and
+what is not pushed" below lists the exceptions.
 
 ## Where it runs
 
@@ -42,7 +43,8 @@ detector queries
 (`ready_undemanded`, `attempt_untouched`, `group_idle`) on indexed columns.
 `demand_unserved` adds the capable-client check only when it is past its
 threshold. Then it opens one write transaction for the project: it reads
-the silences and the lead lease again and the project's open findings,
+the silences, the lead lease and the matched tasks' leases again and the
+project's open findings,
 inserts the new ones, moves `seen_at` of the rest with one `UPDATE`, clears
 the gone ones (one `UPDATE` each) and writes at most one `stuck_found` and
 one `stuck_cleared` event. A project with nothing open and nothing found
@@ -60,7 +62,7 @@ Each detector has a threshold in minutes; the defaults are in
 
 | Detector | AB-4879 | Default | Stuck shape (matches) | Since | Filed only while |
 | --- | --- | --- | --- | --- | --- |
-| `demand_unserved` | 1 | 120 | `lead_demand` (without the client's opt-ins) says `needed`, and its oldest reason is older than the threshold. | the oldest reason's `since` | no lead lease is held, none has been for the threshold, and a capable client is alive |
+| `demand_unserved` | 1 | 120 | `lead_demand` (without the client's opt-ins) says `needed`, and its oldest reason is older than the threshold. | the oldest reason's `since`, with a `ready_dispatch` reason dated from its task's last update | no lead lease is held, none has been for the threshold, `lead_demand`'s own `oldest_since` is that old too, and a capable client is alive |
 | `ready_undemanded` | 2 | 360 | A task that is `ready`, not proposed, held by no one, in no running group and not labelled `needs-owner`, dated as `ready_aged` dates it (`lead_demand.rs`, AB-4157), older than the threshold. One finding per task. | that date | the project's demand has no reasons and its lead lease is not held |
 | `attempt_untouched` | 6 | 720 | A task's newest attempt, older than the threshold, has no review and is in no running group; its task is not done, canceled or blocked and is held by no one; and nothing but the job's own events is on the task since the attempt. | the attempt's creation | no lead lease is held and none has been for the threshold, or the attempt is three thresholds old |
 | `group_idle` | 7 | 30 | An `open` or `abandoning` attempt group whose task is held by no one has no running slot, and nothing has happened on it for the threshold: no creation or update of the group, no slot claim, and no event on its task. A `claimed` slot whose task has been unheld for 12 hours is not running. | the last of those | as for `attempt_untouched` |
@@ -70,7 +72,7 @@ Each detector has a threshold in minutes; the defaults are in
 The rule for every detector: whether a subject matches depends only on the
 subject, and whether it may be filed now depends on leads, clients and
 time. A detector reports every subject (task, group or project) that
-matches its stuck shape, with a `since` taken from the subject alone, and
+matches its stuck shape, with a `since` that no lead's start or end moves, and
 says for each whether the scan may file it now (the last column). A
 subject that matches but may not be filed now keeps its open finding and
 raises none. A finding clears only when its subject no longer matches,
@@ -89,6 +91,18 @@ ends, and a lead session that leaves the shape as it was changes nothing
 (`each_detector_pushes_once_across_three_lead_sessions`,
 `crates/autobahn-server/tests/stuck.rs`).
 
+`lead_demand` dates a `ready_dispatch` reason from the later of the task's
+update and the handoff doc that names it, and every lead writes that doc anew.
+The scan takes the task's own `updated_at` there and the minimum over the
+reasons itself (`demand_since`), or each lead that names the same waiting task
+would cause a push
+(`demand_unserved_is_pushed_once_while_each_lead_rewrites_its_handoff`).
+`lead_demand`'s own answer is unchanged, because clients use it. The scan still
+waits until that answer is past the threshold as well, so a doc written outside
+a lead lease that names an old task is filed two hours after it was written, not
+at once
+(`a_handoff_naming_an_old_task_is_filed_two_hours_after_it_was_written`).
+
 The lead's end is the newest of its release, its recorded expiry, and the
 expiry of a lease past its time that the sweep has not cleared yet, so a
 scan that runs between the expiry and the sweep (at a server restart, say)
@@ -105,15 +119,21 @@ keep coming and going without touching it do not hide it for good
 `demand_unserved` has no cap: leads that keep coming back are serving the
 demand.
 
-When an open finding's subject matches from a later `since` than the one
-filed, the old shape is gone: the finding clears as `resolved` and a new
-one is filed (with a push, when it may be filed now). This is how a project
-that always has some demand does not hold one `demand_unserved` finding for
-good: when its oldest reason goes and the next is past the threshold too,
-it is a new finding. Claiming and releasing a ready task does the same for
-its `ready_undemanded` finding: the claim clears it and the count starts
-again from the release
+When an open finding's subject matches from a later `since` than the one filed,
+the old shape is gone: the finding clears as `resolved` and a new one is filed
+(with a push, when it may be filed now). Claiming and releasing a ready task
+does this to its `ready_undemanded` finding: the claim clears it and the count
+starts again from the release
 (`claiming_and_releasing_a_ready_task_restarts_its_count`).
+
+`demand_unserved` is about a whole project, and its `since` moves later each
+time the oldest reason is served. So it restarts only when the oldest reason
+left began after the open finding was filed (`found_at`). The owner was told of
+everything older, so until then the finding stays open and quiet, even when the
+oldest reason left is still younger than the threshold: six reviews finished one
+by one give one push (`a_backlog_finished_one_by_one_is_pushed_once`). A project
+that always has some demand still gets a new finding for demand that began after
+the last one was filed.
 
 ### Notes on each
 
@@ -149,8 +169,10 @@ again from the release
   hours, and a lead that reviews while attended, without a lease on the
   task, leaves no other sign, so the default is 12 hours, the detector
   files nothing while the project's lead lease is held, and it waits 12
-  hours after the last lead's end (36 hours from the attempt at most): a
-  lead that saw the attempt and left it gets 12 hours more.
+  hours after the last lead's end: a lead that saw the attempt and left it gets
+  12 hours more. Once the attempt is 36 hours old it is filed as soon as no lead
+  holds the lease; a lead that holds the lease without a break delays it for as
+  long as it does.
 - `attempt_untouched` and the job's own events. A supervisor releases the
   task before it records the attempt, so the release can be on either side
   of the `attempt_recorded` event. The job's own events are those its actor
@@ -214,9 +236,17 @@ again from the release
      merge keeps the task's id, its `updated_at` and its attempts). One
      whose push was never queued is pushed when filed again
      (`a_push_that_was_never_queued_does_not_make_a_refiling_quiet`).
+     For `demand_unserved` the subject is the project, so a cleared finding of a
+     project merged into this one, directly or through others, counts as well
+     (`merged_demand_is_not_pushed_again`). Because its oldest reason may have
+     been served since, a finding that was cleared with its demand still there
+     (by a silence, a merge, a pause or leads turned off) also counts for any
+     demand that began by its filing. The quiet finding keeps that filing's
+     `found_at`, so demand that began after it is pushed once it is the oldest
+     (`demand_seen_again_after_a_silence_is_quiet_up_to_its_filing`).
 
-   So each stuck shape is pushed once. A new shape on the same subject (a
-   later `since`) is pushed again.
+   So each stuck shape is pushed once, with the exceptions in the next
+   section. A new shape on the same subject is pushed again.
 4. **`ask_owner`**, only when a person must decide. The scan never asks: a
    filed finding is something to look at, not yet a question with options.
 
@@ -229,6 +259,38 @@ A project whose detectors fail (a query error) is logged, counted in the
 scan's `failed`, and skipped; the scan goes on with the next project and
 always writes its `stuck_scans` row
 (`a_failing_project_is_counted_and_the_scan_goes_on`).
+
+## What is pushed again, and what is not pushed
+
+"Once" is per stuck shape, and what makes a shape new is its start. So the
+owner can hear of one piece of work more than once:
+
+- Editing a task, or claiming and releasing it, moves its `updated_at`. That
+  restarts its `ready_undemanded` count. It restarts `demand_unserved` too, when
+  no other demand from before the filing is left. Any event on a group's task
+  restarts `group_idle`. Each is pushed again after a full threshold.
+- Demand that went away and came back is new, unless its oldest reason has the
+  `since` the finding was filed with.
+- Two detectors can each find the same task. An unreviewed attempt on a task in
+  `review` is `demand_unserved` after 2 hours and `attempt_untouched` after 12.
+
+Some stuck work gets no push of its own:
+
+- What a project's first scan finds.
+- Demand that began before the open `demand_unserved` finding was filed,
+  including demand that a merge brings in. That finding says that the project
+  needs a lead.
+- After a silence, a merge or a pause, an old ready task that a lead names for
+  the first time. It is dated from its own update, so it looks like demand the
+  owner was told of.
+
+The scan reads a project before its write transaction. Inside the transaction it
+reads the silences, the lead lease and the leases of the matched tasks again, so
+a silence, a lead or a claim that came in between is honored
+(`a_silence_a_lead_or_a_claim_during_the_scan_is_honored`). It does not read the
+rest again: a task finished, reviewed or edited in that moment, or demand whose
+only task was claimed then, can still be filed and pushed. The next scan clears
+it.
 
 ## Thresholds and silences
 
@@ -247,9 +309,14 @@ always writes its `stuck_scans` row
   `stuck_silenced` or `stuck_unsilenced`. A held actor is refused, as it is
   for `update_project`, and so is a job's worker. The scan reads the
   silences again inside its write transaction, so a silence set while it
-  ran is honored. A project merge carries the source's silences to the
-  destination, keeping the destination's own
-  (`a_merged_project_s_finding_is_not_pushed_again`).
+  ran is honored.
+- A project merge carries the source's silences to the destination, keeping the
+  destination's own (`a_merged_project_s_finding_is_not_pushed_again`). A
+  silence covers a whole project, so one carried from a parked source turns the
+  detector off for the destination's own tasks too, and can hide stuck work
+  there. The merge's report does not say so: look at `stuck_findings` for the
+  destination after a merge, and lift the silence (`stuck_silence` with
+  `silenced: false`) if it should not hold there.
 
 ## Seeing the findings
 
