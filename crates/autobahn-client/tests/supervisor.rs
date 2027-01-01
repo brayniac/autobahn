@@ -161,6 +161,7 @@ async fn setup_with_clock(clock: Clock) -> Setup {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -5567,6 +5568,7 @@ async fn restart_server_behind(s: &Setup, proxy: &proxy::Proxy) {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );

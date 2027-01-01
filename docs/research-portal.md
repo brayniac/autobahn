@@ -64,7 +64,11 @@ against the tree on 2026-12-16.
   - Default listen address is `DEFAULT_LISTEN = "127.0.0.1:8095"`.
     `crates/researcher/debian/researcher-serve.service` starts
     `researcher --instance /var/lib/researcher serve --listen ${LISTEN}` from
-    `/etc/researcher/serve.env`. There is no authentication.
+    `/etc/researcher/serve.env`. `serve --token-file` (env
+    `RESEARCHER_API_TOKEN_FILE`, AB-6235) makes every `/api/v1` route but
+    `/api/v1/health` answer `401 unauthorized` without
+    `Authorization: Bearer <token>`; `/stream` and the HTML pages stay open.
+    Without it there is no authentication.
 - **Existing routes in `stream::respond`, `portal::route`
   (`crates/researcher/src/portal.rs`), and `papers::page`
   (`crates/researcher/src/papers.rs`)**:
@@ -808,6 +812,9 @@ Backs `/research/feedback`.
 optional flag:
 
 - `--researcher-url <URL>` (env `AUTOBAHN_RESEARCHER_URL`, default unset).
+- `--researcher-token-file <PATH>` (env `AUTOBAHN_RESEARCHER_TOKEN_FILE`,
+  default unset; AB-6235): the bearer token sent to that researcher, read at
+  start as the OIDC client secret is (mode 0600, one value).
 
 `api::Config` (`crates/autobahn-server/src/api.rs`) carries
 `pub researcher_url: Option<String>`. `crates/autobahn-server/Cargo.toml` moves

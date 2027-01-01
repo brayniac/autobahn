@@ -277,6 +277,7 @@ async fn world(ui_exclude: &[&str]) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -921,6 +922,7 @@ async fn task_page_meta_line_reads_ages_and_lease_expiry() {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -2364,6 +2366,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -5414,6 +5417,7 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -5602,6 +5606,7 @@ async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidde
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -5677,6 +5682,7 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
@@ -6216,6 +6222,7 @@ async fn lead_world() -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );

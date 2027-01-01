@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
+  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
+  docs/design.md name every outcome of a ready-aged task's triage that
+  `lead-resume/references/unattended.md` names, in its order: released,
+  dispatched, asked, moved to `backlog`, or left `ready` over the worker
+  budget; the 0.1.37 entry named only three. Only the full task row carries
+  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
+  job claimed from `backlog` goes to `ready` after the break and after a
+  failed worker; only a job that never started returns it to `backlog`.
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
@@ -34,15 +43,20 @@ package when that version is new.
   `reject`) from the same reviews. A prompt with no rejected attempt is
   unchanged, and so is one built from a server that does not send `review`;
   the prompt template version changes.
-- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
-  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
-  docs/design.md name every outcome of a ready-aged task's triage that
-  `lead-resume/references/unattended.md` names, in its order: released,
-  dispatched, asked, moved to `backlog`, or left `ready` over the worker
-  budget; the 0.1.37 entry named only three. Only the full task row carries
-  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
-  job claimed from `backlog` goes to `ready` after the break and after a
-  failed worker; only a job that never started returns it to `backlog`.
+- researcher 0.9.12: `serve --token-file <path>` (env
+  `RESEARCHER_API_TOKEN_FILE`) requires a bearer token on the JSON API
+  (AB-6235). Every `/api/v1` route but `/api/v1/health` answers `401` with
+  the code `unauthorized` unless the request sends
+  `Authorization: Bearer <token>`, before the method or route is checked.
+  `/stream` and the HTML pages stay open. Without the flag the API is open
+  as before.
+- autobahn-server: `serve --researcher-token-file <path>` (env
+  `AUTOBAHN_RESEARCHER_TOKEN_FILE`) sends the token in that file to the
+  researcher of `--researcher-url`, for `search_papers`, `get_paper` and the
+  `/research` pages (AB-6235). The file must be mode 0600 and hold one
+  value. A researcher that answers `401` makes the tools fail with
+  `researcher_unauthorized`; no tool output or error holds the token. Set
+  the server's token before the researcher's.
 
 ## 0.1.38 - 2027-01-01
 

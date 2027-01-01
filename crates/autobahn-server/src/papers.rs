@@ -259,6 +259,10 @@ pub fn corpus_error(e: &CorpusError, paper: Option<&str>) -> String {
                     format!("bad_request: {m}")
                 }
             }
+            (401, _) => "researcher_unauthorized: the paper corpus refused this server's \
+                 token; the server's --researcher-token-file is unset or does not match the \
+                 researcher's"
+                .into(),
             (404, "not_found") => format!(
                 "not_found: {what} is not in the corpus (an unknown id, or withdrawn from \
                  arXiv's listing)"

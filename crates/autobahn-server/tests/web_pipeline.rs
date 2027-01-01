@@ -66,6 +66,7 @@ async fn world_hiding(hidden: &[&str]) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: hidden.iter().map(|p| p.to_string()).collect(),
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
