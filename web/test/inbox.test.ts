@@ -23,6 +23,7 @@ const DATA: InboxData = {
       creator: "alice/finder",
       created: "2026-12-10T09:00:00Z",
       created_age: "2 h ago",
+      updated_at: "2026-12-10T09:00:00Z",
       excerpt: "A paper <script>alert(1)</script> on caching.",
     },
   ],
