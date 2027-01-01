@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-4429
@@ -18,8 +18,6 @@ of AB-3999 `move-leads` on 2026-12-29, so the Leads section leaves
 needs-conversion line; this change leaves those three alone.
 
 ## What shipped
-
-Outcome open until the branch merges.
 
 - `web/src/pages/Inbox.svelte`: no intro paragraphs. One state line per
   answering mode of section 4.3's table, above the first question card or,
@@ -62,6 +60,13 @@ Outcome open until the branch merges.
   scroll-box checks cover it.
 - `docs/design.md`: the `/inbox` and `/inbox/token` rows, and new
   `/leads` and `/leads.json` rows.
+
+## Verification
+
+`cargo test --locked -p autobahn-server`: every test binary passed, 0
+failed, including the two new `/leads` tests. `bash scripts/ci-web.sh`:
+eslint, prettier and svelte-check clean, vitest 298 passed, "web-dist
+matches the source".
 
 ## Decisions
 
