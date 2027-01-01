@@ -186,3 +186,25 @@ one answer is a label for each.
   `recovery_does_not_take_another_pairs_task` (rewritten: the pair whose
   create never ran now links, and the other pair's stale recovery does
   nothing). In `tests/write.rs`: `posted_link_is_written_through_serve`.
+- Round 3 (a machine at load ~110): `--test autobahn` 114 passed, 2 failed
+  before the last fix. `failures_of_one_paper_or_project_skip_only_their_pairs`
+  now expects the third profile to wait (`failed` 5, `waiting` 1 in its first
+  run); `no_prepare_is_attempted_after_the_deadline` missed its 500 ms
+  deadline under load and passed alone. New tests:
+  `a_gone_holder_does_not_hide_a_lost_create`,
+  `a_create_that_commits_late_is_waited_for`,
+  `a_wait_for_a_create_that_never_commits_gives_one_task`,
+  `two_strong_flags_link_without_a_raise`,
+  `a_link_raises_its_holder_among_three_profiles`,
+  `a_holder_of_a_profile_left_out_of_the_plan_is_matched_by_its_key`,
+  `a_holder_not_found_in_a_hidden_project_fails_the_pair`,
+  `a_lost_weak_create_found_by_a_strong_flag_is_raised`,
+  `the_second_of_two_unrecorded_holders_takes_the_link`; the dry-run test
+  now has two new flags of one paper and checks the real run agrees.
+- Round 3, final: `cargo test --locked -p researcher --no-fail-fast` passed
+  every binary (`--lib` 254, `--test autobahn` 116 and 1 ignored) but
+  `tests/write.rs` `a_serve_that_never_answers_fails_the_write_after_retry_for`,
+  a wall-clock test, which passed run alone.
+- With the dry run's key set, the search of unrecorded holders after the
+  recorded ones, and the wait all undone in one build, the dry-run, gone
+  holder and both wait tests failed.
