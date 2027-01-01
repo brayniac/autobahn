@@ -115,7 +115,10 @@ autobahn-server --test web_login`: 26 passed, the 3 new ones among them;
 passed; `--lib web::` (with `ts_bindings_are_current`): 29 passed. In
 `web/`, `scripts/ci-web.sh` before the rebuild: eslint and prettier clean
 after a prettier fix, svelte-check "0 ERRORS 0 WARNINGS", vitest 340
-passed, and web-dist differed, as expected before the rebuild.
+passed, and web-dist differed, as expected before the rebuild. After the
+rebuild, `npm run ci` exited 0: svelte-check "0 ERRORS 0 WARNINGS",
+vitest 340 passed, "web-dist matches the source". `cargo clippy --locked
+--workspace --all-targets -- -D warnings`: clean.
 
 ## Decisions
 
