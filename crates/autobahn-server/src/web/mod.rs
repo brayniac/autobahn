@@ -37,6 +37,7 @@ use crate::model::{
     Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, TaskState, Workstream, ts,
 };
 use crate::service::accounting::TaskUsage;
+use crate::service::clients::{CLIENT_ALIVE_MINUTES, CLIENT_RETENTION_DAYS};
 use crate::service::lead_demand::LeadDemandQuery;
 use crate::service::leads::{LEAD_LEASE_MINUTES, LEAD_RESERVATION_MINUTES, LeadLease};
 use crate::service::questions::KIND_ACTION;
@@ -243,6 +244,8 @@ pub fn router(
         .route("/inbox", get(inbox))
         .route("/inbox.json", get(inbox_json))
         .route("/inbox/token", get(inbox_token))
+        .route("/leads", get(leads))
+        .route("/leads.json", get(leads_json))
         .route("/activity", get(activity))
         .route("/activity.json", get(activity_json))
         .route("/p/{key}", get(project))
@@ -1635,14 +1638,7 @@ async fn project_data(
             app::ClientRowView {
                 capable: missing.is_empty(),
                 missing,
-                facts: c
-                    .facts
-                    .iter()
-                    .map(|(k, v)| match v {
-                        serde_json::Value::String(s) => format!("{k}: {s}"),
-                        v => format!("{k}: {v}"),
-                    })
-                    .collect(),
+                facts: client_facts(&c.facts),
                 last_seen: ts::fmt(c.last_seen),
                 last_seen_age: rel_age(now, c.last_seen),
                 id: c.id,
@@ -1812,6 +1808,7 @@ async fn inbox_data(
         .map(|t| app::InboxItem {
             excerpt: clip(t.body.trim(), EXCERPT_CHARS),
             created: ts::fmt(t.created_at),
+            created_age: rel_age(now, t.created_at),
             reference: t.reference,
             project: t.project,
             title: t.title,
@@ -1938,6 +1935,91 @@ async fn inbox_data(
     })
 }
 
+// ---- Leads (docs/web-ui-redesign.md section 4.4) ---------------------------
+//
+// `web/src/pages/Leads.svelte` renders `app::LeadsData`: the lead rows,
+// grouped by state, and the clients that may lead those projects.
+
+/// A client's display-only facts as `key: value` items, e.g. "cores: 24".
+fn client_facts(facts: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    facts
+        .iter()
+        .map(|(k, v)| match v {
+            serde_json::Value::String(s) => format!("{k}: {s}"),
+            v => format!("{k}: {v}"),
+        })
+        .collect()
+}
+
+/// `/leads`' data: [`lead_rows`], and one row per client that lists one of
+/// the UI's projects in its lead projects, built from each project's
+/// `list_clients` so a hidden project's clients and requirements stay out.
+async fn leads_data(svc: &Service, ui: &Ui) -> Result<app::LeadsData, Error> {
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let now = svc.clock().now();
+    let leads = lead_rows(svc, &v, &hidden, now).await?;
+    let mut clients: BTreeMap<String, app::LeadsClient> = BTreeMap::new();
+    for p in svc.list_projects(&v, None, true).await? {
+        if hidden.has(&p.key) {
+            continue;
+        }
+        for c in svc.list_clients(&v, &p.key).await? {
+            let missing: Vec<String> = p
+                .lead
+                .requires
+                .iter()
+                .filter(|r| !c.tags.contains(r))
+                .cloned()
+                .collect();
+            let row = clients
+                .entry(c.id.clone())
+                .or_insert_with(|| app::LeadsClient {
+                    facts: client_facts(&c.facts),
+                    last_seen: ts::fmt(c.last_seen),
+                    last_seen_age: rel_age(now, c.last_seen),
+                    id: c.id.clone(),
+                    display: c.display.clone(),
+                    owner: c.owner.clone(),
+                    version: c.version.clone(),
+                    tags: c.tags.clone(),
+                    projects: Vec::new(),
+                    alive: c.alive,
+                });
+            row.projects.push(app::LeadsClientProject {
+                href: format!("/p/{}", p.key),
+                project: p.key.clone(),
+                missing,
+            });
+        }
+    }
+    let mut clients: Vec<app::LeadsClient> = clients.into_values().collect();
+    for c in &mut clients {
+        c.projects.sort_by(|a, b| a.project.cmp(&b.project));
+    }
+    clients.sort_by(|a, b| (&a.display, &a.id).cmp(&(&b.display, &b.id)));
+    Ok(app::LeadsData {
+        leads,
+        clients,
+        alive_minutes: CLIENT_ALIVE_MINUTES,
+        retention_days: CLIENT_RETENTION_DAYS,
+    })
+}
+
+async fn leads(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+    let data = leads_data(&svc, &ui).await.map_err(|e| ui.fail(e))?;
+    app::shell("leads.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
+}
+
+async fn leads_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &leads_data(&svc, &ui).await.map_err(|e| ui.fail(e))?,
+    ))
+}
+
 // ---- Lead status (AB-2543) ------------------------------------------------
 //
 // Read-only: the rows come from `Service::lead_demand`, the call the
@@ -1948,8 +2030,9 @@ async fn inbox_data(
 // server does not have, and only the client reads SystemsLab, so
 // `research_flag`, `ready_aged` and `experiment_returned` never show here.
 
-/// The inbox's lead rows: every active project the UI shows, and an
-/// inactive one that has a lease or demand; sorted by [`lead_rank`].
+/// The lead rows of `/leads` and of `/inbox.json`'s `leads`: every active
+/// project the UI shows, and an inactive one that has a lease or demand;
+/// sorted by [`lead_rank`].
 async fn lead_rows(
     svc: &Service,
     v: &Actor,
@@ -1977,7 +2060,7 @@ async fn lead_rows(
     Ok(rows)
 }
 
-/// The order of a lead row's status on the inbox.
+/// The order of a lead row's status on `/leads`.
 fn lead_rank(status: &str) -> usize {
     ["needed", "held", "expired", "off", "quiet"]
         .iter()
