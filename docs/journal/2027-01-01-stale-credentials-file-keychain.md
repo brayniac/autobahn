@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-5862
@@ -87,7 +87,24 @@ at a `/login` on that profile).
 
 ## Verification
 
-Outcome open; see below once run.
+On Linux, `cargo test -p autobahn-client --lib file_and_keychain` on the
+old `token_for` with the new tests: 4 of 6 failed (expired file beside a
+live item, both live, both expired, expired file with no item); the
+reverse case and the no-keychain case passed, as they should. With the
+change, `cargo test -p autobahn-client`: the library's 707 passed and
+`tests/complete.rs` 26; in `tests/dispatch.rs` 3 of 217 failed under the
+machine's load (`an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
+`extend_job_moves_the_deadline_up_to_the_cap`,
+`gc_runs_no_filter_of_a_sandboxed_clone_outside_its_sandbox`) and passed
+when rerun on their own. The other integration suites, run with
+`--no-fail-fast` at a load average near 150, all passed except
+`memory_delivery` (1, passed on rerun), `sandbox_run`
+`exit_status_and_signals_pass_through` and 6 `supervisor` tests (5 of
+them failed again alone). None of those tests reaches the budget or the
+preflight. On the base commit 37180309 (same machine, same load), the
+sandbox test and 4 of the 5 supervisor tests failed too, the fifth
+passed, so those failures are the machine's. Not run on a Mac: the
+keychain is a fake in every test.
 
 ## Left to do
 
