@@ -2947,11 +2947,11 @@ can recover it:
   call in flight (AB-5981's review). Not tested: a reconnect at an idle
   prompt while a background subagent has an autobahn call in flight, which
   may abort that call; the task that builds this (AB-5984) tests it first.
-  Until the lead is idle its autobahn HTTP calls fail. A long wait does not by itself cost the lead its
-  30-minute lease, which the stdio client's background `record_lead_usage`
-  renews every 10 minutes once the lead has called that tool, but a
-  `renew_lead` of its own fails, and a lead whose renewal fails writes its
-  handoff and stops ("Lead leases").
+  Until the lead is idle its autobahn HTTP calls fail. A long wait does not by
+  itself cost the lead its 30-minute lease, which the stdio client's
+  background `record_lead_usage` renews every 10 minutes once the lead has
+  called that tool, but a `renew_lead` of its own fails, and a lead whose
+  renewal fails writes its handoff and stops ("Lead leases").
 - b. The watch restarts the lead: it ends the pane and relaunches, as for
   a lead that exited. The session's context is lost; the lead lease and
   the lead's handoff carry on as after a crash.
