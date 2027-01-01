@@ -87,10 +87,11 @@ scope, and that still fails for the latter.
 
 20 runs of `cargo test --locked -p autobahn-client --lib -- leads::` with
 `XDG_RUNTIME_DIR=/run/user/$(id -u)` and `AUTOBAHN_TEST_SYSTEMD=1`, one
-after another, at the machine's own load (1-minute load average 54 to 64 at the start of
-each run, not the 150 of the failure): both OOM tests passed in 20 of 20,
-with no retry, so the second kill did not occur in them. Two runs each
-failed another test, not changed here and not investigated:
+after another, at the machine's own load (1-minute load average 54 to 64
+at the start of each run, not the 150 of the failure): both OOM tests
+passed in 20 of 20, with no retry, so the second kill did not occur in
+them. Two runs each failed another test, not changed here and not
+investigated:
 `leads::tests::a_launch_at_the_floor_holds_the_next_for_the_settle_time`
 (`crates/autobahn-client/src/leads/tests.rs:5766`, run 5) and
 `a_systemd_run_without_expand_environment_still_gives_the_scope`
