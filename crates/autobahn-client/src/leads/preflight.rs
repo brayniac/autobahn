@@ -1242,11 +1242,20 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
         return missing("has no token");
     };
     let at = super::rfc3339(expiry);
+    // AB-5862: on macOS the file may be a stale copy beside the keychain
+    // item the CLI uses, which this check does not read; the budget read
+    // reads both and names the one it used.
+    let note = if env.keychain {
+        "; on macOS the CLI may keep its login in the keychain instead, which this check \
+         does not read (the budget line names the source its token came from)"
+    } else {
+        ""
+    };
     if expiry <= now_ms {
         return Check::new(
             State::Fail,
             format!(
-                "the login in {} ({}) expired at {at}; {}",
+                "the login in {} ({}) expired at {at}; {}{note}",
                 path.display(),
                 env.login(),
                 env.relogin()
@@ -1257,7 +1266,7 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
         return Check::new(
             State::Warn,
             format!(
-                "the login in {} ({}) expires at {at}; {} before then",
+                "the login in {} ({}) expires at {at}; {} before then{note}",
                 path.display(),
                 env.login(),
                 env.relogin()
@@ -1266,7 +1275,7 @@ pub fn credentials(env: &LeadEnv, path: Option<&Path>, now_ms: i64, warn_ms: i64
     }
     Check::new(
         State::Ok,
-        format!("the login in {} is valid until {at}", path.display()),
+        format!("the login in {} is valid until {at}{note}", path.display()),
     )
 }
 
@@ -1673,6 +1682,17 @@ mod tests {
     #[test]
     fn an_env_token_or_the_keychain_is_not_checked() {
         let (_tmp, mut env, _repo) = world();
+        env.keychain = true;
+        assert_eq!(creds(&env, NOW).state, State::Unchecked);
+        // AB-5862: on macOS a file is read, and the line says the keychain,
+        // which may hold the login the CLI uses, was not.
+        write_creds(&env, NOW - HOUR, Some(NOW + 30 * 24 * HOUR));
+        let c = creds(&env, NOW);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+        assert!(c.detail.contains("this check does not read"), "{c:?}");
+        env.keychain = false;
+        assert!(!creds(&env, NOW).detail.contains("keychain"));
+        std::fs::remove_file(env.credentials(None).unwrap()).unwrap();
         env.keychain = true;
         assert_eq!(creds(&env, NOW).state, State::Unchecked);
         env.keychain = false;

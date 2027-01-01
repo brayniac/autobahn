@@ -475,12 +475,16 @@ async fn fetch(
     Ok(r)
 }
 
-/// The OAuth access token for `sub` and where it came from: the
-/// credentials file when it exists, else (on macOS) the keychain item
-/// Claude Code keeps its login in (AB-3693). Any other failure to read the
-/// file is an error, not a fallback: a file that exists but is unreadable
-/// is the owner's to fix. The file is the subscription's `credentials`,
-/// else its `profile`'s (AB-3041), else the process environment's.
+/// The OAuth access token for `sub` and where it came from (AB-3693,
+/// AB-5862). The file is the subscription's `credentials`, else its
+/// `profile`'s (AB-3041), else the process environment's. With no keychain
+/// (off macOS) the file is the only source. With one, the file and the
+/// profile's keychain item are both read, and the one with an unexpired
+/// access token is used, the later expiry when both have one (a token with
+/// no expiry on file counts as the earliest live one; a tie goes to the
+/// item, where the CLI keeps its login on macOS). A file that exists but
+/// cannot be read is an error, not a fallback: it is the owner's to fix.
+/// When neither holds a live token, the error names both.
 fn token_for(
     sub: &SubscriptionConfig,
     config_dir: Option<std::ffi::OsString>,
@@ -490,32 +494,83 @@ fn token_for(
 ) -> Result<(String, Source)> {
     let configured = sub.credentials_file();
     let path = resolve_credentials_path(configured.as_deref(), config_dir.clone(), home.clone())?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => {
-            let default_dir = home.map(|h| PathBuf::from(h).join(".claude"));
-            let service = keychain_service(sub, &path, config_dir, default_dir.as_deref());
-            let found = (keychain.unwrap())(&service).with_context(|| {
-                format!(
-                    "reading {}: no such file, and the keychain lookup of {service:?} failed",
-                    path.display()
-                )
-            })?;
-            let Some(text) = found else {
-                bail!(
-                    "reading {}: no such file, and the macOS keychain has no item {service:?} \
-                     (set keychain_service on the subscription if Claude Code named it \
-                     otherwise)",
-                    path.display()
-                );
-            };
-            let source = Source::Keychain { service };
-            return Ok((token_in(&text, &source, now_ms)?, source));
-        }
+    let file_text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let source = Source::File(path);
-    Ok((token_in(&text, &source, now_ms)?, source))
+    let file_source = Source::File(path.clone());
+    let Some(keychain) = keychain else {
+        // Off macOS: the CLI keeps its login in the file and an interactive
+        // session refreshes it there.
+        let text = file_text.expect("a missing file without a keychain errors above");
+        return match token_in(&text, &file_source, now_ms) {
+            Ok((token, _)) => Ok((token, file_source)),
+            Err(e) => Err(e.context(format!(
+                "no unexpired token in {file_source} (an interactive session refreshes it)"
+            ))),
+        };
+    };
+    let default_dir = home.map(|h| PathBuf::from(h).join(".claude"));
+    let service = keychain_service(sub, &path, config_dir, default_dir.as_deref());
+    let item =
+        keychain(&service).with_context(|| format!("the keychain lookup of {service:?} failed"));
+    let item_source = Source::Keychain {
+        service: service.clone(),
+    };
+    let from_item = match item {
+        Ok(Some(text)) => Some(token_in(&text, &item_source, now_ms)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    };
+    let Some(file_text) = file_text else {
+        // No file: the item is the login.
+        return match from_item {
+            Some(Ok((token, _))) => Ok((token, item_source)),
+            Some(Err(e)) => Err(e.context(format!(
+                "reading {}: no such file, and no unexpired token in {item_source} (an \
+                 interactive session in the profile refreshes it)",
+                path.display()
+            ))),
+            None => bail!(
+                "reading {}: no such file, and the macOS keychain has no item {service:?} \
+                 (set keychain_service on the subscription if Claude Code named it \
+                 otherwise)",
+                path.display()
+            ),
+        };
+    };
+    let from_file = token_in(&file_text, &file_source, now_ms);
+    match (from_file, from_item) {
+        (Ok((f, f_exp)), Some(Ok((k, k_exp)))) => {
+            // `None` (no expiry on file) sorts first: a known later expiry
+            // wins over it.
+            if f_exp > k_exp {
+                Ok((f, file_source))
+            } else {
+                Ok((k, item_source))
+            }
+        }
+        (Ok((f, _)), _) => Ok((f, file_source)),
+        (Err(fe), Some(Ok((k, _)))) => {
+            tracing::info!(
+                "budget: {fe:#}; the token in {item_source} is used instead (the file is stale \
+                 and can be removed)"
+            );
+            Ok((k, item_source))
+        }
+        (Err(fe), Some(Err(ke))) => bail!(
+            "neither {file_source} nor {item_source} holds an unexpired token: {fe:#}; \
+             {ke:#} (an interactive session in the profile refreshes its login, which on \
+             macOS the CLI keeps in the keychain item; a file it no longer writes is stale \
+             and can be removed)"
+        ),
+        (Err(fe), None) => bail!(
+            "{fe:#}, and the macOS keychain has no item {service:?} (an interactive session \
+             in the profile refreshes the file; set keychain_service on the subscription if \
+             Claude Code named the item otherwise)"
+        ),
+    }
 }
 
 /// The keychain service name Claude Code stores the login of a profile
@@ -629,7 +684,7 @@ pub(crate) fn resolve_credentials_path(
 /// file's, or the keychain item's, which has the same shape). The agent
 /// CLI refreshes it itself; an expired token is an error that says so
 /// rather than a refused request. Errors name `source`, never the text.
-fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<String> {
+fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<(String, Option<i64>)> {
     // serde_json's error names a line and column, never the text.
     let v: Value = serde_json::from_str(text).with_context(|| format!("parsing {source}"))?;
     let oauth = &v["claudeAiOauth"];
@@ -637,15 +692,16 @@ fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<String> {
         .as_str()
         .filter(|t| !t.is_empty())
         .with_context(|| format!("{source} has no claudeAiOauth.accessToken"))?;
-    if let Some(exp) = oauth["expiresAt"].as_i64()
+    let expires_at = oauth["expiresAt"].as_i64();
+    if let Some(exp) = expires_at
         && exp <= now_ms
     {
         bail!(
-            "the token in {source} expired at {} (an interactive session refreshes it)",
+            "the token in {source} expired at {}",
             crate::leads::rfc3339(exp)
         );
     }
-    Ok(token.to_string())
+    Ok((token.to_string(), expires_at))
 }
 
 /// The weekly percentage of the usage response: `seven_day`, else the
@@ -799,7 +855,7 @@ mod tests {
 
     fn token_of(p: &Path, now_ms: i64) -> Result<String> {
         let text = std::fs::read_to_string(p).unwrap();
-        token_in(&text, &Source::File(p.to_path_buf()), now_ms)
+        token_in(&text, &Source::File(p.to_path_buf()), now_ms).map(|(t, _)| t)
     }
 
     fn creds_file(dir: &std::path::Path, body: &str) -> PathBuf {
@@ -1310,12 +1366,12 @@ mod tests {
         assert!(e.contains("no usage reader"), "{e}");
     }
 
-    /// An existing file wins and the keychain is not asked; with no
-    /// keychain (off macOS) a missing file is the file's error; a missing
-    /// item names the service and the override; no error carries the
-    /// item's text.
+    /// A live file with no item is used (AB-5862: the keychain is asked
+    /// too); with no keychain (off macOS) a missing file is the file's
+    /// error; a missing item names the service and the override; no error
+    /// carries the item's text.
     #[test]
-    fn the_file_wins_and_a_missing_item_says_where_it_looked() {
+    fn a_live_file_serves_and_a_missing_item_says_where_it_looked() {
         let tmp = tempfile::tempdir().unwrap();
         let profile = tmp.path().join("p");
         std::fs::create_dir(&profile).unwrap();
@@ -1326,7 +1382,7 @@ mod tests {
         let (tok, src) = token_for(&sub(""), os(&profile), None, Some(&kc), NOW).unwrap();
         assert!(tok == "fake-file-token", "the file's token was not used");
         assert_eq!(src, Source::File(profile.join(".credentials.json")));
-        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(*asked.lock().unwrap(), vec![suffixed(&profile)]);
 
         let empty = tmp.path().join("empty");
         let e = format!(
@@ -1427,5 +1483,170 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("fake-keychain-token"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod file_and_keychain {
+    //! AB-5862: on macOS a credentials file and the profile's keychain item
+    //! can both exist; the one with an unexpired access token is used.
+    use super::*;
+    use std::sync::Mutex;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
+
+    fn login(token: &str, expires_at: i64) -> String {
+        format!(r#"{{"claudeAiOauth": {{"accessToken": "{token}", "expiresAt": {expires_at}}}}}"#)
+    }
+
+    fn service_of(dir: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        let hex: String = d[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("Claude Code-credentials-{hex}")
+    }
+
+    /// A profile directory holding `file` as its `.credentials.json` (none
+    /// when `None`), and a fake keychain serving `item` for its service.
+    struct World {
+        _tmp: tempfile::TempDir,
+        profile: PathBuf,
+        service: String,
+        keychain: KeychainFn,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn world(file: Option<String>, item: Option<String>) -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join(".claude-work");
+        std::fs::create_dir(&profile).unwrap();
+        if let Some(body) = file {
+            std::fs::write(profile.join(".credentials.json"), body).unwrap();
+        }
+        let service = service_of(&profile);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (a, s) = (asked.clone(), service.clone());
+        let keychain: KeychainFn = Arc::new(move |name: &str| {
+            a.lock().unwrap().push(name.to_string());
+            Ok(if name == s { item.clone() } else { None })
+        });
+        World {
+            _tmp: tmp,
+            profile,
+            service,
+            keychain,
+            asked,
+        }
+    }
+
+    impl World {
+        fn read(&self) -> Result<(String, Source)> {
+            let dir = Some(self.profile.as_os_str().to_os_string());
+            token_for(
+                &SubscriptionConfig::default(),
+                dir,
+                None,
+                Some(&self.keychain),
+                NOW,
+            )
+        }
+        fn file(&self) -> PathBuf {
+            self.profile.join(".credentials.json")
+        }
+    }
+
+    /// The incident: an expired file beside a live keychain item. The
+    /// item's token is used.
+    #[test]
+    fn an_expired_file_does_not_hide_a_live_keychain_item() {
+        let w = world(
+            Some(login("fake-file-token", NOW - MIN)),
+            Some(login("fake-kc-token", NOW + 60 * MIN)),
+        );
+        let (tok, src) = w.read().unwrap();
+        assert!(
+            tok == "fake-kc-token",
+            "the keychain item's token was not used"
+        );
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: w.service.clone()
+            }
+        );
+        assert_eq!(*w.asked.lock().unwrap(), vec![w.service.clone()]);
+    }
+
+    /// The reverse: a live file beside an expired, garbled or missing item.
+    #[test]
+    fn a_live_file_is_used_beside_an_expired_or_missing_item() {
+        for item in [
+            Some(login("fake-kc-token", NOW - MIN)),
+            Some("fake-secret-not-json".to_string()),
+            None,
+        ] {
+            let w = world(Some(login("fake-file-token", NOW + MIN)), item.clone());
+            let (tok, src) = w.read().unwrap();
+            assert!(tok == "fake-file-token", "the file's token was not used");
+            assert_eq!(src, Source::File(w.file()), "{item:?}");
+        }
+    }
+
+    /// Both live: the later expiry wins, either way round.
+    #[test]
+    fn with_both_live_the_later_expiry_wins() {
+        let w = world(
+            Some(login("fake-file-token", NOW + 90 * MIN)),
+            Some(login("fake-kc-token", NOW + 60 * MIN)),
+        );
+        assert_eq!(w.read().unwrap().1, Source::File(w.file()));
+        let w = world(
+            Some(login("fake-file-token", NOW + 60 * MIN)),
+            Some(login("fake-kc-token", NOW + 90 * MIN)),
+        );
+        assert!(matches!(w.read().unwrap().1, Source::Keychain { .. }));
+    }
+
+    /// Both expired: the error names the file and the item, gives both
+    /// expiries, does not say an interactive session refreshes the file,
+    /// and carries no token.
+    #[test]
+    fn with_both_expired_the_error_names_both() {
+        let w = world(
+            Some(login("fake-file-token", NOW - 60 * MIN)),
+            Some(login("fake-kc-token", NOW - MIN)),
+        );
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains(&w.file().display().to_string()), "{e}");
+        assert!(e.contains(&w.service), "{e}");
+        assert!(e.contains(&crate::leads::rfc3339(NOW - 60 * MIN)), "{e}");
+        assert!(e.contains(&crate::leads::rfc3339(NOW - MIN)), "{e}");
+        assert!(!e.contains("an interactive session refreshes it"), "{e}");
+        assert!(!e.contains("fake-"), "{e}");
+    }
+
+    /// An expired file with no item: the file is the login, and the error
+    /// says the keychain was checked too.
+    #[test]
+    fn an_expired_file_with_no_item_says_the_keychain_was_checked() {
+        let w = world(Some(login("fake-file-token", NOW - MIN)), None);
+        let e = format!("{:#}", w.read().unwrap_err());
+        assert!(e.contains(&w.file().display().to_string()), "{e}");
+        assert!(e.contains(&w.service) && e.contains("no item"), "{e}");
+    }
+
+    /// Off macOS (no keychain) the file is the only source, and its
+    /// expired token's error keeps the refresh advice.
+    #[test]
+    fn with_no_keychain_the_file_alone_decides() {
+        let w = world(Some(login("fake-file-token", NOW - MIN)), None);
+        let dir = Some(w.profile.as_os_str().to_os_string());
+        let e = format!(
+            "{:#}",
+            token_for(&SubscriptionConfig::default(), dir, None, None, NOW).unwrap_err()
+        );
+        assert!(e.contains("expired") && !e.contains("keychain"), "{e}");
+        assert!(e.contains("an interactive session refreshes it"), "{e}");
     }
 }
