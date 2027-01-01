@@ -1961,6 +1961,13 @@ async fn limit_deaths_on_a_spent_or_unreadable_account_are_never_counted() {
     killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
     let d = w.pd("AB").deaths();
     assert_eq!((d.count, d.limit_count), (0, 10));
+    // 90% is not plainly unspent; just under it is, and counts.
+    for (used, count) in [(90.0, 0), (89.9, 1)] {
+        set_usage(&reading, used, Some(w.clock.now() + 6 * 24 * 60 * MIN));
+        relaunched(&w, &mut lp, &c).await;
+        killed_showing(&w, &mut lp, &c, LIMIT_BANNER).await;
+        assert_eq!(w.pd("AB").deaths().count, count, "{used}%");
+    }
     assert!(!asked_keeps_dying(&w));
 }
 

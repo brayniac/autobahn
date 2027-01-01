@@ -102,11 +102,14 @@ were spent across 10 or more projects in 20 minutes. Two defects:
   tool's rate limit or a diff matched, and such a lead was never counted
   and never halted. The lines are those on an incident's pane; the other
   limit kinds are whole sentences in the 2.1.358 binary. Not matched: the
-  fast mode limit, which stops no session, and a limit of one model, whose
-  sentence was not seen (the binary holds only its name). Reopen for those
-  when a pane shows one.
-- **What can still match.** A tool result whose first line is the whole
-  sentence with its reset part, since the CLI draws it after the same `⎿`
+  fast mode limit, which stops no session, and a limit of one model ("You've
+  hit your <model> limit · resets <time>", seen in headless jobs,
+  `2026-12-30-worker-result-error-in-job-error.md`): no lead's pane has
+  shown it, and the weekly reading does not show it. Such a death counts as
+  before unless the `⚠` or `∷` line is on the pane too. Reopen for those when
+  a lead's pane shows one.
+- **What can still match.** A tool result whose first line starts with the
+  sentence and its reset part, since the CLI draws it after the same `⎿`
   (for example a search that prints exactly that line, or the bare
   sentence while a footer is quoted too). Also a lead's own text that
   prints a marked line at the 2-column indent of its prose. Both need the
@@ -128,7 +131,7 @@ were spent across 10 or more projects in 20 minutes. Two defects:
   | A broken lead with a false banner, account under 90% | 7, over about 16 hours (more if the daily cap comes first) | halt and owner question, notice from the 2nd |
   | A spent 5-hour window | at most 4 | never counted; the next lead runs, up to 4 hours after the window's reset |
   | A spent account the budget reads | 0 after the reading | paused until the reset |
-  | A spent or broken account that cannot be read, or one at 90% or more | 4, then one every 4 hours | never counted, the notice stays |
+  | An account that cannot be read or is at 90% or more, or a lead that runs under no subscription | 4, then one every 4 hours | never counted, the notice stays |
 
   A stop that lasts while the weekly reading is under 90%, such as a spent
   monthly spend limit, reaches the halt too; an owner has to act on it.

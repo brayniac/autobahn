@@ -10873,15 +10873,16 @@ limit, and the death is the subscription's state rather than the lead's:
   subscription and the next launch. It goes with the count, is hidden while
   a lead that claimed its lease runs, and gives way to the keeps-dying
   notice.
-- The banner can be false: a lead may print the same line. So from the
-  fifth in a row (`LIMIT_DEATHS_UNCOUNTED` is 4, and the four backoffs are
-  7.5 hours, longer than the 5-hour window that the weekly reading does not
-  show) the death is counted as well, if the account reads under 90% of its
-  weekly limit. A broken lead with a false banner is halted after 7
-  launches in about 16 hours; a spent 5-hour window costs at most 4. An
-  account that reads 90% or more, or cannot be read then (a cached reading
-  that stands in for a failed read does not count), never has one counted:
-  the launches go on at the 4-hour backoff, with the notice.
+- The banner can be false: a lead may print the same line. So from the fifth
+  in a row (`LIMIT_DEATHS_UNCOUNTED` is 4, and the four backoffs are 7.5
+  hours, longer than the 5-hour window that the weekly reading does not show)
+  the death is counted as well, if the account reads under 90% of its weekly
+  limit. A broken lead with a false banner is halted after 7 launches in about
+  16 hours; a spent 5-hour window costs at most 4. An account that reads 90%
+  or more, or cannot be read then (a cached reading that stands in for a
+  failed read does not count), never has one counted, and neither does a lead
+  that runs under no subscription: the launches go on at the 4-hour backoff,
+  with the notice.
 
 #### The automatic-work budget (AB-2514)
 

@@ -1116,7 +1116,7 @@ pub fn stopped_at_prompt(cli: &Cli, screen: &str) -> bool {
 /// "You've hit your " (AB-4996): the weekly one as an incident's pane
 /// showed it, the others as the 2.1.358 binary holds the whole sentence. Not
 /// here: the fast mode limit, which leaves the model usable, and the limits
-/// of one model, whose sentence was not seen.
+/// of one model, which no lead's pane has shown.
 const LIMITS: [&str; 5] = [
     "weekly limit",
     "session limit",
