@@ -62,10 +62,19 @@ run = "bash scripts/test-pre-handoff"
 # CARGO_BUILD_JOBS=8 because the guest has 16 CPUs for its 8 GiB: with 16 jobs,
 # overlapping rustc and linker peaks ran it out of memory (AB-6243). It limits
 # the build only, not the test threads.
+#
+# The image is debian-13-7.1 (the same guest on a 7.1 backports kernel), not
+# the target's default: stock Debian 13's 6.12 kernel has a Landlock without
+# RESOLVE_UNIX, so every Linux sandbox test skipped there and the check
+# passed (AB-6266). AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1 turns such a skip into
+# a failure. runs_on replaces `target`; a second pair would report under a
+# longer status name and wait for the same one slot. The guest has no tmux
+# and no user systemd, so those tests still skip; AUTOBAHN_TEST_SYSTEMD stays
+# unset. See docs/journal/2026-12-17-ci-test-x86.md.
 [checks.test]
-target = "x86"
+runs_on = [{ platform = "x86", image = "debian-13-7.1" }]
 paths_ignore = ["crates/researcher/**", "CHANGELOG.md", "docs/journal/**"]
-run = "CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --exclude researcher --all-targets"
+run = "AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1 CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --exclude researcher --all-targets"
 
 # The research tool: fmt, clippy, its tests and its scripts' tests, each run
 # even after one fails. tests/contract.rs runs the tool against
