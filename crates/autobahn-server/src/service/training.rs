@@ -10,6 +10,7 @@
 //! anyone's code.
 
 use autobahn_types::memory::{DeliveredMemory, MemoryArm, MemoryFetchStatus};
+use autobahn_types::{REVIEW_MAX_ITEMS, cut_review_text};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -20,8 +21,8 @@ use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
-    NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, session_id,
-    ts,
+    HandoffReview, NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource,
+    Verdict, session_id, ts,
 };
 use crate::usage::Usage;
 
@@ -202,6 +203,287 @@ impl From<ReviewRow> for Review {
             created_at: ts::fmt(r.created_at),
         }
     }
+}
+
+/// How many handoffs [`handoff_review`] walks back through before it gives
+/// up. A task has a handful; the cap only bounds a pathological history.
+const HANDOFF_REVIEW_WALK: usize = 64;
+
+/// SQL condition on a review `r`: the actor that recorded it is trusted and
+/// has `can_accept` on, as both are now. Only such a review decides what the
+/// next worker is told and what a search hit says (AB-5332; docs/design.md,
+/// "Intake gate"). A role's settings are in the same columns
+/// (`super::roles`), so of the role actors only a `lead`'s reviews count.
+const TRUSTED_REVIEW: &str = "EXISTS (SELECT 1 FROM actors ra WHERE ra.id = r.actor_id \
+     AND ra.intake = 'trusted' AND ra.can_accept = 1)";
+
+/// What one handoff says about the review the task's current handoff
+/// carries ([`handoff_step`]).
+enum HandoffStep {
+    /// The handoff is tied to an attempt with a trusted review: its newest.
+    Review(Box<HandoffReview>),
+    /// Nothing before this handoff is about the current code.
+    Stop,
+    /// It says nothing. The walk goes on with the handoff before this one,
+    /// which for a selection of none is the base handoff it copies.
+    Before(String),
+}
+
+/// The newest trusted review of the attempt the handoff `handoff_id` of
+/// task `task_id` belongs to (AB-5332), or None when it belongs to no
+/// attempt or that attempt has no trusted review.
+///
+/// The handoff belongs to the newest attempt tied to it under the
+/// attempt-to-handoff tie rule of [`super::docs::index_review_in_tx`]
+/// (the attempt's `handoff_id`, its job's session, a selection of it, or
+/// the base handoff a selection of none copies), without that rule's
+/// review-age condition: a verdict is the attempt's, whenever it was
+/// given. Otherwise the walk goes back through the task's non-group
+/// handoffs, and the result has `own` false. It goes past:
+///
+/// - a handoff tied to no attempt, such as a lead's send-back handoff;
+/// - an attempt with no trusted review that failed, or that parked its task
+///   on experiments: neither is waiting for a review, and the work still
+///   answers the reject before it.
+///
+/// It ends with None at:
+///
+/// - any other attempt with no trusted review: that work is not judged yet;
+/// - a job's handoff while no attempt of that job is recorded: the client
+///   records the attempt after it, and until then this is not told from
+///   unreviewed work;
+/// - a selection of none in a group with no base handoff: the code went
+///   back to the group's base, from before any attempt of the group.
+pub(crate) async fn handoff_review(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+) -> Result<Option<Box<HandoffReview>>> {
+    let mut current = handoff_id.to_string();
+    for n in 0..HANDOFF_REVIEW_WALK {
+        let before = match handoff_step(conn, task_id, &current).await? {
+            HandoffStep::Review(mut r) => {
+                r.own = n == 0;
+                return Ok(Some(r));
+            }
+            HandoffStep::Stop => return Ok(None),
+            HandoffStep::Before(h) => h,
+        };
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT p.id FROM handoffs p JOIN handoffs c ON c.id = ?2 \
+             WHERE p.task_id = ?1 AND p.group_id IS NULL \
+               AND (p.created_at < c.created_at \
+                    OR (p.created_at = c.created_at AND p.id < c.id)) \
+             ORDER BY p.created_at DESC, p.id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(&before)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match previous {
+            Some(p) => current = p,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The verdict of the attempt whose own handoff `handoff_id` is, by the
+/// same rule as [`handoff_review`] with no walk: None for a handoff
+/// written after the attempt by someone else, whose text the verdict is
+/// not about.
+pub(crate) async fn own_handoff_verdict(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+) -> Result<Option<Verdict>> {
+    Ok(match handoff_step(conn, task_id, handoff_id).await? {
+        HandoffStep::Review(r) => Some(r.verdict),
+        HandoffStep::Stop | HandoffStep::Before(_) => None,
+    })
+}
+
+/// One step of [`handoff_review`]: the handoff `handoff_id` alone.
+async fn handoff_step(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+) -> Result<HandoffStep> {
+    let mut id = handoff_id.to_string();
+    // A selection of none copies the group's base handoff, if there is one.
+    while let Some(base) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT g.handoff_id FROM group_selections gs \
+         JOIN attempt_groups g ON g.id = gs.group_id \
+         WHERE gs.handoff_id = ? AND gs.chosen_attempt_id IS NULL",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        match base {
+            Some(b) => id = b,
+            None => return Ok(HandoffStep::Stop),
+        }
+    }
+    let (session_id, actor_id, body): (Option<String>, String, String) =
+        sqlx::query_as("SELECT session_id, actor_id, body FROM handoffs WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let attempt: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT a.id, a.commit_sha, a.outcome FROM attempts a \
+         WHERE a.task_id = ?1 \
+           AND ( \
+               a.handoff_id = ?2 \
+               OR ( \
+                   a.handoff_id IS NULL \
+                   AND a.job_id IS NOT NULL \
+                   AND ?3 IS NOT NULL \
+                   AND a.job_id = ?3 \
+                   AND a.actor_id = ?4 \
+               ) \
+               OR EXISTS ( \
+                   SELECT 1 FROM group_selections gs \
+                   WHERE gs.handoff_id = ?2 AND gs.chosen_attempt_id = a.id \
+               ) \
+           ) \
+         ORDER BY a.created_at DESC, a.id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(&id)
+    .bind(&session_id)
+    .bind(&actor_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((attempt, attempt_commit, outcome)) = attempt else {
+        // A job's handoff is recorded before its attempt.
+        if let Some(job) = session_id.as_deref()
+            && autobahn_types::is_job_id(job)
+        {
+            let recorded: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM attempts \
+                 WHERE task_id = ? AND actor_id = ? AND job_id = ?)",
+            )
+            .bind(task_id)
+            .bind(&actor_id)
+            .bind(job)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !recorded {
+                return Ok(HandoffStep::Stop);
+            }
+        }
+        return Ok(HandoffStep::Before(id));
+    };
+    let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
+    qb.push(" AND r.attempt_id = ")
+        .push_bind(attempt.clone())
+        .push(" AND ")
+        .push(TRUSTED_REVIEW)
+        .push(" ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1");
+    let row: Option<ReviewRow> = qb.build_query_as().fetch_optional(&mut *conn).await?;
+    if let Some(r) = row {
+        return Ok(HandoffStep::Review(Box::new(bounded_review(
+            attempt,
+            attempt_commit,
+            r.into(),
+        ))));
+    }
+    let unjudged = parse_outcome(&outcome) == AttemptOutcome::Succeeded
+        && !parked(conn, task_id, &id, &body).await?;
+    Ok(if unjudged {
+        HandoffStep::Stop
+    } else {
+        HandoffStep::Before(id)
+    })
+}
+
+/// Whether the release that wrote the handoff `handoff_id` parked its task
+/// on experiments: it went to `blocked` with park lines in the body
+/// (docs/design.md, "Experiments").
+async fn parked(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+    body: &str,
+) -> Result<bool> {
+    if autobahn_types::experiment::parked_experiments(body).is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ? AND kind = 'task_released' \
+         AND json_extract(data, '$.handoff_id') = ? \
+         AND json_extract(data, '$.state') = 'blocked')",
+    )
+    .bind(task_id)
+    .bind(handoff_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The review `r` as a handoff carries it: the findings and the claims it
+/// found unsupported, at most [`REVIEW_MAX_ITEMS`] of each and each text cut
+/// by [`cut_review_text`], with the number left out. `own` is the caller's
+/// to set.
+fn bounded_review(attempt: String, attempt_commit: Option<String>, r: Review) -> HandoffReview {
+    let mut findings: Vec<String> = r
+        .findings
+        .iter()
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| cut_review_text(f))
+        .collect();
+    let mut claims: Vec<ClaimCheck> = r
+        .claims
+        .iter()
+        .filter(|c| !c.supported)
+        .map(|c| ClaimCheck {
+            claim: cut_review_text(&c.claim),
+            supported: false,
+            evidence: c.evidence.as_deref().map(cut_review_text),
+        })
+        .collect();
+    let findings_omitted = findings.len().saturating_sub(REVIEW_MAX_ITEMS);
+    let claims_omitted = claims.len().saturating_sub(REVIEW_MAX_ITEMS);
+    findings.truncate(REVIEW_MAX_ITEMS);
+    claims.truncate(REVIEW_MAX_ITEMS);
+    HandoffReview {
+        attempt,
+        attempt_commit,
+        own: false,
+        review: r.id,
+        reviewer: r.reviewer,
+        reviewer_model: r.agent.and_then(|a| a.model),
+        verdict: r.verdict,
+        findings,
+        findings_omitted,
+        claims,
+        claims_omitted,
+        created_at: r.created_at,
+    }
+}
+
+/// The verdict of the attempt the review `review_id` is of: the verdict of
+/// that attempt's newest trusted review, which may be another one (AB-5332).
+pub(crate) async fn review_attempt_verdict(
+    conn: &mut SqliteConnection,
+    review_id: &str,
+) -> Result<Option<Verdict>> {
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT r.verdict FROM reviews r \
+         WHERE r.attempt_id = (SELECT attempt_id FROM reviews WHERE id = ",
+    );
+    qb.push_bind(review_id.to_string())
+        .push(") AND ")
+        .push(TRUSTED_REVIEW)
+        .push(" ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1");
+    let v: Option<String> = qb.build_query_scalar().fetch_optional(&mut *conn).await?;
+    Ok(v.map(|v| {
+        if v == "accept" {
+            Verdict::Accept
+        } else {
+            Verdict::Reject
+        }
+    }))
 }
 
 fn parse_outcome(s: &str) -> AttemptOutcome {
