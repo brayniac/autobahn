@@ -693,7 +693,10 @@ describe("Answering modes on the inbox (section 4.3)", () => {
   }
 
   it("signed in: names the person with Sign out, forms enabled", () => {
-    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }]) {
+    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }] as Record<
+      string,
+      string
+    >[]) {
       const { container, unmount } = render(Inbox, {
         data: data({ actor: "dana" }),
         store: memStore(init),
@@ -712,7 +715,10 @@ describe("Answering modes on the inbox (section 4.3)", () => {
   });
 
   it("signed out: answering is off, links sign-in, forms disabled", () => {
-    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }]) {
+    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }] as Record<
+      string,
+      string
+    >[]) {
       const { container, unmount } = render(Inbox, {
         data: data({ actor: null }),
         store: memStore(init),

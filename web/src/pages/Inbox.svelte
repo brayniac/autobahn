@@ -53,26 +53,26 @@
   }
 </script>
 
+{#snippet stateLine()}
+  {#if mode === "signed-in" && data.auth !== null}
+    <p class="muted" id="signin-state">
+      Signed in as {data.auth.actor} ·
+      <button type="button" onclick={signOut}>Sign out</button>
+    </p>
+  {:else if mode === "signed-out"}
+    <p class="muted" id="signin-state">
+      Answering is off: not signed in. <a href={SIGNIN_PATH}>Sign in.</a>
+    </p>
+  {:else if mode === "no-token"}
+    <p class="muted" id="signin-state">
+      Answering is off: no answer token in this browser.
+      <a href="/inbox/token">Set one.</a>
+    </p>
+  {/if}
+{/snippet}
+
 <Layout>
   <h1>Inbox</h1>
-
-  {#snippet stateLine()}
-    {#if mode === "signed-in" && data.auth !== null}
-      <p class="muted" id="signin-state">
-        Signed in as {data.auth.actor} ·
-        <button type="button" onclick={signOut}>Sign out</button>
-      </p>
-    {:else if mode === "signed-out"}
-      <p class="muted" id="signin-state">
-        Answering is off: not signed in. <a href={SIGNIN_PATH}>Sign in.</a>
-      </p>
-    {:else if mode === "no-token"}
-      <p class="muted" id="signin-state">
-        Answering is off: no answer token in this browser.
-        <a href="/inbox/token">Set one.</a>
-      </p>
-    {/if}
-  {/snippet}
 
   <section>
     <h2>Questions</h2>
