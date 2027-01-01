@@ -58,8 +58,9 @@ only when nothing beneath it is denied, and `/tmp` holds denied paths:
 the socket canary directory (`socket_canary_dir`, under `/tmp`) and, in
 these tests, the job's state directory and the test's home. So each entry
 of `/tmp` becomes a rule, and every sandboxed command opens and adds them
-all. On rack-ci, with a near-empty `/tmp`, the same job is fast, which
-fits rack-ci passing these tests.
+all. rack-ci passing these tests says nothing about the time: its guest runs
+kernel 6.12, which the sandbox refuses (`docs/design.md`), so there they
+very probably return without running a job.
 
 Inferred, not measured: a production job on this machine pays the same
 cost, since the socket canary directory is in `/tmp` whatever the state
