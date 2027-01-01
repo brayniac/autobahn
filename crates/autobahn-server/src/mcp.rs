@@ -30,6 +30,7 @@ use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
 use crate::service::scorecard::Scorecard;
+use crate::service::stuck::{StuckReport, StuckSilence};
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
     KnowledgeQuery, MemoryFilter, MemoryReview, MemoryReviewAction, MemoryRoute, NewGroup,
@@ -219,7 +220,9 @@ pub struct UpdateProjectArgs {
     /// reservation; hand-run leads are unaffected.
     /// requires (default []): capability tags a client must all have, e.g.
     /// "os:macos", "worker:claude", "label:gpu". allow_merge (default
-    /// true): whether an unattended lead may merge.
+    /// true): whether an unattended lead may merge. allow_release (default
+    /// false): whether an unattended lead may release (tag, publish a
+    /// release, bump versions for it) without a per-release owner question.
     pub lead: Option<LeadSettingsUpdate>,
 }
 
@@ -882,6 +885,27 @@ pub struct AttentionArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct StuckFindingsArgs {
+    /// Project key. Omit for every project you can see.
+    pub project: Option<String>,
+    /// Also return the newest 50 cleared findings. Default false.
+    #[serde(default)]
+    pub include_cleared: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StuckSilenceArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// demand_unserved, ready_undemanded, attempt_untouched or group_idle.
+    pub detector: String,
+    /// True to silence the detector for the project, false to lift it.
+    pub silenced: bool,
+    /// Why, required when silencing (e.g. "parked until Q2").
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CatchUpArgs {
     /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). With
     /// neither this nor `after_event`, the window starts after your mark, or
@@ -1031,7 +1055,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a project's name, summary, status, repo, the repos its maintainer sweeps, or its automatic-lead settings (lead: enabled, requires, allow_merge). Returns the project with its lead settings. Refused for a held actor. An unattended lead does not change the lead settings; the person does."
+        description = "Change a project's name, summary, status, repo, the repos its maintainer sweeps, or its automatic-lead settings (lead: enabled, requires, allow_merge, allow_release). Returns the project with its lead settings. Refused for a held actor. An unattended lead does not change the lead settings; the person does."
     )]
     async fn update_project(
         &self,
@@ -1478,7 +1502,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists and settings.enabled is true; with enabled false it is false and the reasons are listed for information only), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), ready_aged (only with ready_aged_minutes, 1 to 43200: a task that is ready, not proposed, held by no one, in no running attempt group and not labelled needs-owner, whose last update and newest attempt group's end are both at least that many minutes ago; since is the later of the two plus the threshold; a task also a ready_dispatch is reported under both kinds), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches (unless ready_aged_minutes is given). client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer; the call moves that client's last_seen, and capable and missing say whether it may lead the project now (the project in its lead_projects, every tag of settings.requires present, seen within 5 minutes) and which required tags it lacks, with capable_note saying why not. settings are the project's lead settings: enabled, requires, allow_merge."
+        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists and settings.enabled is true; with enabled false it is false and the reasons are listed for information only), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the latest of that doc version, the task's last update and its newest attempt group's end), ready_aged (only with ready_aged_minutes, 1 to 43200: a task that is ready, not proposed, held by no one, in no running attempt group and not labelled needs-owner, whose last update and newest attempt group's end are both at least that many minutes ago; since is the later of the two plus the threshold; a task also a ready_dispatch is reported under both kinds), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches (unless ready_aged_minutes is given). client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer; the call moves that client's last_seen, and capable and missing say whether it may lead the project now (the project in its lead_projects, every tag of settings.requires present, seen within 5 minutes) and which required tags it lacks, with capable_note saying why not. settings are the project's lead settings: enabled, requires, allow_merge, allow_release."
     )]
     async fn lead_demand(
         &self,
@@ -1895,7 +1919,38 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), lead_alert_raised and lead_alert_cleared (no capable client alive for a project that needs a lead; data has alert, the id, and text and since or reason), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
+        description = "What the server's stuck-state scan found (AB-4879; docs/stuck-scan.md): the last scan (started_at, finished_at, open: the open findings you can see; for an admin also projects, raised, cleared and failed, over every project), the open findings in one project or every project you can see, and the silenced detectors. A finding has id, project, detector, task (if about a task), group (for group_idle), text (as of filing), since (when the stuck shape began), found_at, seen_at (the last scan that still saw it), quiet (filed without a push: by the first scan, or the same shape seen again) and, among cleared ones, cleared_at and cleared_reason (resolved, silenced, lead_disabled, project_inactive). Detectors: demand_unserved (lead_demand needed and no lead lease for longer than the threshold since the oldest reason or the last lead's end, filed while a capable client is alive), ready_undemanded (a ready, unheld, unproposed task past the threshold in a lead-enabled project, filed while its lead demand is empty and no lead runs), attempt_untouched (a task's newest attempt unreviewed and untouched since the job's own release, past the threshold from the later of the attempt and the last lead's end, task unheld, filed while no lead runs), group_idle (an open or abandoning attempt group with no job running and no activity past the threshold). A finding a scan may not file now keeps its open row; it clears only when its subject no longer matches. The scan only files: one stuck_found event per project per scan names each new finding's detector, and one lead_alert notification per project pushes the findings not pushed yet; it changes no task and writes no event to a task. include_cleared adds the newest 50 cleared findings."
+    )]
+    async fn stuck_findings(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckFindingsArgs>,
+    ) -> Out<StuckReport> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .stuck_report(&a, p.project.as_deref(), p.include_cleared)
+            .await)
+    }
+
+    #[tool(
+        description = "Silence one stuck-scan detector for a project, or lift the silence (silenced false). A silenced detector is not run for the project and its open findings are cleared at once (reason silenced); a parked project trips ready_undemanded by design. reason is required when silencing. The reason is 1 to 500 characters with no control characters. Records stuck_silenced or stuck_unsilenced, and one stuck_cleared for the findings it clears. Returns the project's silenced detectors. Refused for a held actor and for a job's worker."
+    )]
+    async fn stuck_silence(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<StuckSilenceArgs>,
+    ) -> Out<List<StuckSilence>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .stuck_silence(&a, &p.project, &p.detector, p.silenced, p.reason.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), lead_alert_raised and lead_alert_cleared (no capable client alive for a project that needs a lead; data has alert, the id, and text and since or reason), stuck_found and stuck_cleared (the stuck-state scan, one per project per scan; data has action, count, text and findings, each with finding, detector, subject and since or reason), stuck_silenced and stuck_unsilenced (a stuck detector silenced or lifted for the project; data has detector and reason), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

@@ -1145,6 +1145,7 @@ as Host). Limit access with the listen address or a firewall.
 |---|---|
 | `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); a "Recent memory activations" table (last 14 days, omitting descriptions for `user`-scoped activations) when any `owner` or `user` memory became active; heatmaps of events, completed tasks and spend per day across the listed projects |
 | `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, the last 5 events as summaries with a link to `/activity?project=KEY`, and docs |
+| `/pipeline?days=N` | Every project's pipeline in one table: its open tasks counted by stage (each count links to that stage on `/p/KEY`) and the tasks done in the period, and under each project the tasks that wait on you, are measuring, in review, to merge or under development |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out; open research flags as a count per project |
 | `/leads` | Each project's lead, grouped by state (needs a lead, held, expired, off, quiet), with holder, expiry and demand; the registered clients with their projects, tags, last seen and state |
@@ -1153,15 +1154,15 @@ as Host). Limit access with the listen address or a firewall.
 | `/activity?hours=N&project=KEY` | The catch-up feed for the last N hours (default 24, at most 720; 6 h, 24 h, 3 d, 7 d and 30 d linked), the newest 1000 events, events of proposed tasks left out, grouped under Today, Yesterday and the date, each as an age and a one-line summary with its JSON in a closed box; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so. `?project=KEY` narrows the feed to one project and names the filter with a link that clears it; an unknown or hidden key gives a note and no events. After the feed, the recent memory activations (last 14 days), under `?project=KEY` only that project's |
 | `/usage?days=N&project=KEY` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks; the three heatmaps; the model scorecard; how the figures are counted, in one closed "How these numbers are counted" box. `?project=KEY` narrows every figure to one project, names the filter with a link that clears it, and keeps it in the period links; an unknown or hidden key gives a note and no figures |
 
-`/overview.json?days=N`, `/inbox.json`, `/leads.json`,
-`/activity.json?hours=N&project=KEY`, `/p/KEY/about.json`, `/d.json/KEY/path`,
+`/overview.json?days=N`, `/pipeline.json?days=N`, `/inbox.json`,
+`/leads.json`, `/activity.json?hours=N&project=KEY`, `/p/KEY/about.json`, `/d.json/KEY/path`,
 `/usage.json?days=N&project=KEY`, `/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON,
 under the same Host check; `/p/KEY/usage.json` is one project's figures and
 heatmaps, which `/usage?project=KEY` shows and the project page does not. Every
 page except the task page is drawn by JavaScript in the browser, so it needs
-JavaScript enabled. `/`, `/inbox`, `/leads`, `/activity`, `/usage`, `/p/KEY`,
-`/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in `web/`; the
+JavaScript enabled. `/`, `/pipeline`, `/inbox`, `/leads`, `/activity`,
+`/usage`, `/p/KEY`, `/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in `web/`; the
 task page is an askama template in `crates/autobahn-server/templates/web/` (see
 "Web UI development" below). Costs are notional (the agent's figure at list
 prices). Lead-session usage counts only from server 0.1.20 on, and only sessions
@@ -1373,13 +1374,14 @@ See "Push notifications" in `docs/design.md`.
 
 autobahn-client services register their capability tags with the server,
 and a project's lead settings (`update_project`'s `lead`: `enabled`,
-`requires`, `allow_merge`) say which clients may lead it. When a project
-with `lead.enabled` needs a lead, holds no lead lease and has no capable
-client alive for `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`,
-default 30), the server lists an alert in the inbox's Problems section and
-sends a `lead_alert` notification, once per project, with the channels
-above. The alert clears itself when a capable client is alive again or the
-demand ends. See "Client registry and lead placement" in `docs/design.md`.
+`requires`, `allow_merge`, `allow_release`) say whether and where an
+automatic lead runs and what it may do. When a project with `lead.enabled`
+needs a lead, holds no lead lease and has no capable client alive for
+`--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30),
+the server lists an alert in the inbox's Problems section and sends a
+`lead_alert` notification, once per project, with the channels above. The
+alert clears itself when a capable client is alive again or the demand ends.
+See "Client registry and lead placement" in `docs/design.md`.
 
 ## JSON API
 
@@ -1400,6 +1402,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/memories/context?surface=&task=&project=&repo=&max_bytes=&max_items=` | The shared memories to deliver for a task (`surface` `pickup` or `dispatch`) or a checkout (`sync`, with `project` or `repo`) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
+| `GET /api/stuck?project=&include_cleared=` | The stuck-state scan's last run, open findings and silences (`docs/stuck-scan.md`) |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `GET /api/projects/{KEY}/journal` | The project's `repo`, the repository and commit of its last journal sync, and each stored entry's path and sha256 |
 | `POST /api/projects/{KEY}/journal` | Replace the project's journal entries (`autobahn-client journal-sync` calls this; refused for a held actor; body up to 48 MiB) |

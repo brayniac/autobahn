@@ -16,7 +16,8 @@
 //!   not done (the server's sign that the chosen branch is not merged yet).
 //! - `ready_dispatch`: the newest lead handoff doc's "Next dispatches"
 //!   section names a task that is `ready`, not proposed, held by no one and
-//!   in no running attempt group.
+//!   in no running attempt group; since the latest of that doc version, the
+//!   task's last update and its newest group's end (AB-4462).
 //! - `ready_aged`: a task that is `ready`, not proposed, held by no one and in
 //!   no running attempt group, not labelled `needs-owner`, whose last update
 //!   and newest group's end are both at least the caller's
@@ -177,7 +178,8 @@ pub struct LeadDemand {
     /// yet applied, oldest first. The client acts on each answer and marks
     /// it with apply_answer. Empty without client.
     pub client_questions: Vec<OwnerQuestion>,
-    /// The project's lead settings: enabled, requires, allow_merge.
+    /// The project's lead settings: enabled, requires, allow_merge,
+    /// allow_release.
     pub settings: LeadSettings,
     /// Only with client: whether that client may lead the project now (the
     /// project is in its lead_projects, it has every required tag, and it
@@ -419,9 +421,12 @@ impl Service {
                 {
                     continue;
                 }
-                let running: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM attempt_groups WHERE task_id = ? \
-                     AND state IN ('open', 'abandoning'))",
+                // Whether a group runs, and the newest group end: abandoning
+                // a group before any slot was claimed leaves the task's
+                // updated_at as it was (AB-4462, as AB-4157 for ready_aged).
+                let (running, ended): (bool, Option<i64>) = sqlx::query_as(
+                    "SELECT COALESCE(MAX(state IN ('open', 'abandoning')), 0), \
+                     MAX(updated_at) FROM attempt_groups WHERE task_id = ?",
                 )
                 .bind(&t.id)
                 .fetch_one(&self.pool)
@@ -434,7 +439,7 @@ impl Service {
                     task: t.reference,
                     group: None,
                     question: None,
-                    since: doc.written_at.max(t.updated_at),
+                    since: doc.written_at.max(t.updated_at).max(ended.unwrap_or(0)),
                 });
             }
             conn = self.pool.acquire().await?;

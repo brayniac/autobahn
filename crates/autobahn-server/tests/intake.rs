@@ -1257,6 +1257,52 @@ async fn an_actor_with_can_claim_off_cannot_complete_a_task() {
     }
 }
 
+/// `lead.allow_release` (AB-5490) is guarded as `lead.allow_merge` is: a
+/// held actor's update_project setting either is refused and leaves the
+/// settings as they were; the trusted lead's call sets them.
+#[tokio::test]
+async fn a_held_actor_cannot_set_allow_release_or_allow_merge() {
+    let w = world().await;
+    let lead_of = |p: &Value| {
+        p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == "RES")
+            .unwrap()["lead"]
+            .clone()
+    };
+    let before = lead_of(&ok(&w.lead, "list_projects", json!({})).await);
+    assert_eq!(before["allow_release"], false, "{before}");
+    assert_eq!(before["allow_merge"], true, "{before}");
+    for lead in [
+        json!({ "allow_release": true }),
+        json!({ "allow_merge": false }),
+        json!({ "allow_merge": false, "allow_release": true }),
+    ] {
+        let e = err(
+            &w.finder,
+            "update_project",
+            json!({ "project": "RES", "lead": lead }),
+        )
+        .await;
+        assert!(e.contains("held") && e.contains("update_project"), "{e}");
+        assert_eq!(
+            lead_of(&ok(&w.lead, "list_projects", json!({})).await),
+            before,
+            "{lead}"
+        );
+    }
+    let p = ok(
+        &w.lead,
+        "update_project",
+        json!({ "project": "RES", "lead": { "allow_release": true } }),
+    )
+    .await;
+    assert_eq!(p["lead"]["allow_release"], true, "{p}");
+    assert_eq!(p["lead"]["allow_merge"], true, "{p}");
+}
+
 /// Project and workstream writes (AB-156): a held actor is refused by each
 /// tool and the row is unchanged; the trusted lead's call succeeds.
 #[tokio::test]

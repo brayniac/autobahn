@@ -719,19 +719,22 @@ describe("Project pipeline", () => {
   });
 
   it("switches views: the pipeline is current, the board a link", () => {
-    render(Project, { data: PIPELINE_DATA });
-    expect(
-      screen.getByRole("link", { name: "Board" }).getAttribute("href"),
-    ).toBe("/p/WEB?view=board");
-    expect(screen.queryByRole("link", { name: "Pipeline" })).toBeNull();
+    const { container } = render(Project, { data: PIPELINE_DATA });
+    // The nav's "Pipeline" is the fleet page; the switch is in <main>.
+    const main = within(container.querySelector("main")!);
+    expect(main.getByRole("link", { name: "Board" }).getAttribute("href")).toBe(
+      "/p/WEB?view=board",
+    );
+    expect(main.queryByRole("link", { name: "Pipeline" })).toBeNull();
   });
 
   it("on the board, links back to the pipeline", () => {
-    render(Project, { data: DATA });
+    const { container } = render(Project, { data: DATA });
+    const main = within(container.querySelector("main")!);
     expect(
-      screen.getByRole("link", { name: "Pipeline" }).getAttribute("href"),
+      main.getByRole("link", { name: "Pipeline" }).getAttribute("href"),
     ).toBe("/p/WEB");
-    expect(screen.queryByRole("link", { name: "Board" })).toBeNull();
+    expect(main.queryByRole("link", { name: "Board" })).toBeNull();
   });
 
   it("says which stage narrows the pipeline, with its note, and links back", () => {

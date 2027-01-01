@@ -7,6 +7,26 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
+  `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
+  project the UI shows, with its open tasks counted by stage as `/p/KEY`
+  counts them (needs you, blocked, inbox, backlog, research, ready,
+  development, measuring, review, merge), each count linking to
+  `/p/KEY?stage=`, and the tasks done in the period (`?days=`). Under each
+  project, the tasks that wait on you, are measuring, in review, to merge
+  or under development, 20 per stage with "+N more". The tasks are read in
+  one query across the projects, without their body and acceptance text.
+  "Pipeline" is in the nav; hidden projects are left out, as on `/`.
+- autobahn-server, skills (au 0.4.35): a `ready_dispatch` in `lead_demand`
+  dates from the latest of the lead handoff doc, the task's last update and
+  the end of its newest attempt group, as `ready_aged` does since AB-4157
+  (AB-4462). Abandoning a group before any slot was claimed does not update
+  the task, so a task named in Next dispatches that such a group left
+  `ready` kept a `since` from before the lead's clean end, and the client
+  filtered it out. `lead-resume/references/unattended.md` says a task a lead
+  left `ready` is demand again once it is updated or an attempt group of it
+  ends. It and `lead-suspend` also say that the client exits a lead that
+  wrote its handoff after its lease expired (AB-4334).
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
@@ -33,6 +53,51 @@ package when that version is new.
   `/p/KEY` lists its last 5 events (was 20) as summaries with ages, the
   JSON in a `<details>`, and links `/activity?project=KEY`; its data gains
   `events[].at_age` and `activity_href`.
+- autobahn-server, autobahn-client, skills (au 0.4.34): an unattended lead
+  may release, on the owner's answer or by a per-project grant (AB-5490).
+  `lead-resume/references/unattended.md` gains "Releasing": with
+  `lead.allow_release` false (the default), an owner's yes to a release
+  question on the release task, carrying the version, the commit it was
+  asked at and the content since the last tag, lets the lead carry the
+  release out by the repository's own procedure (release PR, recorded
+  review, pinned merge, tag, tag check), recording each action on the task.
+  With `allow_release` true no question is needed, except for a task that
+  names no version or that an unattended lead or a worker filed, promoted
+  or gave its version. Publishing to a registry, by command or by CI, stays
+  the owner's; a step needing a machine the lead lacks is asked for by
+  name, and holds the merge or the tag when it comes before them. An answer
+  is stale once the default branch moves past the asked commit, the version
+  changes, or an agent answered it. The release PR needs a fresh reviewer's
+  accepting review and green CI, and a release that stops half way is
+  finished or reported, never redone.
+  `update_project` takes `lead: {allow_release: bool}`, refused for a held
+  actor as `allow_merge` is; `get_project`, `list_projects` and
+  `lead_demand`'s `settings` return it, and the client parses it. An older
+  client that leaves the field out keeps the stored value; a server before
+  it sends none, which the client and the skill read as false. Migration
+  0037 adds `projects.lead_allow_release`, default 0. To go back, stop the
+  service, then run on the database as root with sqlite3 and install the
+  previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE projects DROP COLUMN lead_allow_release;
+  DELETE FROM _sqlx_migrations WHERE version = 37;
+  COMMIT;
+  ```
+- autobahn-client: the job-tree check covers what git follows from a linked
+  worktree's registered git directory (AB-5865). `git::job_tree_git_dir`
+  requires its `commondir` to name the shared repository and refuses a
+  symlink, a hard link, a FIFO or a device in it (`.lock` names aside;
+  `modules` is not walked), and a reftable `tables.list` that names a table
+  outside its directory. A `HEAD` symlink that `core.preferSymlinkRefs` made
+  and the socket of git's fsmonitor daemon pass. Every site that runs git in
+  an unsandboxed job's tree gets it. `complete` runs `git worktree remove
+  --force` after its own status in the checked directories, so git runs no
+  second, unpinned status in the tree. A clean tree with a submodule checked
+  out is still kept, also when the submodule's path is not UTF-8, with the
+  warning "... which removing the worktree would remove". gc finds changes in
+  a submodule at such a path too.
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace
@@ -193,6 +258,51 @@ package when that version is new.
   `--dry-run` counts `link` and `wait` apart from `create`, also for two new
   flags of one paper in one run (AB-5484). Pairs already posted twice are
   unchanged.
+- autobahn-server: a periodic stuck-state scan (AB-4879;
+  `docs/stuck-scan.md`). `serve` runs it every `--stuck-scan-minutes` (default
+  5; 0 turns it off) over every active project, with four detectors that read
+  tracker state only: `demand_unserved` (lead demand needed for 2 hours, filed
+  once no lead has run for 2 hours while a capable client is alive),
+  `ready_undemanded` (a ready, unheld task for 6 hours in a lead-enabled
+  project, filed while it has no demand and no lead runs), `attempt_untouched`
+  (a task's newest attempt unreviewed and untouched past the job's own events
+  for 12 hours) and `group_idle` (an open attempt group with no job running
+  and no activity for 30 minutes; a claimed slot whose task has been unheld
+  for 12 hours counts as not running). The last two are filed once no lead has
+  run for their threshold, or once they have matched for three thresholds.
+  `--stuck-threshold DETECTOR=MINUTES` overrides a threshold. A finding stays
+  open while its subject matches, whatever leads do, and clears when it does
+  not; one that matches again from a later start is cleared and filed anew
+  (`demand_unserved` only for demand that began after it was filed, so a
+  backlog finished task by task is pushed once). Each scan records one
+  `stuck_found` and one `stuck_cleared` event per project, on the project,
+  never on a task, and queues one `lead_alert` push per project for the
+  findings not pushed yet, linking to `/activity`, in the transaction that
+  marks them pushed. A project's first successful scan files what it finds
+  quietly (no push), and so does a shape seen again with the same start that
+  was pushed or quiet before (after a silence is lifted or a project merge).
+  Editing a task, or claiming and releasing it, is a new start and can be
+  pushed again. A merge carries the source's silences to the destination,
+  where they cover the whole project. A project whose detectors fail is logged
+  and counted, and the scan goes on. The scan changes no task. New MCP tools
+  `stuck_findings` (the last scan, open findings, silences; the counts over
+  every project only for an admin) and `stuck_silence` (silence one detector
+  for a project, with a reason; refused for a held actor and a job's worker),
+  the route `GET /api/stuck`, and the command `autobahn-server stuck`.
+  Migration 0036 adds `stuck_findings`, `stuck_silences`, `stuck_scans` and
+  `stuck_scanned_projects`.
+  To roll it back without restoring a backup, stop the server and run:
+
+  ```sql
+  DROP TABLE stuck_scanned_projects;
+  DROP TABLE stuck_scans;
+  DROP TABLE stuck_silences;
+  DROP INDEX stuck_findings_subject;
+  DROP INDEX stuck_findings_project;
+  DROP INDEX stuck_findings_open;
+  DROP TABLE stuck_findings;
+  DELETE FROM _sqlx_migrations WHERE version = 36;
+  ```
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2

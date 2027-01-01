@@ -29,6 +29,7 @@ pub mod roles;
 pub mod scorecard;
 mod selections;
 pub mod stage;
+pub mod stuck;
 mod tasks;
 mod training;
 mod workstreams;
