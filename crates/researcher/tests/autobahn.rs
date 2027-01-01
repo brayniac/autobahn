@@ -3724,6 +3724,23 @@ fn a_search_that_answers_does_not_reset_the_unreachable_count() {
     assert_eq!((r.stopped, r.failed), (true, 3));
 }
 
+/// Nor does a pair that only waits for another profile's task: with each
+/// paper flagged by two profiles of one project, every failed create is
+/// followed by a search that answers, and the third one ends the run.
+#[test]
+fn a_pair_that_waits_does_not_reset_the_unreachable_count() {
+    let s = Setup::new();
+    for (i, id) in FIVE.iter().enumerate() {
+        for (profile, secs) in [("scheduler", 0), ("gpukern", 30)] {
+            let at = stamp(j() + TimeDelta::seconds(60 * i as i64 + secs));
+            judge_under(&s.path, id, profile, "m", "hash1", "weak", &at);
+        }
+    }
+    let replies = [Reply::Status(503), Reply::NoTasks].repeat(FIVE.len());
+    let r = post_scripted(&s, &plan_to("SCHED", "SCHED"), &replies);
+    assert_eq!((r.stopped, r.failed, r.waiting), (true, 3, 2), "{r:?}");
+}
+
 /// A failed `posted` write is not an unreachable autobahn: three in a row do
 /// not end the run, and one between two outages neither counts nor resets.
 #[test]
@@ -5012,6 +5029,54 @@ fn a_dry_run_counts_a_link_apart_from_a_create() {
     assert_eq!((r.created, r.linked, r.waiting), (2, 2, 0), "{r:?}");
 }
 
+/// A dry run with a new flag behind another profile's due row with no ref,
+/// whose pair is still a flag (the row's retry finds or creates a task, so
+/// the new flag links) or no longer one (the retry only searches, so the
+/// new flag counts as a create).
+fn dry_run_behind_a_due_row(still_flagged: bool) -> post::PostReport {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let verdict = if still_flagged { "weak" } else { "none" };
+    s.flag("2612.00001", "scheduler", verdict, "2026-12-15");
+    posted_row(
+        &s,
+        "2612.00001",
+        "scheduler",
+        None,
+        &stamp(t0() - TimeDelta::minutes(31)),
+    );
+    // Judged later, so it comes after the row.
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let dry = PostPlan {
+        dry_run: true,
+        ..plan_to("SCHED", "SCHED")
+    };
+    post_at(&s, &fake, &dry, t0())
+}
+
+/// A new flag behind a due row whose pair is still a flag counts as a link.
+#[test]
+fn a_dry_run_counts_a_flag_behind_a_due_retry_as_a_link() {
+    let r = dry_run_behind_a_due_row(true);
+    assert_eq!(
+        (r.would_recover, r.would_link, r.would_create, r.would_wait),
+        (1, 1, 0, 0),
+        "{r:?}"
+    );
+}
+
+/// A new flag behind a due row whose pair is no longer a flag counts as a
+/// create.
+#[test]
+fn a_dry_run_counts_a_flag_behind_a_search_only_row_as_a_create() {
+    let r = dry_run_behind_a_due_row(false);
+    assert_eq!(
+        (r.would_recover, r.would_link, r.would_create, r.would_wait),
+        (1, 0, 1, 0),
+        "{r:?}"
+    );
+}
+
 /// A project whose key was renamed: refs come back under the new key, and
 /// the plan still names the old one. The holder is found by its profile's
 /// project, so there is one task.
@@ -5238,6 +5303,31 @@ fn a_gone_holder_does_not_hide_a_lost_create() {
     );
 }
 
+/// Two holders recorded before links, the oldest one's task gone and not yet
+/// recorded `missing`: the pair links to the second.
+#[test]
+fn a_gone_holder_does_not_hide_the_next_recorded_one() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let three = plan_three();
+    for (task_ref, profile, at) in [
+        ("SCHED-1", "scheduler", "2026-12-15T01:00:00Z"),
+        ("SCHED-2", "telemetry", "2026-12-15T02:00:00Z"),
+    ] {
+        server_task(&fake, task_ref, profile, "2612.00001");
+        posted_row(&s, "2612.00001", profile, Some(task_ref), at);
+    }
+    fake.state.lock().unwrap().gone.insert("SCHED-1".into());
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-16");
+    let r = post_at(&s, &fake, &three, t0());
+    assert_eq!((r.created, r.linked, r.failed), (0, 1, 0), "{r:?}");
+    assert!(fake.calls("create_task").is_empty());
+    assert_eq!(
+        posted_link(&s, "2612.00001", "gpukern"),
+        ("link:telemetry".to_string(), None)
+    );
+}
+
 /// The first profile's create_task failed at the client and commits on the
 /// server later. The second profile, on its first attempt, finds no task
 /// and does not create one: it waits for its own retry 30 minutes later,
@@ -5322,4 +5412,39 @@ fn a_wait_for_a_create_that_never_commits_gives_one_task() {
     assert_eq!(fake.tasks().len(), 1);
     let r = post_at(&s, &fake, &both, minutes(120));
     assert_eq!((r.created, r.linked, r.failed), (0, 0, 0), "{r:?}");
+}
+
+/// Another profile's row with no ref last tried over 30 minutes ago does not
+/// hold up a first attempt: its create is not expected to commit any more,
+/// so the pair creates its task at once. The row's own retry, later in the
+/// run, links to it.
+#[test]
+fn a_first_attempt_does_not_wait_for_an_old_unrecorded_row() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = plan_to("SCHED", "SCHED");
+    // gpukern's flag is judged first, so it is taken before the row's retry.
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-16");
+    posted_row(
+        &s,
+        "2612.00001",
+        "scheduler",
+        None,
+        &stamp(t0() - TimeDelta::minutes(31)),
+    );
+    let r = post_at(&s, &fake, &both, t0());
+    assert_eq!(
+        (r.created, r.linked, r.waiting, r.failed),
+        (1, 1, 0, 0),
+        "{r:?}"
+    );
+    assert_eq!(
+        s.task_ref("2612.00001", "gpukern").as_deref(),
+        Some("SCHED-1")
+    );
+    assert_eq!(
+        posted_link(&s, "2612.00001", "scheduler"),
+        ("link:gpukern".to_string(), None)
+    );
 }

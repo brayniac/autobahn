@@ -678,10 +678,11 @@ tried less than 30 minutes ago, its `create_task` may have timed out here
 and still commit there: the pair creates nothing, keeps its row with no
 task ref, and is tried again 30 minutes later, when it may create. The
 summary line counts such pairs as waiting, and `--dry-run` as `wait`. The
-task found gets a progress note naming the second profile, and the pair's row becomes kind `link:<profile>`, with
-no `task_ref`, its own verdict and prompt hash. If the pair's flag is
-strong, the task was created weak and has no answer recorded, the task is
-raised in the same run; a raise that fails is retried like any other. A
+task found gets a progress note naming the second profile, and the pair's
+row becomes kind `link:<profile>`, with no `task_ref`, its own verdict and
+prompt hash. If the pair's flag is strong, the task was created weak and has
+no answer recorded, the task is raised in the same run; a raise that fails is
+retried like any other. A
 declined, canceled or done task keeps the paper, and no task is created
 for the second profile. A task autobahn reports `not found` (on the note,
 or recorded as `missing` by `match feedback`) does not: the second
@@ -700,8 +701,9 @@ an old pair does not make the command exit 1, unless autobahn is unreachable
 (no connection, one closed with no response, a timeout, HTTP 5xx, 401, 404
 or 429). Three consecutive pairs that fail because autobahn is unreachable
 end the run, whatever their age, and it exits 1; the pairs it did not reach
-are tried by the next run. A pair that completes resets the count, and any
-other failure, a failed database write included, leaves it as it is.
+are tried by the next run. A pair that completes resets the count. A pair
+that only waits for another profile's task, and any other failure, a failed
+database write included, leave it as it is.
 `match feedback` stops after three such tasks in the same way. The run
 prints one
 warning with the number of old pairs left to retry or raise. With

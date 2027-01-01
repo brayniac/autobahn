@@ -50,17 +50,21 @@ Before `create_task` for `(paper, P)` into project `K`, `post::create`
    `a_create_that_commits_late_is_waited_for`,
    `a_wait_for_a_create_that_never_commits_gives_one_task`). The wait is for
    P's first attempt only, so a row that never settles cannot block it for
-   ever.
+   ever. A pair that waits has not completed, so it does not reset the count
+   of consecutive unreachable pairs that ends a run (`run_post`): with two
+   profiles per paper, creates that fail and searches that answer would
+   otherwise never stop it (test
+   `a_pair_that_waits_does_not_reset_the_unreachable_count`).
 
 For the holder found, `create` adds a progress note naming P (`link_note`).
 A holder whose note gets `not found` in a project the actor can see is passed
 over and the next one is tried; in a project the actor cannot see, the pair
 fails and nothing is created (test
-`a_holder_not_found_in_a_hidden_project_fails_the_pair`). Then P's row, already inserted with a NULL
-`task_ref`, becomes kind `link:<holder profile>` (`posted.link`, a new write
-op in `crates/researcher/src/write.rs`) with P's verdict and prompt hash. With
-no holder, P's task is created as before; `posted.prepare` now also sets the
-row's kind to `flag`.
+`a_holder_not_found_in_a_hidden_project_fails_the_pair`). Then P's row,
+already inserted with a NULL `task_ref`, becomes kind `link:<holder profile>`
+(`posted.link`, a new write op in `crates/researcher/src/write.rs`) with P's
+verdict and prompt hash. With no holder, P's task is created as before;
+`posted.prepare` now also sets the row's kind to `flag`.
 
 If P's verdict is strong, the holder's `posted.verdict` is weak and the holder
 task has no feedback, the link row is written weak and the task is raised
@@ -71,10 +75,10 @@ marks both rows strong. `PostReport::linked` counts every link, also when its
 raise fails; that failure is counted in `raise_failed`, and an already-high or
 missing task at the link in `already_high` and `missing`. `--dry-run` counts a
 pair in `would_link`, not `would_create`, when it has a recorded holder or an
-earlier pair of the dry run would create or search for a task for the same
-paper and project; in `would_wait` when an unrecorded holder is under 30
-minutes old (the real run waits, or links if its search finds the task); and
-otherwise in `would_create`.
+earlier pair of the dry run would create a task for the same paper and
+project, or search for one and create it if not found; in `would_wait` when
+an unrecorded holder is under 30 minutes old (the real run waits, or links if
+its search finds the task); and otherwise in `would_create`.
 
 A recovery candidate whose row another pair's link recorded earlier in the
 same run is skipped (`run_post` reads the row again), so the stale candidate
@@ -150,7 +154,13 @@ one answer is a label for each.
   the README says so.
 - A create that commits on the server more than 30 minutes after its
   client gave up is not waited for, and gives a second task if the second
-  profile's retry creates first.
+  profile's retry creates first. The wait covers only the pair's first
+  attempt: if the first profile's retry also times out and commits after the
+  second profile's retry, there are two tasks.
+- A search also sets a row's `posted_at`, so a row that is only searched for
+  (a retry whose pair is no longer a flag) makes another profile's new flag
+  wait 30 minutes too, however old its last `create_task` is. `--dry-run`
+  writes no such time and counts that flag in `would_create`.
 - A renamed or merged key is matched only through the holder profile's
   project in the plan. A holder profile that is no longer in the plan, with a
   ref under a new key, is not found, and a second task is made.
@@ -208,3 +218,16 @@ one answer is a label for each.
 - With the dry run's key set, the search of unrecorded holders after the
   recorded ones, and the wait all undone in one build, the dry-run, gone
   holder and both wait tests failed.
+- Review fixes after round 3: `cargo test --locked -p researcher --lib --test
+  autobahn` passed (`--lib` 254, `--test autobahn` 121 and 1 ignored). Each
+  new test failed with its rule undone alone:
+  `a_pair_that_waits_does_not_reset_the_unreachable_count` (a waiting pair
+  resets the count),
+  `a_first_attempt_does_not_wait_for_an_old_unrecorded_row` (every unrecorded
+  row counts as young),
+  `a_dry_run_counts_a_flag_behind_a_due_retry_as_a_link` (the retry's key is
+  forgotten),
+  `a_dry_run_counts_a_flag_behind_a_search_only_row_as_a_create` (the key of
+  a row that is only searched for is kept) and
+  `a_gone_holder_does_not_hide_the_next_recorded_one` (a gone holder ends the
+  recorded search).

@@ -179,11 +179,14 @@ pub struct PostReport {
     /// With [`PostPlan::dry_run`]: fresh candidates a run would link to
     /// another profile's task for the paper in the same project, not
     /// counted in `would_create`: a recorded task, or one an earlier pair
-    /// of the dry run would create or search for.
+    /// of the dry run would create, or search for and create if not found.
     pub would_link: usize,
     /// With [`PostPlan::dry_run`]: fresh candidates that would wait for
     /// another profile's unrecorded task, as [`PostReport::waiting`] counts,
-    /// unless the run's search finds that task, which gives a link.
+    /// unless the run's search finds that task, which gives a link. A row
+    /// the run only searches for (a retry whose pair is no longer a flag)
+    /// gets the search's time as its last attempt, so a fresh candidate
+    /// after it waits too; a dry run counts that one in `would_create`.
     pub would_wait: usize,
     pub would_raise: usize,
     /// The run ended early, after 3 consecutive pairs that each failed with
@@ -963,8 +966,8 @@ fn other_models(
 ///
 /// Three consecutive pairs that each fail with [`CallError::Unreachable`]
 /// end the run ([`PostReport::stopped`]), whatever their age. A pair that
-/// completes resets the count; any other failure, a failed database write
-/// included, leaves it as it is.
+/// completes resets the count; a pair that only waits ([`create`]) and any
+/// other failure, a failed database write included, leave it as it is.
 ///
 /// `connect` is called before the first pair that needs a call, and not at
 /// all if none does. Its error ends the run with no row written.
@@ -1019,8 +1022,8 @@ pub fn run_post(
         ref_retry_for: plan.ref_retry_for,
     };
     // With `dry_run`: the (paper, project) keys an earlier pair of the run
-    // would create a task for or search for, so a later pair of the key
-    // counts as a link, as in a real run.
+    // would create a task for, or search for and create if not found, so a
+    // later pair of the key counts as a link, as in a real run.
     let mut dry_keys: BTreeSet<(String, String)> = BTreeSet::new();
     for c in candidates(db, plan, today)? {
         let Some(project) = plan.projects.get(&c.profile) else {
@@ -1095,6 +1098,7 @@ pub fn run_post(
         // A raise that failed right after its link: counted in
         // `raise_failed`, not `failed`.
         let mut link_raise = false;
+        let waited = r.waiting;
         let outcome = match &c.action {
             Action::Create => w
                 .insert_row(&c, prompt, clock())
@@ -1138,7 +1142,11 @@ pub fn run_post(
                 }),
         };
         let Err(e) = outcome else {
-            unreachable = 0;
+            // A pair that only waits has not completed: its search answered,
+            // which does not show that creates do.
+            if r.waiting == waited {
+                unreachable = 0;
+            }
             continue;
         };
         // A write the deadline stopped leaves the pair to a later run.
