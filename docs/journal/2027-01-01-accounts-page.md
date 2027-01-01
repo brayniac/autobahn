@@ -76,9 +76,9 @@ burn windows and wants the current values at a glance.
   project the client leads, which can be another customer's member; the
   budget is absent for them, with no hint. The lead narrowed it in the
   second review: a job's worker token (`refuse_job_worker` in `model.rs`)
-  and a held actor do not get it, even the owner's own. The web UI reads as an admin
-  viewer without sign-in, like every page; with sign-in, `/accounts` reads
-  as the signed-in person.
+  and a held actor do not get it, even the owner's own. The web UI reads
+  as an admin viewer without sign-in, like every page; with sign-in,
+  `/accounts` reads as the signed-in person.
 - **Stale is marked, not hidden**: client unseen 5+ minutes, window reset
   since the reading, or the reading older than 15 minutes
   (`READING_STALE_MINUTES`, three cache windows).
@@ -127,3 +127,23 @@ On the branch, 2027-01-01 (main at 63afbb90):
   14 passed.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean.
 - `npm run ci` in `web/`: exit 0, web-dist matches the source.
+
+After the second review round, 2027-01-01 (commits f2f042b0 to the
+journal's own commit):
+
+- `cargo test -p autobahn-types -p autobahn-client --lib -- budget leads`:
+  288 and 2 passed, among them the new tests of `leads::accounts` (the
+  unread reason after a reset, with and without a failure; a failing read
+  while the old reading serves; a long name) and of `leads::tests`
+  (registering again on a changed summary; a project turned off here).
+- `cargo test -p autobahn-server --test clients --test web -- budget
+  accounts`: 4 and 2 passed (a job's worker token, a held actor, an
+  unreadable stored summary; the reset-since stale rule, share 0, the
+  failed read in the stale reason, the left-out counts).
+- `cargo test -p autobahn-server --test mcp --test web_login --test
+  memory_schema -- client budget accounts rollback`: 1, 2 and 1 passed.
+- `npm run ci` in `web/`: exit 0, 353 tests, web-dist matches the source.
+- The page seen in headless Chromium at 1400 and 480 px on the
+  `seed_ui_fixture` database, which now has a second client with every
+  badge, a share of 0 and a stale reading.
+- `.autobahn/pre-handoff`: ok.

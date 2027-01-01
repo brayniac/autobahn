@@ -32,11 +32,11 @@ package when that version is new.
   and `list_clients` returns it only to the client's owner and to an
   admin, not to a job's worker token or a held actor; for anyone else the
   field is absent. A stored summary the server cannot read is logged and
-  shown as "budget unreadable". With web sign-in, `/accounts` shows only the signed-in person's clients,
-  or all to an admin. An older server ignores the field and an older
-  client sends none. Migration 0040 adds `clients.budget`. To go back,
-  stop the service, then run on the database as root with sqlite3 and
-  install the previous version:
+  shown as "budget unreadable". With web sign-in, `/accounts` shows only
+  the signed-in person's clients, or all to an admin. An older server
+  ignores the field and an older client sends none. Migration 0040 adds
+  `clients.budget`. To go back, stop the service, then run on the
+  database as root with sqlite3 and install the previous version:
 
   ```sql
   BEGIN;
