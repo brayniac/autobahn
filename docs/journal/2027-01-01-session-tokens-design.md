@@ -21,9 +21,13 @@ Outcome open: the design is in `docs/design.md`, "Session tokens
 (AB-4964)". It passed review, and the owner chose to run AB-5981 first and
 to decide on the rest with its result (AB-4964#q2, 2027-01-01). AB-5981
 has run on Linux ([its entry](2027-01-01-headers-helper-probe.md)):
-`headersHelper` can be used at user scope, a failed helper leaves the
-server disconnected until `/mcp`, and the `${VAR}` fallback works; section
-3 is updated with it. The macOS run is open.
+`headersHelper` can be used at user scope; at session start a rejected
+header is retried for about 10 s and a failed helper is not, and after a
+401 a failed or rejected helper run leaves the server disconnected until
+`/mcp`; the `${VAR}` fallback works. Section 3 is updated with it: it has
+`mcp-header` always print a header, and gives the options for an
+automatic lead, which nobody reconnects by hand, in question 1. The macOS
+run is open.
 
 ## What the design says
 
