@@ -9609,6 +9609,14 @@ Watching a running session, every round:
   of a session never idle counts from the nudge; a `list_docs` that keeps
   failing ends the session at that deadline, the reason saying the check
   failed;
+- a session that lost its lease without releasing it (expired or taken
+  over, so its own `release_lead` was refused) and sits idle at its prompt
+  with a `handoffs/lead-*` doc version written during the session gets
+  `/exit` typed into it on that poll, and is followed like a released one
+  from there (AB-4334). Without it, such a lead held its slot until the
+  idle wind-down and the grace after it. A session that still holds its
+  lease is not exited on the doc alone: a lead waiting on a background
+  subagent sits at its prompt too;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -9626,12 +9634,13 @@ with a handoff path — or, when the release named none, a
 `handoffs/lead-*` doc version was written during the session (AB-3818; a
 repeated `release_lead` keeps the stored release, so the doc is the
 ground truth for a lead that suspended only when nudged) — `last_end` is
-that release, and `lead_usage_mark` has
+that release, or the client exited it on its doc after its lease was lost
+(AB-4334), and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later
-(`min_gap_minutes` counts from the session's last act); the end records
+when the doc was found by `list_docs` and written later, or for a session
+with no release of its own (`min_gap_minutes` counts from the session's last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for a `ready_dispatch` for a task the session was launched for,
 which it compares with the end: the doc's listing of such a task again

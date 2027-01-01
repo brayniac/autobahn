@@ -1,0 +1,126 @@
+---
+status: shipped
+opened: 2027-01-01
+updated: 2027-01-01
+task: AB-4334
+branch: task/ab-4334
+prs: []
+---
+# A lead that suspended after losing its lease is reaped on the next poll
+
+## Goal
+
+AB-4334 (owner request, 2026-12-29) reports two effects of one incident.
+An unattended lead lost its lead lease to expiry during a 46-minute code
+review, because a lead waiting on a subagent makes no tracker calls. It
+then finished, wrote its handoff and ended its turn, but its `release_lead`
+was refused as the lease had expired. The leads service then counted the
+slot occupied for over 20 minutes while a successor had demand. The task
+cites the incident; the numbers are from its body, not from the tree.
+
+The first half, keeping a waiting lead's lease, shipped in AB-4294
+(`0bb54451`, [the keepalive entry](2026-12-30-lead-lease-keepalive.md)):
+the client's background recorder renews it every 10 minutes while the
+session's or a subagent's latest message is at most 2 hours old. What was
+left is the slot, and the decision on whether the service renews too.
+
+## What was found
+
+`Loop::watch` (`crates/autobahn-client/src/leads/mod.rs`) already exits a
+session on the first poll that sees it idle at its prompt after it
+released its lease, and reaps it on the poll after `/exit` ends the CLI
+(`an_idle_lead_is_wound_down_and_a_released_one_is_exited` in
+`crates/autobahn-client/src/leads/tests.rs`). Its only sign of a clean end
+was the release (`released_by`). A lead whose release was refused never
+showed one, so it was handled as a lead that had not suspended. It was
+wound down after `idle_minutes` (30) idle at its prompt and killed
+`suspend_grace_minutes` (15) after the suspend instruction, as a death,
+because its repeated release was refused as well. That is the window the
+task saw.
+
+## What shipped
+
+- `watch`: a session that is idle at its prompt, converted its
+  reservation, no longer holds its lease and did not release it
+  (`lease_lost`: expired or taken over) is checked for a `handoffs/lead-*`
+  doc version written at or after its start (`handoff_written`, the
+  AB-3818 check). With one, the client types `/exit` on that poll and
+  records `Current.lost_lease_exit_ms`
+  (`crates/autobahn-client/src/leads/state.rs`, serde-default). From then
+  on the released branch follows it: the pane's end is reaped on the next
+  poll, and a session still running `suspend_grace_minutes` after the
+  `/exit` is killed.
+- `finish`: such a session is classified as a release is. It is clean
+  when its exit status is 0 (or it was killed), the doc was written and
+  its usage recorded. Its end is dated the second after the doc, its last
+  act, as for a lead that suspended only when nudged, so `min_gap_minutes`
+  and the `ready_dispatch` filter count from there.
+- `docs/design.md`, "Lead sessions in tmux": the watch bullet and the
+  clean classification.
+
+Tests in `crates/autobahn-client/src/leads/tests.rs`:
+
+- `a_released_lead_is_reaped_on_the_next_poll_and_succeeded` and
+  `a_lead_whose_lease_expired_is_reaped_on_its_suspend_doc_and_succeeded`
+  share `a_clean_end_is_reaped_on_the_next_poll`: a lead busy for 40
+  minutes, whose lease expires in the second case, while a review arrives.
+  It suspends and sits at its prompt. `/exit` is typed on the first poll
+  that sees it idle, with no wind-down. The dead pane is reaped on the next
+  poll and classified clean, and the review launches the successor once
+  `min_gap_minutes` has passed (`relaunched_after_the_cooldown`). Before
+  the change, the second case fails: nothing is typed.
+- `an_idle_lead_with_a_lost_lease_and_no_doc_keeps_the_idle_rule_and_the_grace`:
+  no doc, so the suspend instruction after `idle_minutes` and a kill as a
+  death `suspend_grace_minutes` later.
+- `a_wound_down_lead_with_a_lost_lease_is_exited_on_its_doc`: the same lead
+  writes its doc when told to, and is exited on it and ended clean.
+- `a_lead_holding_its_lease_is_not_exited_on_a_doc_alone`: a doc and an
+  idle prompt with the lease held is left to the idle rule.
+- `a_lost_lease_lead_still_running_after_exit_is_killed_after_the_grace`:
+  `/exit` typed once, a kill 15 minutes later, still clean.
+
+Verification: `cargo test --locked -p autobahn-client --lib leads::`, and
+`cargo test --locked --workspace`; results in the handoff of this branch.
+
+## Decisions
+
+- **The leads service does not renew the lead lease.** The recorder AB-4294
+  added already renews while a turn waits, and it runs in the session's own
+  MCP process, so it stops when the service reaps or kills the session. It
+  is bounded by the session's message activity, which a review required
+  (renewing for as long as the process lives held an idle lead's lease
+  without limit; see the keepalive entry's Ruled out). A service renewal
+  would need the same bound, so it would read the same transcripts and
+  reach the same answer. It would also be a second renewer whose stop on
+  reap, kill and suspend-grace kill must be kept in step with the loop.
+  The server would accept it: `renew_lead` checks the session id and the
+  person, not the token (`held_by`,
+  `crates/autobahn-server/src/service/leads.rs`), so the session's own
+  release would not be refused as a holder mismatch. That is not why it
+  was left out. Reopen if a lead loses its lease while its transcripts
+  show work inside the recorder's bound, or if the service launches a lead
+  CLI that does not run the client's recorder.
+- **The lost-lease end needs the doc, the idle prompt and a lease not
+  held.** The doc is the AB-3818 ground truth for a suspend. An idle prompt
+  is where a suspended lead ends up, and it is what `/exit` needs. A
+  session that holds its lease is not exited on the doc alone: a lead
+  waiting on a background subagent sits at its prompt, and its lease is
+  what says it is still at work. Reopen if a lead is seen holding its lease
+  at its prompt after writing its suspend doc.
+- **Clean, not a death.** The lead did suspend: it wrote the doc and
+  recorded its usage, and only the release failed, because of the lease.
+  Counting a death would move a working lead towards the keeps-dying
+  question.
+
+## Ruled out
+
+- A longer lease: it only moves the threshold, since reviews run past an
+  hour (the task).
+- Telling leads to renew between review chunks: it relies on prompt
+  compliance and fails on the longest reviews (the task).
+- Reaping an idle session on the doc alone, whatever the lease says: see
+  Decisions.
+
+## Left to do
+
+- Nothing for this task.

@@ -372,6 +372,33 @@ impl World {
             });
         });
     }
+    /// The lead's lease expired while it worked: nothing renewed it for
+    /// the lease's length (AB-4334).
+    fn lease_expires(&self, key: &str) {
+        let s = self.pd(key).current().unwrap().session;
+        let at = self.clock.now();
+        self.server.set(key, |d| {
+            d.lead_lease = None;
+            d.last_end = Some(End {
+                kind: "expired".into(),
+                session: s,
+                at,
+            });
+        });
+    }
+    /// A task goes to review now, while the lead runs: demand the next
+    /// lead acts on.
+    fn review_arrives(&self, key: &str, task: &str) {
+        let since = self.clock.now();
+        self.server.set(key, |d| {
+            d.needed = true;
+            d.reasons.push(Reason {
+                kind: "review".into(),
+                task: task.into(),
+                since,
+            });
+        });
+    }
     /// A lead handoff doc version written now.
     fn doc_written(&self, path: &str) {
         self.server.docs.lock().unwrap().push(HandoffDoc {
@@ -1438,6 +1465,7 @@ async fn reset_or_a_running_session_clears_the_keeps_dying_notice_from_the_listi
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            lost_lease_exit_ms: None,
             unit: None,
             ended: None,
         }))
@@ -2138,6 +2166,221 @@ async fn a_busy_pane_is_not_typed_into_and_is_killed_after_twice_the_grace() {
     let did = lp.round(&c).await;
     assert!(!w.mux.exists("AB"), "{did:?}");
     assert!(w.pd("AB").deaths().count == 1 && !w.pd("AB").stop_requested());
+}
+
+/// The lead writes its suspend doc, records its usage and ends its turn;
+/// its `release_lead` either succeeded (`released`) or was refused because
+/// its lease had expired. The pane sits at its prompt.
+async fn suspends_and_sits_idle(w: &World, released: bool) {
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    if released {
+        w.lead_suspends("AB");
+    }
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+}
+
+/// A lead that ends clean (`released`, or its suspend doc written after its
+/// lease expired) is exited on the next poll that sees it idle, reaped on
+/// the poll after, classified clean, and the demand that arrived while it
+/// ran launches its successor once `min_gap_minutes` has passed; no
+/// idle wind-down, no suspend grace.
+async fn a_clean_end_is_reaped_on_the_next_poll(released: bool) {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().unwrap().converted);
+    // A long review: busy, no tracker call.
+    for i in 0..40 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ reviewing {i} (esc to interrupt)")
+        });
+        if i == 30 && !released {
+            w.lease_expires("AB");
+        }
+        if i == 35 {
+            w.review_arrives("AB", "AB-262");
+        }
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty(), "a busy lead is left alone");
+    }
+    suspends_and_sits_idle(&w, released).await;
+    let doc_at = w.clock.now();
+    // The first poll sees the screen change; the next sees it idle.
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [EXIT_COMMAND], "{did:?}");
+    let cur = w.pd("AB").current().unwrap();
+    assert!(cur.wind_down.is_none());
+    assert_eq!(cur.lost_lease_exit_ms.is_some(), !released);
+    // /exit ends the CLI; the next poll reaps and classifies it.
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert!(w.pd("AB").current().is_none());
+    assert!(!w.mux.exists("AB"));
+    let end = w.pd("AB").last_end().unwrap();
+    assert!(end.clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    // The end is the session's last act: its release, or the second after
+    // its doc when the release was refused.
+    if !released {
+        assert_eq!(end.at_ms, floor_s(doc_at) + 1000);
+    }
+    assert!(
+        !w.server.called("release "),
+        "no lease of its own to release"
+    );
+    relaunched_after_the_cooldown(&w, &mut lp, &c, 1).await;
+}
+
+#[tokio::test]
+async fn a_released_lead_is_reaped_on_the_next_poll_and_succeeded() {
+    a_clean_end_is_reaped_on_the_next_poll(true).await;
+}
+
+/// AB-4334: the lease expired during a long review, so the lead's own
+/// release was refused; its suspend doc is its clean end.
+#[tokio::test]
+async fn a_lead_whose_lease_expired_is_reaped_on_its_suspend_doc_and_succeeded() {
+    a_clean_end_is_reaped_on_the_next_poll(false).await;
+}
+
+/// A lead whose lease expired and that sits at its prompt without a
+/// suspend doc has not ended: it is wound down after `idle_minutes` and
+/// killed `suspend_grace_minutes` after the suspend instruction, a death.
+#[tokio::test]
+async fn an_idle_lead_with_a_lost_lease_and_no_doc_keeps_the_idle_rule_and_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lease_expires("AB");
+    w.mux.with("AB", |p| p.screen = "waiting\n│ > \n".into());
+    for _ in 0..30 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty(), "not idle for 30 minutes yet");
+    }
+    for _ in 0..2 {
+        if w.mux.typed("AB").is_empty() {
+            w.clock.advance(MIN);
+            lp.round(&c).await;
+        }
+    }
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // It never suspends: killed the grace after the instruction.
+    for _ in 0..14 {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet: {did:?}");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(!w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+/// The same lead, told to suspend, writes its doc: its release is refused
+/// (the lease is gone), and the doc alone exits it on the next idle poll,
+/// a clean end rather than a kill at the end of the grace.
+#[tokio::test]
+async fn a_wound_down_lead_with_a_lost_lease_is_exited_on_its_doc() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lease_expires("AB");
+    w.mux.with("AB", |p| p.screen = "waiting\n│ > \n".into());
+    for _ in 0..32 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    suspends_and_sits_idle(&w, false).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+/// A lead that holds its lease and sits at its prompt is not exited on a
+/// lead handoff doc written this session: a lead waiting on a background
+/// subagent sits at its prompt too. The idle rule still winds it down.
+#[tokio::test]
+async fn a_lead_holding_its_lease_is_not_exited_on_a_doc_alone() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    suspends_and_sits_idle(&w, false).await;
+    for _ in 0..30 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty());
+    }
+    assert!(w.pd("AB").current().unwrap().lost_lease_exit_ms.is_none());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+/// A lead exited on its doc after its lease was lost that does not end is
+/// killed `suspend_grace_minutes` after the `/exit`, still clean.
+#[tokio::test]
+async fn a_lost_lease_lead_still_running_after_exit_is_killed_after_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lease_expires("AB");
+    suspends_and_sits_idle(&w, false).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [EXIT_COMMAND]);
+    for _ in 0..14 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet");
+    }
+    assert_eq!(w.mux.typed("AB"), [EXIT_COMMAND], "typed once");
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("still running after /exit")));
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
 }
 
 #[tokio::test]

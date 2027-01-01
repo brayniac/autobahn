@@ -84,6 +84,12 @@ pub struct Current {
     /// of `/exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_nudge_ms: Option<i64>,
+    /// When the client typed `/exit` into a session that wrote its
+    /// suspend handoff doc and sat at its prompt after its lease was lost
+    /// (expired or taken over), so its `release_lead` was refused
+    /// (AB-4334). Such a session ends clean like a released one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_lease_exit_ms: Option<i64>,
     /// The systemd unit the pane runs in, as the last round read it: the
     /// `autobahn-lead-*.scope` the client asked for, or tmux's own
     /// `tmux-spawn-*.scope` (AB-3891).
@@ -433,6 +439,7 @@ mod tests {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            lost_lease_exit_ms: None,
             unit: Some("autobahn-lead-AB-s.scope".into()),
             ended: None,
         };

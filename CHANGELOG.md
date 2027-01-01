@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+- client: a lead session whose lead lease expired before it suspended is
+  exited and reaped on the next poll, not after the idle wind-down and
+  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
+  the leads service took it for a lead that had not suspended and held
+  its slot for up to 45 minutes. Now a session that sits idle at its
+  prompt, no longer holds its lease and wrote a `handoffs/lead-*` doc
+  during the session gets `/exit`, and its end is clean, dated the second
+  after the doc. A session that holds its lease is still left to the idle
+  rule. The service does not renew the lease itself: the lead-usage
+  recorder does (AB-4294).
 - researcher: `serve` searches titles and abstracts and returns a paper's
   full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
   matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
