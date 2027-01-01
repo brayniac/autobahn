@@ -7,16 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
-- client: a lead session whose lead lease expired before it suspended is
-  exited and reaped on the next poll, not after the idle wind-down and
-  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
-  the leads service took it for a lead that had not suspended and held
-  its slot for up to 45 minutes. Now a session that sits idle at its
-  prompt, no longer holds its lease and wrote a `handoffs/lead-*` doc
-  during the session gets `/exit`, and its end is clean, dated the second
-  after the doc. A session that holds its lease is still left to the idle
-  rule. The service does not renew the lease itself: the lead-usage
-  recorder does (AB-4294).
+- autobahn-server: two MCP tools read the researcher's arXiv corpus
+  mid-task (AB-5856). `search_papers` searches titles and abstracts and
+  returns ranked hits with id, title, abstract snippet, categories,
+  submission time and arxiv.org link (`k` up to 25, `category`, `since`).
+  `get_paper` returns a paper's text in parts of at most 50,000
+  characters, with `next_offset` for the next part; the researcher fetches
+  and extracts the PDF the first time. Both use the researcher of
+  `--researcher-url`, which needs researcher 0.9.11 with `--mirror` for
+  full text. A failure is a tool error that starts with a code naming the
+  cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
+  `researcher_unavailable` or `not_configured`.
 - researcher: `serve` searches titles and abstracts and returns a paper's
   full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
   matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
@@ -46,6 +47,16 @@ package when that version is new.
   `--no-mcp`) pastes the doc's "What to try" section. The `research`
   skill and its reading-task template: each filed task's body has a
   `## Research` section with the doc path and the arXiv id.
+- client: a lead session whose lead lease expired before it suspended is
+  exited and reaped on the next poll, not after the idle wind-down and
+  `suspend_grace_minutes` (AB-4334). Its `release_lead` was refused, so
+  the leads service took it for a lead that had not suspended and held
+  its slot for up to 45 minutes. Now a session that sits idle at its
+  prompt, no longer holds its lease and wrote a `handoffs/lead-*` doc
+  during the session gets `/exit`, and its end is clean, dated the second
+  after the doc. A session that holds its lease is still left to the idle
+  rule. The service does not renew the lease itself: the lead-usage
+  recorder does (AB-4294).
 - autobahn-server: the web usage page `/usage` is the spend page
   (AB-4426; `docs/web-ui-redesign.md` sections 4.2 item 6 and 4.7). It
   gains the three heatmaps (they stay on `/` until the overview is
