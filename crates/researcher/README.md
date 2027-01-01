@@ -1336,6 +1336,8 @@ the hosts that need it reach the listen address.
   reads `RESEARCHER_MIRROR` from `/etc/researcher/mirror.env` and may write
   under `/srv/arxiv`. Anyone who reaches the listen address can make
   `serve` fetch papers this way, as anyone can read the API.
+- autobahn-server's `search_papers` and `get_paper` MCP tools proxy these
+  two routes (the repository README, "Research pages").
 
 Non-2xx `/api/v1/*` responses return `{ "api_version": 1, "error": { "code",
 "message" } }` (`400 bad_request`, `404 not_found` vs `unknown_route`,

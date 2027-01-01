@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: two MCP tools read the researcher's arXiv corpus
+  mid-task (AB-5856). `search_papers` searches titles and abstracts and
+  returns ranked hits with id, title, abstract snippet, categories,
+  submission time and arxiv.org link (`k` up to 25, `category`, `since`).
+  `get_paper` returns a paper's text in parts of at most 50,000
+  characters, with `next_offset` for the next part; the researcher fetches
+  and extracts the PDF the first time. Both use the researcher of
+  `--researcher-url`, which needs researcher 0.9.11 with `--mirror` for
+  full text. A failure is a tool error that starts with a code naming the
+  cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
+  `researcher_unavailable` or `not_configured`.
 - autobahn-server: the task page `/t/{ref}` shows its metadata as one
   line and its usage as one line (AB-4427; `docs/web-ui-redesign.md`
   section 4.5 items 2-3). The Created by / Updated / Workstream / Assignee
