@@ -14,24 +14,41 @@ file is copied. The helper logs its pid, the ppid chain and the names (not
 values) of its environment variables.
 
 Usage: scripts/probe-headers-helper [--failures] [--keep] [--verbose]
-  --failures  run the failure scenarios (finding 3) on macOS too
+  --failures  run the failure scenarios (finding 3) on macOS too; they
+              write to the keychain there
   --keep      keep the temp dir and print its path
   --verbose   print each scenario's server and helper log
+  --help      print this text
 
-On macOS the failure scenarios are off by default: a helper that fails at
-session start makes Claude Code write an `mcpOAuth` entry to its credential
-store (on Linux `.credentials.json` in the throwaway profile; on macOS the
-keychain), so finding 3 prints OPEN there unless --failures is given. On
-macOS the default runs `baseline`, `-p` in a folder not trusted,
-`retry-after-401`, `var-expansion`, the two interactive trust runs, and the
-interactive runs whose helper prints a header the server rejects, which
-wrote no credentials on Linux. On Linux every scenario runs. After each scenario the script reports a credentials
-file the run left in the throwaway profile, and removes it.
+A run takes 6 to 9 minutes, about 3 without the failure scenarios, and
+prints its findings at the end.
 
-HOME stays in the temp dir on macOS too, so Claude Code cannot find the
-user's own login in the login keychain and send it anywhere. The cost is
-that `security` may find no keychain there and macOS may show a "Keychain
-Not Found" dialog: cancel it.
+On macOS a default run writes nothing to the keychain, as far as Linux can
+show. Claude Code writes an `mcpOAuth` entry to its credential store (on
+macOS the keychain, on Linux `.credentials.json` in the throwaway profile)
+when OAuth discovery follows a 401 to a request with no `Authorization`
+header. It sends such a request when the helper fails or is too slow. So:
+- the failure scenarios are off on macOS, and finding 3 prints OPEN there,
+  unless --failures is given;
+- with them off, the server answers a request with no `Authorization`
+  header 404 in place of 401. On Linux no discovery followed and no
+  credentials file was written. This is what prevents the write;
+- as a second safeguard, after a scenario that sent such a request every
+  later scenario is skipped.
+On macOS the default runs `baseline`, `claude` by its versions path, `-p`
+in a folder not trusted, `retry-after-401`, `var-expansion`, the two
+interactive trust runs, and the interactive runs whose helper prints a
+header the server rejects, which wrote no credentials on Linux. On Linux
+every scenario runs, and the server always answers 401. After each
+scenario the script reports a credentials file the run left in the
+throwaway profile, and removes it. It does not look in the keychain.
+
+HOME is in the temp dir on macOS too, to keep the user's shell startup
+files and git settings out of the run. It is not what keeps the user's
+login out: Claude Code keys its keychain entry to CLAUDE_CONFIG_DIR, so the
+throwaway profile reads another entry. macOS may show a "Keychain Not
+Found" dialog because of the temp HOME: choose Cancel, never "Reset To
+Defaults".
 
 The output names no private path: the home directory is printed as `~`, the
 temp dir as `<tmp>`, and a process chain stops at the script's own process.
@@ -40,13 +57,11 @@ and waits for them before it removes the temp dir.
 
 PROBE_PLATFORM=Darwin on Linux picks the macOS scenario set, and
 PROBE_FORCE_PS=1 makes the helper read the chain with `ps` as on macOS;
-neither makes Claude Code behave as on macOS. When the failure scenarios are
-off and a run still sends a request with no `Authorization` header (a slow
-helper does that), every later scenario is skipped, so that Claude Code
-does not write to the keychain again.
+neither makes Claude Code behave as on macOS.
 
 Runs on Linux and macOS with python3 (stdlib only). Exits 0 when it ran to
-the end, whatever it found; 2 when `claude` cannot be run.
+the end, whatever it found; 2 on an unknown option or when `claude` cannot
+be run; 130 when interrupted.
 """
 
 import json
@@ -63,6 +78,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+OPTIONS = ("--failures", "--keep", "--verbose", "--help", "-h")
 ARGS = sys.argv[1:]
 KEEP = "--keep" in ARGS
 VERBOSE = "--verbose" in ARGS
@@ -124,9 +140,18 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("Authorization") or "").startswith(
             "Bearer dummy-probe")
 
+    def no_discovery(self):
+        """Whether to answer 404 in place of 401: with the failure
+        scenarios off, a 401 to a request with no Authorization header
+        would start OAuth discovery, and that writes to the credential
+        store (the keychain on macOS)."""
+        return not FAILURES and self.headers.get("Authorization") is None
+
     def do_GET(self):
         STATE.add({"kind": "get", "path": self.path,
                    "auth": self.headers.get("Authorization")})
+        if self.no_discovery():
+            return self.send(404, b"{}")
         if STATE.other401 and not self.good():
             return self.send(401, b"{}")
         self.send(404 if self.path.startswith("/.well-known") else 405)
@@ -142,11 +167,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/messages"):
             return self.api(raw)
         STATE.add({"kind": "other", "path": self.path})
+        if self.no_discovery():
+            return self.send(404, b"{}")
         if STATE.other401 and not self.good():
             return self.send(401, b"{}")
         self.send(404, b"{}")
 
     def unauthorized(self, method):
+        if self.no_discovery():
+            STATE.add({"kind": "mcp-404", "method": method})
+            return self.send(404, b"{}")
         STATE.add({"kind": "mcp-401", "method": method})
         self.send(401, b'{"error":"unauthorized"}',
                   extra={"WWW-Authenticate": 'Bearer realm="probe"'})
@@ -273,6 +303,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, "".join(ev).encode(), ctype="text/event-stream")
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        """No traceback (it names local paths) when `claude` drops a
+        connection, as it does after a 404."""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 # ----------------------------------------------------------------------------
 # The helper: a /bin/sh script, as `autobahn-client mcp-header` would be run.
 
@@ -389,7 +427,7 @@ class Probe:
         self.groups = set()  # process groups started, killed at the end
         self.creds = []  # (scenario, file) a run left in the profile
         self.abort = None  # why later scenarios are skipped
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.srv = Server(("127.0.0.1", 0), Handler)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.port
@@ -504,9 +542,10 @@ class Probe:
         return found
 
     def guard(self, res):
-        """With the failure scenarios off, a request with no header means
-        Claude Code may have written to its credential store: skip the rest.
-        """
+        """With the failure scenarios off, skip the rest after a request
+        with no header. The server's 404 (`no_discovery`) is what keeps
+        Claude Code from writing to its credential store; this is a second
+        safeguard, against a Claude Code that writes all the same."""
         if not FAILURES and self.abort is None and any(
                 r["kind"] == "mcp" and r.get("auth") is None
                 for r in res["log"]):
@@ -543,7 +582,10 @@ class Probe:
         try:
             out, err = p.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
             out, err = p.communicate()
             err = (err or b"") + b"\n[probe: killed after %ds]" % limit
             killed = True
@@ -608,6 +650,14 @@ class Probe:
                "reconnect_at": None}
         t_start = time.time()
 
+        def put(data):
+            """Write to the pty. A `claude` that has exited can make this
+            fail; the run's findings then show what is missing."""
+            try:
+                os.write(fd, data)
+            except OSError:
+                pass
+
         def pump(secs, until=None):
             end = time.time() + secs
             while time.time() < end:
@@ -622,16 +672,16 @@ class Probe:
                     buf[0] += chunk
                     # Answer a cursor-position query, which TUIs wait on.
                     if b"\x1b[6n" in chunk:
-                        os.write(fd, b"\x1b[1;1R")
+                        put(b"\x1b[1;1R")
                 text = strip_ansi(buf[0].decode(errors="replace"))
                 if not res["answered"] and "Yes, I trust this folder" in text \
                         and time.time() - t_start > 8:
                     # Waited, to see whether the helper runs before it.
                     res["answered"] = True
                     res["runs_before_answer"] = len(parse_helper_log(hlog))
-                    os.write(fd, b"\x1b[B")
+                    put(b"\x1b[B")
                     time.sleep(0.5)
-                    os.write(fd, b"\r")
+                    put(b"\r")
                 if until and until():
                     return True
             return None
@@ -647,10 +697,10 @@ class Probe:
 
         def typeit(text):
             for ch in text:
-                os.write(fd, ch.encode())
+                put(ch.encode())
                 time.sleep(0.03)
             time.sleep(0.8)
-            os.write(fd, b"\r")
+            put(b"\r")
 
         try:
             if prompt is None:
@@ -679,8 +729,8 @@ class Probe:
             os.close(fd)  # a TUI blocked on a write to the pty gets EIO
             try:
                 os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                pass  # macOS: EPERM when only an unreaped process is left
             end = time.time() + 5
             while time.time() < end:
                 try:
@@ -693,7 +743,8 @@ class Probe:
                 try:
                     os.killpg(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
-                except (ProcessLookupError, ChildProcessError):
+                except (ProcessLookupError, PermissionError,
+                        ChildProcessError):
                     pass
         res.update({"t0": t_start, "log": list(STATE.log),
                     "helper": parse_helper_log(hlog)})
@@ -849,6 +900,14 @@ def on_term(signum, frame):
 
 
 def main():
+    if "--help" in ARGS or "-h" in ARGS:
+        print(__doc__.strip())
+        return 0
+    unknown = [a for a in ARGS if a not in OPTIONS]
+    if unknown:
+        print("unknown option: %s (see --help)" % " ".join(unknown),
+              file=sys.stderr)
+        return 2
     claude = os.environ.get("CLAUDE_BIN") or shutil.which("claude")
     plat = "%s %s" % (PLATFORM, os.uname().release)
     if PLATFORM != os.uname().sysname:
@@ -1135,8 +1194,9 @@ def main():
     print()
     if pr.abort:
         print("SKIPPED every scenario after the first request with no header "
-              "(%s): the helper was too slow or failed, and Claude Code may "
-              "have written to its credential store" % pr.abort)
+              "(%s): the helper was too slow or failed. The server answered "
+              "404, so that Claude Code writes nothing to its credential "
+              "store" % pr.abort)
         print()
     for title, miss, lines in out:
         if miss:
@@ -1152,7 +1212,8 @@ def main():
         for name, path in pr.creds:
             print(privacy("    %s: %s" % (name, path), pr))
     else:
-        print("credentials files left in the throwaway profile: none")
+        print("credentials files left in the throwaway profile: none%s" % (
+            " (the keychain is not checked)" if PLATFORM == "Darwin" else ""))
     return 0
 
 
