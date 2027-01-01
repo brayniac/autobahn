@@ -1874,12 +1874,18 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-Task reads carry `in_progress_from` while the task is `in_progress`: the
-state its claim took it from. The client's `dispatch` passes
-`over_failed_job` when `get_task` shows the lease's session id is a job id
-and `list_attempts` shows that job's newest attempt failed, and then gives
-the task back to `in_progress_from` (not `in_progress`) if the new job does
-not succeed; any other lease still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is
+`in_progress`: the state its claim took it from. `get_task` and the REST API
+return that row, as do `search_tasks` and `project_brief` with
+`detail: "full"`; their default brief shape (`TaskBrief`) and a write's
+`TaskAck` leave it out. The client's `dispatch` passes `over_failed_job` when
+`get_task` shows the lease's session id is a job id and `list_attempts` shows
+that job's newest attempt failed, and then keeps `in_progress_from` (not
+`in_progress`) as the state the new job gives the task back to. A job whose
+worker started and did not succeed sends a task claimed from `review` to
+`review` and any other to `ready`, as the break did; only a job that never
+started returns a task claimed from `backlog` to `backlog`. Any other lease
+still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
@@ -14786,9 +14792,9 @@ tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
 `task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
 or the `task_updated` event of a state change, whichever comes first; a
-lease still held ends at its `lease_expires_at`. A task released to ready has no interval
-after the release, and a task reopened and claimed again has one interval per
-lease. A window that overlaps two tasks' intervals, or none, stays
+lease still held ends at its `lease_expires_at`. A task released to ready has
+no interval after the release, and a task reopened and claimed again has one
+interval per lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 
