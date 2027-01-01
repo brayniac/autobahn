@@ -180,7 +180,10 @@ async fn a_rejected_attempt_is_labelled_on_the_handoff_and_on_hits() {
             &w.bob,
             &t,
             &a,
-            &review(Verdict::Reject, &["The rejectfindingmarker test is missing."]),
+            &review(
+                Verdict::Reject,
+                &["The rejectfindingmarker test is missing."],
+            ),
         )
         .await
         .unwrap();
@@ -301,7 +304,12 @@ async fn no_review_no_verdict() {
     let hits = search(&w, "noattemptmarker", KnowledgeSource::Handoff).await;
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].verdict, None);
-    assert!(serde_json::to_value(&hits[0]).unwrap().get("verdict").is_none());
+    assert!(
+        serde_json::to_value(&hits[0])
+            .unwrap()
+            .get("verdict")
+            .is_none()
+    );
     w.svc
         .release_task(&w.worker, &t, Some(TaskState::Ready), None, None, false)
         .await

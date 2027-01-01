@@ -205,10 +205,9 @@ pub use autobahn_types::memory::{
     MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
 };
 pub use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck, HandoffReview,
-    JobSide,
-    JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck,
-    SiblingRef, TaskState, TextSource, Verdict,
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
+    HandoffReview, JobSide, JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review,
+    ReviewAck, SelectionAck, SiblingRef, TaskState, TextSource, Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

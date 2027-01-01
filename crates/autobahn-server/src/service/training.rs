@@ -20,9 +20,8 @@ use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
-    HandoffReview,
-    NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, session_id,
-    ts,
+    HandoffReview, NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource,
+    Verdict, session_id, ts,
 };
 use crate::usage::Usage;
 

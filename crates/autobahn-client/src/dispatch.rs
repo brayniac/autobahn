@@ -5811,12 +5811,24 @@ pub fn prompt_template_version_of(name: &str) -> String {
     let handoffs = [
         None,
         Some(handoff.clone()),
-        Some(with(Some(&pad("commit")), review(true, Verdict::Reject, true))),
+        Some(with(
+            Some(&pad("commit")),
+            review(true, Verdict::Reject, true),
+        )),
         Some(with(None, review(true, Verdict::Reject, true))),
-        Some(with(Some(&attempt_commit), review(false, Verdict::Reject, true))),
-        Some(with(Some(&pad("commit")), review(false, Verdict::Reject, true))),
+        Some(with(
+            Some(&attempt_commit),
+            review(false, Verdict::Reject, true),
+        )),
+        Some(with(
+            Some(&pad("commit")),
+            review(false, Verdict::Reject, true),
+        )),
         Some(with(None, review(false, Verdict::Reject, false))),
-        Some(with(Some(&pad("commit")), review(true, Verdict::Accept, true))),
+        Some(with(
+            Some(&pad("commit")),
+            review(true, Verdict::Accept, true),
+        )),
     ];
     // An optional field is absent (None), whitespace only, or a padded value.
     let states = |k: &str| [None, Some(" \n\t ".to_string()), Some(pad(k))];
@@ -5869,13 +5881,12 @@ pub fn prompt_template_version_of(name: &str) -> String {
                         }
                     }
                     for mem in &mem_states {
-                        let p =
-                            render_prompt_with_memories(
-                                &pad("reference"),
-                                &task,
-                                ho.as_ref(),
-                                mem.as_ref(),
-                            );
+                        let p = render_prompt_with_memories(
+                            &pad("reference"),
+                            &task,
+                            ho.as_ref(),
+                            mem.as_ref(),
+                        );
                         h.update((p.len() as u64).to_le_bytes());
                         h.update(p.as_bytes());
                     }
@@ -6316,9 +6327,13 @@ mod tests {
             v, "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906",
             "memory blocks must change prompt_template_version"
         );
+        assert_ne!(
+            v, "fee9054ad5ef848cc04d5dd0818c0b830962ecfe04e67d16b18ec72e013a8698",
+            "the rejected-attempt block (AB-5332) must change prompt_template_version"
+        );
         assert_eq!(
             v,
-            "fee9054ad5ef848cc04d5dd0818c0b830962ecfe04e67d16b18ec72e013a8698"
+            "c179e606c1dcd90d374cdcd2f4aafc8067dec013885a8796b9b89ea2ae617886"
         );
     }
 
@@ -6523,7 +6538,10 @@ mod tests {
             &fix_it(),
             Some(&reviewed_handoff(Some("2222222"), Some(r))),
         );
-        assert!(p.contains("- and 3 more; list_attempts lists them\n"), "{p}");
+        assert!(
+            p.contains("- and 3 more; list_attempts lists them\n"),
+            "{p}"
+        );
         assert!(p.contains(&format!("finding {}", REJECTED_MAX_ITEMS - 1)));
         assert!(!p.contains(&format!("finding {REJECTED_MAX_ITEMS}\n")));
         assert!(p.contains(&format!(
