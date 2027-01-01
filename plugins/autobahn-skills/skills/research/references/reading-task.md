@@ -80,6 +80,8 @@ Check it; do not assume it.
    - Doc: research/<ref>-<slug> (read it before designing; its "What to
      try" section is the starting point)
    - arXiv: <ID>
+   - Papers: `get_paper` <ID> for the full text when the doc is not
+     enough; `search_papers` with its mechanism terms for sibling papers
    ```
 
    A measurement is an experiment task: use the `experiment` template

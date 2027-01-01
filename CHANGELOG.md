@@ -7,6 +7,47 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.36): a worker on a task that comes from research is
+  pointed at `search_papers` and `get_paper` (AB-5972), now that the server
+  release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
+  "A task that comes from research" gains a third step, `search_papers` with
+  the mechanism terms for sibling papers and `get_paper` for the cited
+  paper's full text when the doc's summary is not enough, and both tools
+  join its tool table. The reading-task template's `## Research` section
+  gains a bullet naming them.
+- autobahn-server, autobahn-client: the dispatch prompt says when an
+  earlier attempt was rejected, and `search_knowledge` hits carry the
+  attempt's verdict (AB-5332; AB doc `research/ab-1468-exposure-channels`,
+  channels 1, 2, 7 and 8). The task's current handoff, as `claim_task` and
+  `get_task` return it, has `review`: the newest review of the attempt it
+  belongs to, counting only reviews by a trusted actor with `can_accept` on.
+  That is the attempt tied to it, or for a handoff tied to none (a lead's
+  send-back) or to a failed or parked attempt with no such review, the attempt
+  of the handoff before it. `review` has `own`, the attempt's commit, the
+  verdict, the findings and the unsupported claims (at most 20 of each, each
+  text cut at 2,000 characters, with the number left out). When it is a
+  reject, the prompt says so before the handoff and lists them, in at most
+  16 KiB. It says that the worktree's code is that attempt's when the handoff
+  names the attempt's commit; for another commit it says that the code may or
+  may not include it and how to check. A handoff hit of `search_knowledge`
+  that is an attempt's own, and a review hit, have `verdict` (`accept` or
+  `reject`) from the same reviews. A prompt with no rejected attempt is
+  unchanged, and so is one built from a server that does not send `review`;
+  the prompt template version changes.
+- researcher 0.9.12: `serve --token-file <path>` (env
+  `RESEARCHER_API_TOKEN_FILE`) requires a bearer token on the JSON API
+  (AB-6235). Every `/api/v1` route but `/api/v1/health` answers `401` with
+  the code `unauthorized` unless the request sends
+  `Authorization: Bearer <token>`, before the method or route is checked.
+  `/stream` and the HTML pages stay open. Without the flag the API is open
+  as before.
+- autobahn-server: `serve --researcher-token-file <path>` (env
+  `AUTOBAHN_RESEARCHER_TOKEN_FILE`) sends the token in that file to the
+  researcher of `--researcher-url`, for `search_papers`, `get_paper` and the
+  `/research` pages (AB-6235). The file must be mode 0600 and hold one
+  value. A researcher that answers `401` makes the tools fail with
+  `researcher_unauthorized`; no tool output or error holds the token. Set
+  the server's token before the researcher's.
 - autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
   job through one helper, `wait_job`, with one limit of 600 s instead of
   30 to 300 s per test; it returns as soon as the job ends. A sandboxed

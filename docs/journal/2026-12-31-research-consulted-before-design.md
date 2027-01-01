@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 task: AB-5855
 branch: task/ab-5855
 prs: []
@@ -67,7 +67,18 @@ and body size); `.autobahn/pre-handoff` clean.
   label). Out of scope for stage 0 by the owner's decision; reopen if
   workers given the body citation still skip the doc.
 
+## Follow-up: the paper tools (AB-5972)
+
+autobahn-skills 0.4.36 adds the lines the Decisions above left room for,
+once autobahn-server 0.1.38 (tag `v0.1.38`, which contains 9c9b1aa7, PR
+#365) was deployed; a `search_papers` call to the deployed server returned
+hits on 2027-01-01. The `autobahn` skill's research list takes a third step
+naming `search_papers` and `get_paper`, and both join its tool table; the
+reading-task template's `## Research` section takes a bullet naming them.
+The `research` skill's own tool table does not list them, since its
+procedure does not use them. Verification:
+`cargo test --locked -p autobahn-client --test skill`.
+
 ## Left to do
 
-- Add the `search_papers`/`get_paper` lines once the MCP tools exist
-  (the gated task after AB-5854).
+Nothing.

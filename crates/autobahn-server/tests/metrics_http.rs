@@ -72,6 +72,7 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
             metrics_exclude_projects: exclude,
             ui_exclude_projects: vec![],
             researcher_url: None,
+            researcher_token: None,
             web_auth: None,
         },
     );
