@@ -410,10 +410,15 @@ pub fn render(notices: &[Notice]) -> String {
     s
 }
 
+/// The characters a notice's reason keeps. A `supervisor_gone` notice for a
+/// refused token carries the advice of where it is corrected, which runs
+/// past 300 characters with the service's sentence (AB-4852).
+const LINE_CAP: usize = 600;
+
 fn one_line(s: &str) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > 300 {
-        let mut t: String = flat.chars().take(300).collect();
+    if flat.chars().count() > LINE_CAP {
+        let mut t: String = flat.chars().take(LINE_CAP).collect();
         t.push('…');
         t
     } else {

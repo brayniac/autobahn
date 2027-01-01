@@ -7,6 +7,20 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a queued job whose token the server refuses (401) says
+  so (AB-4852). Its lease check on leaving the queue adds one warning,
+  "the server refused the token for the queue's lease check (HTTP 401)",
+  however many checks are refused. Since the job keeps the token it was
+  dispatched with, the warning says where the token is corrected and to
+  cancel the job and dispatch the task again once its lease has ended. The
+  job still waits; the warning goes when the server answers again or the
+  job ends. A kept release whose lease check gets a 401 says that the
+  token was refused, not that the server did not respond. A worker with
+  both `token` and `token_env` is told to correct `token`, the one it
+  uses. Advice that names a variable adds that the installed service needs
+  `service install` again with the same options, in a shell that has every
+  token, since it reads its variables from the env file that writes. No
+  message holds a token.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
