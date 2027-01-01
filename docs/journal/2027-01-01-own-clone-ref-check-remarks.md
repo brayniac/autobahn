@@ -111,9 +111,10 @@ On git 2.47.3, Linux, with the sandbox able to run
 - `cargo test -p autobahn-client --lib -- git::tests a_job_clone_has_files`:
   15 passed.
 - `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1 cargo test -p autobahn-client --test
-  dispatch -- gc_`: 7 passed, after the fix to the `.DS_Store` assertion
-  (the first run failed it, as it asked `unpushed_work` for `None`; the
-  other six passed then).
+  dispatch -- gc_`: 7 passed on the final code. An earlier run failed the
+  new `.DS_Store` assertion, which asked `unpushed_work` for `None`; it
+  now asks `check_work`.
+- `.autobahn/pre-handoff`: ok.
 
 Each new test fails without its part (mutations made by hand, not kept):
 
