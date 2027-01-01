@@ -2833,13 +2833,13 @@ authentication"), read on 2027-01-01:
     Code also writes an `mcpOAuth` entry for the server to its credential
     store.
   - At session start, a header the server rejects makes Claude Code run
-    the helper again, about 2 to 4, 5 to 7 and 9 to 13 s after the first
-    run (the MCP page, "Failed first connections"), and the session
-    connects by itself once a run returns a good token. No discovery is
-    made and nothing is written.
-    When every run is rejected, the helper runs four times in all, the
-    last about 9 to 13 s after the first, and not again in the next 60 s;
-    the server then stays failed until `/mcp`.
+    the helper again, three times at growing intervals (the MCP page,
+    "Failed first connections"; AB-5981 saw the last re-run start 8 to 13
+    s after the first with a fast helper, later with a slow one), and the
+    session connects by itself once a run returns a good token. No
+    discovery is made and nothing is written. When every run is rejected
+    the helper is not run again in the next 60 s, and the server stays
+    failed until `/mcp`.
   - After a 401 from a tool call, the helper's re-run decides: a good
     token and the call is retried and succeeds (the page); a failure, no
     output, a run past 10 s or a header the server rejects again, and the

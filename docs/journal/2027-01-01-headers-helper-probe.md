@@ -124,12 +124,14 @@ below and in the design.
      entry the review saw. A sleeping helper is given up on about 10 s
      after it started; the header-less connection follows.
    - At start, a header the server rejects (interactive): no discovery,
-     no credentials file. Over four runs the helper ran again about 1.5 to
-     3.6, 4.5 to 7 and 9 to 13 s after the first run, and the session
-     connected by itself on the first good run. When every run was
-     rejected the helper ran four times, the last 9 to 11 s after the
-     first, and not again in the 60 s the probe watched; the server stays
-     failed.
+     no credentials file. The helper ran three more times at growing
+     intervals; over four Linux runs the re-runs started 1.5 to 3.6, 4.3 to
+     7 and 8.4 to 13 s after the first, and later (5, 10 and 16 to 18 s)
+     when the helper took 2 to 3 s on the `ps` path, so the intervals count
+     from the end of the previous run. The session connected by itself on
+     the first good run. When every run was rejected the helper ran four
+     times in all and not again in the 60 s the probe watched; the server
+     stays failed.
    - After a 401, helper exits 1, prints nothing or times out (`-p`): the
      same header-less reconnect and OAuth discovery, and the tool call
      returns an error to the model: `MCP server "probe" rejected the
@@ -204,11 +206,81 @@ Findings 4 and 5 agree with the design as written.
 
 ## Linux output
 
-`scripts/probe-headers-helper` on 2027-01-01 (commit COMMIT), exit 0. A
-run takes about 8 minutes.
+`scripts/probe-headers-helper` on 2027-01-01 (commit 6ccc6e61), exit 0, on
+a host with a load average near 90 from other jobs. A run takes about 9
+minutes.
 
 ```
-OUTPUT
+probe-headers-helper (AB-5981) on Linux 7.2.12+deb13-amd64
+claude: ~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.358
+version: 2.1.358 (Claude Code)
+shell: SHELL=/bin/bash, /bin/sh -> /usr/bin/dash
+failure scenarios: on
+
+FOUND: 1. a user-scope http entry runs headersHelper without a trust prompt of its own (the folder trust dialog gates it interactively only)
+    claude -p, folder trusted: helper ran 1 time(s) (ok); next MCP request 0.5 s after the last helper started; init status connected; requests 5, auths ['Bearer dummy-probe-helper-1'], 401s 0; tool 1 call(s), last ok: [[{"type": "text", "text": "probe-ok"}]]; exit 0 in 3.2s
+    claude -p, folder not trusted: helper ran 1 time(s) (ok); next MCP request 0.2 s after the last helper started; init status connected; requests 5, auths ['Bearer dummy-probe-helper-1'], 401s 0; tool 1 call(s), last ok: [[{"type": "text", "text": "probe-ok"}]]; exit 0 in 6.4s
+    interactive, folder trusted: helper ran 1 time(s); screen words none
+    interactive, folder not trusted: while the folder trust dialog was on screen (8 s): helper ran 0 time(s); after 'Yes, I trust this folder': helper ran 1 time(s) in all; screen words ['trust']
+FOUND: 2. the process chain from the helper reaches claude, named claude
+    claude -p, started as ~/.local/bin/claude:
+      pid 1845345 ppid 1845342 name=helper.sh argv0=/bin/sh exe=/usr/bin/dash
+      pid 1845342 ppid 1845150 name=sh argv0=/bin/sh exe=/usr/bin/dash
+      pid 1845150 ppid 1845001 name=claude argv0=~/.local/bin/claude exe=~/.local/share/claude/versions/2.1.358
+      pid 1845001 ppid 1844992 name=python3 argv0=python3 exe=/usr/bin/python3.13 (this script; the chain stops here)
+      nearest ancestor not a shell: pid 1845150 name=claude argv0=~/.local/bin/claude exe file name=2.1.358; name or argv0 is claude: True
+    claude -p, started by its versions path:
+      pid 1846470 ppid 1846469 name=helper.sh argv0=/bin/sh exe=/usr/bin/dash
+      pid 1846469 ppid 1845742 name=sh argv0=/bin/sh exe=/usr/bin/dash
+      pid 1845742 ppid 1845001 name=2.1.358 argv0=~/.local/share/claude/versions/2.1.358 exe=~/.local/share/claude/versions/2.1.358
+      pid 1845001 ppid 1844992 name=python3 argv0=python3 exe=/usr/bin/python3.13 (this script; the chain stops here)
+      nearest ancestor not a shell: pid 1845742 name=2.1.358 argv0=~/.local/share/claude/versions/2.1.358 exe file name=2.1.358; name or argv0 is claude: False
+    interactive: helper.sh(1851695) <- sh(1851694) <- claude(1851346); nearest ancestor not a shell: claude argv0=~/.local/bin/claude
+FOUND: 3. what a session does when the helper exits non-zero, prints nothing, times out or is rejected
+    401 then good helper (smoke): helper ran 2 time(s) (ok,ok); next MCP request 0.2 s after the last helper started; init status connected; requests 9, auths ['Bearer dummy-probe-helper-1', 'Bearer dummy-probe-helper-2'], 401s 1; tool 1 call(s), last ok: [[{"type": "text", "text": "probe-ok"}]]; exit 0 in 3.9s
+    -p, at start, helper fail: helper ran 1 time(s) (fail); next MCP request 0.3 s after the last helper started; init status failed; requests 2, auths ['None'], 401s 2; tool no tool call (tool not offered to the model); exit 0 in 21.2s
+    -p, at start, helper empty: helper ran 1 time(s) (empty); next MCP request 0.7 s after the last helper started; init status failed; requests 2, auths ['None'], 401s 2; tool no tool call (tool not offered to the model); exit 0 in 18.8s
+    -p, at start, helper sleep: helper ran 1 time(s) (sleep); next MCP request 9.9 s after the last helper started; init status pending; requests 2, auths ['None'], 401s 2; tool no tool call (tool not offered to the model); exit 0 in 20.1s
+    -p, after a 401, helper fail: helper ran 2 time(s) (ok,fail); next MCP request 0.3 s after the last helper started; init status connected; requests 7, auths ['Bearer dummy-probe-helper-1', 'None'], 401s 3; tool 1 call(s), last error: MCP server "probe" rejected the credential from its headersHelper (check the helper and run /mcp to reconnect, or to authenticate if the server also uses OAuth); exit 0 in 7.2s
+    -p, after a 401, helper empty: helper ran 2 time(s) (ok,empty); next MCP request 0.7 s after the last helper started; init status connected; requests 7, auths ['Bearer dummy-probe-helper-1', 'None'], 401s 3; tool 1 call(s), last error: MCP server "probe" rejected the credential from its headersHelper (check the helper and run /mcp to reconnect, or to authenticate if the server also uses OAuth); exit 0 in 5.2s
+    -p, after a 401, helper sleep: helper ran 2 time(s) (ok,sleep); next MCP request 9.9 s after the last helper started; init status connected; requests 7, auths ['Bearer dummy-probe-helper-1', 'None'], 401s 3; tool 1 call(s), last error: MCP server "probe" rejected the credential from its headersHelper (check the helper and run /mcp to reconnect, or to authenticate if the server also uses OAuth); exit 0 in 13.7s
+    -p, after a 401, helper fail, then a second call with the helper good again: helper ran 2 time(s) (ok,fail); next MCP request 0.4 s after the last helper started; init status connected; requests 7, auths ['Bearer dummy-probe-helper-1', 'None'], 401s 3; tool 2 call(s), last error: MCP server "probe" is not connected; exit 0 in 5.0s
+    helpers that slept 20 s and ran to their end although the limit is 10 s: 2 of 2 started
+    interactive, start-reject: helper runs +0.0 s reject, +2.6 s reject, +4.7 s reject, +9.6 s ok; tools/list with a good header: 1; tool calls answered 401: 0
+    interactive, start-reject-always: helper runs +0.0 s reject, +2.4 s reject, +5.3 s reject, +10.3 s reject; tools/list with a good header: 0; tool calls answered 401: 0
+    interactive, after-401-reject: helper runs +0.0 s ok, +5.6 s reject, +32.6 s ok; tools/list with a good header: 2; tool calls answered 401: 1; prompt typed, tool 1 call(s), last error: MCP server "probe" rejected the credential from its headersHelper (check the helper and run /mcp to reconnect, or to authenticate if the server also uses OAuth); after `/mcp reconnect probe`: helper ran 1 time(s), connected yes
+    interactive, start-fail: helper runs +0.0 s fail; tools/list with a good header: 0; tool calls answered 401: 0
+    interactive, after-401-fail: helper runs +0.0 s ok, +6.1 s fail, +32.6 s ok; tools/list with a good header: 2; tool calls answered 401: 1; prompt typed, tool 1 call(s), last error: MCP server "probe" rejected the credential from its headersHelper (check the helper and run /mcp to reconnect, or to authenticate if the server also uses OAuth); after `/mcp reconnect probe`: helper ran 1 time(s), connected yes
+FOUND: 4. ${VAR} with a name of our own expands in a user-scope entry's headers
+    Authorization with ${AUTOBAHN_SESSION_TOKEN}: Bearer dummy-probe-session
+    x-probe-known: ''
+    x-probe-neutral: 'dummy-probe-neutral'
+    x-probe-unset: 'fallback'
+    helper ran 0 time(s) (); next MCP request - after the last helper started; init status connected; requests 5, auths ['Bearer dummy-probe-session'], 401s 0; tool 1 call(s), last ok: [[{"type": "text", "text": "probe-ok"}]]; exit 0 in 4.8s
+FOUND: 5. the helper inherits the session's environment, AUTOBAHN_TOKEN_FILE included
+    AUTOBAHN_TOKEN_FILE: present
+    AUTOBAHN_TOKEN: present
+    PROBE_PLAIN_VAR: present
+    ANTHROPIC_API_KEY: present
+    HOME: present
+    PATH: present
+    CLAUDE_CONFIG_DIR: present
+    CLAUDE_CODE_MCP_SERVER_NAME: present
+    CLAUDE_CODE_MCP_SERVER_URL: present
+    set by claude, not by the probe: AI_AGENT CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_MCP_SERVER_NAME CLAUDE_CODE_MCP_SERVER_URL CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN COREPACK_ENABLE_AUTO_PIN NoDefaultCurrentDirectoryInExePath
+    set by the probe, missing in the helper: none
+    helper cwd: <tmp>/config (config dir is)
+
+credentials files left in the throwaway profile (removed):
+    start-fail: <tmp>/config/.credentials.json
+    start-empty: <tmp>/config/.credentials.json
+    start-sleep: <tmp>/config/.credentials.json
+    after-401-fail: <tmp>/config/.credentials.json
+    after-401-empty: <tmp>/config/.credentials.json
+    after-401-sleep: <tmp>/config/.credentials.json
+    after-401-fail-then-ok: <tmp>/config/.credentials.json
+    interactive-start-fail: <tmp>/config/.credentials.json
+    interactive-after-401-fail: <tmp>/config/.credentials.json
 ```
 
 ## macOS
@@ -234,7 +306,13 @@ comm=` (the executable's path on macOS). A first version used `lsof` for
 the executable; simulated on Linux (`PROBE_PLATFORM=Darwin
 PROBE_FORCE_PS=1`) it made the helper take more than 10 s, Claude Code
 connected with no header and wrote `.credentials.json`, so `lsof` was
-dropped and the stop above added. The simulation after that: DARWIN_SIM.
+dropped and the stop above added. With four `ps` calls per process the
+helper still took 6 to 10 s on this host (load average 85 to 117 from
+other jobs), and one simulated run stopped after `interactive-trusted` with
+the message above, as it should. With three `ps` calls in all (6ccc6e61) the
+simulated run gave findings 1, 2, 4 and 5 FOUND, 3 OPEN ("not run on
+macOS by default"), the rejected-header runs as on Linux, and no
+credentials file.
 It proves the scenario choice, the `ps` path's speed and output shape on
 Linux's `ps`, and the stop; it does not prove macOS's `ps` output, Claude
 Code's behaviour on macOS, or whether `/bin/sh` replaces itself there.
