@@ -397,7 +397,8 @@ pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> Str
     use crate::budget::{Phase, Standing};
     match standing {
         Standing::Unlimited => format!(
-            "budget: subscription {name}: automatic_share is 1; automatic work is never paused\n"
+            "budget: subscription {name}: automatic_share is 1; automatic work pauses only when \
+             the account's weekly limit is spent\n"
         ),
         Standing::Under {
             used_percent,

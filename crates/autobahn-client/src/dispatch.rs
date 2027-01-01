@@ -1797,6 +1797,10 @@ impl Dispatcher {
                     crate::budget::Over::Spent | crate::budget::Over::Burn => {
                         "this job runs anyway and draws on the share reserved for interactive use"
                     }
+                    crate::budget::Over::Limit => {
+                        "this job runs anyway, but it is likely to make no model call until \
+                         the reset"
+                    }
                 };
                 prepared.warnings.push(format!("{message}; {how}"));
             } else if let crate::budget::Standing::Unknown { message } = standing {

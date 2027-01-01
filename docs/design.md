@@ -10875,7 +10875,7 @@ Configuration (`SubscriptionConfig`; unknown keys refused):
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 only when the account is spent
 pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1

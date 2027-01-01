@@ -1112,6 +1112,37 @@ pub fn stopped_at_prompt(cli: &Cli, screen: &str) -> bool {
         .any(|l| PROMPT_MARKS.iter().any(|m| l.contains(m)))
 }
 
+/// The usage-limit banner in `screen`, the visible pane of a lead that has
+/// not claimed its lease, if one is there (AB-4996): Claude Code shows it
+/// at its prompt instead of a reply once the account's limit is hit, e.g.
+/// "You've hit your weekly limit · resets 8am (UTC)". Such a session can
+/// make no model call, so it never claims its lease; the cause is the
+/// subscription's state, not the lead's. Returns the banner's line,
+/// trimmed. Always `None` for a CLI other than Claude Code.
+pub fn usage_limit_banner(cli: &Cli, screen: &str) -> Option<String> {
+    if *cli != Cli::Claude {
+        return None;
+    }
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(20)..];
+    tail.iter()
+        .rev()
+        .find(|l| {
+            let l = l.to_lowercase().replace('\u{2019}', "'");
+            (l.contains("you've hit your") && l.contains("limit"))
+                || l.contains("usage limit reached")
+                || (l.contains("limit reached") && l.contains("reset"))
+        })
+        .map(|l| {
+            l.trim_start_matches(['\u{23bf}', '⎿', '●', '>', ' '])
+                .to_string()
+        })
+}
+
 /// Write `v` to `file` through a temporary file and a rename, keeping the
 /// file's mode (it can hold secrets). The keys come out sorted, which the
 /// CLI does not mind. The CLI writes this file too: a write of its between

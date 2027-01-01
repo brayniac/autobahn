@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a spent subscription with `automatic_share = 1` no
+  longer churns lead launches (AB-4996). The budget reads the usage at a
+  share of 1 too, and pauses automatic work once the account's weekly
+  limit is spent (100%); the notice and the budget line name the account
+  and its reset. Under 100%, with the usage unreadable, or for a vendor
+  with no usage reader, a share of 1 is not paused, as before. A dispatch
+  to such a subscription warns that the job is likely to make no model
+  call. A lead killed at the claim deadline whose pane shows Claude Code's
+  usage-limit banner records a death that names the subscription's limit
+  instead of the missing MCP tools, and it does not count toward the
+  keeps-dying halt; the project backs off as after a first death.
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;

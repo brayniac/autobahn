@@ -1748,6 +1748,111 @@ async fn a_lead_stopped_at_an_unknown_prompt_asks_the_owner_after_one_death() {
     assert_eq!(w.mux.launches().len(), 1, "no relaunch before the answer");
 }
 
+/// The bottom of the screen of a Claude Code session on a spent
+/// subscription, as the incident of AB-4996 showed it.
+const LIMIT_BANNER: &str = "\
+> Read the lead handoff and carry on.
+  \u{23bf}  You've hit your weekly limit \u{b7} resets 8am (UTC)
+     /upgrade to increase your usage limit.
+\u{2500}\u{2500}\u{2500}\u{2500}
+> 
+";
+
+/// AB-4996: a lead killed at the claim deadline with its subscription's
+/// usage-limit banner on its pane records a death that names the limit,
+/// not the MCP tools, and that does not count toward the keeps-dying halt:
+/// the cause is the subscription's state, not the lead's.
+#[tokio::test]
+async fn a_lead_killed_at_its_usage_limit_names_it_and_is_not_counted() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, None);
+    let c = cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nautomatic_share = 1.0\n",
+    ));
+    launched(&w, &mut lp, &c).await;
+    w.mux.with("AB", |p| p.screen = LIMIT_BANNER.into());
+    w.clock.advance(3 * MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    let died = did
+        .iter()
+        .find(|l| l.contains("died ("))
+        .unwrap_or_else(|| panic!("{did:?}"));
+    assert!(
+        died.contains("subscription anthropic's usage limit was hit")
+            && died.contains("You've hit your weekly limit")
+            && died.contains("not counted toward the keeps-dying halt"),
+        "{died}"
+    );
+    assert!(!died.contains("MCP tools"), "{died}");
+    let end = w.pd("AB").last_end().unwrap();
+    let reason = end.reason.unwrap();
+    assert!(
+        reason.contains("subscription anthropic's usage limit was hit"),
+        "{reason}"
+    );
+    let d = w.pd("AB").deaths();
+    assert_eq!(d.count, 0, "{d:?}");
+    assert!(!d.at_prompt, "{d:?}");
+    assert!(d.next_ms.is_some(), "the relaunch backs off: {d:?}");
+
+    // More such deaths never reach the halt or the owner question.
+    for _ in 0..MAX_DEATHS + 1 {
+        w.clock.advance(300 * MIN);
+        w.demand("AB", 20 * MIN);
+        for _ in 0..3 {
+            lp.round(&c).await;
+            if w.mux.exists("AB") {
+                break;
+            }
+            w.clock.advance(MIN);
+        }
+        assert!(w.mux.exists("AB"), "relaunched after the backoff");
+        w.mux.with("AB", |p| p.screen = LIMIT_BANNER.into());
+        w.clock.advance(3 * MIN);
+        lp.round(&c).await;
+        assert!(!w.mux.exists("AB"));
+    }
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    lp.round(&c).await;
+    assert!(
+        !w.server
+            .called("owner_task AB automatic lead for AB keeps dying"),
+        "{:?}",
+        w.server.calls()
+    );
+}
+
+/// The banner is matched only in Claude Code's pane, and only the limit's
+/// own wording.
+#[test]
+fn the_usage_limit_banner_is_read_from_the_pane() {
+    use super::preflight::{Cli, usage_limit_banner};
+    assert_eq!(
+        usage_limit_banner(&Cli::Claude, LIMIT_BANNER).as_deref(),
+        Some("You've hit your weekly limit \u{b7} resets 8am (UTC)")
+    );
+    assert!(
+        usage_limit_banner(
+            &Cli::Claude,
+            "Claude usage limit reached. Your limit will reset at 3pm"
+        )
+        .is_some()
+    );
+    assert_eq!(usage_limit_banner(&Cli::Claude, CHROME_DIALOG), None);
+    assert_eq!(
+        usage_limit_banner(&Cli::Claude, "done\n\u{2502} > \n"),
+        None
+    );
+    assert_eq!(
+        usage_limit_banner(&Cli::Other("codex".into()), LIMIT_BANNER),
+        None
+    );
+}
+
 #[tokio::test]
 async fn an_idle_lead_is_wound_down_and_a_released_one_is_exited() {
     let w = World::new();
@@ -3390,7 +3495,7 @@ async fn leads_check_prints_the_route() {
 }
 
 #[tokio::test]
-async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
+async fn share_zero_pauses_without_a_reading() {
     let w = World::new();
     let mut lp = w.lp();
     serve_usage(&mut lp); // The read always fails.
@@ -3404,20 +3509,66 @@ async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
         w.clock.advance(MIN);
     }
     assert!(!w.mux.exists("AB"));
+}
 
-    let w = World::new();
-    let mut lp = w.lp();
-    let reading = serve_usage(&mut lp);
-    set_usage(&reading, 100.0, None);
+/// AB-4996: `automatic_share = 1` means "use all of it", not "launch into
+/// a wall". The account's usage is read at a share of 1 too; at 100% no
+/// automatic lead is launched, and the notice and the budget line name the
+/// spent account and its reset, as for a fractional share. Under 100%, or
+/// with the usage unreadable, share 1 launches as before.
+#[tokio::test]
+async fn share_one_pauses_only_when_the_account_is_spent() {
     let one = cfg(&AB_BUDGET.replace(
         "[subscriptions.anthropic]\n",
         "[subscriptions.anthropic]\nautomatic_share = 1.0\n",
     ));
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let resets = w.clock.now() + 10 * 60 * MIN;
+    set_usage(&reading, 100.0, Some(resets));
     w.demand("AB", 20 * MIN);
-    lp.round(&one).await;
-    w.clock.advance(MIN);
-    lp.round(&one).await;
-    assert!(w.mux.exists("AB"));
+    let mut did = Vec::new();
+    for _ in 0..3 {
+        did.extend(lp.round(&one).await);
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(w.mux.launches().is_empty(), "{did:?}");
+    let reset = super::rfc3339(resets);
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(|n| n.kind == "budget-anthropic-spent"
+            && n.message
+                .contains("subscription anthropic's account has hit its weekly limit")
+            && n.message.contains("100.0%")
+            && n.message.contains(&format!("resets {reset}"))),
+        "{n:?}"
+    );
+    let standing = lp
+        .budget
+        .standing("anthropic", &one.subscriptions["anthropic"], w.clock.now())
+        .await;
+    let line = super::cli::budget_text("anthropic", &standing);
+    assert!(
+        line.contains("subscription anthropic's account has hit its weekly limit")
+            && line.contains(&format!("resets {reset}"))
+            && line.contains("no automatic launches"),
+        "{line}"
+    );
+
+    // Under the account's limit, share 1 is not paced or paused.
+    set_usage(&reading, 99.0, Some(resets));
+    w.clock.advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    let did = lp.round(&one).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert!(read_notices(w.tmp.path()).is_empty());
+
+    // Unreadable: share 1 fails open, as it did before it read the usage.
+    let w = World::new();
+    let mut lp = w.lp();
+    serve_usage(&mut lp);
+    launched(&w, &mut lp, &one).await;
 }
 
 /// `leads list`/`leads check` name the headless subscription-billed

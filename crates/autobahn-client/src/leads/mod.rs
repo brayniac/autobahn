@@ -361,7 +361,8 @@ fn set_notice_inner(
 pub(crate) enum BudgetState {
     /// Ahead of pace: the paced limit is used, the share is not (AB-3628).
     Paced,
-    /// The automatic share is spent.
+    /// The automatic share is spent, or the account's own weekly limit
+    /// is (AB-4996).
     Spent,
     /// The burn window is open and automatic work is under its allowance: not a
     /// pause, but it explains a late-week burst (AB-3628).
@@ -412,7 +413,7 @@ pub(crate) fn budget_notice_of(
         } => Some((
             match case {
                 Over::Paced => BudgetState::Paced,
-                Over::Spent => BudgetState::Spent,
+                Over::Spent | Over::Limit => BudgetState::Spent,
                 Over::Burn => BudgetState::BurnSpent,
             },
             message.clone(),
@@ -1927,6 +1928,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     prompt: false,
                     signal: None,
                     oom: None,
+                    limit: false,
                 });
                 let _ = pd.set_current(Some(&cur));
                 if let Some(oom) = self.oom(key, &cur).await {
@@ -1950,6 +1952,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     prompt: false,
                     signal,
                     oom: None,
+                    limit: false,
                 });
                 let _ = pd.set_current(Some(&cur));
                 if let Some(oom) = self.oom(key, &cur).await {
@@ -1980,8 +1983,26 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 // A dialog the preflight did not settle (AB-3709) would stop
                 // every relaunch the same way, so it is not retried.
                 let screen = self.mux.screen(&name).unwrap_or_default();
-                let prompt = preflight::stopped_at_prompt(&preflight::Cli::of(&cur.argv), &screen);
-                let why = if prompt {
+                let cli = preflight::Cli::of(&cur.argv);
+                // AB-4996: a spent subscription's banner is checked first.
+                // Such a session can make no model call, so it cannot
+                // claim its lease; the banner, not a missing tool, is the
+                // cause, and the subscription's state is not the lead's, so
+                // its death does not count toward the keeps-dying halt.
+                let banner = preflight::usage_limit_banner(&cli, &screen);
+                let prompt = banner.is_none() && preflight::stopped_at_prompt(&cli, &screen);
+                let why = if let Some(banner) = &banner {
+                    let sub = cur
+                        .subscription
+                        .as_deref()
+                        .map(|s| format!("subscription {s}'s"))
+                        .unwrap_or_else(|| "the lead login's".into());
+                    format!(
+                        "{sub} usage limit was hit: the session's pane shows {banner:?}, so it \
+                         could make no model call and did not claim the lead lease within \
+                         {mins} minutes of its launch"
+                    )
+                } else if prompt {
                     format!(
                         "the session stopped at an interactive prompt the launch preflight does \
                          not know and did not claim the lead lease within {mins} minutes of its \
@@ -1996,7 +2017,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                          tools (`autobahn-client leads check` checks its login for them)"
                     )
                 };
-                self.kill_and_end_at(key, cur, &why, prompt, demand, did)
+                self.kill_and_end_at(key, cur, &why, prompt, banner.is_some(), demand, did)
                     .await;
                 return;
             }
@@ -2297,7 +2318,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         demand: Option<&Demand>,
         did: &mut Vec<String>,
     ) {
-        self.kill_and_end_at(key, cur, why, false, demand, did)
+        self.kill_and_end_at(key, cur, why, false, false, demand, did)
             .await;
     }
 
@@ -2309,6 +2330,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         mut cur: Current,
         why: &str,
         prompt: bool,
+        limit: bool,
         demand: Option<&Demand>,
         did: &mut Vec<String>,
     ) {
@@ -2326,6 +2348,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             prompt,
             signal: None,
             oom: None,
+            limit,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -2373,6 +2396,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             prompt: false,
             signal: None,
             oom: None,
+            limit: false,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
@@ -2474,16 +2498,26 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 tracing::warn!("leads {key}: releasing the dead session's lease: {e:#}");
             }
             let mut deaths = pd.deaths();
-            deaths.count += 1;
-            // A prompt the preflight does not know goes to the owner now:
-            // a relaunch would stop at it again.
-            deaths.at_prompt = ended.prompt;
-            deaths.profile = cur.profile.clone();
-            if ended.prompt {
-                deaths.count = deaths.count.max(MAX_DEATHS);
+            if ended.limit {
+                // AB-4996: a session stopped at its subscription's usage
+                // limit is not counted toward the keeps-dying halt; the
+                // launch only backs off as after a first death, so a
+                // subscription the budget cannot read is not relaunched
+                // into the same wall at once.
+                let next = ended.at_ms + scaled(backoff(1), self.timing.minute_ms);
+                deaths.next_ms = Some(deaths.next_ms.map_or(next, |n| n.max(next)));
+            } else {
+                deaths.count += 1;
+                // A prompt the preflight does not know goes to the owner
+                // now: a relaunch would stop at it again.
+                deaths.at_prompt = ended.prompt;
+                deaths.profile = cur.profile.clone();
+                if ended.prompt {
+                    deaths.count = deaths.count.max(MAX_DEATHS);
+                }
+                deaths.next_ms =
+                    Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             }
-            deaths.next_ms =
-                Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             let _ = pd.set_deaths(&deaths);
             let why = death_reason(&ended, handed_off);
             let _ = pd.set_last_end(&LastEnd {
@@ -2494,10 +2528,18 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 started_ms: Some(cur.started_ms),
                 launched_for: cur.launched_for.clone(),
             });
-            did.push(format!(
-                "{key}: session {} died ({why}); death {} in a row",
-                cur.session, deaths.count
-            ));
+            if ended.limit {
+                did.push(format!(
+                    "{key}: session {} died ({why}); not counted toward the keeps-dying halt, \
+                     {} death(s) in a row",
+                    cur.session, deaths.count
+                ));
+            } else {
+                did.push(format!(
+                    "{key}: session {} died ({why}); death {} in a row",
+                    cur.session, deaths.count
+                ));
+            }
         }
         let _ = pd.set_current(None);
         let _ = pd.set_stop(false);

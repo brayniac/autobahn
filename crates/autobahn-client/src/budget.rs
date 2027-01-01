@@ -180,12 +180,17 @@ pub enum Over {
     Spent,
     /// The burn window is open and its allowance is used too.
     Burn,
+    /// The account's own weekly limit is spent, with `automatic_share` 1
+    /// (AB-4996): nothing billed to it can make a model call.
+    Limit,
 }
 
 /// What the budget says about automatic work on one subscription now.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Standing {
-    /// `automatic_share` is 1: the budget never pauses automatic work.
+    /// `automatic_share` is 1 and the account's weekly limit is not known
+    /// to be spent: the budget does not pause automatic work. A spent
+    /// account is [`Standing::Over`] with [`Over::Limit`] (AB-4996).
     Unlimited,
     /// Under the allowance: automatic work may run.
     Under {
@@ -291,7 +296,7 @@ impl Budget {
     pub async fn standing(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Standing {
         let share = sub.automatic_share();
         if share >= 1.0 {
-            return Standing::Unlimited;
+            return self.whole_share(name, sub, now_ms).await;
         }
         if share <= 0.0 {
             return Standing::Over {
@@ -380,6 +385,49 @@ impl Budget {
             case,
             message,
             resets_at_ms: a.resets_at_ms,
+            source: r.source,
+        }
+    }
+
+    /// The standing of a subscription whose `automatic_share` is 1
+    /// (AB-4996): automatic work may use all of the account's weekly quota,
+    /// so it pauses only once the account itself is spent. A share of 1
+    /// means "use all of it", not "launch into a wall": leads launched into
+    /// a spent account can make no model call, never claim their lease and
+    /// are killed at the claim deadline. The usage is read for it as for
+    /// any other share; a read that fails, a stale reading or a vendor
+    /// with no usage reader fails open, as a share of 1 did before.
+    async fn whole_share(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Standing {
+        if sub.vendor() != crate::config::DEFAULT_VENDOR {
+            return Standing::Unlimited;
+        }
+        let r = match self.reading(name, sub, now_ms).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(
+                    "budget {name}: automatic_share is 1 and the usage could not be read \
+                     ({e:#}); automatic work is not paused"
+                );
+                return Standing::Unlimited;
+            }
+        };
+        // A reading of a window that has reset says nothing of the new one.
+        if r.resets_at_ms.is_some_and(|t| t <= now_ms) || r.used_percent < 100.0 {
+            return Standing::Unlimited;
+        }
+        let resets = r
+            .resets_at_ms
+            .map(|t| format!("; resets {}", crate::leads::rfc3339(t)))
+            .unwrap_or_default();
+        Standing::Over {
+            case: Over::Limit,
+            message: format!(
+                "subscription {name}'s account has hit its weekly limit ({:.1}% of the \
+                 account's weekly limit used{resets}); its automatic_share is 1, but no \
+                 model call can be made on it until the reset",
+                r.used_percent
+            ),
+            resets_at_ms: r.resets_at_ms,
             source: r.source,
         }
     }
@@ -1024,13 +1072,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn share_zero_always_pauses_and_share_one_never_does() {
+    async fn share_zero_always_pauses_and_an_unread_share_one_does_not() {
         let b = Budget::with_fake(Some(FakeUsage(Arc::new(|_, _| bail!("no reading")))));
         let zero = sub("automatic_share = 0.0");
         assert!(matches!(
             b.standing("a", &zero, NOW).await,
             Standing::Over { .. }
         ));
+        // Share 1 with no reading fails open (AB-4996).
         let one = sub("automatic_share = 1.0");
         assert!(matches!(
             b.standing("a", &one, NOW).await,
@@ -1038,10 +1087,64 @@ mod tests {
         ));
     }
 
-    /// Share 0 pauses without reading the usage at all: the pause must not
-    /// depend on the endpoint, the credentials file or the cache.
+    /// AB-4996: share 1 reads the usage, and pauses only once the account
+    /// itself is spent, whatever the pace or the burn window; the message
+    /// names the account and its reset. A stale reading fails open.
     #[tokio::test]
-    async fn share_zero_and_share_one_make_no_read() {
+    async fn share_one_pauses_only_when_the_account_is_spent() {
+        let one = sub("automatic_share = 1.0");
+        let at = |used: f64, resets: Option<i64>| {
+            Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| {
+                Ok(Reading {
+                    used_percent: used,
+                    resets_at_ms: resets,
+                    source: None,
+                })
+            }))))
+        };
+        // Early in the week, at 99%: far ahead of any pace, not paused.
+        let early = Some(NOW + WINDOW_MS - 60_000);
+        assert_eq!(
+            at(99.0, early).standing("a", &one, NOW).await,
+            Standing::Unlimited
+        );
+        let resets = NOW + 3_600_000;
+        match at(100.0, Some(resets)).standing("a", &one, NOW).await {
+            Standing::Over {
+                case: Over::Limit,
+                message,
+                resets_at_ms,
+                ..
+            } => {
+                assert!(
+                    message.contains("subscription a's account has hit its weekly limit")
+                        && message.contains("100.0%")
+                        && message.contains(&format!("resets {}", crate::leads::rfc3339(resets))),
+                    "{message}"
+                );
+                assert_eq!(resets_at_ms, Some(resets));
+            }
+            other => panic!("expected the account spent, got {other:?}"),
+        }
+        assert!(matches!(
+            at(100.0, None).standing("a", &one, NOW).await,
+            Standing::Over {
+                case: Over::Limit,
+                ..
+            }
+        ));
+        // A reading of a window that has reset says nothing of the new one.
+        assert_eq!(
+            at(100.0, Some(NOW - 1)).standing("a", &one, NOW).await,
+            Standing::Unlimited
+        );
+    }
+
+    /// Share 0 pauses without reading the usage at all: the pause must not
+    /// depend on the endpoint, the credentials file or the cache. Share 1
+    /// reads it (AB-4996).
+    #[tokio::test]
+    async fn share_zero_makes_no_read_and_share_one_does() {
         let calls = Arc::new(Mutex::new(0));
         let c = calls.clone();
         let b = Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| {
@@ -1053,8 +1156,9 @@ mod tests {
             })
         }))));
         b.standing("a", &sub("automatic_share = 0.0"), NOW).await;
-        b.standing("a", &sub("automatic_share = 1.0"), NOW).await;
         assert_eq!(*calls.lock().unwrap(), 0);
+        b.standing("a", &sub("automatic_share = 1.0"), NOW).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     fn token_of(p: &Path, now_ms: i64) -> Result<String> {

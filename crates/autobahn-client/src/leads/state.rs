@@ -136,6 +136,12 @@ pub struct Ended {
     /// What systemd logged of an OOM kill in the session's unit (AB-3891).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oom: Option<super::tmux::Oom>,
+    /// It was killed at the claim deadline with its subscription's
+    /// usage-limit banner on its pane (AB-4996): the subscription's state,
+    /// not the lead's, so the death does not count toward the keeps-dying
+    /// halt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit: bool,
 }
 
 /// The loop's last word that the day's last launch is kept for new demand

@@ -273,6 +273,15 @@ pub fn decide(i: &Input) -> Verdict {
     if let Some(next) = i.deaths.next_ms
         && i.now_ms < next
     {
+        // A count of 0 with a backoff: the last session stopped at its
+        // subscription's usage limit, which is not counted (AB-4996).
+        if i.deaths.count == 0 {
+            return wait(format!(
+                "backing off after a session stopped at its subscription's usage limit \
+                 until {}",
+                super::rfc3339(next)
+            ));
+        }
         return wait(format!(
             "backing off after {} death(s) until {}",
             i.deaths.count,
