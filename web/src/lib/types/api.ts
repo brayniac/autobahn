@@ -529,6 +529,28 @@ export type ActivityData = {
  */
 hours: number, 
 /**
+ * The offered windows, keeping a known `?project=`.
+ */
+window_links: Array<WindowLink>, 
+/**
+ * `?project=` as shown: the project's current key, or the value as given
+ * when no visible project has it. `None` without `?project=`.
+ */
+project_filter: string | null, 
+/**
+ * Set when `?project=` names no visible project; the page then lists no
+ * event.
+ */
+project_note: string | null, 
+/**
+ * The page without `?project=`, keeping the window.
+ */
+project_clear_href: string, 
+/**
+ * Every visible project's key, for the filter form's select.
+ */
+project_keys: Array<string>, 
+/**
  * Older events in the window were dropped to keep the newest `limit`.
  */
 dropped_older: boolean, 
@@ -544,13 +566,28 @@ events_read_max: number,
 /**
  * The most events the page lists.
  */
-limit: number, items: Array<ActivityItem>, };
+limit: number, items: Array<ActivityItem>, 
+/**
+ * Recent activations of `owner` and `user`-scoped memories (last 14
+ * days), newest first, as on `/`; under `?project=`, only those of
+ * that project's scope.
+ */
+memory_activations: Array<MemoryActivationRow>, };
 
 export type ActivityItem = { 
 /**
  * Event time, formatted by `ts::fmt` (UTC).
  */
 at: string, 
+/**
+ * `rel_age` of `at`.
+ */
+at_age: string, 
+/**
+ * The UTC day heading the event goes under: `Today`, `Yesterday` or
+ * the date, `YYYY-MM-DD`.
+ */
+day: string, 
 /**
  * The actor, or `server` when the event has none.
  */
@@ -571,6 +608,12 @@ data: string,
  * Set when the event is a handoff.
  */
 handoff_title: string | null, left_to_do: string | null, };
+
+export type WindowLink = { hours: number, 
+/**
+ * `6 h`, `24 h`, `3 d`, `7 d` or `30 d`.
+ */
+label: string, href: string, current: boolean, };
 
 export type AboutData = { key: string, name: string, 
 /**
@@ -1013,7 +1056,15 @@ usage: UsageLine,
  * board, with `view=board` when neither of the last two is set. The
  * page shows them beside the done count.
  */
-period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
+period_links: Array<PeriodLink>, 
+/**
+ * The project's last 5 events, newest first.
+ */
+events: Array<EventRow>, 
+/**
+ * `/activity?project=KEY`, the project's full feed.
+ */
+activity_href: string, docs: Array<DocRow>, 
 /**
  * The project's lead status, as on /leads.
  */
@@ -1178,6 +1229,10 @@ export type EventRow = {
  * Event time, formatted by `ts::fmt` (UTC).
  */
 at: string, 
+/**
+ * `rel_age` of `at`.
+ */
+at_age: string, 
 /**
  * The actor, or `server` when the event has none.
  */
