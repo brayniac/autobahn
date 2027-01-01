@@ -1301,6 +1301,16 @@ a warning.
 | `/research/digest` | One day's digest, the latest unless `?date=YYYY-MM-DD` is given, or with `?mode=pending` the flags not yet in any digest |
 | `/research/feedback` | Per profile, how many flags were marked relevant or not, and the reasons given |
 
+The same URL serves two MCP tools, for leads and workers who want the arXiv
+corpus mid-task. `search_papers` searches the titles and abstracts of the
+papers the tool has harvested, and `get_paper` returns a paper's text, in
+parts of at most 50,000 characters, fetching and extracting its PDF the first
+time it is asked for. That needs `researcher serve` 0.9.11 or later with
+`--mirror`. Without `--researcher-url` both tools answer `not_configured`.
+The tools use the MCP token like every other tool; the researcher's API has
+none, so keep its listen address reachable only from this server and the
+hosts that need it.
+
 Each page has a JSON version: `/research.json`,
 `/research/day.json/YYYY-MM-DD`, `/research/papers.json`,
 `/research/papers.json/ID`, `/research/digest.json` and
