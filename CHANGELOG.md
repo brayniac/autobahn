@@ -7,6 +7,24 @@ package when that version is new.
 
 ## Unreleased
 
+- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
+  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
+  docs/design.md name every outcome of a ready-aged task's triage that
+  `lead-resume/references/unattended.md` names, in its order: released,
+  dispatched, asked, moved to `backlog`, or left `ready` over the worker
+  budget; the 0.1.37 entry named only three. Only the full task row carries
+  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
+  job claimed from `backlog` goes to `ready` after the break and after a
+  failed worker; only a job that never started returns it to `backlog`.
+- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
+  job through one helper, `wait_job`, with one limit of 600 s instead of
+  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
+  job's end took over 60 s at a load of about 100, almost all of it in
+  starting each sandboxed git command with a ruleset of one rule per
+  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+
+## 0.1.39 - 2027-01-01
+
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server
   release with them (0.1.38, AB-5856) is deployed. The `autobahn` skill's
@@ -34,12 +52,6 @@ package when that version is new.
   `reject`) from the same reviews. A prompt with no rejected attempt is
   unchanged, and so is one built from a server that does not send `review`;
   the prompt template version changes.
-- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
-  job through one helper, `wait_job`, with one limit of 600 s instead of
-  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
-  job's end took over 60 s at a load of about 100, almost all of it in
-  starting each sandboxed git command with a ruleset of one rule per
-  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
 - researcher 0.9.12: `serve --token-file <path>` (env
   `RESEARCHER_API_TOKEN_FILE`) requires a bearer token on the JSON API
   (AB-6235). Every `/api/v1` route but `/api/v1/health` answers `401` with
