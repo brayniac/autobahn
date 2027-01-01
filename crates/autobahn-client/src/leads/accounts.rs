@@ -45,7 +45,11 @@ pub(crate) async fn report(
     if cfg.subscriptions.is_empty() {
         return None;
     }
-    let leads: Vec<&str> = cfg.lead_subscriptions().into_iter().map(|(n, _)| n).collect();
+    let leads: Vec<&str> = cfg
+        .lead_subscriptions()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     let singular = cfg.leads.subscriptions.is_empty();
     let projects = cfg.leads.enabled_projects();
     let mut subscriptions = Vec::new();
@@ -67,7 +71,9 @@ pub(crate) async fn report(
             let any_vendor = singular || sub.vendor.is_none();
             s.lead_projects = projects
                 .iter()
-                .filter(|(_, p)| any_vendor || sub.vendor.as_deref() == Some(&vendor_of(&p.command)))
+                .filter(|(_, p)| {
+                    any_vendor || sub.vendor.as_deref() == Some(&vendor_of(&p.command))
+                })
                 .map(|(k, _)| k.clone())
                 .take(MAX_ROUTES)
                 .collect();
@@ -81,7 +87,9 @@ pub(crate) async fn report(
                 );
                 break;
             }
-            Err(e) => tracing::warn!("leads: subscription {name} left out of the budget summary: {e}"),
+            Err(e) => {
+                tracing::warn!("leads: subscription {name} left out of the budget summary: {e}")
+            }
         }
     }
     let r = BudgetReport {
@@ -321,7 +329,11 @@ repo = "/tmp/api"
         let (b, reads) = fake(10.0, 3 * 24 * HOUR);
         let r = report(&cfg, &b, &[], NOW).await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 0);
-        let team = r.subscriptions.iter().find(|s| s.name == "team-max").unwrap();
+        let team = r
+            .subscriptions
+            .iter()
+            .find(|s| s.name == "team-max")
+            .unwrap();
         assert_eq!(team.state, State::Unknown);
         assert_eq!(team.unread, Some(Unread::NotRead));
         assert_eq!(team.used_percent, None);
@@ -334,7 +346,11 @@ repo = "/tmp/api"
         let (b, _) = fake(40.0, 3 * 24 * HOUR);
         let pools = super::super::lead_pools(&cfg, &b, NOW).await;
         let r = report(&cfg, &b, &pools, NOW).await.unwrap();
-        let team = r.subscriptions.iter().find(|s| s.name == "team-max").unwrap();
+        let team = r
+            .subscriptions
+            .iter()
+            .find(|s| s.name == "team-max")
+            .unwrap();
         assert_eq!(team.state, State::OverPaced);
         assert_eq!(team.used_percent, Some(40.0));
         assert_eq!(team.allowed_percent, Some(28.6));
@@ -353,7 +369,11 @@ repo = "/tmp/api"
         let (b, _) = fake(70.0, 6 * HOUR);
         let pools = super::super::lead_pools(&cfg, &b, NOW).await;
         let r = report(&cfg, &b, &pools, NOW).await.unwrap();
-        let team = r.subscriptions.iter().find(|s| s.name == "team-max").unwrap();
+        let team = r
+            .subscriptions
+            .iter()
+            .find(|s| s.name == "team-max")
+            .unwrap();
         assert_eq!(team.state, State::Under);
         assert_eq!(team.phase, Some(wire::Phase::Burn));
         assert_eq!(team.allowed_percent, Some(100.0));
@@ -370,7 +390,11 @@ repo = "/tmp/api"
         }))));
         let pools = super::super::lead_pools(&cfg, &b, NOW).await;
         let r = report(&cfg, &b, &pools, NOW).await.unwrap();
-        let team = r.subscriptions.iter().find(|s| s.name == "team-max").unwrap();
+        let team = r
+            .subscriptions
+            .iter()
+            .find(|s| s.name == "team-max")
+            .unwrap();
         assert_eq!(team.state, State::Unknown);
         assert_eq!(team.unread, Some(Unread::NoAnswer));
         let spare = r.subscriptions.iter().find(|s| s.name == "spare").unwrap();

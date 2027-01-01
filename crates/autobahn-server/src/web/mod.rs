@@ -2274,11 +2274,7 @@ pub(crate) const READING_STALE_MINUTES: i64 = 15;
 
 /// Who `/accounts` reads as: the admin viewer without web sign-in, as
 /// every page; with it, the signed-in person, or `None` when nobody is.
-async fn accounts_reader(
-    svc: &Service,
-    ui: &Ui,
-    headers: &axum::http::HeaderMap,
-) -> Option<Actor> {
+async fn accounts_reader(svc: &Service, ui: &Ui, headers: &axum::http::HeaderMap) -> Option<Actor> {
     let Some(auth) = ui.auth.as_ref() else {
         return Some(viewer());
     };

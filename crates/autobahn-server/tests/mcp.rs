@@ -1347,7 +1347,11 @@ async fn register_client_takes_a_budget_and_ignores_unknown_fields() {
     assert_ne!(r.is_error, Some(true), "{}", text(&r));
     let out = r.structured_content.unwrap();
     assert_eq!(out["budget"]["subscriptions"][0]["name"], "team-max");
-    assert!(out["budget"]["subscriptions"][0].get("a_later_field").is_none());
+    assert!(
+        out["budget"]["subscriptions"][0]
+            .get("a_later_field")
+            .is_none()
+    );
 
     // An older client's registration, with no budget, still registers.
     let r = call(
@@ -1388,8 +1392,10 @@ async fn register_client_takes_a_budget_and_ignores_unknown_fields() {
     let resp = reqwest::Client::new()
         .put(format!("{base}/api/clients/c3"))
         .bearer_auth(&tok)
-        .json(&json!({"display": "box", "version": "0.1.40", "budget": budget,
-                      "another_later_field": "x"}))
+        .json(
+            &json!({"display": "box", "version": "0.1.40", "budget": budget,
+                      "another_later_field": "x"}),
+        )
         .send()
         .await
         .unwrap();

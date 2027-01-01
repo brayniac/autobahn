@@ -1703,7 +1703,10 @@ async fn accounts_shows_a_budget_only_to_its_owner_and_an_admin() {
     // The page itself carries the same data.
     let (_, page) = w.get("/accounts", Some(&member)).await;
     let page = page.as_str().unwrap();
-    assert!(page.contains("bob-pro") && !page.contains("alice-max"), "{page}");
+    assert!(
+        page.contains("bob-pro") && !page.contains("alice-max"),
+        "{page}"
+    );
 
     let admin = w.session("admin@example.test").await;
     let (_, v) = w.get("/accounts.json", Some(&admin)).await;

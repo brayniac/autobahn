@@ -548,7 +548,7 @@ impl Service {
         // reader who shares a project with the client sees the client, not
         // its budget (AB-5349).
         let budget = (reader.is_admin || reader.user_id == row.owner_user)
-            .then(|| row.budget.as_deref())
+            .then_some(row.budget.as_deref())
             .flatten()
             .and_then(|b| serde_json::from_str(b).ok());
         Ok(ClientInfo {

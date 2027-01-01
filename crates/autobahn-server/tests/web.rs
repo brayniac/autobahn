@@ -6731,7 +6731,6 @@ async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
     assert_eq!(old["stale"], true);
     assert_eq!(old["stale_reason"], "reading older than 15 min");
     assert_eq!(old["read_age"], "20 min ago");
-
 }
 
 #[tokio::test]

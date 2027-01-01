@@ -1213,7 +1213,12 @@ async fn the_budget_is_stored_and_read_back_only_by_its_owner_and_an_admin() {
     assert_eq!(c.budget, None);
     let list = w.svc.list_clients(&w.alice, "WEB").await.unwrap();
     assert_eq!(list[0].budget, None);
-    assert!(serde_json::to_value(&list[0]).unwrap().get("budget").is_none());
+    assert!(
+        serde_json::to_value(&list[0])
+            .unwrap()
+            .get("budget")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1221,7 +1226,8 @@ async fn a_budget_out_of_bounds_is_refused() {
     use autobahn_types::budget::{MAX_SUBSCRIPTIONS, SubscriptionBudget};
     let w = world().await;
     let one = budget_report().subscriptions[0].clone();
-    let bad: Vec<(&str, Box<dyn Fn(&mut autobahn_types::budget::BudgetReport)>)> = vec![
+    type Spoil = Box<dyn Fn(&mut autobahn_types::budget::BudgetReport)>;
+    let bad: Vec<(&str, Spoil)> = vec![
         ("at", Box::new(|b| b.at = "now".into())),
         (
             "used_percent",
@@ -1257,5 +1263,11 @@ async fn a_budget_out_of_bounds_is_refused() {
             .unwrap_err();
         assert!(matches!(e, Error::Invalid(_)), "{what}: {e:?}");
     }
-    assert!(w.svc.list_clients(&w.alice, "WEB").await.unwrap().is_empty());
+    assert!(
+        w.svc
+            .list_clients(&w.alice, "WEB")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

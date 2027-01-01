@@ -625,6 +625,7 @@ async fn main() -> anyhow::Result<()> {
             tags: vec!["os:macos".into(), "worker:claude".into(), "lead".into()],
             facts: None,
             lead_projects: vec!["NOVA".into()],
+            budget: None,
         },
     )
     .await?;
@@ -748,6 +749,9 @@ async fn main() -> anyhow::Result<()> {
             tags: vec!["os:macos".into(), "worker:claude".into(), "lead".into()],
             facts: None,
             lead_projects: vec!["NOVA".into()],
+            // The Accounts page (AB-5349): one paced subscription, one at
+            // a share of 1.
+            budget: Some(fixture_budget(now - 8 * MINUTE)),
         },
     )
     .await?;
@@ -842,4 +846,34 @@ fn attempt(task: &str, n: usize, ok: bool) -> NewAttempt {
         memory_fetch_status: None,
         idempotency_key: None,
     }
+}
+
+/// A budget summary for `/accounts`, read at `at`, with invented names.
+fn fixture_budget(at: i64) -> autobahn_types::budget::BudgetReport {
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .expect("a time in range")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let resets = t(at + 3 * 24 * 60 * MINUTE);
+    serde_json::from_value(serde_json::json!({
+        "at": t(at),
+        "subscriptions": [
+            {
+                "name": "team-max", "vendor": "claude", "automatic_share": 0.5,
+                "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
+                "state": "under", "phase": "paced", "used_percent": 21.4,
+                "allowed_percent": 28.6, "resets_at": resets, "read_at": t(at),
+                "workers": ["claude"], "leads": true, "lead_projects": ["NOVA"],
+            },
+            {
+                "name": "spare-pro", "vendor": "claude", "automatic_share": 1.0,
+                "pacing": "none", "burn_window_hours": 0.0, "burn_share": 1.0,
+                "state": "over_limit", "used_percent": 100.0,
+                "allowed_percent": 100.0, "resets_at": resets, "read_at": t(at),
+                "workers": [], "leads": true, "lead_projects": ["NOVA"],
+            },
+        ],
+    }))
+    .expect("the fixture budget is valid")
 }
