@@ -1137,7 +1137,10 @@ async fn a_merged_project_s_finding_is_not_pushed_again() {
     assert_eq!(r.open.len(), 3, "{r:?}");
     assert!(r.open.iter().all(|f| f.quiet), "{r:?}");
     assert_eq!(
-        r.silenced.iter().map(|s| s.detector.as_str()).collect::<Vec<_>>(),
+        r.silenced
+            .iter()
+            .map(|s| s.detector.as_str())
+            .collect::<Vec<_>>(),
         ["demand_unserved"]
     );
     assert_eq!(pushes(&w).await, 1);
@@ -1506,9 +1509,16 @@ async fn demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it
     assert_ne!(g[0].id, f[0].id);
     assert_eq!(g[0].since, T0 + HOUR);
     assert_eq!(pushes(&w).await, 2);
-    let r = w.svc.stuck_report(&w.alice, Some("WEB"), true).await.unwrap();
-    assert!(r.cleared.iter().any(|c| c.id == f[0].id
-        && c.cleared_reason.as_deref() == Some("resolved")));
+    let r = w
+        .svc
+        .stuck_report(&w.alice, Some("WEB"), true)
+        .await
+        .unwrap();
+    assert!(
+        r.cleared
+            .iter()
+            .any(|c| c.id == f[0].id && c.cleared_reason.as_deref() == Some("resolved"))
+    );
 }
 
 #[tokio::test]
@@ -1631,7 +1641,11 @@ async fn a_project_s_first_successful_scan_files_quietly() {
     // OPS's first successful scan is the next one: quiet too.
     sql(&w, "DROP TRIGGER boom").await;
     w.svc.stuck_scan(&w.cfg).await.unwrap();
-    let r = w.svc.stuck_report(&w.bob, Some("OPS"), false).await.unwrap();
+    let r = w
+        .svc
+        .stuck_report(&w.bob, Some("OPS"), false)
+        .await
+        .unwrap();
     assert_eq!(r.open.len(), 1, "{r:?}");
     assert!(r.open[0].quiet);
     assert_eq!(pushes(&w).await, 0);
