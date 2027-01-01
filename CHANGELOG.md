@@ -41,6 +41,27 @@ package when that version is new.
   `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
   job claimed from `backlog` goes to `ready` after the break and after a
   failed worker; only a job that never started returns it to `backlog`.
+- autobahn-server: the two values the stage of a task at a past time needs
+  are recorded (AB-4043; `docs/pipeline.md` section 3.2). Every
+  `task_released` event has `blocked_on`, the value the release left:
+  `external` for a parked experiment task, else null. Migration 0039 adds
+  `group_jobs.ended_at`, set when a slot first leaves `planned` or
+  `claimed` for `ended`, `canceled` or `replaced` (a release, a handoff or
+  an attempt of its job, or `add_group_jobs` with `replaces`), and kept
+  when an ended or canceled slot is replaced or its group is reopened. The
+  migration fills it for the slots already ended, canceled or replaced:
+  the creation time of the slot job's attempt, else the group's
+  `updated_at` or the slot's `claimed_at`, whichever is later. `get_task`
+  and `catch_up` return the new key in the event's data; no tool returns
+  `ended_at`. To go back, stop the service, then run on the database as
+  root with sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE group_jobs DROP COLUMN ended_at;
+  DELETE FROM _sqlx_migrations WHERE version = 39;
+  COMMIT;
+  ```
 - autobahn-server: Accept and Decline of a proposed task from the web UI
   (AB-5906), on each proposed task of `/inbox` and on the task's own page,
   for a signed-in person whose actor has `can_accept` and is not held.
