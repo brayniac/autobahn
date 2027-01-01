@@ -256,6 +256,12 @@ impl Repo {
         .for_job(sandbox))
     }
 
+    /// The directories of this checked job tree
+    /// ([`Repo::open_checked_job_tree`]), or None for another repository.
+    pub fn job_tree_dirs(&self) -> Option<&JobTreeDirs> {
+        self.pinned.as_deref()
+    }
+
     /// Fail unless every loose branch, tag and stash ref of this checked
     /// job tree's repository can be read ([`check_loose_refs`]).
     pub async fn check_loose_refs(&self) -> Result<()> {
@@ -393,19 +399,22 @@ impl Repo {
             .gitlinks()
             .await?
             .into_iter()
-            .map(|path| format!(":(top,literal,exclude){path}"))
+            .map(|path| format!(":(top,literal,exclude){}", path.to_string_lossy()))
             .collect())
     }
 
     /// The paths of the submodules (gitlinks) in the index. Reads the
-    /// index only; starts no git in a submodule.
-    pub(crate) async fn gitlinks(&self) -> Result<Vec<String>> {
-        let out = self.git(&["ls-files", "--stage", "-z"]).await?;
+    /// index only; starts no git in a submodule. The bytes are git's: a
+    /// path need not be UTF-8, and a caller looks for files at it.
+    pub(crate) async fn gitlinks(&self) -> Result<Vec<PathBuf>> {
+        use std::os::unix::ffi::OsStrExt;
+        let out = self.git_bytes(&["ls-files", "--stage", "-z"], None).await?;
+        // `<mode> <oid> <stage>\t<path>\0`, repeated.
         Ok(out
-            .split('\0')
-            .filter_map(|e| e.strip_prefix("160000 "))
-            .filter_map(|e| e.split_once('\t'))
-            .map(|(_, path)| path.to_string())
+            .split(|b| *b == 0)
+            .filter_map(|e| e.strip_prefix(b"160000 "))
+            .filter_map(|e| e.splitn(2, |b| *b == b'\t').nth(1))
+            .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
             .collect())
     }
 
@@ -1732,12 +1741,10 @@ pub use autobahn_types::repo::normalize_url;
 /// a longer one is refused.
 const GITDIR_FILE_CAP: u64 = 4096;
 
-/// The text of the regular file at `path`, opened with `O_NOFOLLOW` (a
-/// symlink is refused) and without blocking on a FIFO, with the trailing
-/// newlines and carriage returns stripped, as git strips them from a
-/// `.git` file and nothing else. A file over [`GITDIR_FILE_CAP`] bytes, or
-/// one with a newline, carriage return or NUL left in it, is refused.
-fn read_gitdir_file(path: &Path) -> Result<String> {
+/// The bytes of the regular file at `path`, opened with `O_NOFOLLOW` (a
+/// symlink is refused) and without blocking on a FIFO. A file over `cap`
+/// bytes is refused.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -1749,12 +1756,22 @@ fn read_gitdir_file(path: &Path) -> Result<String> {
         bail!("{} is not a regular file", path.display());
     }
     let mut bytes = Vec::new();
-    f.take(GITDIR_FILE_CAP + 1)
+    f.take(cap + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() as u64 > GITDIR_FILE_CAP {
-        bail!("{} is longer than {GITDIR_FILE_CAP} bytes", path.display());
+    if bytes.len() as u64 > cap {
+        bail!("{} is longer than {cap} bytes", path.display());
     }
+    Ok(bytes)
+}
+
+/// The text of the regular file at `path`, read by [`read_capped`], with
+/// the trailing newlines and carriage returns stripped, as git strips them
+/// from a `.git` file and nothing else. A file over [`GITDIR_FILE_CAP`]
+/// bytes, or one with a newline, carriage return or NUL left in it, is
+/// refused.
+fn read_gitdir_file(path: &Path) -> Result<String> {
+    let mut bytes = read_capped(path, GITDIR_FILE_CAP)?;
     while matches!(bytes.last(), Some(b'\n' | b'\r')) {
         bytes.pop();
     }
@@ -1843,7 +1860,8 @@ pub struct JobTreeDirs {
 ///   holding one `gitdir:` line, read as git reads it, that names a
 ///   directory directly in `<common_dir>/worktrees`, and that directory's
 ///   `gitdir` file names this `.git` back, as `git worktree add` leaves
-///   them.
+///   them; what git follows from that directory is checked too
+///   ([`check_registered_dir`]).
 ///
 /// The paths are canonicalized.
 pub fn job_tree_git_dir(
@@ -1930,11 +1948,155 @@ pub fn job_tree_git_dir(
             gd.display()
         );
     }
+    check_registered_dir(&gd, &common)?;
     Ok(JobTreeDirs {
         work_tree: wt,
         git_dir: gd,
         common_dir: Some(common),
     })
+}
+
+/// The most entries [`check_registered_dir`] looks at before it refuses.
+const REGISTERED_DIR_CAP: usize = 100_000;
+
+/// The most of a `reftable/tables.list` [`check_registered_dir`] reads; a
+/// longer one is refused. git keeps the list to a few lines.
+const TABLES_LIST_CAP: u64 = 1 << 20;
+
+/// Fail unless git, given the registered git directory `gd` of a linked
+/// worktree of the repository whose common git directory is `common`,
+/// reaches only `gd` and `common` through it (AB-5865):
+///
+/// - `gd/commondir` is a regular file naming `common`, read as git reads
+///   it. git's files ref backend reads it even with `GIT_COMMON_DIR` set,
+///   so the pinned directories alone do not stop it: a `commondir` naming
+///   another repository has the job's branch read, and the finish commit's
+///   ref written, there.
+/// - Nothing in `gd` is a symlink, a hard link (a regular file with more
+///   than one link) or a FIFO or device. git writes through a symlinked
+///   `index` (its lock follows the link) and appends to a symlinked or
+///   hard-linked reflog (`logs/HEAD`, or `logs` itself). `git worktree add`
+///   makes no hard link, and one symlink, accepted here: `HEAD`, when
+///   `core.preferSymlinkRefs` is set ([`is_branch_link`]). A Unix socket is
+///   accepted too: git's fsmonitor daemon keeps one there.
+/// - `gd/reftable/tables.list`, in a repository with the reftable format,
+///   names only files beside it: git joins each line to that directory.
+///
+/// A name ending in `.lock` is not checked: git creates a lock with
+/// `O_EXCL`, so one already there, of any kind, holds git off and is not
+/// written through; S9 recovery removes a leftover `index.lock` without
+/// following it. `gd/modules`, where a submodule's git directory lives, is
+/// checked itself and not walked: git reaches it only through a
+/// submodule's `.git` file in the work tree, which the worker writes
+/// anyway, and its objects can be many.
+fn check_registered_dir(gd: &Path, common: &Path) -> Result<()> {
+    let cd = gd.join("commondir");
+    let text = read_gitdir_file(&cd)?;
+    if resolve_in(gd, &text).ok().as_deref() != Some(common) {
+        bail!(
+            "{} does not name {}, the repository that registered the worktree",
+            cd.display(),
+            common.display()
+        );
+    }
+    walk_registered_dir(gd, REGISTERED_DIR_CAP, |_| {})?;
+    let list = gd.join("reftable/tables.list");
+    match read_capped(&list, TABLES_LIST_CAP) {
+        Ok(b) if b.contains(&b'/') => {
+            bail!("{} names a table outside its directory", list.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if is_not_found(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `e` is an I/O error that says a file is not there.
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The walk of [`check_registered_dir`]: fail on an entry of `gd` it does
+/// not accept, or on more than `cap` entries. An entry that is gone when it
+/// is read is skipped, since a git command still running there creates and
+/// removes files; `gd` itself must be there. `before` is called with each
+/// path before it is read, for the tests.
+fn walk_registered_dir(gd: &Path, cap: usize, mut before: impl FnMut(&Path)) -> Result<()> {
+    use std::io::ErrorKind::NotFound;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (modules, head) = (gd.join("modules"), gd.join("HEAD"));
+    let mut todo = vec![gd.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = todo.pop() {
+        let ctx = || format!("reading {}", dir.display());
+        before(&dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == NotFound && dir != gd => continue,
+            r => r.with_context(ctx)?,
+        };
+        for e in entries {
+            let p = e.with_context(ctx)?.path();
+            seen += 1;
+            if seen > cap {
+                bail!("{} holds more than {cap} entries", gd.display());
+            }
+            if p.extension().is_some_and(|x| x == "lock") {
+                continue;
+            }
+            before(&p);
+            let m = match std::fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == NotFound => continue,
+                r => r.with_context(|| format!("reading {}", p.display()))?,
+            };
+            let t = m.file_type();
+            if t.is_symlink() {
+                if p != head || !is_branch_link(&p) {
+                    bail!("{} is a symlink", p.display());
+                }
+            } else if t.is_dir() {
+                if p != modules {
+                    todo.push(p);
+                }
+            } else if t.is_socket() {
+                // `fsmonitor--daemon.ipc`. Job-tree git runs with
+                // `core.fsmonitor=false` ([`JOB_TREE_CONFIG`]) and does not
+                // connect to it; `git worktree remove --force` reads no
+                // index, so it asks no fsmonitor either.
+            } else if !t.is_file() {
+                bail!("{} is neither a file nor a directory", p.display());
+            } else if m.nlink() > 1 {
+                bail!("{} is a hard link", p.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the symlink at `p`, a `HEAD`, is one git makes with
+/// `core.preferSymlinkRefs`: its text is the full name of a branch. git
+/// then takes the text as the name and does not follow the link. It does
+/// follow one whose text is not a valid ref name (a `..` in it, for
+/// example), so the text must pass the rules of `git check-ref-format`.
+fn is_branch_link(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(text) = std::fs::read_link(p) else {
+        return false;
+    };
+    let text = text.as_os_str().as_bytes();
+    let Some(name) = text.strip_prefix(b"refs/heads/") else {
+        return false;
+    };
+    let has = |pair: &[u8]| name.windows(2).any(|w| w == pair);
+    !has(b"..")
+        && !has(b"@{")
+        && !name.ends_with(b".")
+        && !name
+            .iter()
+            .any(|b| *b <= b' ' || *b == 0x7f || b"~^:?*[\\".contains(b))
+        && name
+            .split(|b| *b == b'/')
+            .all(|c| !c.is_empty() && !c.starts_with(b".") && !c.ends_with(b".lock"))
 }
 
 /// The job tree at `worktree` of the shared repository at `repo_root`,
@@ -2239,6 +2401,335 @@ mod tests {
         assert_eq!(own.common_dir, None);
         std::fs::write(clone.join(".git/commondir"), common.display().to_string()).unwrap();
         assert!(super::job_tree_git_dir(&clone, None, true).is_err());
+    }
+
+    /// What git follows from a linked worktree's registered git directory
+    /// (AB-5865): each rewrite there, made to a tree that passed the check
+    /// before it, sends git with the checked directories set into the decoy,
+    /// which the test shows first; the check then refuses the tree.
+    #[tokio::test]
+    async fn the_registered_git_dir_reaches_no_other_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, decoy, common) = layout(d.path());
+        let dirs = super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        let gd = dirs.git_dir.clone();
+        let dg = decoy.join(".git");
+        let decoy_tip = sh_git(&decoy, &["rev-parse", "task/a"]);
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let mut accepted = Vec::new();
+        for kind in [
+            "commondir",
+            "index symlink",
+            "logs symlink",
+            "reflog symlink",
+            "reflog hard link",
+        ] {
+            let saved = d.path().join("saved");
+            std::fs::create_dir(&saved).unwrap();
+            for f in ["commondir", "index", "logs"] {
+                std::fs::rename(gd.join(f), saved.join(f)).unwrap();
+            }
+            let copy = |f: &str| {
+                let st = std::process::Command::new("cp")
+                    .arg("-a")
+                    .arg(saved.join(f))
+                    .arg(gd.join(f))
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            };
+            let before = |f: &str| std::fs::read(dg.join(f)).unwrap();
+            let (watch, old) = match kind {
+                "commondir" => {
+                    copy("index");
+                    copy("logs");
+                    std::fs::write(gd.join("commondir"), format!("{}\n", dg.display())).unwrap();
+                    ("", Vec::new())
+                }
+                "index symlink" => {
+                    copy("commondir");
+                    copy("logs");
+                    std::os::unix::fs::symlink(dg.join("index"), gd.join("index")).unwrap();
+                    ("index", before("index"))
+                }
+                "logs symlink" => {
+                    copy("commondir");
+                    copy("index");
+                    std::os::unix::fs::symlink(dg.join("logs"), gd.join("logs")).unwrap();
+                    ("logs/HEAD", before("logs/HEAD"))
+                }
+                _ => {
+                    copy("commondir");
+                    copy("index");
+                    std::fs::create_dir(gd.join("logs")).unwrap();
+                    if kind == "reflog symlink" {
+                        std::os::unix::fs::symlink(dg.join("logs/HEAD"), gd.join("logs/HEAD"))
+                            .unwrap();
+                    } else {
+                        std::fs::hard_link(dg.join("logs/HEAD"), gd.join("logs/HEAD")).unwrap();
+                    }
+                    ("logs/HEAD", before("logs/HEAD"))
+                }
+            };
+            // git with the directories the old check passed reaches the
+            // decoy.
+            let repo = super::Repo::open_checked_job_tree(dirs.clone(), None)
+                .await
+                .unwrap();
+            if kind == "commondir" {
+                let head = repo.git(&["rev-parse", "HEAD"]).await.unwrap();
+                assert_eq!(head, decoy_tip, "{kind}: the branch was read in the decoy");
+            } else {
+                std::fs::write(wt.join(format!("{}.txt", kind.replace(' ', "-"))), "x").unwrap();
+                repo.git(&["add", "-A"]).await.unwrap();
+                let mut args = commit.to_vec();
+                args.extend(["commit", "-qm", "wip"]);
+                repo.git(&args).await.unwrap();
+                assert_ne!(before(watch), old, "{kind}: git did not write the decoy");
+            }
+            if super::job_tree_git_dir(&wt, Some(&common), false).is_ok() {
+                accepted.push(kind);
+            }
+            for f in ["commondir", "index", "logs"] {
+                let p = gd.join(f);
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p).unwrap(),
+                    Ok(_) => std::fs::remove_file(&p).unwrap(),
+                    Err(_) => {}
+                }
+                std::fs::rename(saved.join(f), &p).unwrap();
+            }
+            std::fs::remove_dir(&saved).unwrap();
+            assert_eq!(
+                super::job_tree_git_dir(&wt, Some(&common), false).unwrap(),
+                dirs,
+                "{kind}: undone"
+            );
+        }
+        assert!(accepted.is_empty(), "the check accepted {accepted:?}");
+        // A `commondir` missing, or naming the repository by another path
+        // that resolves to it, as git resolves it.
+        let cd = gd.join("commondir");
+        let original = std::fs::read_to_string(&cd).unwrap();
+        std::fs::remove_file(&cd).unwrap();
+        assert!(super::job_tree_git_dir(&wt, Some(&common), false).is_err());
+        std::fs::write(&cd, format!("{}\n", common.display())).unwrap();
+        super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        std::fs::write(&cd, original).unwrap();
+        // A leftover lock of any kind is not refused: git creates its locks
+        // with `O_EXCL`, and recovery removes `index.lock` itself.
+        std::os::unix::fs::symlink(dg.join("index"), gd.join("index.lock")).unwrap();
+        super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+    }
+
+    /// A linked worktree with a submodule checked out, whose git directory
+    /// git keeps in the registered directory's `modules`, passes the check
+    /// (AB-5865).
+    #[test]
+    fn a_worktree_with_a_submodule_passes_the_check() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, decoy, common) = layout(d.path());
+        sh_git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                decoy.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        let dirs = super::job_tree_git_dir(&wt, Some(&common), false).unwrap();
+        assert!(dirs.git_dir.join("modules/sub/HEAD").is_file());
+        assert!(wt.join("sub/g").is_file());
+    }
+
+    /// The kinds of file the registered directory may hold besides plain
+    /// files and directories (AB-5865): a socket, as git's fsmonitor daemon
+    /// binds there, passes, and a FIFO does not.
+    #[test]
+    fn the_registered_git_dir_may_hold_a_socket_and_no_fifo() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, _decoy, common) = layout(d.path());
+        let check = || super::job_tree_git_dir(&wt, Some(&common), false);
+        let gd = check().unwrap().git_dir;
+        // Bound at a short path, as a socket's path has a length limit.
+        let bound = d.path().join("s");
+        let _socket = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+        std::fs::rename(&bound, gd.join("fsmonitor--daemon.ipc")).unwrap();
+        check().unwrap();
+        let st = std::process::Command::new("mkfifo")
+            .arg(gd.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let e = check().unwrap_err();
+        assert!(format!("{e:#}").contains("neither a file"), "{e:#}");
+    }
+
+    /// A file or a directory that is gone by the time the walk reads it is
+    /// skipped; the registered directory itself is not. More entries than
+    /// the cap are refused (AB-5865).
+    #[test]
+    fn the_walk_skips_what_is_gone_and_stops_at_its_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let (_shared, wt, _decoy, common) = layout(d.path());
+        let gd = super::job_tree_git_dir(&wt, Some(&common), false)
+            .unwrap()
+            .git_dir;
+        let walk = |cap, gone: &std::path::Path| {
+            super::walk_registered_dir(&gd, cap, |p| {
+                // A directory goes only once the walk is about to list it:
+                // the first call for it is before its `lstat`.
+                if p == gone && p.is_file() {
+                    std::fs::remove_file(p).unwrap();
+                } else if p == gone && !p.join("once").exists() {
+                    std::fs::write(p.join("once"), "").unwrap();
+                } else if p == gone {
+                    std::fs::remove_dir_all(p).unwrap();
+                }
+            })
+        };
+        let (file, dir) = (gd.join("MERGE_MSG"), gd.join("cookies"));
+        std::fs::write(&file, "x").unwrap();
+        walk(1000, &file).unwrap();
+        assert!(!file.exists());
+        std::fs::create_dir(&dir).unwrap();
+        walk(1000, &dir).unwrap();
+        assert!(!dir.exists());
+        let e = walk(3, &file).unwrap_err();
+        assert!(format!("{e:#}").contains("more than 3 entries"), "{e:#}");
+        std::fs::remove_dir_all(&gd).unwrap();
+        assert!(walk(1000, &file).is_err());
+    }
+
+    /// `HEAD` as `core.preferSymlinkRefs` makes it, a symlink whose text is
+    /// the branch's name, passes, and job-tree git commits to that branch
+    /// (AB-5865). A link whose text git would follow as a path, or that
+    /// names no branch, is refused, and so is such a link by another name.
+    #[tokio::test]
+    async fn a_symlinked_head_passes_only_as_a_branch_name() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (shared, wt, decoy, common) = layout(d.path());
+        let check = || super::job_tree_git_dir(&wt, Some(&common), false);
+        let gd = check().unwrap().git_dir;
+        let head = gd.join("HEAD");
+        let link = |text: &str| {
+            std::fs::remove_file(&head).unwrap();
+            symlink(text, &head).unwrap();
+        };
+        // As git makes it with `core.preferSymlinkRefs`.
+        link("refs/heads/task/a");
+        let repo = super::Repo::open_checked_job_tree(check().unwrap(), None)
+            .await
+            .unwrap();
+        let old = sh_git(&shared, &["rev-parse", "task/a"]);
+        repo.git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "wip",
+        ])
+        .await
+        .unwrap();
+        let tip = sh_git(&shared, &["rev-parse", "task/a"]);
+        assert_ne!(tip, old);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await.unwrap(), tip);
+        check().unwrap();
+        // git follows this one to the decoy's branch.
+        std::fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        let out = "refs/heads/../../../../../../decoy/.git/refs/heads/task/a";
+        link(out);
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]).await.unwrap(),
+            sh_git(&decoy, &["rev-parse", "task/a"])
+        );
+        let absolute = decoy.join(".git/HEAD");
+        for text in [
+            out,
+            absolute.to_str().unwrap(),
+            "refs/heads/",
+            "refs/heads/../x",
+            "refs/heads//a",
+            "refs/heads/a/",
+            "refs/heads/a/./b",
+            "refs/heads/.a",
+            "refs/heads/a.",
+            "refs/heads/a.lock",
+            "refs/heads/a b",
+            "refs/heads/a\\b",
+            "refs/heads/a@{1}",
+            "refs/tags/a",
+            "ORIG_HEAD",
+        ] {
+            link(text);
+            let e = check().expect_err(text);
+            assert!(format!("{e:#}").contains("symlink"), "{text}: {e:#}");
+        }
+        link("refs/heads/task/a");
+        check().unwrap();
+        symlink("refs/heads/task/a", gd.join("OTHER_HEAD")).unwrap();
+        assert!(check().is_err());
+    }
+
+    /// A linked worktree of a repository with the reftable format passes,
+    /// and is refused when its `tables.list` names a table outside the
+    /// directory, which git would read (AB-5865).
+    #[test]
+    fn a_reftable_worktree_names_only_its_own_tables() {
+        let d = tempfile::tempdir().unwrap();
+        let init = |name: &str, branch: &str| {
+            let dir = d.path().join(name);
+            let out = std::process::Command::new("git")
+                .args(["init", "-q", "--ref-format=reftable", "-b", branch])
+                .arg(&dir)
+                .output()
+                .unwrap();
+            out.status.success().then(|| {
+                sh_git(&dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+                dir
+            })
+        };
+        let Some(shared) = init("shared", "main") else {
+            eprintln!("skipped: this git has no reftable format (git 2.45)");
+            return;
+        };
+        let decoy = init("decoy", "elsewhere").unwrap();
+        let wt = d.path().join("wt");
+        sh_git(
+            &shared,
+            &["worktree", "add", "-q", "-b", "a", wt.to_str().unwrap()],
+        );
+        let common = shared.join(".git").canonicalize().unwrap();
+        let check = || super::job_tree_git_dir(&wt, Some(&common), false);
+        let gd = check().unwrap().git_dir;
+        let list = gd.join("reftable/tables.list");
+        let original = std::fs::read(&list).unwrap();
+        assert!(!original.is_empty());
+        let tables = decoy.join(".git/reftable");
+        let names = std::fs::read_to_string(tables.join("tables.list")).unwrap();
+        let text: String = names
+            .lines()
+            .map(|n| format!("../../../../../decoy/.git/reftable/{n}\n"))
+            .collect();
+        std::fs::write(&list, text).unwrap();
+        assert_eq!(
+            sh_git(&wt, &["symbolic-ref", "HEAD"]),
+            "refs/heads/elsewhere",
+            "git did not read the decoy's tables"
+        );
+        let e = check().unwrap_err();
+        assert!(format!("{e:#}").contains("names a table"), "{e:#}");
+        std::fs::write(&list, original).unwrap();
+        check().unwrap();
     }
 
     /// The four rewrites of a job's tree, made only inside the job

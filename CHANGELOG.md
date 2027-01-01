@@ -23,6 +23,9 @@ package when that version is new.
   that is not proposed or changed since it was read. `inbox.json` gains
   `auth.can_accept` and `items[].updated_at`. The task page links its first
   script, `web/src/task-intake.ts`.
+
+## 0.1.38 - 2027-01-01
+
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
@@ -33,6 +36,16 @@ package when that version is new.
   or under development, 20 per stage with "+N more". The tasks are read in
   one query across the projects, without their body and acceptance text.
   "Pipeline" is in the nav; hidden projects are left out, as on `/`.
+- autobahn-server, skills (au 0.4.35): a `ready_dispatch` in `lead_demand`
+  dates from the latest of the lead handoff doc, the task's last update and
+  the end of its newest attempt group, as `ready_aged` does since AB-4157
+  (AB-4462). Abandoning a group before any slot was claimed does not update
+  the task, so a task named in Next dispatches that such a group left
+  `ready` kept a `since` from before the lead's clean end, and the client
+  filtered it out. `lead-resume/references/unattended.md` says a task a lead
+  left `ready` is demand again once it is updated or an attempt group of it
+  ends. It and `lead-suspend` also say that the client exits a lead that
+  wrote its handoff after its lease expired (AB-4334).
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;
@@ -80,6 +93,19 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 37;
   COMMIT;
   ```
+- autobahn-client: the job-tree check covers what git follows from a linked
+  worktree's registered git directory (AB-5865). `git::job_tree_git_dir`
+  requires its `commondir` to name the shared repository and refuses a
+  symlink, a hard link, a FIFO or a device in it (`.lock` names aside;
+  `modules` is not walked), and a reftable `tables.list` that names a table
+  outside its directory. A `HEAD` symlink that `core.preferSymlinkRefs` made
+  and the socket of git's fsmonitor daemon pass. Every site that runs git in
+  an unsandboxed job's tree gets it. `complete` runs `git worktree remove
+  --force` after its own status in the checked directories, so git runs no
+  second, unpinned status in the tree. A clean tree with a submodule checked
+  out is still kept, also when the submodule's path is not UTF-8, with the
+  warning "... which removing the worktree would remove". gc finds changes in
+  a submodule at such a path too.
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace

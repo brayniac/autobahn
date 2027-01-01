@@ -2006,7 +2006,7 @@ absent without `client`); see the next section.
 |---|---|---|
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
-| `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the latest of that doc version, the task's last update and its newest group's end (AB-4462) |
 | `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and both its last update and its newest group's end, if it has a group, are at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the later of the task's last update and its newest group's end, plus the threshold (AB-4157) |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
@@ -2025,7 +2025,11 @@ Notes on the reasons:
   `get_task` resolves them (renamed and merged keys follow), and one that is
   not this project's, or names no task, is skipped. "Held by no one" stands
   for "with no job": a dispatched job holds the task's lease, and a group's
-  slots run under the group.
+  slots run under the group. `since` counts the newest group's end, as
+  `ready_aged`'s does: abandoning a group before any slot was claimed does
+  not update the task, and a `since` from before a lead's clean end is
+  filtered out by the client, so a named task that group left `ready` would
+  start no lead (AB-4462).
 - `ready_aged` (AB-3694): the rule for work filed outside a lead session.
   `ready_dispatch` reads only the newest lead handoff. On the first day of
   full-auto an attended session filed four ready tasks in the 20 minutes before
@@ -2051,21 +2055,21 @@ Notes on the reasons:
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
-  launch and end do not move it, so a task that a lead was started for and
-  left `ready` is not demand again until it is updated or an attempt group of
-  it ends (a lead that makes a group and abandons it moves `since`). The same holds for a task that aged
-  before the last clean lead's launch when the project opts in only after it:
-  update such a task to have it counted. One that crosses the threshold while
-  a lead runs starts one more lead after that lead's clean end, and only one. A
-  backlog task a lead promotes to `ready` becomes demand one threshold after the
-  promotion, so grooming can start a later lead; the five promotions per
-  session, `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
-  it: a rule for what the suspending lead puts in "Next dispatches" (it cannot
-  see work filed after the suspend, as the fifth task was) and a convention that
-  the attended session edits the handoff (manual; the failure was forgetting
-  it). Reopen if `ready_aged` causes launch churn on a project with a
-  deliberately parked backlog despite the opt-in; parking such work in `backlog`
-  rather than `ready` keeps it out.
+  launch and end do not move it, so a task that a lead was started for and left
+  `ready` is not demand again until it is updated or an attempt group of it ends
+  (a lead that makes a group and abandons it moves `since`). The same holds for
+  a task that aged before the last clean lead's launch when the project opts in
+  only after it: update such a task to have it counted. One that crosses the
+  threshold while a lead runs starts one more lead after that lead's clean end,
+  and only one. A backlog task a lead promotes to `ready` becomes demand one
+  threshold after the promotion, so grooming can start a later lead; the five
+  promotions per session, `min_gap_minutes` and `max_sessions_per_day` bound it.
+  Ruled out with it: a rule for what the suspending lead puts in "Next
+  dispatches" (it cannot see work filed after the suspend, as the fifth task
+  was) and a convention that the attended session edits the handoff (manual; the
+  failure was forgetting it). Reopen if `ready_aged` causes launch churn on a
+  project with a deliberately parked backlog despite the opt-in; parking such
+  work in `backlog` rather than `ready` keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
@@ -3763,9 +3767,11 @@ models.
 - Job worktrees: a worktree under `<state_dir>/jobs/` whose branch is
   `task/<ref>` or `task/<ref>-<suffix>` (dispatch names a job's branch
   `task/<ref>` unless that name is taken) is removed with
-  `git worktree remove` (no `--force`) when `git status` shows no
-  uncommitted or untracked files. Ignored files are not checked and go with
-  the worktree. Otherwise the worktree is kept and a warning names it.
+  `git worktree remove --force` when the client's own `git status`, in the
+  checked directories ("Git outside the sandbox"), shows no uncommitted or
+  untracked files and no submodule is checked out in it. Ignored files are
+  not checked and go with the worktree. Otherwise the worktree is kept and a
+  warning names it.
   `complete_task` refuses a task leased by another holder and `claim_task`
   refuses a done task, so a running job cannot be working on the task. The
   remaining window is a supervisor that has released the task and is still
@@ -4928,14 +4934,21 @@ The worktree path must not be a symlink. `.git` must be either a sandboxed
 job's own clone (a directory with no `commondir`, accepted only when the job's
 spec has a sandbox) or a linked worktree of the shared repository whose
 `gitdir:` line, read as git reads it, names a directory in
-`<common>/worktrees` that names it back. git then runs with `GIT_DIR`,
-`GIT_WORK_TREE` and `GIT_COMMON_DIR` set to the checked directories
-(`Repo::open_checked_job_tree`), so it does not read `.git` or `core.worktree`
-again, and, for a sandboxed job, every local command (the open's own
-`core.sshCommand` read too) runs under the job's sandbox. The supervisor's
-sites go through `git::open_job_tree_of`, which takes the shared repository's
-common directory from `repo_root` in the spec: the finish commit, the
-side-branch commit, the attempt diff, and the progress watcher's and
+`<common>/worktrees` that names it back. That registered directory's
+`commondir` must name the shared repository, and the directory must hold no
+symlink, hard link, FIFO or device. The exceptions: a `HEAD` symlink whose
+text is a branch's full name, as `core.preferSymlinkRefs` makes it, passes;
+so does a Unix socket, as git's fsmonitor daemon binds one there, and
+job-tree git does not connect to it; names ending in `.lock` are not
+checked; and `modules` is not walked. With the reftable format, its
+`reftable/tables.list` must name only files beside it (AB-5865). git then
+runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` set to the checked
+directories (`Repo::open_checked_job_tree`), so it does not read `.git` or
+`core.worktree` again, and, for a sandboxed job, every local command (the
+open's own `core.sshCommand` read too) runs under the job's sandbox. The
+supervisor's sites go through `git::open_job_tree_of`, which takes the shared
+repository's common directory from `repo_root` in the spec: the finish commit,
+the side-branch commit, the attempt diff, and the progress watcher's and
 recovery's `HEAD` reads (AB-4850). gc (`gc::open_worktree`), `complete`
 (`registered_job_tree`) and branch cleanup (`git::detach_job_head`) make the
 same check through their own entry points. S9 removes `index.lock` from the

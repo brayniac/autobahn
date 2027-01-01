@@ -340,4 +340,6 @@ session.
 
 Unattended, nobody reads this but the session log; say it in two lines,
 then end your turn. The agent cannot run `/exit` itself; the client exits
-the CLI (`/exit`) once it sees the lease released and the session idle.
+the CLI (`/exit`) once it sees the lease released and the session idle. It
+does the same when the lease expired, no session has held it since, and the
+doc was written after the expiry.
