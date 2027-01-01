@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
+  job through one helper, `wait_job`, with one limit of 600 s instead of
+  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
+  job's end took over 60 s at a load of about 100, almost all of it in
+  starting each sandboxed git command with a ruleset of one rule per
+  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
