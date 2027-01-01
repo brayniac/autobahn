@@ -111,8 +111,16 @@ were spent across 10 or more projects in 20 minutes. Two defects:
   reason names the subscription's limit and the banner, not the MCP tools;
   `Deaths.count` stays 0 over `MAX_DEATHS + 1` such kills and no owner
   question is raised); `the_usage_limit_banner_is_read_from_the_pane`.
-- `cargo test --locked --workspace`: see the handoff of the branch for the
-  run's result.
+- `.autobahn/pre-handoff` at 92f93bc7: `pre-handoff: ok`.
+- `cargo test --locked --workspace --no-fail-fast` at 92f93bc7, on a host
+  at a load average of about 100 on 8 cores: every test passed but two
+  wall-clock checks in code this change does not touch, which failed
+  again when run alone under the same load:
+  `sandbox_run.rs` `exit_status_and_signals_pass_through` (exit 143, not
+  9: SIGTERM landed before the shell's trap, 500 ms after the spawn) and
+  researcher `write.rs`
+  `a_serve_that_never_answers_fails_the_write_after_retry_for` (took 2.6 s
+  against a 2.3 s bound). autobahn-client's unit tests: 745 passed.
 
 ## Left to do
 
