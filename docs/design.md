@@ -16867,6 +16867,42 @@ a copy of a live database rather than the live file.
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+| `search_papers` | Full-text search of the researcher's arXiv corpus (titles and abstracts): ranked hits with id, title, abstract snippet, categories, submission time and arxiv.org link. `k` 1 to 25 (default 10), `category`, `since`. See "Paper corpus tools". |
+| `get_paper` | A paper's extracted text from the researcher, mirrored and extracted on first demand, in parts of at most 50,000 characters (`max_chars`, default 20,000) from `offset`, with `next_offset` for the next part. See "Paper corpus tools". |
+
+### Paper corpus tools
+
+`search_papers` and `get_paper` (`crates/autobahn-server/src/papers.rs`)
+proxy `researcher serve`'s `GET /api/v1/papers/search` and
+`GET /api/v1/papers/<id>/text` (`crates/researcher/src/api.rs`,
+`search.rs`, `fulltext.rs`), so a lead or worker can consult the arXiv
+corpus mid-task while the corpus stays on the researcher's host. The
+researcher is the one `serve --researcher-url` names for the `/research`
+pages. The tools use the MCP token like every other tool (and are refused to
+role and answer tokens by the same gate). The researcher's API has no token;
+if it gains one, it belongs beside `--researcher-url` in the server's config.
+
+- Limits. `k` is at most 25, not the researcher's 100. Text comes in parts of
+  at most 50,000 characters (default 20,000), counted in Unicode scalar
+  values over the whole text, which is each page after a `[page N/M]` line.
+  `next_offset` is present until the last part. The server fetches the whole
+  text from the researcher on each call and cuts the part itself; the
+  researcher's route has no range.
+- What is left out. A hit's `score`, the `fts_query`, a text's `source`,
+  `bytes` and `extractor`. A link is rebuilt from the validated id.
+- Errors. A tool error starts with a code. The researcher's codes pass
+  through by name (`not_found`, `not_in_bucket`, `extraction_failed`,
+  `too_large`, `bucket_error`, `busy`, `no_mirror`, `no_extractor`,
+  `read_only`, `text_missing`) with text written by the server, because the
+  researcher's messages can name paths on its host; those messages go to the
+  server log only. The exception is a `400`: its message is passed on after
+  `bad_request: `, cut to 300 characters, because it describes the caller's
+  arguments. The server adds `not_configured` (no `--researcher-url`),
+  `researcher_unavailable` (no connection), `researcher_timeout` (20 s for a
+  search, 150 s for a text, which covers a first fetch and the researcher's
+  60 s pdftotext limit, or a researcher `504`), `researcher_outdated` (a 404
+  that is not an error of the route, from a researcher before 0.9.11),
+  `researcher_error` and `bad_request`.
 
 ### Result shapes
 

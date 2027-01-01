@@ -7,24 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: on a logged-in macOS profile, automatic leads no
-  longer stop with "subscription <name>'s weekly usage could not be read:
-  the token in the credentials file <profile>/.credentials.json expired"
-  when the profile also holds a stale `.credentials.json` (AB-5862). The
-  budget read used the file whenever it existed and looked at the keychain
-  only when it did not, so an expired file hid the keychain item the CLI
-  keeps its login in, and `leads` and the Stop hook launched no unattended
-  lead on that subscription. Affected: 0.1.37, and earlier builds with the
-  keychain read of AB-3693 (one such client reported 0.1.36). On macOS the
-  read now takes the file and the profile's keychain item, uses the one
-  whose access token has not expired (the later expiry when both are
-  live), and when neither is live names both in the error. That error no
-  longer says an interactive session refreshes the file when a keychain
-  item exists: it says the CLI keeps its login in the item and a file it
-  no longer writes can be removed. Linux reads the file alone, as before.
-  `leads check`'s credentials line still reads only the file, and on
-  macOS now says the keychain is not read by it; the budget line names
-  the source the token came from.
+- autobahn-server: two MCP tools read the researcher's arXiv corpus
+  mid-task (AB-5856). `search_papers` searches titles and abstracts and
+  returns ranked hits with id, title, abstract snippet, categories,
+  submission time and arxiv.org link (`k` up to 25, `category`, `since`).
+  `get_paper` returns a paper's text in parts of at most 50,000
+  characters, with `next_offset` for the next part; the researcher fetches
+  and extracts the PDF the first time. Both use the researcher of
+  `--researcher-url`, which needs researcher 0.9.11 with `--mirror` for
+  full text. A failure is a tool error that starts with a code naming the
+  cause, such as `not_in_bucket`, `extraction_failed`, `busy`,
+  `researcher_unavailable` or `not_configured`.
 - researcher: `serve` searches titles and abstracts and returns a paper's
   full text (AB-5854). `GET /api/v1/papers/search?q=...` ranks the
   matches in a new FTS5 index, `papers_fts`, by bm25 and returns each
@@ -75,6 +68,24 @@ package when that version is new.
   place of the report, and no `heatmaps`. `/p/{KEY}/usage.json` is
   unchanged. A repeated `?project=` answers 400. The task page's usage
   section links the project's spend to `/usage?project=KEY` alone.
+- autobahn-client: on a logged-in macOS profile, automatic leads no
+  longer stop with "subscription <name>'s weekly usage could not be read:
+  the token in the credentials file <profile>/.credentials.json expired"
+  when the profile also holds a stale `.credentials.json` (AB-5862). The
+  budget read used the file whenever it existed and looked at the keychain
+  only when it did not, so an expired file hid the keychain item the CLI
+  keeps its login in, and `leads` and the Stop hook launched no unattended
+  lead on that subscription. Affected: 0.1.37, and earlier builds with the
+  keychain read of AB-3693 (one such client reported 0.1.36). On macOS the
+  read now takes the file and the profile's keychain item, uses the one
+  whose access token has not expired (the later expiry when both are
+  live), and when neither is live names both in the error. That error no
+  longer says an interactive session refreshes the file when a keychain
+  item exists: it says the CLI keeps its login in the item and a file it
+  no longer writes can be removed. Linux reads the file alone, as before.
+  `leads check`'s credentials line still reads only the file, and on
+  macOS now says the keychain is not read by it; the budget line names
+  the source the token came from.
 - autobahn-server: every recorded event has a one-line summary in words
   (`event_summary`; `docs/web-ui-redesign.md` rule L6, AB-4425): "claimed
   for 120 min, from ready", "released to review", "question #q1 asked (2
