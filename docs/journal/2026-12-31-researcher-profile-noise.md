@@ -14,7 +14,7 @@ committed on 2026-12-31 (2fef907 in the private profiles repository), and the
 service is to pull it before the daily run of 2027-01-01. On pairs already
 answered it flags 77 of 181 not-relevant papers (138 before) and 85 of 125
 relevant ones (121 before). The `autobahn` profile is unchanged. The duplicates
-are AB-5395.
+are AB-5484 (AB-5395 was closed as its duplicate).
 
 ## Problem
 
@@ -161,4 +161,5 @@ Cheaper stop-gap: map only one of the two profiles to `AB` in the post plan.
 
 ## Left to do
 
-- One task for a paper that two profiles flag: AB-5395.
+- One task for a paper that two profiles flag: AB-5484 (AB-5395 was closed
+  as its duplicate); see `2026-12-31-researcher-cross-profile-link.md`.
