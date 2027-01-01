@@ -57,6 +57,8 @@ recorded for a commit that was not pushed.
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `search_knowledge` | autobahn | search docs, each task's latest handoff, review findings and synced `docs/journal` entries |
 | `read_doc` | autobahn | read a project doc, such as the `research/<ref>-<slug>` doc a task cites |
+| `search_papers` | autobahn | search the researcher's arXiv corpus by title and abstract |
+| `get_paper` | autobahn | a paper's full text, in parts |
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
@@ -151,6 +153,8 @@ from the title. Before designing anything:
 2. `search_knowledge` with the paper's mechanism terms (the technique, the
    data structure, the measurement), not the task title, to find sibling
    research docs and journal entries on the same idea.
+3. `search_papers` with the same terms for sibling papers, and `get_paper`
+   for the cited paper's full text when the doc's summary is not enough.
 
 You may disagree with the doc: its numbers may not transfer, or a sibling
 doc or journal entry may rule the idea out. Then say in the handoff's
