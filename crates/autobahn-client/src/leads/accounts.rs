@@ -237,12 +237,17 @@ vendor = "othercli"
 automatic_share = 1
 
 [workers.claude]
+agent = "claude-code"
+model = "m"
 command = ["claude"]
 billing = "subscription"
 subscription = "team-max"
 
 [workers.local]
+agent = "pi"
+model = "m"
 command = ["pi"]
+billing = "local"
 
 [leads]
 enabled = true

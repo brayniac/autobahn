@@ -353,11 +353,11 @@ impl Budget {
         name: &str,
         sub: &SubscriptionConfig,
         now_ms: i64,
-        fetch: bool,
+        may_fetch: bool,
     ) -> Standing {
         let share = sub.automatic_share();
         if share >= 1.0 {
-            return self.whole_share(name, sub, now_ms, fetch).await;
+            return self.whole_share(name, sub, now_ms, may_fetch).await;
         }
         if share <= 0.0 {
             return Standing::Over {
@@ -382,7 +382,7 @@ impl Budget {
                 ),
             };
         }
-        let r = match self.reading(name, sub, now_ms, fetch).await {
+        let r = match self.reading(name, sub, now_ms, may_fetch).await {
             Ok(r) => r,
             Err(e) => {
                 return Standing::Unknown {
@@ -464,12 +464,12 @@ impl Budget {
         name: &str,
         sub: &SubscriptionConfig,
         now_ms: i64,
-        fetch: bool,
+        may_fetch: bool,
     ) -> Standing {
         if sub.vendor() != crate::config::DEFAULT_VENDOR {
             return Standing::Ungated;
         }
-        let r = match self.current_reading(name, sub, now_ms, fetch).await {
+        let r = match self.current_reading(name, sub, now_ms, may_fetch).await {
             Ok(r) => r,
             Err(e) => {
                 return Standing::Unlimited {
@@ -506,9 +506,9 @@ impl Budget {
         name: &str,
         sub: &SubscriptionConfig,
         now_ms: i64,
-        fetch: bool,
+        may_fetch: bool,
     ) -> Result<Reading> {
-        let r = self.reading(name, sub, now_ms, fetch).await?;
+        let r = self.reading(name, sub, now_ms, may_fetch).await?;
         // The same words as a fractional share's.
         allowance(sub, r.resets_at_ms, now_ms).map_err(anyhow::Error::msg)?;
         Ok(r)
@@ -540,15 +540,15 @@ impl Budget {
     /// A reading for `name`: the cache while it is fresh and its window has
     /// not reset, else a fetch. When a fetch fails, the last reading of the
     /// current window still serves: until its reset, or for [`UNDATED_TTL`]
-    /// when it names none. Without `fetch`, the last reading of the current
-    /// window serves however old, and with none it is an error: nothing is
-    /// read.
+    /// when it names none. Without `may_fetch`, the last reading of the
+    /// current window serves however old, and with none it is an error:
+    /// nothing is read.
     async fn reading(
         &self,
         name: &str,
         sub: &SubscriptionConfig,
         now_ms: i64,
-        fetch: bool,
+        may_fetch: bool,
     ) -> Result<Reading> {
         let current = |c: &Cached| match c.reading.resets_at_ms {
             Some(t) => now_ms < t,
@@ -557,13 +557,13 @@ impl Budget {
         {
             let cache = self.0.cache.lock().unwrap();
             if let Some(c) = cache.get(name)
-                && (!fetch || now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64)
+                && (!may_fetch || now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64)
                 && current(c)
             {
                 return Ok(c.reading.clone());
             }
         }
-        if !fetch {
+        if !may_fetch {
             bail!("no current reading of subscription {name} is cached");
         }
         let fetched = match &self.0.fake {
