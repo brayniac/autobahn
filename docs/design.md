@@ -3582,6 +3582,17 @@ it.
   The `task_updated` event carries `declined: true`. The task keeps its
   marker, so reopening it takes `accept_task` and a held actor cannot
   reopen it.
+- A held actor with no role may record a review with `review_attempt`, and so
+  may an actor with `can_accept` false, but such a review does not reach the
+  next worker as the task's verdict (AB-5332). The `review` on a task's current
+  handoff, which the dispatch prompt quotes, and the `verdict` of a
+  `search_knowledge` hit count only reviews whose recording actor is trusted
+  and has `can_accept` on (`TRUSTED_REVIEW`, `service/training.rs`), the rule
+  for the merge hook in "Integrator". Other reviews are passed over, so they do
+  not hide an older one that counts. The settings are read as they are at the
+  read, not as they were when the review was recorded. A role decides them like
+  the rest: a `lead`'s reviews count, and no other role may record one.
+  `list_attempts` returns every review.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
   listed, nor is a research flag (AB-545, "Research flags").
@@ -3629,6 +3640,29 @@ as given when no single row matches it (AB-1393).
   256 bytes.
 - `claim_task` returns the task's newest handoff alongside the task, and
   `get_task` includes it as `latest_handoff`.
+- That handoff carries `review`, the newest review of the attempt it belongs
+  to (AB-5332), counting only reviews recorded by an actor that is trusted and
+  has `can_accept` on ("Intake gate"). It has the findings and the claims the
+  review found unsupported, at most 20 of each, each text cut at 2,000
+  characters, with the number left out; `list_attempts` has all of them.
+- The handoff belongs to the attempt tied to it by the rule
+  `index_review_in_tx` documents (`service/docs.rs`). Otherwise
+  `handoff_review` (`service/training.rs`) walks back through the task's
+  non-group handoffs, and `own` is false. It goes past a handoff tied to no
+  attempt, such as a lead's send-back handoff, and past an attempt with no such
+  review that failed or parked its task on experiments. It ends with no
+  `review` at any other attempt without one, at a job's handoff whose attempt
+  is not recorded yet, and at a selection of none in a group with no base
+  handoff; a selection of none with a base handoff counts as that handoff.
+- When that review is a reject, the dispatch prompt says so before the handoff
+  and lists the findings and the unsupported claims, in at most 16 KiB
+  (`render_rejected`, `dispatch.rs`). It says that the code in the worktree is
+  the attempt's only when the handoff names the attempt's commit (either id may
+  be abbreviated). For a handoff on another commit it says that the worktree
+  may contain that attempt's code or none of it, that the findings may already
+  be fixed, and how to check; for an attempt that recorded no commit it says
+  only that. A server before AB-5332 sends no `review`, and the prompt is as
+  before.
 
 Handoffs live in the server, not in the repository, so they are covered by
 the customer's access control even when the code is in a public repository.
@@ -17711,7 +17745,11 @@ reviews so a task title does not make unrelated findings match), `heading` and
   `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
   (omitted in JSON for handoff and review hits); handoff and review hits carry
   `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
-  and journal hits). Journal hits carry `path` (in the project's repository),
+  and journal hits), and `verdict` (`accept` or `reject`) when a trusted actor
+  that can accept has reviewed the attempt ("Intake gate", AB-5332): the newest
+  such review's, on a review hit and on an attempt's own handoff. A handoff
+  written later by someone else, such as a lead on merged work, has no
+  `verdict`. Journal hits carry `path` (in the project's repository),
   `commit` and, if the entry has one, `status`. When `section_text` is cut, the match can lie past the cut so only
   `snippet` shows it; a piece of a section split at 4,000 characters is not
   marked as cut unless that piece itself exceeds 1,500 characters.
@@ -17940,8 +17978,12 @@ proxy `researcher serve`'s `GET /api/v1/papers/search` and
 corpus mid-task while the corpus stays on the researcher's host. The
 researcher is the one `serve --researcher-url` names for the `/research`
 pages. The tools use the MCP token like every other tool (and are refused to
-role and answer tokens by the same gate). The researcher's API has no token;
-if it gains one, it belongs beside `--researcher-url` in the server's config.
+role and answer tokens by the same gate). A researcher started with `serve
+--token-file` (researcher 0.9.12) answers `401 unauthorized` on every
+`/api/v1` route but health without its bearer token; the server sends the
+token in `--researcher-token-file` (env `AUTOBAHN_RESEARCHER_TOKEN_FILE`,
+mode 0600, beside `--researcher-url`) with every request, for the tools and
+the `/research` pages (AB-6235).
 
 - Limits. `k` is at most 25, not the researcher's 100. Text comes in parts of
   at most 50,000 characters (default 20,000), counted in Unicode scalar
@@ -17959,6 +18001,8 @@ if it gains one, it belongs beside `--researcher-url` in the server's config.
   server log only. The exception is a `400`: its message is passed on after
   `bad_request: `, cut to 300 characters, because it describes the caller's
   arguments. The server adds `not_configured` (no `--researcher-url`),
+  `researcher_unauthorized` (a researcher `401`: the token is unset or does
+  not match; neither token nor the researcher's message is in the text),
   `researcher_unavailable` (no connection), `researcher_timeout` (20 s for a
   search, 150 s for a text, which covers a first fetch and the researcher's
   60 s pdftotext limit, or a researcher `504`), `researcher_outdated` (a 404

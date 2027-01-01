@@ -1211,6 +1211,9 @@ pub struct PaperTextWire {
 pub struct ResearchClient {
     base: String,
     http: reqwest::Client,
+    /// Sent as `Authorization: Bearer <token>` with every request when set.
+    /// Never logged, and no error carries it.
+    token: Option<String>,
     overview_timeout: Duration,
     short_timeout: Duration,
     max_body_bytes: usize,
@@ -1232,12 +1235,29 @@ impl ResearchClient {
         Ok(Self {
             base: validated.base,
             http,
+            token: None,
             overview_timeout: OVERVIEW_TIMEOUT,
             short_timeout: SHORT_TIMEOUT,
             max_body_bytes: MAX_BODY_BYTES,
             paper_search_timeout: PAPER_SEARCH_TIMEOUT,
             paper_text_timeout: PAPER_TEXT_TIMEOUT,
         })
+    }
+
+    /// Send `token` as a bearer token with every request, for a researcher
+    /// started with `serve --token-file`.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    /// A GET of `url`, with the bearer token when one is set.
+    fn request(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(url);
+        match &self.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
     }
 
     /// Override the paper corpus timeouts (for tests).
@@ -1370,7 +1390,7 @@ impl ResearchClient {
         query: &[(&'static str, String)],
         timeout: Duration,
     ) -> Result<T, CorpusError> {
-        let req = self.http.get(url).timeout(timeout).query(query);
+        let req = self.request(url).timeout(timeout).query(query);
         let resp = req
             .send()
             .await
@@ -1415,7 +1435,7 @@ impl ResearchClient {
         query: &[(&'static str, String)],
         timeout: Duration,
     ) -> Result<T, ResearchError> {
-        let req = self.http.get(url).timeout(timeout).query(query);
+        let req = self.request(url).timeout(timeout).query(query);
         let resp = req.send().await.map_err(|e| map_transport_error(url, e))?;
         let status = resp.status();
         if status == StatusCode::OK {
@@ -1543,6 +1563,13 @@ async fn map_error_response(
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "Research service is temporarily unavailable.".into());
             ResearchError::ServiceUnavailable(msg)
+        }
+        401 => {
+            tracing::warn!(
+                url,
+                "researcher serve refused this server's token; check --researcher-token-file"
+            );
+            ResearchError::BadGateway("Research service refused this server's credentials.".into())
         }
         504 => ResearchError::GatewayTimeout(
             "Research service timed out; try a narrower filter or date range.".into(),
