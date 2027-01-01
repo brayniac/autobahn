@@ -13,6 +13,9 @@ package when that version is new.
   job's end took over 60 s at a load of about 100, almost all of it in
   starting each sandboxed git command with a ruleset of one rule per
   `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+
+## 0.1.38 - 2027-01-01
+
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
@@ -23,6 +26,16 @@ package when that version is new.
   or under development, 20 per stage with "+N more". The tasks are read in
   one query across the projects, without their body and acceptance text.
   "Pipeline" is in the nav; hidden projects are left out, as on `/`.
+- autobahn-server, skills (au 0.4.35): a `ready_dispatch` in `lead_demand`
+  dates from the latest of the lead handoff doc, the task's last update and
+  the end of its newest attempt group, as `ready_aged` does since AB-4157
+  (AB-4462). Abandoning a group before any slot was claimed does not update
+  the task, so a task named in Next dispatches that such a group left
+  `ready` kept a `since` from before the lead's clean end, and the client
+  filtered it out. `lead-resume/references/unattended.md` says a task a lead
+  left `ready` is demand again once it is updated or an attempt group of it
+  ends. It and `lead-suspend` also say that the client exits a lead that
+  wrote its handoff after its lease expired (AB-4334).
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;

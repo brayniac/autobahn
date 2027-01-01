@@ -356,7 +356,8 @@ Then do one of these with each:
 
 The suspend handoff lists each `ready_aged` task under "Ready-aged" with
 what this session did with it and why. A task a lead was started for and
-left `ready` is not demand again until it is updated.
+left `ready` is not demand again until it is updated or an attempt group
+of it ends.
 
 ## When to stop
 
@@ -389,7 +390,10 @@ suspend doc: it accepts a release that named its `handoff_path`;
 otherwise it looks for a `handoffs/lead-*` doc version written during the
 session. It waits until the session sits idle at its prompt, and exits
 the CLI (`/exit`) for you;
-it kills a session still running `suspend_grace_minutes` later. A session
+it kills a session still running `suspend_grace_minutes` later. It exits
+in the same way a session whose lease expired, when no session has held the
+lease since and the suspend doc was written after the expiry (AB-4334), so
+write the doc also when a renewal is refused. A session
 that never suspends is wound down when it sits idle at its prompt for
 `idle_minutes`: the client types "Suspend now with the lead-suspend skill."
 Do that when you see it — also after you already released the lease: it
