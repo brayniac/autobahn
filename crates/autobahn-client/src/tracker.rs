@@ -138,6 +138,13 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
         .is_some_and(|t| t.0.contains(": not found: "))
 }
 
+/// Whether the server answered that the call conflicts with the state of
+/// what it names, such as an ask on a closed task.
+pub fn is_conflict(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ToolError>()
+        .is_some_and(|t| t.0.contains(": conflict: "))
+}
+
 /// How long a call that gets no response is retried, and how far apart.
 /// The wait before try `n + 1` is `first_delay * 2^(n-1)`, capped at
 /// `max_delay`, with jitter: a random point in its upper half. Tries stop

@@ -37,6 +37,20 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 40;
   COMMIT;
   ```
+- autobahn-client: a queued job whose token the server refuses (401) says
+  so (AB-4852). Its lease check on leaving the queue adds one warning,
+  "the server refused the token for the queue's lease check (HTTP 401)",
+  however many checks are refused. Since the job keeps the token it was
+  dispatched with, the warning says where the token is corrected and to
+  cancel the job and dispatch the task again once its lease has ended. The
+  job still waits; the warning goes when the server answers again or the
+  job ends. A kept release whose lease check gets a 401 says that the
+  token was refused, not that the server did not respond. A worker with
+  both `token` and `token_env` is told to correct `token`, the one it
+  uses. Advice that names a variable adds that the installed service needs
+  `service install` again with the same options, in a shell that has every
+  token, since it reads its variables from the env file that writes. No
+  message holds a token.
 - autobahn-client: a spent subscription with `automatic_share = 1` no
   longer churns lead launches (AB-4996). The budget reads the usage at a
   share of 1 too, and pauses automatic work once the account's weekly
@@ -71,6 +85,27 @@ package when that version is new.
   `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
   job claimed from `backlog` goes to `ready` after the break and after a
   failed worker; only a job that never started returns it to `backlog`.
+- autobahn-server: the two values the stage of a task at a past time needs
+  are recorded (AB-4043; `docs/pipeline.md` section 3.2). Every
+  `task_released` event has `blocked_on`, the value the release left:
+  `external` for a parked experiment task, else null. Migration 0039 adds
+  `group_jobs.ended_at`, set when a slot first leaves `planned` or
+  `claimed` for `ended`, `canceled` or `replaced` (a release, a handoff or
+  an attempt of its job, or `add_group_jobs` with `replaces`), and kept
+  when an ended or canceled slot is replaced or its group is reopened. The
+  migration fills it for the slots already ended, canceled or replaced:
+  the creation time of the slot job's attempt, else the group's
+  `updated_at` or the slot's `claimed_at`, whichever is later. `get_task`
+  and `catch_up` return the new key in the event's data; no tool returns
+  `ended_at`. To go back, stop the service, then run on the database as
+  root with sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE group_jobs DROP COLUMN ended_at;
+  DELETE FROM _sqlx_migrations WHERE version = 39;
+  COMMIT;
+  ```
 - autobahn-server: Accept and Decline of a proposed task from the web UI
   (AB-5906), on each proposed task of `/inbox` and on the task's own page,
   for a signed-in person whose actor has `can_accept` and is not held.
@@ -91,6 +126,12 @@ package when that version is new.
   and their pages show no controls. `inbox.json` gains `auth.can_accept`,
   `items[].updated_at` and `items[].research_flag`. The task page links its
   first script, `web/src/task-intake.ts`.
+- autobahn-client: the credentials task's action (AB-4449). When someone
+  closed the task by hand and the login still fails, the client opens
+  another the next round. Before, its ask was refused every round and the
+  inbox showed nothing. When the login passes and withdrawing the action
+  gets no answer, the task stays open until a later round withdraws it; a
+  withdrawal the server refuses still lets the task close.
 - autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
   job through one helper, `wait_job`, with one limit of 600 s instead of
   30 to 300 s per test; it returns as soon as the job ends. A sandboxed

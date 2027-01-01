@@ -7471,7 +7471,19 @@ incremented under the file's `flock`), records it as `queue_ticket`, writes
    = failed` and `error = "the lease was lost while queued: <the failed
    condition, the refusal or the holder>"`, releasing nothing. If
    `get_task` or `log_progress` gets no response, it closes the slot and
-   waits for the next round. Otherwise it writes `phase = starting` and
+   waits for the next round. A 401 for its token is handled the same way,
+   but the job gets one warning, "the server refused the token for the
+   queue's lease check (HTTP 401); this job keeps the token it was
+   dispatched with, so correcting it does not help this job: <where the
+   token is corrected>, then cancel this job and dispatch the task again
+   once its lease has ended; the job stays queued and starts by itself only
+   if the server accepts its token again", however many rounds are
+   refused. The supervisor acts with the token of its start payload and
+   never reads it again, and the server does not accept a revoked token
+   again, so a corrected token reaches only a new dispatch. The warning
+   goes at the next round whose two calls the server answers, and when the
+   job ends, however it ends (AB-4852).
+   Otherwise it writes `phase = starting` and
    `slot = n` and continues to `git worktree add`. Without a slot, it
    waits for the next round.
 4. Checks for `cancel` (subsection 3).
@@ -9062,8 +9074,14 @@ push to the task branch and again before each `release_task`:
    `state.json` (AB-4042). Where the token is corrected names the worker and
    `token`, or the variable that `token_env` names and a restart of the
    client, or for a role job `[roles.<role>].token_env`; it never holds a
-   token. Recovery's first call, `whoami`, words a 401 the same way ("the
-   server refused the token for whoami (HTTP 401); ..."). Every recovery
+   token. For a variable it adds that the installed service needs
+   `service install` again, with the same options and in a shell that has
+   every token, since the service reads its variables from the env file
+   that writes and each run rewrites all of it. A worker with both `token`
+   and `token_env` acts with `token`, and dispatch drops both from the
+   spec, so the advice names `token` (AB-4852). Recovery's first call, `whoami`, words a 401 the
+   same way ("the server refused the token for whoami (HTTP 401); ...").
+   Every recovery
    clears `token_refused` when it starts, and an owner that exits here
    sets it or clears it. Its exit frees `supervisor.lock`, so
    the next finder (`job_status`, `wait_job` or the client's startup scan)
@@ -15493,6 +15511,9 @@ Where the implementation adds to or settles the design text below:
   `abandoned_by` (the actor whose `abandon_group` a pending abandon came
   from, recorded on `group_abandoned` when the lease clears) and
   `updated_at`. `group_jobs.request` names the request that added a slot.
+  `group_jobs.ended_at` (migration 0039, AB-4043) is when a slot first
+  moved to `ended`, `canceled` or `replaced`, null while it is planned or
+  claimed.
   A partial unique index keeps one `open` or `abandoning` group per task,
   and another keeps a job id in at most one slot.
 - A group id is `g` followed by a job id's form (`autobahn_types::is_group_id`;
@@ -15924,7 +15945,7 @@ fills is recorded in its claim event's data, not in an event of its own.
 - `group_jobs`: one row per planned job: `group_id`, `slot` (0, 1, ...),
   `worker`, `job_id` (null until claimed), `claimed_at`, `replaces_job_id`,
   `start_failures`, `state` (`planned`, `claimed`, `ended`, `canceled`,
-  `replaced`).
+  `replaced`), `ended_at`.
 - `group_selections`: `id`, `group_id`, `actor_id`, `agent`, `model`,
   `chosen_attempt_id` (nullable), `ranking` (JSON), `reason`,
   `handoff_id` (the selection handoff), `created_at`.

@@ -1660,7 +1660,7 @@ impl Service {
             Some(actor),
             scope(&task),
             "task_released",
-            json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder } }),
+            json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder }, "blocked_on": task.blocked_on }),
         )
         .await?;
         memories::source_task_closed(&mut tx, actor, &before.state, &task, self.clock.now())

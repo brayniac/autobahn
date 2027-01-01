@@ -1450,3 +1450,80 @@ async fn open_questions_lists_an_owner_question_with_leads_enabled() {
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].task, r);
 }
+
+/// The `blocked_on` of each `task_released` event of `r`, oldest first.
+async fn released_blocked_on(w: &W, r: &str) -> Vec<serde_json::Value> {
+    w.svc
+        .get_task(&w.alice, r)
+        .await
+        .unwrap()
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_released")
+        .map(|e| {
+            e.data
+                .get("blocked_on")
+                .cloned()
+                .expect("task_released carries blocked_on")
+        })
+        .collect()
+}
+
+/// `task_released` records the `blocked_on` the release leaves (AB-4043;
+/// docs/pipeline.md section 3.2), so the stage at a past time need not
+/// replay the release rule: `external` for a parked experiment, null for a
+/// release to blocked that does not park, and null when it leaves blocked.
+#[tokio::test]
+async fn task_released_records_blocked_on() {
+    let w = world().await;
+    let r = task(&w, "exp").await;
+    w.svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                labels: Some(vec!["experiment".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let parks = NewHandoff {
+        body: "## Done\n\nautobahn-park: systemslab 0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\n".into(),
+        code: None,
+        agent: None,
+    };
+    let release = |state: TaskState, h: Option<NewHandoff>| {
+        let w = &w;
+        let r = r.clone();
+        async move {
+            w.svc
+                .claim_task(&w.alice, &r, Default::default(), None)
+                .await
+                .unwrap();
+            w.svc
+                .release_task(&w.alice, &r, Some(state), None, h.as_ref(), false)
+                .await
+                .unwrap();
+        }
+    };
+    // Parked on an experiment: external.
+    release(TaskState::Blocked, Some(parks.clone())).await;
+    // Resumed and released to review: cleared.
+    release(TaskState::Review, None).await;
+    // Released to blocked without park lines: unset.
+    release(TaskState::Blocked, Some(handoff("## Done\nwaiting"))).await;
+    assert_eq!(
+        released_blocked_on(&w, &r).await,
+        [
+            serde_json::json!("external"),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ]
+    );
+    // The event agrees with the column the release left.
+    assert_eq!(
+        w.svc.get_task(&w.alice, &r).await.unwrap().task.blocked_on,
+        None
+    );
+}
