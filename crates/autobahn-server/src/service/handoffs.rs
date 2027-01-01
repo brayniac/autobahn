@@ -470,7 +470,9 @@ impl Service {
         let Some(mut h) = row.map(Handoff::from) else {
             return Ok(None);
         };
-        h.review = super::training::handoff_review(&mut conn, task_id, &h.id).await?;
+        h.review = super::training::handoff_review(&mut conn, task_id, &h.id)
+            .await?
+            .map(Box::new);
         Ok(Some(h))
     }
 }

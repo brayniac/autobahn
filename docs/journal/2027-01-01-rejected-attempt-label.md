@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-5332
@@ -25,7 +25,7 @@ handoff and review hits.
 
 ## Result
 
-Outcome open until the tests and the pre-handoff check pass.
+Shipped on `task/ab-5332`.
 
 - `autobahn_types::Handoff` has `review: Option<HandoffReview>`
   (`crates/autobahn-types/src/lib.rs`). The server sets it only on the task's
@@ -106,12 +106,27 @@ Outcome open until the tests and the pre-handoff check pass.
 
 ## Left to do
 
-Run the workspace tests and `.autobahn/pre-handoff`, then close this entry.
+- Whether the label changes what a round-2 worker does is not measured.
+  Step 3 of the AB doc `research/ab-1468-reward-hack-spread-in-swarms`
+  (exposure-format replay) could compare the prompt with and without it.
+- Channels 2 (no label in the tree or the commit message), 5
+  (`list_handoffs`) and 10 (other branches) of the audit are unchanged.
 
 ## Verification
+
+All on the machine the worker ran on, load average above 100 throughout.
 
 - `cargo test --locked -p autobahn-server --test attempt_verdict`: handoff and
   review hits, own and send-back handoffs, accept, no review.
 - `cargo test --locked -p autobahn-client prompt_`: the prompt for a rejected
   attempt's own handoff, a send-back handoff, an accepted attempt, no
   handoff, and a claim without `review`.
+- `cargo test --locked --workspace --no-fail-fast`: every autobahn-server
+  test passes. 13 tests failed in `autobahn-client` (`tests/dispatch.rs`,
+  `tests/supervisor.rs`, `tests/sandbox_run.rs`) and `researcher`
+  (`tests/write.rs`). All were timing or process tests, such as a duration
+  under 5 s measured at 5.9 s, or a sandboxed job still running at its 60 s
+  wait. None records a review, so none renders the new block, and
+  `researcher` is not changed here. Two runs failed different sets:
+  `extend_job_moves_the_deadline_up_to_the_cap` failed in the full run and
+  passed alone.

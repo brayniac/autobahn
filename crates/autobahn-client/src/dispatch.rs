@@ -5804,7 +5804,7 @@ pub fn prompt_template_version_of(name: &str) -> String {
             branch: None,
             commit: c.to_string(),
         }),
-        review: Some(r),
+        review: Some(Box::new(r)),
         ..handoff.clone()
     };
     let attempt_commit = pad("attempt_commit");
@@ -6355,7 +6355,7 @@ mod tests {
             role: None,
             drops_role: false,
             created_at: String::new(),
-            review,
+            review: review.map(Box::new),
         }
     }
 

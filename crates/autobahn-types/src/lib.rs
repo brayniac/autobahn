@@ -161,8 +161,9 @@ pub struct Handoff {
     /// Set only on the task's current handoff as `claim_task` and `get_task`
     /// return it, and only when that attempt has a review. None from a
     /// server before AB-5332, which the dispatch prompt treats as no review.
+    /// Boxed, so a handoff without one stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<HandoffReview>,
+    pub review: Option<Box<HandoffReview>>,
 }
 
 /// The newest review of the attempt a handoff belongs to (AB-5332).
