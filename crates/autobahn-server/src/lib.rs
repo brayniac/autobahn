@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod model;
 pub mod notify;
 pub mod oidc;
+pub mod papers;
 pub mod search_eval;
 pub mod service;
 pub mod signin;
