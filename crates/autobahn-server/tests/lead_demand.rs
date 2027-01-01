@@ -630,6 +630,17 @@ async fn ready_dispatch_dates_from_the_end_of_an_abandoned_group() {
         of(&demand(&w).await, "ready_dispatch"),
         [(t.clone(), T0 + 30 * MIN)]
     );
+    // Of several groups, the newest end counts.
+    create_group(&w, &t, 2).await;
+    w.clock.advance(MIN);
+    w.svc
+        .abandon_group(&w.lead, &gid(2), "wrong base again")
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&demand(&w).await, "ready_dispatch"),
+        [(t.clone(), T0 + 31 * MIN)]
+    );
     // A newer doc version dates it instead.
     w.clock.advance(MIN);
     write_doc(
@@ -640,7 +651,7 @@ async fn ready_dispatch_dates_from_the_end_of_an_abandoned_group() {
     .await;
     assert_eq!(
         of(&demand(&w).await, "ready_dispatch"),
-        [(t, T0 + 31 * MIN)]
+        [(t, T0 + 32 * MIN)]
     );
 }
 

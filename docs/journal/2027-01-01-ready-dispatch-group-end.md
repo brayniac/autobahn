@@ -56,10 +56,13 @@ found this by reading.
   released, not under Unreleased (`CHANGELOG.md`), and the task asked for the
   edit only if it was still unreleased. The new Unreleased entry states the
   rule for both kinds.
-- `stuck.rs`'s `demand_since` still dates a `ready_dispatch` from the task's
-  `updated_at` alone, which is not later than the new `since`; it only makes
-  `demand_unserved` count from an earlier time for such a task. Left as it
-  is, outside this task's scope; see "Left to do".
+- `demand_since` (`crates/autobahn-server/src/service/stuck.rs`) still dates
+  a `ready_dispatch` from the task's `updated_at`. Nothing is filed earlier
+  for it: the scan also waits until `lead_demand`'s own `oldest_since`, which
+  counts the group's end, is past the threshold. Kept, so that abandoning a
+  group does not push again for demand the owner was already told of. This is
+  from reading the code, not from a test. Reopen if such a task waits
+  unnoticed.
 
 ## Ruled out
 
@@ -70,9 +73,7 @@ found this by reading.
 
 ## Left to do
 
-- Decide whether `demand_unserved`
-  (`crates/autobahn-server/src/service/stuck.rs`, `demand_since`) should
-  count from the group's end too.
+Nothing.
 
 ## How it was verified
 
