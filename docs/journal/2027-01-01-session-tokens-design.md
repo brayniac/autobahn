@@ -35,10 +35,26 @@ Outcome open: the design is in `docs/design.md`, "Session tokens
   sessions get theirs over a Unix socket of the service, keyed by the
   agent process; the HTTP entry uses `headersHelper`, whose behaviour is
   taken from Claude Code's MCP page (re-run on each connection and after a
-  401 or 403, 10 s limit); AB-5981 checks what the page leaves open.
-- The socket refuses a peer whose nearest non-shell ancestor is not an
-  agent program (an orphaned MCP server, `mcp-header` in a terminal) and a
-  peer under a job's owner or worker process.
+  401 or 403, 10 s limit); AB-5981 checks what the page leaves open. If the
+  helper cannot be used, the fallback is a wrapper that starts `claude`
+  with a session token in a variable for a `${VAR}` header: the page lists
+  the names that read as empty and expands any other.
+- For a session, job or worker token the socket refuses a peer whose
+  nearest non-shell ancestor is not an agent program (an orphaned MCP
+  server, `mcp-header` in a terminal) and a peer under a job's supervisor,
+  recovery or worker process. A role token also goes to a job's live
+  supervisor or recovery, which is detached and has no agent ancestor
+  (`crates/autobahn-client/src/supervisor.rs`, module comment). `status`
+  returns no token and answers any peer of the user.
+- A repeated socket request renews the stored token before returning it, or
+  mints a new one if it was revoked, so a session's single retry after a
+  401 does not get the refused token again. The service's first pass after
+  a start renews every stored token, so a rotation waits about a minute.
+- A session token is a row with `session_id` set, not a new `kind`, whose
+  CHECK allows only `'answer'`
+  (`crates/autobahn-server/migrations/0029_owner_questions.sql`). Renew and
+  revoke name the token's id, so the service never renews a token it did
+  not mint.
 - Every use of a worker or role token (dispatch, attempt groups, the
   finder's recovery, kept releases, pending attempts, re-mints) takes it
   from the service; a client without one leaves the job to the service.
@@ -49,7 +65,8 @@ Outcome open: the design is in `docs/design.md`, "Session tokens
   `AUTOBAHN_TOKEN` from `.claude.json` comes first in the token order.
 - Rollback of the server needs the SQL the CHANGELOG gives for earlier
   migrations: an older server refuses to start on an unknown migration
-  (`crates/autobahn-server/src/service/mod.rs:175`).
+  (`crates/autobahn-server/src/service/mod.rs:175`). The SQL deletes the
+  session tokens, which the older server would accept as full ones.
 - A compromised token has its own steps: rotation steps 1 to 3, then
   `token-revoke --with-children` at once.
 - Session tokens cannot mint, renew or revoke tokens.
@@ -73,21 +90,23 @@ sessions hold none, and it would let a printed token be kept alive;
 reopen if process liveness is unavailable on a platform); children dying
 with the parent by default (reopen if compromise becomes the common
 reason to revoke); a local HTTP proxy (it needs a static secret again;
-reopen if `headersHelper` cannot be used); a wrapper passing the token
-in a variable for a `${VAR}` header (Claude Code reads credential-like
-variables as empty in remote headers); proxying the
-server's tools through the stdio client (renames every tool); a fixed
-lifetime without renewal; self-renewal; `actor-role` on the existing
-worker actor (breaks every machine's dispatch at once). Signal-and-restart
+reopen if neither `headersHelper` nor the wrapper can be used); proxying
+the server's tools through the stdio client (renames every tool); a fixed
+lifetime without renewal; self-renewal; renewing by session id (it could
+renew a token someone else minted for the session); `kind = 'session'`
+(needs a rebuild of `tokens`; reopen if it is rebuilt for another reason);
+`actor-role` on the existing worker actor (breaks every machine's dispatch
+at once). Signal-and-restart
 is compared in the design and not built: it leaves the long-lived token
 in every session.
 
 ## Left to do
 
-- Review of round 3, then the owner's answers to the design's five
-  questions, asked by the lead with `ask_owner`.
+- A check of the second review's corrections, then the owner's answers to
+  the design's five questions, asked by the lead with `ask_owner`.
 - Tasks AB-5981 (probe `headersHelper`), AB-5982 (server), AB-5983
   (socket), AB-5984 (automatic leads), AB-5985 (dispatch), AB-5986
   (`connect-agent`, docs) and AB-5987 (other agents), filed in `backlog`
-  with `needs-owner`. Order: AB-5981 and AB-5982, then AB-5983 (after
-  AB-5989), then AB-5985, then AB-5984 and AB-5986.
+  with `needs-owner`. AB-5981 may run before the design is accepted, if the
+  owner chooses that (question 1, recommended). Order: AB-5981 and AB-5982,
+  then AB-5983 (after AB-5989), then AB-5985, then AB-5984 and AB-5986.
