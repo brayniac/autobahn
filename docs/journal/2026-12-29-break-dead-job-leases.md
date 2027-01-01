@@ -43,9 +43,9 @@ declared failure protects nothing, so a new dispatch takes it over at once.
 - Server: task reads carry `in_progress_from` while the task is
   `in_progress` (`crates/autobahn-server/src/model.rs`, `TASK_SELECT`).
   Corrected 2027-01-01 (AB-4160): only the full task row carries it
-  (`get_task`, the REST API, and `search_tasks` and `project_brief` with
-  `detail: "full"`); `TaskBrief` and `TaskAck`
-  (`crates/autobahn-server/src/brief.rs`) do not.
+  (`get_task`, `claim_task`, `log_progress`, `release_task`, the REST API,
+  and `search_tasks` and `project_brief` with `detail: "full"`);
+  `TaskBrief` and `TaskAck` (`crates/autobahn-server/src/brief.rs`) do not.
 - Server: `lease_broken` closes a lease interval in `task_spans`
   (`crates/autobahn-server/src/service/accounting.rs`) and is reported by
   `catch_up` (`CATCH_UP_KINDS`, `service/attention.rs`).

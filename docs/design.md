@@ -1874,18 +1874,19 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-The full task row carries `in_progress_from` while the task is
-`in_progress`: the state its claim took it from. `get_task` and the REST API
-return that row, as do `search_tasks` and `project_brief` with
-`detail: "full"`; their default brief shape (`TaskBrief`) and a write's
-`TaskAck` leave it out. The client's `dispatch` passes `over_failed_job` when
-`get_task` shows the lease's session id is a job id and `list_attempts` shows
-that job's newest attempt failed, and then keeps `in_progress_from` (not
-`in_progress`) as the state the new job gives the task back to. A job whose
-worker started and did not succeed sends a task claimed from `review` to
-`review` and any other to `ready`, as the break did; only a job that never
-started returns a task claimed from `backlog` to `backlog`. Any other lease
-still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is `in_progress`:
+the state its claim took it from. `get_task` and the REST API return that row,
+as do `search_tasks` and `project_brief` with `detail: "full"`; their default
+brief shape (`TaskBrief`) and the `TaskAck` that `create_task`, `update_task`,
+`accept_task` and `complete_task` return leave it out. `claim_task`,
+`log_progress` and `release_task` return the full row. The client's `dispatch`
+passes `over_failed_job` when `get_task` shows the lease's session id is a job
+id and `list_attempts` shows that job's newest attempt failed, and then keeps
+`in_progress_from` (not `in_progress`) as the state the new job gives the task
+back to. A job whose worker started and did not succeed sends a task dispatched
+from `review` or `blocked` back to that state and any other to `ready`, as the
+break did; only a job that never started returns a task claimed from `backlog`
+to `backlog`. Any other lease still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
