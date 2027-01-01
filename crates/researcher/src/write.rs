@@ -353,6 +353,19 @@ pub struct FeedbackRecordArgs {
     pub answered_at: String,
 }
 
+/// Arguments of `feedback.revise`: a revised answer read from a task whose
+/// answer is recorded. It replaces that row's source, answer, reason and
+/// time. Its result is `changed`: 0 if the task has no row read from it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedbackReviseArgs {
+    pub task_ref: String,
+    pub source: String,
+    pub answer: String,
+    pub reason: Option<String>,
+    /// RFC 3339.
+    pub answered_at: String,
+}
+
 /// One row of `digested.record`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigestedRow {
@@ -612,6 +625,7 @@ enum Op {
     PostedLink(PostedLinkArgs),
     PostedRaise(PostedRaiseArgs),
     FeedbackRecord(FeedbackRecordArgs),
+    FeedbackRevise(FeedbackReviseArgs),
     DigestedRecord(DigestedRecordArgs),
     UpsertRecords(Vec<RecordRow>, DateTime<Utc>),
     UpsertPapers(Vec<PaperRow>, DateTime<Utc>),
@@ -759,6 +773,16 @@ impl Op {
                 time(&a.answered_at)?;
                 Ok(Op::FeedbackRecord(a))
             }
+            "feedback.revise" => {
+                let a: FeedbackReviseArgs = args_of(op, args)?;
+                named("task_ref", &a.task_ref)?;
+                named("source", &a.source)?;
+                if !matches!(a.answer.as_str(), "relevant" | "not-relevant") {
+                    return Err((Kind::Invalid, format!("{:?} is not a revision", a.answer)));
+                }
+                time(&a.answered_at)?;
+                Ok(Op::FeedbackRevise(a))
+            }
             "digested.record" => {
                 let a: DigestedRecordArgs = args_of(op, args)?;
                 if a.rows.len() > MAX_DIGEST_ROWS {
@@ -897,6 +921,7 @@ impl Op {
             Op::PostedLink(_) => "posted.link",
             Op::PostedRaise(_) => "posted.raise",
             Op::FeedbackRecord(_) => "feedback.record",
+            Op::FeedbackRevise(_) => "feedback.revise",
             Op::DigestedRecord(_) => "digested.record",
             Op::UpsertRecords(..) => "papers.upsert_records",
             Op::UpsertPapers(..) => "papers.upsert",
@@ -956,6 +981,7 @@ impl Op {
                 Inserted::Conflict(e) => return Err(Conflict(e).into()),
                 done => done.result(),
             },
+            Op::FeedbackRevise(a) => json!({ "changed": crate::post::feedback_revise(conn, a)? }),
             Op::DigestedRecord(a) => {
                 crate::digest::insert_rows(conn, &a.rows, &a.digest)?;
                 json!({ "written": a.rows.len() })
