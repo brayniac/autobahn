@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-5865
@@ -133,7 +133,27 @@ Tests of the layouts that must still pass:
 worktree and a sandboxed own clone), and
 `a_clean_job_worktree_with_a_submodule_is_kept` in `tests/complete.rs`.
 
-Outcome open: the test run results are not recorded yet.
+Runs, under a machine load of about 100 to 190:
+
+- `cargo test --locked -p autobahn-client --lib -- git::tests`: 9 passed.
+  With the `check_registered_dir` call commented out, the new test failed
+  with "the check accepted ["commondir", "index symlink", "logs symlink",
+  "reflog symlink", "reflog hard link"]", after each case had reached the
+  second repository.
+- `cargo test --locked -p autobahn-client --test complete`: 29 passed.
+  With `--force` dropped from `remove_clean_worktree`, the fsmonitor test
+  failed ("complete started the fsmonitor"). With the check call also
+  commented out, the `commondir` test failed ("complete started the other
+  repository's fsmonitor").
+
+- `cargo test --locked -p autobahn-client --no-fail-fast`: lib 704
+  passed, `complete` 29 passed. 15 tests in `dispatch.rs`,
+  `supervisor.rs` and `sandbox_run.rs` failed on job waits and timers
+  (for example, a job still `Running` at a 60 s wait, or a duration over
+  its 5 s bound). None of them opens a linked job tree, and a re-run one
+  at a time failed a different set. The three sandboxed-clone gc tests
+  among them passed with the wait raised to 300 s (a local edit, not
+  committed), taking about 90 s each.
 
 ## Left to do
 
