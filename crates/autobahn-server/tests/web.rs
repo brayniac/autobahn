@@ -320,10 +320,11 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 8] = [
+const PAGES: [&str; 9] = [
     "/",
     "/inbox",
     "/inbox/token",
+    "/leads",
     "/activity",
     "/p/WEB",
     "/p/WEB/about",
@@ -5956,11 +5957,11 @@ async fn inbox_lists_failed_notifications() {
 const LEAD_T0: i64 = 1_798_156_800_000;
 const LEAD_MIN: i64 = 60_000;
 
-/// A manual-clock world for the inbox's Leads section, at `LEAD_T0 + 40
-/// min`: WEB has two tasks in review and no lease (it needs a lead), OPS a
-/// live lease and one review, DOCS a lease that expired 10 minutes ago and
-/// that the sweep has not cleared, QUIET a lease released cleanly, IDLE
-/// nothing, and SECRET (hidden) a review task.
+/// A manual-clock world for the lead rows, at `LEAD_T0 + 40 min`: WEB has two
+/// tasks in review and no lease (it needs a lead), OPS a live lease and one
+/// review, DOCS a lease that expired 10 minutes ago and that the sweep has not
+/// cleared, QUIET a lease released cleanly, IDLE nothing, and SECRET (hidden) a
+/// review task.
 async fn lead_world() -> World {
     use autobahn_server::service::leads::{NewLeadClaim, NewLeadRelease};
     let clock = Clock::manual(LEAD_T0);
@@ -6277,6 +6278,153 @@ async fn project_page_shows_its_own_lead_status() {
     let data = page_data("/p/WEB", &page(&w, "/p/WEB").await);
     assert_eq!(data["lead"]["status"], "needed");
     assert_eq!(data["lead"]["demand_text"], "2 reviews");
+}
+
+// ---- /leads (docs/web-ui-redesign.md section 4.4) -------------------------
+
+#[tokio::test]
+async fn leads_page_groups_projects_by_state_and_lists_clients() {
+    use autobahn_server::service::clients::{LeadSettingsUpdate, NewClientRegistration};
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    w.svc
+        .update_project(
+            &alice,
+            "WEB",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&LeadSettingsUpdate {
+                requires: Some(vec!["os:macos".into()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let reg = |display: &str, tags: &[&str], projects: &[&str]| NewClientRegistration {
+        display: display.into(),
+        version: "0.1.36".into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        facts: serde_json::json!({"cores": 24}).as_object().cloned(),
+        lead_projects: projects.iter().map(|p| p.to_string()).collect(),
+    };
+    w.svc
+        .register_client(
+            &alice,
+            "c2",
+            &reg("linux-box", &["os:linux"], &["WEB", "OPS"]),
+        )
+        .await
+        .unwrap();
+    // Only the hidden project: it is left out with its project.
+    w.svc
+        .register_client(&alice, "c3", &reg("secret-box", &[], &["SECRET"]))
+        .await
+        .unwrap();
+    // c2 goes stale (unseen for 6 minutes); c1 is alive.
+    w.svc.clock().advance(6 * LEAD_MIN);
+    w.svc
+        .register_client(&alice, "c1", &reg("mac-studio", &["os:macos"], &["WEB"]))
+        .await
+        .unwrap();
+
+    let body = page(&w, "/leads").await;
+    assert_no_hidden("/leads", &body);
+    assert!(!body.contains("secret-box"), "{body}");
+    let data = page_data("/leads", &body);
+    let (status, json) = get_with(&w.base, "/leads.json", Some("autobahn.internal")).await;
+    assert_eq!(status, 200, "{json}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json, data, "/leads.json is the page's data");
+
+    // The inbox's order (needed, held, expired, off, quiet).
+    let order: Vec<&str> = data["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["project"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["WEB", "OPS", "DOCS", "IDLE", "QUIET"], "{data}");
+    let ops = &data["leads"][1];
+    assert_eq!(ops["status"], "held");
+    assert_eq!(ops["lease"]["expires_in"], "in 14 min");
+    assert_eq!(data["leads"][0]["oldest_age"], "46 min ago");
+
+    assert_eq!(data["alive_minutes"], 5);
+    assert_eq!(data["retention_days"], 30);
+    let clients = data["clients"].as_array().unwrap();
+    let names: Vec<&str> = clients
+        .iter()
+        .map(|c| c["display"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["linux-box", "mac-studio"], "{data}");
+    let linux = &clients[0];
+    assert_eq!(linux["alive"], false);
+    assert_eq!(linux["last_seen_age"], "6 min ago");
+    assert_eq!(linux["facts"], serde_json::json!(["cores: 24"]));
+    assert_eq!(
+        linux["projects"],
+        serde_json::json!([
+            {"project": "OPS", "href": "/p/OPS", "missing": []},
+            {"project": "WEB", "href": "/p/WEB", "missing": ["os:macos"]},
+        ])
+    );
+    let mac = &clients[1];
+    assert_eq!(mac["alive"], true);
+    assert_eq!(
+        mac["projects"],
+        serde_json::json!([{"project": "WEB", "href": "/p/WEB", "missing": []}])
+    );
+
+    // The inbox keeps its leads field, the same rows.
+    let inbox = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(inbox["leads"], data["leads"]);
+}
+
+#[tokio::test]
+async fn inbox_items_carry_the_age_of_the_proposed_task() {
+    let w = lead_world().await;
+    // A held actor's task is proposed.
+    let (finder, _) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    task(
+        &w.svc,
+        &finder,
+        NewTask {
+            project: "WEB".into(),
+            title: "a proposal".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc.clock().advance(120 * LEAD_MIN);
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["items"].as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(data["items"][0]["title"], "a proposal");
+    assert_eq!(data["items"][0]["created_age"], "2 h ago");
+}
+
+#[tokio::test]
+async fn leads_json_is_refused_for_a_disallowed_host() {
+    let w = lead_world().await;
+    for path in ["/leads", "/leads.json"] {
+        let (status, body) = get_with(&w.base, path, Some("evil.example")).await;
+        assert_eq!(status, 403, "{path}: {body}");
+    }
 }
 
 // ---- Clients and lead alerts (AB-2531) ------------------------------------
