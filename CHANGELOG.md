@@ -34,7 +34,7 @@ package when that version is new.
   `reject`) from the same reviews. A prompt with no rejected attempt is
   unchanged, and so is one built from a server that does not send `review`;
   the prompt template version changes.
-- skills (au 0.4.36), docs: wording left from the AB-3995 and AB-3694
+- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
   reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
   docs/design.md name every outcome of a ready-aged task's triage that
   `lead-resume/references/unattended.md` names, in its order: released,

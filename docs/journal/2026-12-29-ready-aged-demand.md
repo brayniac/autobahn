@@ -71,7 +71,7 @@ stays on the may-not list.
   (its "leave it `ready`" item in `references/unattended.md`, from
   ebeccf0b), and since AB-5490 (fb50d53e) a fifth, named first: release a
   release task, only as "Releasing" allows. lead-suspend's "Ready-aged"
-  template names all five from au 0.4.36.
+  template names all five from au 0.4.37.
 
 Tests (`crates/autobahn-server/tests/lead_demand.rs`):
 `ready_aged_counts_a_ready_task_past_the_threshold` (44 min no, 45 yes,
