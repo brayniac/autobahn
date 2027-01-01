@@ -1972,18 +1972,20 @@ async fn leads_data(svc: &Service, ui: &Ui) -> Result<app::LeadsData, Error> {
                 .filter(|r| !c.tags.contains(r))
                 .cloned()
                 .collect();
-            let row = clients.entry(c.id.clone()).or_insert_with(|| app::LeadsClient {
-                facts: client_facts(&c.facts),
-                last_seen: ts::fmt(c.last_seen),
-                last_seen_age: rel_age(now, c.last_seen),
-                id: c.id.clone(),
-                display: c.display.clone(),
-                owner: c.owner.clone(),
-                version: c.version.clone(),
-                tags: c.tags.clone(),
-                projects: Vec::new(),
-                alive: c.alive,
-            });
+            let row = clients
+                .entry(c.id.clone())
+                .or_insert_with(|| app::LeadsClient {
+                    facts: client_facts(&c.facts),
+                    last_seen: ts::fmt(c.last_seen),
+                    last_seen_age: rel_age(now, c.last_seen),
+                    id: c.id.clone(),
+                    display: c.display.clone(),
+                    owner: c.owner.clone(),
+                    version: c.version.clone(),
+                    tags: c.tags.clone(),
+                    projects: Vec::new(),
+                    alive: c.alive,
+                });
             row.projects.push(app::LeadsClientProject {
                 href: format!("/p/{}", p.key),
                 project: p.key.clone(),

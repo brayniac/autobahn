@@ -6311,7 +6311,11 @@ async fn leads_page_groups_projects_by_state_and_lists_clients() {
         lead_projects: projects.iter().map(|p| p.to_string()).collect(),
     };
     w.svc
-        .register_client(&alice, "c2", &reg("linux-box", &["os:linux"], &["WEB", "OPS"]))
+        .register_client(
+            &alice,
+            "c2",
+            &reg("linux-box", &["os:linux"], &["WEB", "OPS"]),
+        )
         .await
         .unwrap();
     // Only the hidden project: it is left out with its project.
