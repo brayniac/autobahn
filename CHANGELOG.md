@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: `/activity` reads as a feed (AB-4430;
+  `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
+  its age and its one-line summary, with the JSON in a closed `<details>`;
+  events group under `Today`, `Yesterday` and the date (UTC). The window is
+  offered as links, `6 h · 24 h · 3 d · 7 d · 30 d`, the current one bold.
+  `?project=KEY` narrows the feed on the server, as on `/usage`: a project
+  select, `project: KEY ✕` to clear it, and a note for an unknown or hidden
+  key, which lists no event. The recent memory activations (last 14 days)
+  are listed after the events, under `?project=KEY` only that project's;
+  they stay on `/` until the overview is slimmed. `/activity.json` gains
+  `window_links`, `project_filter`, `project_note`, `project_clear_href`,
+  `project_keys`, `memory_activations` and, per item, `at_age` and `day`.
+  `/p/KEY` lists its last 5 events (was 20) as summaries with ages, the
+  JSON in a `<details>`, and links `/activity?project=KEY`; its data gains
+  `events[].at_age` and `activity_href`.
 - Skills (au 0.4.32): reviewers check where a test's expected values
   come from (AB-4298; AB doc `research/ab-3711-fault-enforcing-tests`).
   `delegate` section 2 step 3 and `references/review-t1.md` step 2: trace
