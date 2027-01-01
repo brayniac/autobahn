@@ -128,7 +128,8 @@ const DATA: ProjectData = {
   ],
   events: [
     {
-      at: "2026-12-10 10:00",
+      at: "2026-12-10T10:00:00Z",
+      at_age: "2 h ago",
       actor: "pi",
       kind: "task_created",
       task: "WEB-1",
@@ -137,7 +138,8 @@ const DATA: ProjectData = {
       data: "{}",
     },
     {
-      at: "2026-12-10 10:01",
+      at: "2026-12-10T10:01:00Z",
+      at_age: "2 h ago",
       actor: "server",
       kind: "doc_written",
       task: null,
@@ -146,6 +148,7 @@ const DATA: ProjectData = {
       data: "",
     },
   ],
+  activity_href: "/activity?project=WEB",
   docs: [{ path: "notes/a b.md", title: "Notes", version: 2, updated_by: "x" }],
   lead: {
     project: "WEB",
@@ -471,6 +474,31 @@ describe("Project page", () => {
         "WEB-1",
       ),
     ).toBeTruthy();
+  });
+
+  it("shows recent events as summaries with the JSON in a details", () => {
+    const { container } = render(Project, { data: DATA });
+    const section = [...container.querySelectorAll("section")].find(
+      (s) => s.querySelector("h2")?.textContent === "Recent activity",
+    ) as HTMLElement;
+    const rows = [...section.querySelectorAll("tbody tr")];
+    expect(rows).toHaveLength(2);
+    const time = rows[0].querySelector("time")!;
+    expect(time.textContent).toBe("2 h ago");
+    expect(time.getAttribute("datetime")).toBe("2026-12-10T10:00:00Z");
+    expect(rows[0].querySelector(".summary")?.textContent).toBe(
+      "created in ready",
+    );
+    // The JSON is reachable only inside a details; an event with none
+    // has no details.
+    expect(rows[0].querySelector("details code.data")?.textContent).toBe("{}");
+    expect(section.querySelectorAll("code.data")).toHaveLength(1);
+    expect(rows[1].querySelector("details")).toBeNull();
+    expect(
+      within(section)
+        .getByRole("link", { name: "All activity for WEB" })
+        .getAttribute("href"),
+    ).toBe("/activity?project=WEB");
   });
 
   it("cuts the usage section to one line linking to /usage", () => {

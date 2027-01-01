@@ -973,11 +973,12 @@ done (no theme picker) and, unless you turned them on, browser tools off
 credentials file is there and has not expired: if it has, no lead launches
 and a task asks you to sign in again (`claude auth login`), and it closes
 once the login is valid; 48 hours before the expiry (`[leads]
-credentials_warn_hours`) a task warns you once. It launches the CLI with
-`DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
-update the lead CLI yourself (`claude update`). It checks that the login
-has the MCP servers `autobahn` and `autobahn-client` (at user scope, for
-the repo, or in its `.mcp.json`) and the skills plugin
+credentials_warn_hours`) a task warns you once. On macOS such a file is only
+reported as not checked, since the login may be in the keychain. It launches
+the CLI with `DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an
+update prompt: update the lead CLI yourself (`claude update`). It checks that
+the login has the MCP servers `autobahn` and `autobahn-client` (at user
+scope, for the repo, or in its `.mcp.json`) and the skills plugin
 (`autobahn-skills@autobahn`) enabled, reading their names only; without
 them a lead could not claim its lease, so none launches and a notice
 names the file and what is missing. `leads check` shows each
@@ -1021,7 +1022,7 @@ automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never d
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
 # credentials = "~/.claude/.credentials.json"   # the default
-# keychain_service = "..."     # macOS: the keychain item, when no file exists
+# keychain_service = "..."     # macOS: the keychain item the login is in
 
 [workers.claude]
 subscription = "anthropic"     # billing = "subscription" workers only
@@ -1040,9 +1041,11 @@ window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
 proceeds. While the usage cannot be read (or the reading is stale) the
 service launches no lead either, and a `dispatch` warns and proceeds. On
-macOS, with no credentials file, the token is read from the keychain item
-Claude Code keeps its login in; `leads check` names the file or item each
-subscription's usage was read with. An open burn window and an unreadable
+macOS the token is read from the keychain item Claude Code keeps its login
+in as well as from the profile's credentials file, and the one with a live
+token is used (the later expiry when both are live), so a stale file beside
+a live keychain login stops nothing; `leads check` names the file or item
+each subscription's usage was read with. An open burn window and an unreadable
 or stale budget raise notices of their own; a budget notice that names its
 window's reset expires there.
 
@@ -1141,18 +1144,19 @@ as Host). Limit access with the listen address or a firewall.
 | Page | Shows |
 |---|---|
 | `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); a "Recent memory activations" table (last 14 days, omitting descriptions for `user`-scoped activations) when any `owner` or `user` memory became active; heatmaps of events, completed tasks and spend per day across the listed projects |
-| `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, recent activity and docs |
+| `/p/KEY` | The project's pipeline: what waits on you (open questions, also on closed tasks) and what is blocked, then its open tasks by stage, inbox to merge, with a stage's whole list under `?stage=`; the board by state under `?view=board`, or with `?state=` or `?proposed=` (an Inbox column of open proposed tasks first, all of them under `?proposed=true`); workstreams, a one-line usage summary for the period (`?days=N`) that links to `/usage?project=KEY`, the last 5 events as summaries with a link to `/activity?project=KEY`, and docs |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Open owner questions and to-dos to answer; "Problems" (lead alerts and failed notifications) when there are any; proposed tasks, newest first, research flags left out; open research flags as a count per project |
 | `/leads` | Each project's lead, grouped by state (needs a lead, held, expired, off, quiet), with holder, expiry and demand; the registered clients with their projects, tags, last seen and state |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events, events of proposed tasks left out; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
+| `/activity?hours=N&project=KEY` | The catch-up feed for the last N hours (default 24, at most 720; 6 h, 24 h, 3 d, 7 d and 30 d linked), the newest 1000 events, events of proposed tasks left out, grouped under Today, Yesterday and the date, each as an age and a one-line summary with its JSON in a closed box; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so. `?project=KEY` narrows the feed to one project and names the filter with a link that clears it; an unknown or hidden key gives a note and no events. After the feed, the recent memory activations (last 14 days), under `?project=KEY` only that project's |
 | `/usage?days=N&project=KEY` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks; the three heatmaps; the model scorecard; how the figures are counted, in one closed "How these numbers are counted" box. `?project=KEY` narrows every figure to one project, names the filter with a link that clears it, and keeps it in the period links; an unknown or hidden key gives a note and no figures |
 
-`/overview.json?days=N`, `/inbox.json`, `/leads.json`, `/activity.json?hours=N`,
-`/p/KEY/about.json`, `/d.json/KEY/path`, `/usage.json?days=N&project=KEY`,
-`/heatmaps.json` and `/p/KEY/usage.json?days=N` serve the same data as JSON,
+`/overview.json?days=N`, `/inbox.json`, `/leads.json`,
+`/activity.json?hours=N&project=KEY`, `/p/KEY/about.json`, `/d.json/KEY/path`,
+`/usage.json?days=N&project=KEY`, `/heatmaps.json` and
+`/p/KEY/usage.json?days=N` serve the same data as JSON,
 under the same Host check; `/p/KEY/usage.json` is one project's figures and
 heatmaps, which `/usage?project=KEY` shows and the project page does not. Every
 page except the task page is drawn by JavaScript in the browser, so it needs
@@ -1369,13 +1373,14 @@ See "Push notifications" in `docs/design.md`.
 
 autobahn-client services register their capability tags with the server,
 and a project's lead settings (`update_project`'s `lead`: `enabled`,
-`requires`, `allow_merge`) say which clients may lead it. When a project
-with `lead.enabled` needs a lead, holds no lead lease and has no capable
-client alive for `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`,
-default 30), the server lists an alert in the inbox's Problems section and
-sends a `lead_alert` notification, once per project, with the channels
-above. The alert clears itself when a capable client is alive again or the
-demand ends. See "Client registry and lead placement" in `docs/design.md`.
+`requires`, `allow_merge`, `allow_release`) say whether and where an
+automatic lead runs and what it may do. When a project with `lead.enabled`
+needs a lead, holds no lead lease and has no capable client alive for
+`--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30),
+the server lists an alert in the inbox's Problems section and sends a
+`lead_alert` notification, once per project, with the channels above. The
+alert clears itself when a capable client is alive again or the demand ends.
+See "Client registry and lead placement" in `docs/design.md`.
 
 ## JSON API
 
@@ -1396,6 +1401,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/memories/context?surface=&task=&project=&repo=&max_bytes=&max_items=` | The shared memories to deliver for a task (`surface` `pickup` or `dispatch`) or a checkout (`sync`, with `project` or `repo`) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
+| `GET /api/stuck?project=&include_cleared=` | The stuck-state scan's last run, open findings and silences (`docs/stuck-scan.md`) |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `GET /api/projects/{KEY}/journal` | The project's `repo`, the repository and commit of its last journal sync, and each stored entry's path and sha256 |
 | `POST /api/projects/{KEY}/journal` | Replace the project's journal entries (`autobahn-client journal-sync` calls this; refused for a held actor; body up to 48 MiB) |

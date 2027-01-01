@@ -24,7 +24,8 @@ pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key,
     CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source, \
     json_object('enabled', json(CASE WHEN p.lead_enabled THEN 'true' ELSE 'false' END), \
     'requires', json(p.lead_requires), \
-    'allow_merge', json(CASE WHEN p.lead_allow_merge THEN 'true' ELSE 'false' END)) AS lead \
+    'allow_merge', json(CASE WHEN p.lead_allow_merge THEN 'true' ELSE 'false' END), \
+    'allow_release', json(CASE WHEN p.lead_allow_release THEN 'true' ELSE 'false' END)) AS lead \
     FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
 
 /// Push a condition matching the project whose current key, or one of whose
@@ -409,7 +410,8 @@ impl Service {
              status = COALESCE(?, status), repo = CASE WHEN ? THEN ? ELSE repo END, \
              repos = COALESCE(?, repos), lead_enabled = COALESCE(?, lead_enabled), \
              lead_requires = COALESCE(?, lead_requires), \
-             lead_allow_merge = COALESCE(?, lead_allow_merge), updated_at = ? WHERE id = ?",
+             lead_allow_merge = COALESCE(?, lead_allow_merge), \
+             lead_allow_release = COALESCE(?, lead_allow_release), updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(summary)
@@ -428,6 +430,7 @@ impl Service {
                 .map(|r| serde_json::to_string(r).expect("a list of strings serializes")),
         )
         .bind(lead.and_then(|l| l.allow_merge))
+        .bind(lead.and_then(|l| l.allow_release))
         .bind(self.clock.now())
         .bind(&p.id)
         .execute(&mut *tx)
@@ -456,6 +459,9 @@ impl Service {
         }
         if let Some(m) = lead.and_then(|l| l.allow_merge) {
             changed.insert("lead.allow_merge".into(), json!(m));
+        }
+        if let Some(r) = lead.and_then(|l| l.allow_release) {
+            changed.insert("lead.allow_release".into(), json!(r));
         }
         let scope = EventScope {
             customer_id: &p.customer_id,

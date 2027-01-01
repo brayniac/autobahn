@@ -19,6 +19,10 @@ pub struct Demand {
     pub reasons: Vec<Reason>,
     #[serde(default)]
     pub lead_lease: Option<Lease>,
+    /// A lease or reservation past its expiry that the server's sweep has
+    /// not cleared. Until it does, `last_end` is the end before this one.
+    #[serde(default)]
+    pub expired_lease: Option<Lease>,
     #[serde(default)]
     pub last_release: Option<Release>,
     #[serde(default)]
@@ -44,11 +48,26 @@ pub struct Settings {
     /// (AB-3708). A server that sends no settings counts as enabled.
     #[serde(default = "enabled_default")]
     pub enabled: bool,
+    /// `lead.allow_merge`: whether an unattended lead may merge. The loop
+    /// does not act on it; the lead reads it from its own `lead_demand`
+    /// call. Absent, as from a server before it, reads as false.
+    #[serde(default)]
+    pub allow_merge: bool,
+    /// `lead.allow_release` (AB-5490): whether an unattended lead may
+    /// release without a per-release owner question. Read as
+    /// `allow_merge` is. Absent, as from a server before it, reads as
+    /// false.
+    #[serde(default)]
+    pub allow_release: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            allow_merge: false,
+            allow_release: false,
+        }
     }
 }
 
@@ -467,10 +486,12 @@ mod tests {
             "last_end": {"kind": "released", "by": "a", "session": "s0",
                          "at": "2026-12-27T09:00:00Z"},
             "client_questions": [{"id": "AB-2#q1", "state": "answered", "answer": "reset"}],
-            "settings": {"enabled": true, "requires": [], "allow_merge": true},
+            "settings": {"enabled": true, "requires": [], "allow_merge": true,
+                         "allow_release": true},
             "capable": true, "missing": []
         }))
         .unwrap();
+        assert!(d.settings.allow_merge && d.settings.allow_release);
         assert!(d.needed && d.capable);
         assert_eq!(d.reasons[0].since, 1_798_365_600_000);
         assert!(d.lead_lease.unwrap().reserved);
