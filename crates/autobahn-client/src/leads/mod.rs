@@ -1528,14 +1528,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         {
             // The action asked on the task (AB-3986) no longer applies:
             // withdraw it so it leaves the inbox with the task. One already
-            // answered and applied refuses; the task closes either way.
+            // answered and applied refuses, and the task closes. A call
+            // with no answer keeps the task open until a later round's
+            // withdrawal is answered, so that the action does not stay
+            // open on a done task (AB-4449).
             if let Some(q) = &t.question
                 && let Err(e) = self
                     .server
                     .withdraw_question(q, "the login check no longer reports this")
                     .await
             {
-                tracing::debug!("leads: withdrawing {q} failed: {e:#}");
+                if !crate::tracker::is_refusal(&e) {
+                    tracing::warn!("leads: withdrawing {q} failed: {e:#}");
+                    return Some(logins);
+                }
+                tracing::debug!("leads: withdrawing {q} refused: {e:#}");
             }
             match self.server.close_owner_task(&t.task).await {
                 Ok(()) => {
@@ -1662,7 +1669,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 did.push(format!("{project}: asked {id} on {task}"));
             }
             Err(e) => {
-                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}")
+                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}");
+                // A task someone closed by hand (a conflict, the only one
+                // `ask_owner` has) or one that is gone is dropped, so the
+                // next round opens another. Any other failure keeps it: it
+                // is asked on again, and closed when the login passes. To
+                // drop an open task would leave it open for good (AB-4449).
+                if crate::tracker::is_conflict(&e) || crate::tracker::is_not_found(&e) {
+                    let _ = state::set_credentials_task(&self.state_dir, None);
+                }
             }
         }
         Some(logins)
