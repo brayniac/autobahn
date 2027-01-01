@@ -34,6 +34,12 @@ package when that version is new.
   `reject`) from the same reviews. A prompt with no rejected attempt is
   unchanged, and so is one built from a server that does not send `review`;
   the prompt template version changes.
+- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
+  job through one helper, `wait_job`, with one limit of 600 s instead of
+  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
+  job's end took over 60 s at a load of about 100, almost all of it in
+  starting each sandboxed git command with a ruleset of one rule per
+  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
 - researcher 0.9.12: `serve --token-file <path>` (env
   `RESEARCHER_API_TOKEN_FILE`) requires a bearer token on the JSON API
   (AB-6235). Every `/api/v1` route but `/api/v1/health` answers `401` with
@@ -48,12 +54,6 @@ package when that version is new.
   value. A researcher that answers `401` makes the tools fail with
   `researcher_unauthorized`; no tool output or error holds the token. Set
   the server's token before the researcher's.
-- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
-  job through one helper, `wait_job`, with one limit of 600 s instead of
-  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
-  job's end took over 60 s at a load of about 100, almost all of it in
-  starting each sandboxed git command with a ruleset of one rule per
-  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
 
 ## 0.1.38 - 2027-01-01
 
