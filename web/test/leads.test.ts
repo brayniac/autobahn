@@ -220,9 +220,9 @@ describe("Leads", () => {
   });
 
   it("carries the navigation with Leads", () => {
-    render(Leads, { data: DATA });
-    expect(
-      screen.getByRole("link", { name: "Leads" }).getAttribute("href"),
-    ).toBe("/leads");
+    const { container } = render(Leads, { data: DATA });
+    const nav = [...container.querySelectorAll("header a")];
+    const link = nav.find((a) => a.textContent === "Leads")!;
+    expect(link.getAttribute("href")).toBe("/leads");
   });
 });
