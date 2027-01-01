@@ -1155,6 +1155,36 @@ async fn a_silenced_detector_is_honored_per_project() {
 }
 
 #[tokio::test]
+async fn a_silence_the_scan_finds_clears_as_silenced() {
+    let w = world().await;
+    task(&w, "parked").await;
+    w.clock.advance(7 * HOUR);
+    assert_eq!(scan(&w, "ready_undemanded").await.len(), 1);
+    // A silence written outside stuck_silence, which clears at once: the
+    // next scan clears the finding as silenced.
+    let web: String = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'WEB'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    sql(
+        &w,
+        &format!(
+            "INSERT INTO stuck_silences (project_id, detector, actor_id, reason, created_at) \
+             VALUES ('{web}', 'ready_undemanded', '{}', 'parked', {T0})",
+            w.alice.id
+        ),
+    )
+    .await;
+    assert!(scan(&w, "ready_undemanded").await.is_empty());
+    let r = w
+        .svc
+        .stuck_report(&w.alice, Some("WEB"), true)
+        .await
+        .unwrap();
+    assert_eq!(r.cleared[0].cleared_reason.as_deref(), Some("silenced"));
+}
+
+#[tokio::test]
 async fn a_held_actor_or_a_job_worker_cannot_silence() {
     let w = world().await;
     let (held, _) = w

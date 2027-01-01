@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 task: AB-4879
 branch: task/ab-4879
 prs: []
@@ -46,7 +46,7 @@ scan runs, the response ladder, and the threshold and silence settings.
   and have summaries (`event_summary.rs`).
 - `docs/design.md` MCP tools table row; CHANGELOG.
 
-Tests, in `crates/autobahn-server/tests/stuck.rs` (27). Each detector has
+Tests, in `crates/autobahn-server/tests/stuck.rs` (28). Each detector has
 a test with the stuck shape, checked one minute before and at its
 threshold:
 
@@ -67,8 +67,8 @@ the detector's query each, so that removing the condition fails a test:
   check)
 - `attempt_untouched_waits_for_the_lead_and_counts_from_its_end`
 - `attempt_untouched_is_quiet_once_reviewed_or_touched` (send-back by
-  another actor and by the job's own token, blocked, canceled, done, a
-  review row alone)
+  another actor, by the job's own token after its release and by another
+  actor after a lapsed lease; blocked, canceled, done, a review row alone)
 - `attempt_untouched_reads_the_newest_attempt_and_ignores_the_sweep`
 - `attempt_untouched_is_quiet_while_its_group_runs`
 - `group_idle_is_quiet_while_a_slot_is_claimed` (the task's lease has
@@ -84,7 +84,7 @@ Pushes, failures, silences and the report:
 - `a_lost_push_is_sent_by_the_next_scan`
 - `a_failing_project_is_counted_and_the_scan_goes_on`
 - `a_silenced_detector_is_honored_per_project` (with the control-character
-  refusal)
+  refusal) and `a_silence_the_scan_finds_clears_as_silenced`
 - `a_held_actor_or_a_job_worker_cannot_silence`
 - `the_report_shows_the_last_scan_to_those_who_see_the_project`
 - `a_paused_project_has_its_findings_cleared`
@@ -194,6 +194,24 @@ Verification is recorded under Verification below.
   just none.
 
 ## Verification
+
+Round 3 (the review of round 2 found 21 of 37 mutations surviving). There
+is no `cargo mutants` on the worker's machine, so a script applied 40
+hand-made mutations to `stuck.rs`, one at a time, and ran
+`cargo test --locked -p autobahn-server --test stuck` for each: one for
+each condition of the four detector queries, each `may_raise` test, the
+quiet and push rules, the failure count, the clearing reasons, the admin
+counts and the silence refusals. 34 were killed, one did not build. Five
+survived the first pass: the leads-off check (the test's other demand hid
+it), a null-actor event and a lapsed job's send-back in
+`attempt_untouched`, the worker refusal (the held-actor check refused the
+worker too), and the scan's own `silenced` reason. Each got a test, and
+a second pass killed all five.
+
+`cargo test --locked -p autobahn-server --test stuck`: 28 passed. The
+workspace run is in the handoff of the round that ran it.
+
+Round 1, as recorded then:
 
 `cargo test --locked -p autobahn-server --lib --test memory_schema --test
 stuck`: 140, 14 and 15 passed.
