@@ -29,7 +29,7 @@ struct FakeServer {
     demand_down: Mutex<bool>,
     /// The next this many `ask_owner` calls fail.
     ask_fails: Mutex<u32>,
-    /// Every `ask_owner` call is refused (a token without the right).
+    /// Every `ask_owner` call is refused, whatever the task's state.
     ask_refused: Mutex<bool>,
     /// Every `ask_owner` call is refused with a 401.
     ask_unauthorized: Mutex<bool>,
@@ -160,7 +160,9 @@ impl LeadServer for &FakeServer {
             return Err(crate::tracker::PostRejected::for_test(401).into());
         }
         if *self.ask_refused.lock().unwrap() {
-            return Err(crate::tracker::ToolError("autobahn ask_owner: forbidden".into()).into());
+            return Err(
+                crate::tracker::ToolError("autobahn ask_owner: invalid: too long".into()).into(),
+            );
         }
         let closed = self
             .tasks
@@ -170,7 +172,7 @@ impl LeadServer for &FakeServer {
             .any(|t| t.0 == task && !t.2);
         if closed {
             return Err(crate::tracker::ToolError(format!(
-                "autobahn ask_owner: {task} is done; ask on an open task"
+                "autobahn ask_owner: conflict: {task} is done; ask on an open task"
             ))
             .into());
         }
@@ -198,7 +200,7 @@ impl LeadServer for &FakeServer {
         }
         if *self.withdraw_refused.lock().unwrap() {
             return Err(crate::tracker::ToolError(format!(
-                "autobahn withdraw_question: {id} is applied"
+                "autobahn withdraw_question: conflict: question {id} is applied"
             ))
             .into());
         }
@@ -4710,9 +4712,10 @@ async fn a_credentials_task_closed_by_hand_is_replaced() {
     assert!(w.mux.launches().is_empty());
 }
 
-/// An ask the server refuses on an open task, for example for a token
-/// without the right, round after round (AB-4449): each round finds the
-/// same open task by its title, so one task is opened, not one per round.
+/// An ask the server refuses on an open task, for example for a text that
+/// is too long, round after round (AB-4449): the client keeps the task and
+/// asks on it again, and closes it when the login passes. Dropped, it would
+/// stay open for good.
 #[tokio::test]
 async fn an_ask_refused_on_an_open_task_leaves_one_task() {
     let w = World::new();
@@ -4728,20 +4731,24 @@ async fn an_ask_refused_on_an_open_task_leaves_one_task() {
         w.clock.advance(MIN);
     }
     assert_eq!(asks(&w), 10, "{:?}", w.server.calls());
-    assert_eq!(w.server.opened_tasks(), 1, "{:?}", w.server.calls());
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
     assert!(!w.server.called("asked "), "{:?}", w.server.calls());
-    // Once the server takes the ask, it lands on that task.
-    *w.server.ask_refused.lock().unwrap() = false;
-    lp.round(&c).await;
     assert_eq!(
         state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
-        Some(("AB-99".into(), Some("AB-99#q1".into())))
+        Some(("AB-99".into(), None))
     );
-    assert_eq!(w.server.opened_tasks(), 1);
+    login.login_until(w.clock.now() + 30 * DAY);
+    lp.round(&c).await;
+    assert!(
+        w.server.called("close_owner_task AB-99"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(state::credentials_task(w.tmp.path()).is_none());
 }
 
-/// A refused token (a 401) is not a refusal of the ask: the held task is
-/// kept and asked on again, with no `owner_task` call per round (AB-4449).
+/// A refused token (a 401) keeps the held task too: it is asked on again,
+/// with no `owner_task` call per round (AB-4449).
 #[tokio::test]
 async fn an_ask_with_a_refused_token_keeps_the_task() {
     let w = World::new();

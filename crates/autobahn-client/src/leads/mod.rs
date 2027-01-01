@@ -1530,8 +1530,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // withdraw it so it leaves the inbox with the task. One already
             // answered and applied refuses, and the task closes. A call
             // with no answer keeps the task open until a later round's
-            // withdrawal is answered, so no action stays open on a done
-            // task (AB-4449).
+            // withdrawal is answered, so that the action does not stay
+            // open on a done task (AB-4449).
             if let Some(q) = &t.question
                 && let Err(e) = self
                     .server
@@ -1670,12 +1670,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
             Err(e) => {
                 tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}");
-                // A refusal, for example on a task someone closed by hand,
-                // drops the task, so the next round opens one or reuses the
-                // open task of the same title (`owner_task`). A call with no
-                // answer, or a refused token (a 401, not a refusal), keeps
-                // it and asks on it again (AB-4449).
-                if crate::tracker::is_refusal(&e) && !crate::tracker::is_unauthorized(&e) {
+                // A task someone closed by hand (a conflict, the only one
+                // `ask_owner` has) or one that is gone is dropped, so the
+                // next round opens another. Any other failure keeps it: it
+                // is asked on again, and closed when the login passes. To
+                // drop an open task would leave it open for good (AB-4449).
+                if crate::tracker::is_conflict(&e) || crate::tracker::is_not_found(&e) {
                     let _ = state::set_credentials_task(&self.state_dir, None);
                 }
             }

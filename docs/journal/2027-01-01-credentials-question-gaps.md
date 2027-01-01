@@ -19,25 +19,22 @@ call.
 
 ## Decisions
 
-- **A refused ask drops the held task.** When `ask_owner` is refused
-  (`is_refusal`, `crates/autobahn-client/src/tracker.rs`: the server
-  answered with a tool error), the client clears its credentials task, so
-  the next round calls `owner_task` again. The server refuses an ask on a
-  done or canceled task (`ask_owner` in
+- **An ask on a closed task drops the held task.** The server refuses an
+  ask on a done or canceled task as a conflict (`ask_owner` in
   `crates/autobahn-server/src/service/questions.rs`, "ask on an open
-  task"), so a task closed by hand is replaced by a new one. For a refusal
-  on an open task (a token without the right), `owner_task`
-  (`leads/server.rs`) finds the same task: it calls `search_tasks` with the
-  title and `open_only`, which the server turns into an FTS match of every
-  word and `state NOT IN ('done', 'canceled')` (`task_query` in
-  `crates/autobahn-server/src/service/tasks.rs`), and takes the exact title.
-  So such a refusal costs a search each round and opens one task. Tests:
+  task"), the only conflict that call has. On it, or on "not found", the
+  client clears its credentials task (`is_conflict` and `is_not_found`,
+  `crates/autobahn-client/src/tracker.rs`), and the next round's
+  `owner_task` opens another. Test:
   `a_credentials_task_closed_by_hand_is_replaced` (fails without the fix:
-  11 asks on AB-99, one task) and
-  `an_ask_refused_on_an_open_task_leaves_one_task`.
-- **A 401 keeps the task.** A refused token is an HTTP error, not a
-  `ToolError`, so `is_refusal` is false for it; the check also excludes
-  `is_unauthorized` so the rule does not rest on that. Test:
+  11 asks on AB-99, one task).
+- **Any other failed ask keeps the task.** That is no answer, a refused
+  token (401), an invalid text or a database error on the server. The task
+  is asked on again, and closed when the login passes. The first version
+  dropped the task on every refusal and relied on `owner_task` finding it
+  again by title. The review showed by running that a task dropped just
+  before the login passed stayed open for good, because nothing held it any
+  more. Tests: `an_ask_refused_on_an_open_task_leaves_one_task` and
   `an_ask_with_a_refused_token_keeps_the_task`.
 - **A withdrawal with no answer keeps the task open.** When the login
   passes, a `withdraw_question` error that is not a refusal returns for
@@ -70,16 +67,18 @@ call.
     kind), but a pass that comes first skips it. A fix needs the server to
     withdraw a client's open questions when their task closes, or the
     client to look them up by task.
-  Both need a reply lost after the server committed the call, and the
-  tracker retries a call with no answer first. The lead asked for a small
-  change in a file that AB-4676 and AB-5863 edit next. Reopen if either is
-  seen (an open action on a done credentials task, or a `done` that is
-  not asked again), or when the server withdraws a task's open questions
-  as it closes.
+  Both need a reply lost after the server committed the call. The tracker
+  does not send these calls again in that case (`repeat_for_tool`). The
+  lead asked for a small change in a file that AB-4676 and AB-5863 edit
+  next. Reopen if either is seen (an open action on a done credentials
+  task, or a `done` that is not asked again), or when the server withdraws
+  a task's open questions as it closes.
 
 ## Left to do
 
 - Item 3 above, on its reopen condition.
+- A database error on the server while it withdraws the action counts as a
+  refusal, so the task closes with the action open, as before this change.
 
 ## How to verify
 

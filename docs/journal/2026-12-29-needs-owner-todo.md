@@ -110,9 +110,9 @@ Known gaps, left on purpose:
 
 - Done in AB-4449 ([its entry](2027-01-01-credentials-question-gaps.md)):
   a withdrawal with no answer keeps the credentials task open for the
-  round, and a refused ask drops the task, so one closed by hand is
-  replaced. Left there: replies lost after the server applied
-  `apply_answer` or `ask_owner`, with its reopen condition.
+  round, and a task closed by hand is replaced. Left there: replies lost
+  after the server applied `apply_answer` or `ask_owner`, with its reopen
+  condition.
 - `ActionRow` (`web/src/lib/ActionRow.svelte`) shows no option `detail`:
   the default done/wont options and the client's credentials action have
   none. Reopen when an asker gives actions options with details.

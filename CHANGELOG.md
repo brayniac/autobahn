@@ -55,13 +55,12 @@ package when that version is new.
   and their pages show no controls. `inbox.json` gains `auth.can_accept`,
   `items[].updated_at` and `items[].research_flag`. The task page links its
   first script, `web/src/task-intake.ts`.
-- autobahn-client: the credentials task's action (AB-4449). When the
-  server refuses the ask, for example on a task someone closed by hand, the
-  client drops the task and opens another, or reuses the open task of the
-  same title, the next round; a refused token keeps it. When the login
-  passes and withdrawing the action gets no answer, the task stays open
-  until a later round withdraws it, so no action is left open on a done
-  task; a withdrawal the server refuses still lets the task close.
+- autobahn-client: the credentials task's action (AB-4449). When someone
+  closed the task by hand and the login still fails, the client opens
+  another the next round. Before, its ask was refused every round and the
+  inbox showed nothing. When the login passes and withdrawing the action
+  gets no answer, the task stays open until a later round withdraws it; a
+  withdrawal the server refuses still lets the task close.
 - autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
   job through one helper, `wait_job`, with one limit of 600 s instead of
   30 to 300 s per test; it returns as soon as the job ends. A sandboxed
