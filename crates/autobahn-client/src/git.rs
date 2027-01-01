@@ -1793,9 +1793,10 @@ fn read_gitdir_file(path: &Path) -> Result<String> {
 /// commit it names is not counted; such a file is refused, and so is
 /// anything that is neither a directory nor a regular file. Two names git
 /// skips are let through, as git leaves the one there itself and the
-/// macOS Finder the other: a name that ends in `.lock`, and `.DS_Store`. A repository with reftable refs is refused, as its
-/// `refs/heads` is a file with other text; a job's own clone is made with
-/// the files format (AB-5491).
+/// macOS Finder the other: a name that ends in `.lock`, and `.DS_Store`.
+/// A repository with reftable refs is refused, as its `refs/heads` is a
+/// file with other text; a job's own clone is made with the files format
+/// (AB-5491).
 fn check_loose_refs(git_dir: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let refs = git_dir.join("refs");

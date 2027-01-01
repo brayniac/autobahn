@@ -7191,19 +7191,17 @@ async fn recovery_handoff(
 mod tests {
     use super::*;
 
-    /// A job's own clone has the files ref format when the user's git
-    /// config asks for reftable, so gc can read its loose refs and does not
-    /// keep it for ever (AB-5491). The clone is made by
-    /// [`job_clone_probe`], run in a child of this test binary with a
-    /// global git config that sets `init.defaultRefFormat=reftable`.
+    /// A job's own clone has the files ref format when the user's git asks
+    /// for reftable, so gc can read its loose refs and does not keep it for
+    /// ever (AB-5491). The clone is made by [`job_clone_probe`], run in a
+    /// child of this test binary with `GIT_DEFAULT_REF_FORMAT=reftable`,
+    /// which git takes over `init.defaultRefFormat` in a config (the test
+    /// hygiene scrub drops `GIT_CONFIG_GLOBAL` in the child).
     #[test]
     fn a_job_clone_has_files_refs_whatever_the_default() {
         let d = tempfile::tempdir().unwrap();
-        let global = d.path().join("gitconfig");
-        std::fs::write(&global, "[init]\n\tdefaultRefFormat = reftable\n").unwrap();
         let format = |dir: &Path| {
             let out = std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", &global)
                 .arg("-C")
                 .arg(dir)
                 .args(["rev-parse", "--show-ref-format"])
@@ -7213,7 +7211,7 @@ mod tests {
         };
         let plain = d.path().join("plain");
         let ok = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
             .args(["init", "-q"])
             .arg(&plain)
             .status()
@@ -7225,7 +7223,7 @@ mod tests {
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "supervisor::tests::job_clone_probe"])
-            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
             .env("AB_JOB_CLONE_PROBE", d.path())
             .output()
             .unwrap();

@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2027-01-01
 updated: 2027-01-01
 task: AB-5491
@@ -13,7 +13,8 @@ prs: []
 Settle five remarks from the last review of AB-4850 (PR #349) on
 `check_loose_refs` (`crates/autobahn-client/src/git.rs`), which reads a
 sandboxed job's clone's loose branch, tag and stash refs before gc decides
-whether the clone holds work (`docs/journal/2026-12-31-job-tree-git-checks-rest.md`).
+whether the clone holds work
+(`docs/journal/2026-12-31-job-tree-git-checks-rest.md`).
 The safe direction is to keep a clone: a file the check newly lets through
 must be one git skips too, shown against real git.
 
@@ -39,9 +40,13 @@ must be one git skips too, shown against real git.
    option nor reftable). Test:
    `supervisor::tests::a_job_clone_has_files_refs_whatever_the_default`,
    which runs `add_job_clone` in a child of the test binary with
-   `GIT_CONFIG_GLOBAL` naming a config with
-   `init.defaultRefFormat=reftable`; it skips on a git whose plain `init`
-   under that config is not reftable.
+   `GIT_DEFAULT_REF_FORMAT=reftable`; it skips on a git whose plain `init`
+   with that variable is not reftable. A first version set
+   `GIT_CONFIG_GLOBAL` to a config with `init.defaultRefFormat=reftable`
+   and passed without the fix: the test hygiene scrub
+   (`test-support/hygiene.rs`, `GIT_VARS`) removes that variable in the
+   child. git takes the environment variable over the config, and
+   `--ref-format` over both (checked by hand with git 2.47.3).
 4. One test per call site: `gc::confirm_on_remote` is public, and
    `gc_keeps_a_sandboxed_clone_with_an_unpushed_branch_or_a_stash`
    (`crates/autobahn-client/tests/dispatch.rs`) asserts that
@@ -98,6 +103,29 @@ outside the tests: time `check_loose_refs` and each git command of
   `GIT_DEFAULT_REF_FORMAT=reftable` in the environment wins over it, and
   not over `--ref-format`.
 
+## Verification
+
+On git 2.47.3, Linux, with the sandbox able to run
+(`AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`, no test skipped):
+
+- `cargo test -p autobahn-client --lib -- git::tests a_job_clone_has_files`:
+  15 passed.
+- `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1 cargo test -p autobahn-client --test
+  dispatch -- gc_`: 7 passed, after the fix to the `.DS_Store` assertion
+  (the first run failed it, as it asked `unpushed_work` for `None`; the
+  other six passed then).
+
+Each new test fails without its part (mutations made by hand, not kept):
+
+- without the `.DS_Store` skip, the git test panics at the `.DS_Store`
+  case;
+- without the name check, it panics at the first name git refuses;
+- without `--ref-format=files`, the supervisor test finds `reftable`;
+- without the check in `unpushed_work`, the dispatch test's
+  `unpushed_work` assertion sees `Unpushed { uncommitted: 0, unpushed: 1 }`;
+- without the check in `confirm_on_remote`, its assertion sees `Ok(())`.
+
 ## Left to do
 
-- Outcome open until the tests below pass.
+- Nothing for this task. CI skips the sandboxed gc tests (AB-6266), so the
+  run above is the only one they had.
