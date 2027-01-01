@@ -152,3 +152,13 @@ suite is left to CI):
   sentence, the queue warning added on every check, and dispatch keeping
   `token_env`. Each of the five tests failed, on its own mutation's
   assertion.
+
+Second round, on 2027-01-01, same host, filtered runs only:
+
+- `cargo test --locked -p autobahn-client --test supervisor --
+  a_queued_job a_kept_release_whose_token a_recovery_that_dies_clears
+  a_role_jobs_refused_token a_worker_with_both_token_sources
+  a_token_refused_at_the_stop_paths refused_inline_token`: 12 passed.
+- Mutation: the strip of the queued warning in `finish_done` commented
+  out; `a_queued_job_keeps_its_token_after_a_new_one_in_the_variable`
+  failed on its assertion that the warning is gone after the cancel.
