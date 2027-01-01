@@ -3,6 +3,9 @@
 //! `sandbox/macos.rs`, Linux's Landlock ruleset under `sandbox-run`
 //! (AB-2518) in `sandbox/linux.rs`.
 
+#[path = "../../../test-support/skip.rs"]
+mod skip;
+
 #[cfg(target_os = "macos")]
 #[path = "sandbox/macos.rs"]
 mod macos;

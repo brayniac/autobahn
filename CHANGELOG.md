@@ -26,6 +26,12 @@ package when that version is new.
   limit, so a lead that only prints the line still reaches the halt.
   `autobahn-client leads` prints why and until when a launch is backed off,
   while it is.
+- client tests: `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN`, `AUTOBAHN_TEST_SYSTEMD`
+  and `AUTOBAHN_TEST_LAUNCHSERVICES` now reach the tests that read them;
+  the test hygiene scrub removed them, so a sandbox or systemd test could
+  skip with the variable set and pass (AB-5451). A skipped sandbox or
+  systemd test prints `test skipped: <test>: <reason>`, also in a plain
+  `cargo test` run.
 - skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
   reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
   docs/design.md name every outcome of a ready-aged task's triage that

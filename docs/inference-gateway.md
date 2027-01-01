@@ -641,9 +641,9 @@ AB-45 checks for processes and worktrees left by autobahn's own test suite
 (`test-support/hygiene.rs`, merged in 112df12). It does not watch dispatched
 workers, so it does not detect a worker's engine. Its `ps` parsing and
 path-matching code may be reusable in the sweep; nothing else carries over.
-It also removes every `AUTOBAHN_*` variable from a test binary's
-environment before the tests run (`test-support/hygiene.rs`, module comment
-and `init`), so a process a test starts does not carry the dispatched
+It also removes every `AUTOBAHN_*` variable except the three in
+`KEPT_VARS` from a test binary's environment before the tests run
+(`test-support/hygiene.rs`, module comment and `init`), so a process a test starts does not carry the dispatched
 job's `AUTOBAHN_WORKER` and the sweep does not kill it.
 
 ## Open questions for the owner
