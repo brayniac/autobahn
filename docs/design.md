@@ -9027,9 +9027,9 @@ push to the task branch and again before each `release_task`:
    `whoami`, words a 401 the same way ("the server refused the token for
    whoami (HTTP 401); ..."). Every recovery clears `token_refused` when it
    starts, and an owner that exits here sets it or clears it. Its exit
-   frees `supervisor.lock`, so the next finder (`job_status`, `wait_job` or the client's startup scan)
-   starts a recovery that runs S2 again. This replaces, for these two
-   steps, stage 1's side-branch push and `release.pending.json` ("A
+   frees `supervisor.lock`, so the next finder (`job_status`, `wait_job` or
+   the client's startup scan) starts a recovery that runs S2 again. This
+   replaces, for these two steps, stage 1's side-branch push and `release.pending.json` ("A
    release that runs out of budget"), which would send every recovered
    job's work to its side branch when the server comes up more than 15
    minutes after the machine (S14, question 6). `release.pending.json` and
