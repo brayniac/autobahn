@@ -2555,11 +2555,12 @@ A machine's client holds two long-lived tokens: `AUTOBAHN_TOKEN`, of the
 `claude-code` actor, and `AUTOBAHN_TOKEN_CLAUDE_WORKER`, of the
 `claude-worker` actor (the `token_env` of the `[workers.claude]` entry in
 client.toml; `crates/autobahn-client/src/config.rs`, module comment). On
-delta, when the owner rotated them for AB-3967, each was in several places:
-the service's env file (`<state_dir>/service/env`) and, in each of the two
-Claude Code profiles' `.claude.json`, the `autobahn` server's
+one machine, when the owner rotated them for AB-3967, each was in several
+places: the service's env file (`<state_dir>/service/env`) and, in each of
+the two Claude Code profiles' `.claude.json`, the `autobahn` server's
 `Authorization` header and the `autobahn-client` server's `env` (AB-3967,
-progress note of 2026-12-30: "all 8 places on delta").
+progress note of 2026-12-30: "all 8 places"). The profiles and the service
+shared one token (same note).
 
 Every lead session has both values in its process environment:
 
@@ -2571,7 +2572,8 @@ Every lead session has both values in its process environment:
 - An attended session has whatever its shell exports, and its
   `autobahn-client` process gets `AUTOBAHN_TOKEN` from `.claude.json`. The
   client needs the worker's token in its own environment to dispatch:
-  `WorkerConfig::resolve_token` (`config.rs`) reads `token_env` from it.
+  `WorkerConfig::resolve_token` (`config.rs:2211`) reads `token_env` from
+  it, or takes an inline `token` from client.toml (`config.rs:2212`).
 - Both profiles' `.claude.json` hold the values in plain text, readable by
   any process of the session.
 
@@ -2580,30 +2582,53 @@ Two consequences, both seen:
 - Leads and reviewer subagents printed the values into transcripts, by
   listing `AUTOBAHN_*` variables: the reviewer of AB-3891 (AB-3967), twice
   in a lead of another project, and once more on 2026-12-31 in a lead of a
-  third project, which printed the worker token minted for
-  AB-3967 the day before. A transcript is sent to the model provider.
+  third project, which printed the worker token minted for AB-3967 the day
+  before. A transcript is sent to the model provider.
 - Rotation ends work. Revoking the old lead token fails every session that
-  holds it: 16 lead sessions on delta at the restart of 2026-12-30 19:42Z,
-  8 still running at 2026-12-31 14:01Z. The owner revoked the old worker
-  token at 19:48Z that day accepting that the jobs dispatched before 14:03Z
-  lose tracker access (AB-3967#q2). Nothing says when the old tokens are
-  free; AB-4965 is filed for that report.
+  holds it: 16 lead sessions on that machine at the restart of 2026-12-30
+  19:42Z, 8 still running at 2026-12-31 14:01Z. The owner revoked the old
+  worker token at 19:48Z that day accepting that the jobs dispatched before
+  14:03Z lose tracker access (AB-3967#q2). Nothing says when the old tokens
+  are free; AB-4965 is filed for that report.
 
 ### The threat this addresses
 
-A session, or a subagent of it, that prints its environment or its MCP
-configuration exposes only a session token, which expires with the
+A Claude Code session, or a subagent of it, that prints its environment or
+its MCP configuration exposes only a session token, which expires with the
 session: the service revokes it within one pass (60 s) of the session's
 process ending, and if the service is not running it expires at most
 2 hours after its last renewal. It cannot mint a token that outlives it
 (Scope, below).
 
-It does not address code running as the user. Such code can read the
-env file, which holds the long-lived tokens, or ask the service's socket
-for a session token; so can a session that sets out to. The case is the
-accidental print, as each one above was. A session token printed while
-its session runs is valid for the rest of that session; it can be revoked
-alone, without touching the long-lived token or any other session.
+This holds once a machine has finished the migration (section 7), and for
+Claude Code profiles only. Until then, and outside it:
+
+- A session started before the migration holds the long-lived values until
+  it ends.
+- Codex, pi and Antigravity profiles keep one long-lived token each in
+  their MCP configuration (section 6).
+- A tmux server started by an older service keeps them in its global
+  environment; a pane it started before the new service's first launch
+  has them too (section 3, "Automatic leads").
+- A worker with an inline `token` in client.toml (`config.rs:2212`) has it
+  in a file any session can read.
+
+It does not address code running as the user. Such code can read the env
+file, which holds the long-lived tokens, or ask the service's socket for a
+session token; so can a session that sets out to, and so can an
+unsandboxed worker, though the service refuses a peer it finds under a
+job's supervisor (section 3). The case is the accidental print, as each one
+above was. A session token printed while its session runs is valid for the
+rest of that session; it can be revoked alone, without touching the
+long-lived token or any other session.
+
+The socket's `worker-token` request (section 4) returns a worker's
+long-lived token to a session's `autobahn-client` process, for a worker
+with no role (pi and Antigravity until AB-5987, and Claude Code until
+step 4b). The client passes it to the job's supervisor on stdin and holds
+it in no environment and no file, so a print of the session's environment
+or configuration does not show it; a session that sets out to can still
+have it. Question 5 asks whether the socket answers this at all.
 
 ### What job tokens do today when their parent is revoked
 
@@ -2641,13 +2666,13 @@ actor's role or revokes each by id.
 ### Overview
 
 The service holds the machine's long-lived tokens in its env file, as
-today, and nothing else on the machine does. Each agent session gets a
-session token minted from its actor's long-lived token: an automatic lead
-at launch, an attended session when its MCP servers first ask the service
-over a Unix socket. The service renews each live session's token and
-revokes it when the session's process ends. A dispatched job gets its
-tokens from the service too (Dispatched workers, below), so no lead's
-environment holds a worker's long-lived token.
+today, and no Claude Code profile or session on the machine does. Each
+agent session gets a session token minted from its actor's long-lived
+token: an automatic lead at launch, an attended session when its MCP
+servers first ask the service over a Unix socket. The service renews each
+live session's token and revokes it when the session's process ends. A
+dispatched job gets its tokens from the service too (Dispatched workers,
+below), so no lead's environment holds a worker's long-lived token.
 
 ### 1. Lifetime
 
@@ -2656,7 +2681,7 @@ a lead lease.
 
 - It expires 2 hours after it is minted or last renewed. The service
   renews each live session's token every 10 minutes and revokes it at the
-  first pass that finds the process gone (Client, below).
+  first pass that finds the process gone (section 3).
 - It is not tied to the lead lease, for three reasons. An attended session
   and its reviewer subagents hold no lead lease but make the same calls. A
   lead whose lease lapsed still needs its token, to write its handoff and
@@ -2676,6 +2701,21 @@ a lead lease.
   gives the next call a renewed or a new token. A longer expiry lengthens
   the life of a token printed by a session that ended while the service
   was down.
+- An expired token that is not revoked can be renewed:
+  `renew_session_token` takes it as it takes a live one. After a sleep or
+  an outage of more than 2 hours the service's first pass renews the
+  tokens of the sessions still running, and revokes those of sessions that
+  ended, before any of them is used again. The server cannot see the
+  process, so this relies on the long-lived token the renewal is made
+  with; whoever holds that can mint anyway.
+- `/clear` in Claude Code keeps the process, so the session keeps its
+  token. Several sessions in one profile are several processes, each with
+  its own token.
+- The service decides when to renew from its own record of the last
+  renewal, not from `expires_at`, so clock skew between the machine and
+  the server shortens or lengthens the 2 hours by the skew and does not
+  stop renewal. Renewals cost one call per live session per 10 minutes:
+  about 100 an hour for 16 sessions.
 
 ### 2. Revoking the parent
 
@@ -2692,11 +2732,15 @@ renewal moves it to the renewing token.
   revoked one. It takes an already-revoked token too, so a parent revoked
   by a rotation can still have its children revoked when it turns out to
   have been compromised. It prints how many it revoked. It is for a
-  compromised parent: whoever held it could mint children.
+  compromised parent: whoever held it could mint children. See
+  "Revoking a compromised token", below, for what it ends and when to run
+  it.
 - `token-list` gains a `parent` column and `--children ID`, which lists the
   live children of one token. Because renewal moves the parent, a
   rotated-out token has no live session children one renewal interval
-  after the new token is in the env file.
+  after the new token is in the env file. Job tokens keep the parent they
+  were minted with: `extend_job_tokens` moves their expiry, not their
+  parent.
 
 ### 3. How a session gets its token
 
@@ -2712,6 +2756,11 @@ token from the first of:
 3. the service's socket, `<state_dir>/service/session.sock`, asked again
    on a 401.
 
+Because `AUTOBAHN_TOKEN` comes first, a profile whose `.claude.json` still
+sets it in the `autobahn-client` entry's `env` uses the long-lived token
+even in a session launched with a token file; that is why the migration
+reconnects profiles before relying on the launch (section 7).
+
 A client started with `AUTOBAHN_WORKER` set (a dispatched worker's) does
 not use the socket: a worker's tokens come from its job, and a socket
 answer would be a `claude-code` token.
@@ -2722,16 +2771,16 @@ writes it to `<state_dir>/leads/<KEY>/token`, mode 0600, and passes
 `AUTOBAHN_TOKEN_FILE=<that path>` with `-e`. It adds `AUTOBAHN_TOKEN`
 and every worker's and role's `token_env` to the `env -u` list, and
 starts the tmux server with those names removed from its environment, so
-the global environment a pane inherits holds none. A tmux server started by an older service still has
-them: the first launch by a new service runs `set-environment -g -u NAME`
-for each, which changes later panes only. The token is in a file rather
-than in the environment because `-e` puts a value in tmux's arguments,
-and because a lead that prints its environment then prints a path. The
-existing watch renews the token while the pane runs and revokes it, and
-removes the file, when it classifies the session's end. The lead's claim
-converts the reservation as today: a session token is of the same actor
-as the service's, and "same session" counts another token of the same
-user ("Lead leases").
+the global environment a pane inherits holds none. A tmux server started
+by an older service still has them: the first launch by a new service
+runs `set-environment -g -u NAME` for each, which changes later panes
+only. The token is in a file rather than in the environment because `-e`
+puts a value in tmux's arguments, and because a lead that prints its
+environment then prints a path. The existing watch renews the token while
+the pane runs and revokes it, and removes the file, when it classifies the
+session's end. The lead's claim converts the reservation as today: a
+session token is of the same actor as the service's, and "same session"
+counts another token of the same user ("Lead leases").
 
 **Attended Claude Code sessions.** `scripts/connect-agent claude <label>
 --session-tokens` writes, at user scope:
@@ -2750,42 +2799,93 @@ the state directory: no token. The script creates no token for such a
 profile; it checks that the service answers on the socket first and
 refuses otherwise.
 
-The service answers a socket request from a peer of its own uid only
-(`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on macOS). It
-finds the session from the peer's pid: the nearest ancestor that is not
-autobahn-client or a shell (`sh`, `bash`, `dash`, `zsh`, `fish`), which
-under Claude Code is the `claude` process that started both the stdio
-client and the header helper. The session's key is that process's pid and
-start time, so a reused pid is a new session. The first request for a
-key mints a token, stores it with the key under
-`<state_dir>/sessions/<uuid>/`, mode 0600, and returns it; a later
-request for the key returns the stored one. Storing it lets a restarted
-service renew it instead of minting again. Each pass the service checks
-every stored session: a live process whose token is 10 minutes old or
-more is renewed; a process that is gone has its token revoked and its
-directory removed. A revoke that fails is tried at the next pass; the
-expiry is the backstop. A session token renewal refused as revoked (the
-owner revoked that one session) makes the service mint a new one for the
-key, which the session gets at its next 401.
+Claude Code's MCP page documents `headersHelper`
+(<https://code.claude.com/docs/en/mcp>, "Use dynamic headers for custom
+authentication"), read on 2027-01-01:
+
+- It runs the helper "fresh on each connection, at session start and on
+  reconnect", and does not cache the result. On a 401 or 403 from a tool
+  call it "re-runs the helper ..., reconnects with the fresh headers, and
+  retries the call once". So a session whose token was revoked or renewed
+  gets the current one at its next call, with no `/mcp` by hand.
+- It runs the command "in a shell and gives up on it after 10 seconds".
+  The helper's parent is that shell, whose parent is `claude`; the
+  session lookup below skips shells. `mcp-header` answers from the
+  socket, which returns a stored token without a server call for a known
+  session, well inside 10 s; a first request mints, one server call.
+- Its environment is the session's, plus `CLAUDE_CODE_MCP_SERVER_NAME`
+  and `CLAUDE_CODE_MCP_SERVER_URL`; for a user-scope server its working
+  directory is the configuration directory. The stripping of
+  credential-like variable names applies to project `.mcp.json` and
+  plugin servers, not to user scope.
+- The trust dialog gates the helper of a project or local-scope server
+  only; the page names no rule for user scope.
+- `${VAR}` in a remote server's `headers` is expanded, but "credential
+  variables" (a name with `TOKEN`, `SECRET`, `KEY` or `AUTH`) read as
+  empty there. A wrapper that starts `claude` with a token in a variable
+  for the HTTP entry's header is therefore not a fallback; see "Ruled
+  out".
+
+AB-5981 checks, with the Claude Code in use on Linux and macOS, what the
+page leaves open: that a user-scope entry runs the helper without a trust
+prompt, the process chain from the helper to `claude`, and what a session
+does when the helper fails or the socket is down. If the helper cannot be
+used, the HTTP entry of an attended profile keeps a long-lived token and
+the owner decides whether that is enough.
+
+**The socket.** The service answers a socket request from a peer of its
+own uid only (`SO_PEERCRED` on Linux; `getpeereid` and `LOCAL_PEERPID` on
+macOS). It finds the session from the peer's pid: the nearest ancestor
+that is not autobahn-client or a shell (`sh`, `bash`, `dash`, `zsh`,
+`fish`), which under Claude Code is the `claude` process that started both
+the stdio client and the header helper's shell. It refuses the request,
+and says why, when:
+
+- that ancestor is not an agent program: `claude`, or the program (first
+  element) of a `[leads.projects.<KEY>].command` in client.toml. An MCP
+  server left running after its CLI exited has init, `systemd` or
+  `launchd` as its nearest such ancestor, and `mcp-header` run in a plain
+  terminal has the terminal or `sshd`; without this rule each would get a
+  token the service renews for as long as that ancestor lives.
+- any ancestor of the peer is a job's owner or worker process: the `pid`
+  and `start` of `owner` or `worker` in a job's state under
+  `<state_dir>/supervisors/` (`Owner` and `WorkerProc`,
+  `crates/autobahn-client/src/jobfiles.rs`). This keeps an unsandboxed
+  worker's agent from taking a `claude-code` token by accident. It is not
+  a boundary: such a worker runs as the user and can read the env file.
+
+The session's key is that ancestor's pid and start time
+(`procs::StartTime`), so a reused pid is a new session. The first request
+for a key mints a token, stores it with the key under
+`<state_dir>/sessions/<uuid>/`, mode 0600, and returns it; a later request
+for the key returns the stored one. Storing it lets a restarted service
+renew it instead of minting again. Each pass the service checks every
+stored session: a live process whose token is 10 minutes old or more is
+renewed; a process that is gone has its token revoked and its directory
+removed. A revoke that fails is tried at the next pass; the expiry is the
+backstop. A session token renewal refused as revoked (the owner revoked
+that one session, or its parent with `--with-children`) makes the service
+mint a new one for the key, which the session gets at its next 401.
+
+The socket's path must fit `sun_path` (108 bytes on Linux, 104 on macOS).
+The service refuses to start the socket, and logs why, when
+`<state_dir>/service/session.sock` is longer; the migration's steps then
+refuse too, and sessions keep the long-lived tokens.
 
 Subagents run in the session's process, so they get the session's token.
 
-Claude Code documents `headersHelper` for MCP servers; this repository
-has not used one. "How the worker gets its token" refuses one on a role
-worker's entries because it makes headers at run time, which is the point
-here. Task 1 checks, with the Claude Code in use, when the helper runs
-(each connection, or also after a 401), what environment and parent it
-has, and whether a user-scope entry takes it. If it cannot be used, the
-attended fallback is a wrapper, `autobahn-client session -- claude ...`,
-which asks the socket as above and starts the agent with
-`AUTOBAHN_TOKEN_FILE`; the HTTP entry would then need `${...}` expansion
-of a variable in its header, which task 1 checks too. If neither works,
-the HTTP entry of an attended profile keeps a long-lived token and the
-owner decides whether that is enough.
-
-**Job isolation.** A sandboxed worker ("Worker isolation") must not reach
-`session.sock`. Task 3 checks that the sandbox profiles deny it and adds a
-probe that a sandboxed worker's connect to the socket fails.
+**Job isolation.** A sandboxed worker must reach neither the socket nor
+the session token files (`<state_dir>/leads/<KEY>/token` and
+`<state_dir>/sessions/`). The socket is already out of reach: on macOS
+every Unix socket connect outside the job's directory and the refusal
+socket is denied ("Worker isolation", "The profile", item 6), and on
+Linux connects are allowed only beneath the job and sandbox directories
+("Worker isolation", "Linux", "Unix sockets"). The token files need a read
+and write deny; AB-5989 adds that rule for the client's existing files
+that hold tokens, and AB-5983 extends it to the new ones, with a probe in
+the self-test that a sandboxed worker can neither connect to the socket
+nor read or write those files. AB-5989 comes first, and both come before
+AB-5984 writes the first token file.
 
 ### 4. Dispatched workers
 
@@ -2793,19 +2893,49 @@ Yes: no long-lived worker token is in a lead's environment, and Claude
 Code workers move to per-job tokens. In two steps, because the second
 needs every machine's client upgraded first.
 
-**a. The token comes from the service.** Today the stdio client resolves a
-worker's token from its own environment (`resolve_token`, `config.rs`)
-and the supervisor it starts uses it. Under the design, dispatch asks the
-socket: `mint-job {role, task, job}` for a job with a role, which the
-service mints with the role's token from its env file and returns as both
-tokens; `worker-token {worker}` for one without, which returns the
-worker's token. Dispatch writes them to the job's control directory, mode
-0600, as role jobs' `tokens.json` already is, and the supervisor reads
-them from there rather than from its environment. A supervisor's re-mint
-on a 401 asks the socket first, so after a rotation it gets the current
-role token, then falls back to its environment (a supervisor the service
-started has the env file's). A dispatch from a client with no socket
-behaves as today.
+**a. The token comes from the service.** Today every use of a worker's or
+role's token in the stdio client resolves it from the client's own config
+and environment: dispatch (`config.rs:2211`, `dispatch.rs:1386`), attempt
+groups (`groups.rs:786`, `976`, `1088`), and the finder that recovers a
+job whose owner is dead (`worker_token` and `role_tokens` in
+`dispatch.rs`, used by `find` and `start_recovery`), which runs at client
+start, for kept releases (`resume_kept_releases_every`) and for pending
+attempts (`resume_pending_attempts`). A recovery without the token "gives
+up on pushing, releasing and uploading for good" (`dispatch.rs:2585-2591`),
+and only role jobs are guarded against it: `start_recovery`
+(`crates/autobahn-client/src/supervisor.rs:843`) leaves a role job it
+cannot authenticate to another client, and starts a no-role job's recovery
+with no token.
+
+Under the design all of these take the token through one resolver, which
+asks the socket first and then the config and environment as today:
+
+- `mint-job {role, task, job}` for a job with a role, which the service
+  mints with the role's token from its env file and returns as both
+  tokens. Dispatch writes them to the job's control directory, mode 0600,
+  as role jobs' `tokens.json` already is.
+- `worker-token {worker}` for one without, which returns the worker's
+  token. Dispatch passes it to the supervisor on stdin, as today
+  (`Payload` in `supervisor.rs`, which keeps it off disk on purpose), and
+  writes it nowhere.
+- `role-token {role}` for a supervisor's or finder's re-mint on a 401
+  (`Tracker::with_remint`), so after a rotation it gets the current role
+  token; it falls back to its environment (a supervisor the service
+  started has the env file's).
+
+A client that gets no token from the socket or its own config leaves a
+dead job to the service, for a job without a role as `start_recovery`
+does today for one with a role, instead of recovering it without one. The
+service reads its tokens from the env file and recovers it
+(`recover_dead_jobs_with_tokens`).
+
+A dispatch resolves its tokens before it claims the task
+(`dispatch.rs:1386`; the claim is at `dispatch.rs:1634`). When the socket
+does not answer, it retries for 60 s, which covers the service's restart
+(`RestartSec=10`, `service.rs:1092`, plus its start); then it refuses,
+with the task unchanged and no job made, and says that the service is
+down. A dispatch from a client on a machine with no service behaves as
+today.
 
 **b. Claude Code workers run with role `worker`.** A worker entry gains
 `role`, the role dispatch uses when the call names none; `[workers.claude]
@@ -2833,7 +2963,9 @@ That keeps a printed session token from making one that outlives the
 session. Nothing else is narrowed: a lead session claims, dispatches,
 reviews, completes and answers as its actor does, and the role checks of
 the actor apply to it as to the actor's long-lived token. `whoami` reports
-`session` and `expires_at` under `actor`.
+`session` and `expires_at` under `actor`. A session's dispatch still
+mints job tokens: the service mints them, with the role's long-lived
+token (section 4).
 
 ### 6. Other agents
 
@@ -2845,9 +2977,9 @@ a static header (docs/agents.md, "Doing it by hand"), and Codex's
 `http_headers` is static too; this design does not know whether any of
 them has a header helper. Codex can read a bearer token from an
 environment variable, which would hold a session token for an automatic
-Codex lead; an attended one would need the wrapper of section 3. Task 7
-checks each. Until then these profiles keep one long-lived token each
-(docs/agents.md, "What an agent needs"), rotated as today.
+Codex lead. AB-5987 checks each. Until then these profiles keep one
+long-lived token each (docs/agents.md, "What an agent needs"), rotated as
+today.
 
 ### 7. Migration
 
@@ -2856,35 +2988,56 @@ The server goes first; then machines, one at a time.
 | Server | Client | Behaviour |
 | --- | --- | --- |
 | new | old | As today. The new tools and columns are unused; `token-revoke` without `--with-children` is unchanged. |
-| old | new | The service finds no `mint_session_token` in the server's tools and launches automatic leads as today, with the long-lived tokens in their environment, logging it once. The socket answers "the server has no session tokens", and `connect-agent --session-tokens` refuses to switch a profile. |
-| new | new | Session tokens for automatic leads at once; for an attended profile once it is reconnected with `--session-tokens`. |
+| old | new | The service finds no `mint_session_token` in the server's tools and launches automatic leads as today, with the long-lived tokens in their environment, logging it once. The socket answers "the server has no session tokens", and `connect-agent --session-tokens` refuses to switch a profile. Dispatch's `worker-token` and `role-token` still answer, from the env file. |
+| new | new | A session whose profile has been reconnected with `--session-tokens` uses a session token. An automatic lead launched in a profile not yet reconnected gets a token file, but its `autobahn-client` entry still sets `AUTOBAHN_TOKEN`, which comes first, and its HTTP header is static: it still uses the long-lived tokens. |
 
-Rollback of the server: a session token row has `kind = 'session'`, and
-`authenticate` refuses a kind it does not know (`auth.rs:829-837`), so a
-previous server refuses session tokens rather than taking them as full
-ones. Sessions then fail until their profile is reconnected without
-`--session-tokens` and automatic leads are relaunched; the CHANGELOG
-says so. `parent_token_id` and `session_id` are nullable columns an old
-server ignores.
+Rollback of the server: an older server does not ignore the new migration.
+It refuses to start, since `sqlx::migrate!` finds an applied migration it
+does not know (`crates/autobahn-server/src/service/mod.rs:175`). As for
+earlier migrations (CHANGELOG, migration 0035), stop the service, run on
+the database as root with sqlite3 and install the previous version:
 
-On a machine:
+```sql
+BEGIN;
+DROP INDEX tokens_parent_token_id;
+ALTER TABLE tokens DROP COLUMN parent_token_id;
+ALTER TABLE tokens DROP COLUMN session_id;
+DELETE FROM _sqlx_migrations WHERE version = 36;
+COMMIT;
+```
+
+The version is the migration's number when AB-5982 lands. So that
+`DROP COLUMN` works, `parent_token_id` is a plain nullable column with an
+index, not a foreign key. The session token rows stay, with
+`kind = 'session'`, and `authenticate` refuses a kind it does not know
+(`auth.rs:829-837`), so the previous server refuses session tokens rather
+than taking them as full ones. Sessions then fail until their profile is
+reconnected without `--session-tokens` and automatic leads are relaunched;
+the CHANGELOG says so.
+
+On a machine, with the server upgraded:
 
 1. Upgrade `autobahn-client`. The service restarts on the binary change;
-   running leads and jobs run on ("Upgrade"). Leads launched from then on
-   get session tokens.
-2. Move running automatic leads over early, if wanted: `autobahn-client
+   running leads and jobs run on ("Upgrade"). Dispatch takes workers' and
+   roles' tokens from the service from then on.
+2. For each Claude Code profile, run `scripts/connect-agent claude <label>
+   --session-tokens`, which removes the tokens from `.claude.json`. It does
+   not revoke the token the profile had: profiles and the service can
+   share one (The problem, above), and revoking it would fail the service
+   and every session and job that holds it. It prints that token's id; the
+   owner revokes it once no env file, profile or session holds it. Running
+   attended sessions keep the config they started with until they are
+   restarted. Remove any `AUTOBAHN_TOKEN*` export from shell profiles; the
+   script warns when its own environment has one.
+3. Move running automatic leads over early, if wanted: `autobahn-client
    leads stop KEY` winds one down at its next idle prompt, and the next
-   launch gets a session token. Otherwise they move as they end.
-3. For each Claude Code profile, run `scripts/connect-agent claude <label>
-   --session-tokens`, which removes the tokens from `.claude.json`.
-   Running attended sessions keep the config they started with until they
-   are restarted. Remove any `AUTOBAHN_TOKEN*` export from shell profiles;
-   the script warns when its own environment has one.
+   launch, now in a reconnected profile, uses a session token. Otherwise
+   they move as they end.
 4. Configure `[workers.claude] role = "worker"` and `[roles.worker]`
    (section 4, step b) once the server has the new actor.
 
 The first rotation after a machine moves still waits for the sessions and
-jobs started before step 1: they hold the long-lived values. `token-list`'s
+jobs started before step 2: they hold the long-lived values. `token-list`'s
 `last used` shows when the old tokens are free; AB-4965's report covers
 that.
 
@@ -2893,12 +3046,16 @@ that.
 On a machine that has finished the migration, with no session or job
 started before it still running:
 
-1. On the server: `sudo autobahn-admin token-create <handle> --agent
-   claude-code --label <machine>`. The new token is printed once.
+1. On the server: `sudo autobahn-admin token-list`, and note the id of the
+   token to rotate; the new one gets the same label, so the label alone
+   does not tell them apart afterwards. Then `sudo autobahn-admin
+   token-create <handle> --agent claude-code --label <machine>`. The new
+   token is printed once.
 2. On the machine: replace the `AUTOBAHN_TOKEN=` line of
    `<state_dir>/service/env` (mode 0600) with the new value, read from
-   stdin so it is in no shell history. This is the only place the token
-   is written. `service install --token-stdin` does it too, but rewrites
+   stdin so it is in no shell history. Of the machine's Claude Code
+   profiles and sessions, the env file is the only place the token is
+   written. `service install --token-stdin` does it too, but rewrites
    the whole file from the shell's environment, which must then hold
    every worker's and role's token; AB-5986 adds `autobahn-client service
    set-token NAME`, which replaces one line from stdin.
@@ -2906,26 +3063,60 @@ started before it still running:
    starts it again 10 s later with the new token ("Upgrade"). tmux and the
    job supervisors are outside what its stop kills (`KillMode=process`,
    `AbandonProcessGroup`), so leads and jobs run on, with their own
-   session and job tokens, which the old token's revoke does not touch.
-4. Within 10 minutes the new service renews every stored session token,
-   which moves its parent to the new token. `autobahn-admin token-list
-   --children <old id>` lists none once that is done.
+   session and job tokens, which the old token's revoke does not touch. A
+   dispatch during the restart waits for the socket (section 4).
+4. The new service renews every stored session token within one renewal
+   interval, which moves its parent to the new token: up to 10 minutes,
+   plus one pass (60 s), plus the restart, so about 11 minutes. `sudo
+   autobahn-admin token-list --children <old id>` lists none once that is
+   done.
 5. `sudo autobahn-admin token-revoke --id <old id>`, without
    `--with-children`. Any child still on the old token survives and is
    moved at its next renewal.
 6. The worker's or role's token: the same steps with its `--agent` (and
-   `--role`), and its `token_env` line in step 2. Jobs of a role worker hold job
-   tokens, which survive step 5, and a supervisor that re-mints asks the
-   socket, which has the new role token. A job of a worker with no role
-   (pi, Antigravity until section 6's task) holds the worker's long-lived
-   token itself; for such a worker, do step 5 once `job_status` shows none
-   of its jobs running, so that no job is ended.
+   `--role`), and its `token_env` line in step 2. Jobs of a role worker hold
+   job tokens, which survive step 5, and a supervisor that re-mints asks
+   the socket, which has the new role token. A job of a worker with no role
+   (pi and Antigravity until AB-5987) holds the worker's long-lived token
+   itself; for such a worker, do step 5 once `job_status` shows none of its
+   jobs queued or unfinished, so that no job is ended.
 
-For a compromised token, step 5 is `token-revoke --with-children`, which
-ends the sessions and jobs whose tokens it minted. The service mints new
-session tokens for live sessions at their next request; an HTTP
-connection whose header helper ran only at connect needs `/mcp` to
-reconnect (task 1 finds out).
+No step ends a running lead session or job: the restart in step 3 leaves
+tmux and the supervisors running, and the revoke in step 5 touches one row
+that no session or role job uses by then.
+
+### Revoking a compromised token
+
+When the long-lived token may have been seen by someone else, the revoke
+does not wait for renewals:
+
+1. Rotation steps 1 to 3: a new token, in the env file, the service
+   restarted on it.
+2. At once: `sudo autobahn-admin token-revoke --id <old id>
+   --with-children`. It prints how many children it revoked.
+
+What ends:
+
+- Every child still parented by the old token: any token an attacker
+  minted with it (the service never renews those, so they are never moved
+  to the new parent), and the session tokens the new service has not yet
+  renewed. Those sessions do not end: the service's next renewal is
+  refused as revoked, it mints a new token for the session, and the
+  session gets it at its next 401 (the token file for an automatic lead;
+  the helper's re-run, or the stdio client's socket request, for an
+  attended one).
+- The job tokens the old role token minted, for a role token. A running
+  role job's supervisor re-mints through the socket with the new role
+  token; its worker's MCP configuration holds the revoked worker-side
+  token, so the worker's own tracker calls fail with 401 for the rest of
+  the job. Check each such job with `job_status`.
+- Job tokens minted before AB-5982 have no parent, so `--with-children`
+  does not reach them. List the actor's job tokens with `token-list` and
+  revoke each by id.
+
+A session token that was printed, with its parent safe, is revoked by id
+alone (`token-revoke --id <session token id>`); the service mints that
+session a new one as above, and nothing else changes.
 
 ### Compared with signal-and-restart
 
@@ -2940,7 +3131,7 @@ token.
 | Rotation ends automatic leads | No | Each, at its next idle prompt |
 | Rotation ends attended sessions | No | Yes; restarted by hand |
 | Rotation ends running jobs | No, for role workers | Yes, when the worker token is revoked before they end |
-| Cost of a rotation | Two commands and a revoke | A suspend and a relaunch per lead, each a session of `max_sessions_per_day` and its usage, and a wait for idle prompts |
+| Cost of a rotation | Two commands, a wait of about 11 minutes and a revoke | A suspend and a relaunch per lead, each a session of `max_sessions_per_day` and its usage, and a wait for idle prompts |
 | Work to build | Server tokens, the socket, the launch, `connect-agent`, dispatch | A `leads restart` after the env file changes |
 
 Signal-and-restart makes the revoke less manual but leaves the threat as
@@ -2948,7 +3139,7 @@ it is: each print above would still have exposed a long-lived token.
 This design recommends session tokens and does not build
 signal-and-restart as a feature; `leads stop` is enough for the one use
 it keeps, moving running leads onto session tokens during the migration
-(step 2).
+(step 3).
 
 ### Ruled out
 
@@ -2960,8 +3151,13 @@ it keeps, moving running leads onto session tokens during the migration
 - A local HTTP proxy for the `autobahn` server: Claude Code would
   authenticate to the proxy with a static header in `.claude.json`, which
   is the secret this design removes, or over a Unix socket, which its
-  `http` type does not speak (not tested). Reopen if task 1 finds that
-  neither `headersHelper` nor the wrapper works.
+  `http` type does not speak (not tested). Reopen if AB-5981 finds that
+  `headersHelper` cannot be used.
+- A wrapper, `autobahn-client session -- claude ...`, that starts the
+  agent with a session token in a variable for the HTTP entry's
+  `${VAR}` header: Claude Code reads a credential-like variable as empty
+  in a remote server's headers (section 3). Reopen if the page's rule
+  changes or AB-5981 observes otherwise.
 - Serving the server's tools through autobahn-client's stdio server: it
   renames every tool from `mcp__autobahn__*` to `mcp__autobahn-client__*`,
   which the skills and the profiles' permission settings name.
@@ -2970,38 +3166,64 @@ it keeps, moving running leads onto session tokens during the migration
 - Renewal by the session token itself: whoever holds a printed token could
   keep it alive.
 - `actor-role worker` on the existing `claude-worker` actor: see section 4.
+- `connect-agent --session-tokens` revoking the profile's previous token,
+  as a plain re-run does: see migration step 2. Reopen if profiles stop
+  sharing a token with the service.
 
 ### Tasks
 
 Filed in `backlog`, labelled `needs-owner`, in the `access` workstream;
 none is dispatched before the owner accepts this design. Each names its
-test command. Tasks 3 to 6 need task 2; task 3 and task 6 need task 1's
-findings; tasks 4 and 5 need task 3.
+test command. The order: AB-5981 and AB-5982 first; then AB-5983 (after
+AB-5989); then AB-5985; then AB-5984 and AB-5986. AB-5984 and AB-5986 take
+the worker's and roles' tokens out of the lead's environment and
+`.claude.json`, and until AB-5985 every use of them reads them only there
+(section 4a). AB-5987 can run at any time after acceptance.
 
-1. AB-5981: Probe Claude Code's `headersHelper` and `${...}` expansion in a
-   user-scope MCP entry.
-2. AB-5982: Server: session tokens, parents, `token-revoke --with-children`.
-3. AB-5983: Client: the session socket, renewal and revocation, and the
-   token order in the stdio client and `mcp-header`.
-4. AB-5984: Automatic leads launch with a session token file and no
-   long-lived token in the pane's or tmux server's environment.
-5. AB-5985: Dispatch takes workers' and roles' tokens from the service;
-   `role` on a worker entry.
-6. AB-5986: `connect-agent claude --session-tokens`, and docs/agents.md's
-   rotation steps.
+1. AB-5981: Check, with the Claude Code in use, what its MCP page leaves
+   open about `headersHelper` in a user-scope entry.
+2. AB-5982: Server: session tokens, parents, `token-revoke
+   --with-children`, renewal of an expired token.
+3. AB-5983: Client: the session socket, renewal and revocation, the
+   session lookup's refusals, and the token order in the stdio client and
+   `mcp-header`. Needs AB-5982, AB-5989 and AB-5981's findings.
+4. AB-5985: Every use of a worker's or role's token takes it from the
+   service; `role` on a worker entry. Needs AB-5983.
+5. AB-5984: Automatic leads launch with a session token file and no
+   long-lived token in the pane's or tmux server's environment. Needs
+   AB-5985.
+6. AB-5986: `connect-agent claude --session-tokens`, `service set-token`,
+   and docs/agents.md's rotation and compromise steps. Needs AB-5985 and
+   AB-5981.
 7. AB-5987: Codex, pi and Antigravity profiles: whether each can take a
    session token.
 
 ### Questions for the owner
 
-1. Accept the design: session tokens for every Claude Code session,
-   children surviving a parent's revoke by default, and `token-revoke
-   --with-children` for a compromise.
-2. The expiry (2 hours) and renewal interval (10 minutes).
-3. The new `worker`-role actor for Claude Code workers and its agent name,
-   since usage and attempts will name it.
-4. Whether per-job tokens for pi and Antigravity workers, and session
-   tokens for their profiles, wait for task 7.
+The lead asks them with `ask_owner` once the design has passed review.
+
+1. The design. Options: accept it; accept it once AB-5981 confirms the
+   helper in a user-scope entry (recommended: the rest holds without it,
+   but the attended half does not); reject it, and build
+   signal-and-restart instead.
+2. The expiry. Options: 2 hours with renewal every 10 minutes
+   (recommended: it covers a restart and a short outage, and bounds a
+   token printed by a session that ended while the service was down); 8
+   hours, which also covers an outage of a working day and lengthens that
+   bound fourfold.
+3. The name of the new `worker`-role actor for Claude Code workers, since
+   usage and attempts will name it. Proposed: `claude-job`.
+4. Other agents. Options: their profiles and workers wait for AB-5987
+   (recommended: nothing is known yet about their header support);
+   include them now, with each profile's HTTP entry keeping a long-lived
+   token until AB-5987.
+5. Whether the socket answers `worker-token` with a no-role worker's
+   long-lived token to a session's client. Options: yes, until each such
+   worker has per-job tokens (recommended: without it, a lead cannot
+   dispatch pi or Antigravity workers once their tokens leave its
+   environment, and the token reaches no environment or file of the
+   session); no, and those workers' `token_env` stays in the lead's
+   environment until AB-5987.
 
 ## Intake gate
 
