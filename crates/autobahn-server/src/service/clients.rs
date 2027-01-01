@@ -277,9 +277,9 @@ pub(crate) async fn lead_settings(
             "SELECT lead_enabled, lead_requires, lead_allow_merge, lead_allow_release \
              FROM projects WHERE id = ?",
         )
-    .bind(project_id)
-    .fetch_one(conn)
-    .await?;
+        .bind(project_id)
+        .fetch_one(conn)
+        .await?;
     Ok(LeadSettings {
         enabled,
         requires: serde_json::from_str(&requires).unwrap_or_default(),

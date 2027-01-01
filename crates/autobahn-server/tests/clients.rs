@@ -528,12 +528,11 @@ async fn allow_release_defaults_false_and_round_trips_beside_allow_merge() {
             .allow_release
     );
     // The update that set it is recorded.
-    let events: Vec<String> = sqlx::query_scalar(
-        "SELECT data FROM events WHERE kind = 'project_updated' ORDER BY id",
-    )
-    .fetch_all(w.svc.pool())
-    .await
-    .unwrap();
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT data FROM events WHERE kind = 'project_updated' ORDER BY id")
+            .fetch_all(w.svc.pool())
+            .await
+            .unwrap();
     let sets: Vec<_> = events
         .iter()
         .map(|e| serde_json::from_str::<serde_json::Value>(e).unwrap())
