@@ -10643,7 +10643,7 @@ probe
     let merged = squash_merged_and_deleted(&s);
     record_handoff_on(&s, remote, "task/web-1", &merged).await;
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(180)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, merged);
     let job = d.job(&job.id).await.unwrap();

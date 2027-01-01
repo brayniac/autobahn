@@ -116,13 +116,33 @@ people to record a corrected handoff by hand.
   conflict resolution or a handoff commit older than the merged head, and
   would turn those legitimate cases into refusals.
 
+## Review findings
+
+The review of PR #364 (round 1, at fb97bb61) rejected it for:
+
+- A stale remote-tracking ref or a reflog entry was taken as proof, so a
+  commit fetched while `origin` pointed at another repository was
+  accepted (see Findings).
+- A group with its own `base` and `handoff: "none"` was refused, or
+  warned, for the handoff's commit, which it does not use.
+- A group's warning was only in the first dispatch's result.
+- Tests missing for several branches of `pushed_to`, which mutations
+  survived.
+- The comment in `choose_base` and this entry said a `no_push` job was not
+  checked, and that its repository need not be a clone.
+- A shallow clone could be refused as `Unrelated`.
+- The whole-remote fetch depended on the repository's refspecs.
+
 ## What shipped
 
-Commit 73c7b55 on `task/ab-4705`: `Repo::pushed_to` and `HandoffCommit` in
-`crates/autobahn-client/src/git.rs`, the check and the `Base::unpushed` note
-in `choose_base` and `prepare` (`dispatch.rs`), the group's warning in
-`groups.rs`, and the rule in `docs/design.md` under the AB-192 remote
-rules.
+Round 1: commit 73c7b55 on `task/ab-4705` (`Repo::pushed_to` and
+`HandoffCommit`, the check in `choose_base` and `prepare`, the group's
+warning, the rule in `docs/design.md`) and 6c30f9d (the group test).
+
+Round 2: e09b5d8d and a83c556c: `pushed_to` and `seen_on` in
+`crates/autobahn-client/src/git.rs`, `Base::unpushed_refusal` in
+`dispatch.rs`, the group's `base` check and `GroupFile::unpushed` in
+`groups.rs`, and the rule in `docs/design.md`.
 
 Tests in `crates/autobahn-client/tests/dispatch.rs`:
 
@@ -131,28 +151,93 @@ Tests in `crates/autobahn-client/tests/dispatch.rs`:
   repository; both refused naming the handoff, the commit and the
   repository, the worker does not run, nothing is pushed, the task is
   `ready`; the correction then dispatches.
+- `a_stale_ref_from_another_repository_is_not_proof`: the `set-url` case,
+  refused with the stale `refs/remotes/origin/x`, and again when only the
+  reflog of that ref has the commit.
 - `a_handoff_commit_on_no_branch_of_its_repository_gets_a_warning`: a local
   commit on top of main; the job runs, with one warning naming all three
   and `cancel_job` with the job's id.
-- `a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches`: no
-  warning while the remote-tracking ref is here; the warning once the
+- `a_handoff_commit_not_on_its_live_branch_gets_a_warning`: `code.branch`
+  names a live branch that does not have the commit.
+- `a_handoff_commit_on_another_branch_dispatches_whatever_the_refspec`: a
+  commit pushed from another clone to a branch the handoff does not name,
+  with the default refspec, `+refs/heads/*:refs/heads/*` (the local branch
+  of that name is left alone) and a single-branch refspec; no warning.
+- `a_handoff_commit_on_a_remote_with_no_branches_gets_a_warning`.
+- `a_failed_fetch_of_the_handoffs_repository_is_an_error`: a remote moved
+  away gives git's message and the task is `ready` with no lease; a stale
+  `t` in the way of `t/sub` names `git remote prune origin`, and after it
+  the dispatch works.
+- `a_handoff_commit_in_a_shallow_clone_gets_a_warning`: a commit on a
+  branch deleted since a `--depth=1` clone, whose known history meets no
+  live branch.
+- `a_handoff_on_a_branch_deleted_after_a_squash_merge_dispatches`: the
+  warning naming the stale ref while it is here, and without it once the
   branch is deleted from this checkout.
-- `a_handoff_on_a_force_pushed_branch_dispatches`: no warning, by the
-  reflog.
+- `a_handoff_on_a_force_pushed_branch_dispatches`: the warning naming the
+  reflog, whose entry is a descendant of the handoff's commit.
 - `a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit`.
-- `a_sandboxed_job_gets_the_handoff_commit_check`: ran here with
-  `AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN=1`.
-- `groups::a_group_from_an_unpushed_handoff_commit`
-  (`tests/supervisor/groups.rs`, commit 6c30f9d): the refusal with no group
-  file and no job, and the warning with `cancel_job` and the group's id.
+- `a_sandboxed_job_gets_the_handoff_commit_check`.
 
-Mutations, each made alone, with the tests above run after it:
+In `crates/autobahn-client/tests/supervisor/groups.rs`:
+
+- `groups::a_group_from_an_unpushed_handoff_commit`: the refusal with no
+  group file and no job; the warning once, with `cancel_job` and the
+  group's id, and again from `group_view` and on the first job after a
+  new dispatcher reads the group file.
+- `groups::a_group_with_its_own_base_is_not_checked_against_the_handoff`:
+  an unrelated and a local-only handoff commit, each with `base` main's
+  head and `handoff: "none"`; the group is made with no warning.
+
+Mutations in round 2, each made alone by a script that patched the source,
+ran the tests above and restored it; the test named fails under each
+(others also failed under some; `a_sandboxed_job_gets_the_handoff_commit_check`
+failed under several for load, as it does unmutated at times):
+
+- The check undone (`match HandoffCommit::Yes`): 9 of 17 dispatch tests
+  fail, among them the refusal, warning, stale-ref, shallow, no-branch,
+  live-branch, squash and force-push tests.
+- The remote's having branches ignored:
+  `a_handoff_commit_on_a_remote_with_no_branches_gets_a_warning`.
+- A successful branch fetch taken as pushed without looking for the commit:
+  `a_handoff_commit_not_on_its_live_branch_gets_a_warning` (and the
+  force-push and stale-ref tests).
+- A failed whole-remote fetch ignored:
+  `a_failed_fetch_of_the_handoffs_repository_is_an_error`.
+- The whole-remote fetch skipped:
+  `a_handoff_commit_on_another_branch_dispatches_whatever_the_refspec`.
+- The reflog ancestry reversed: `a_handoff_on_a_force_pushed_branch_dispatches`.
+- A stale ref taken as proof (the live filter dropped):
+  `a_stale_ref_from_another_repository_is_not_proof`.
+- A reflog entry taken as proof before the `Unrelated` check:
+  `a_stale_ref_from_another_repository_is_not_proof`.
+- Shallow ignored: `a_handoff_commit_in_a_shallow_clone_gets_a_warning`.
+- `--refmap=` dropped:
+  `a_handoff_commit_on_another_branch_dispatches_whatever_the_refspec`.
+- A group always checked against the handoff:
+  `groups::a_group_with_its_own_base_is_not_checked_against_the_handoff`.
+- `group_view` not showing the stored warning, and `group_base` not
+  adding it to a job: `groups::a_group_from_an_unpushed_handoff_commit`.
+
+Round 1's mutations, at 73c7b55, as recorded then:
 
 - The check undone (every result accepted): the refusal, warning, squash,
   sandbox and group tests fail.
 - The `no_push` arm dropped: the `no_push` test fails.
-- `--prune` for `--no-prune`: the squash and sandbox tests fail.
+- `--prune` for `--no-prune`: the squash and sandbox tests fail. (In round
+  2 a stale ref only changes the warning's wording.)
 - The reflog lookup skipped: the force-push test fails.
 - The branch fetch's error propagated, as before: the squash and sandbox
   tests fail.
 - The group's warning dropped (`groups.rs`): the group test fails.
+
+## Verification
+
+VERIFICATION_PLACEHOLDER
+
+## Left to do
+
+- `Repo::fetch_containing` (`git.rs`), which checks a group's `base`,
+  still takes a stale remote-tracking ref as proof. Not changed here: the
+  task is the handoff's commit. File a task if a group's `base` can name a
+  commit from another repository.
