@@ -273,7 +273,9 @@ events, and `needs-owner` also from `label_added` in
 A lease's expiry at `t` is computed from events up to `t`: `at` plus
 `lease_minutes` for a `task_claimed` or `lease_renewed`, then at least 30
 minutes after each later `progress` or `handoff_written` event by the same
-actor. A release, a completion, a state change or `lease_expired` ends it.
+actor. A release, a completion, a state change, `lease_expired` or
+`lease_broken` ends it; after a `lease_broken`, the claim that broke the lease
+follows in the same transaction and starts a new one.
 
 Two values were not recorded before task 1 (AB-4043), which adds them:
 

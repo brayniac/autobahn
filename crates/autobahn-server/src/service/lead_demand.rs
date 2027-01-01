@@ -107,10 +107,11 @@ pub struct LeadDemandQuery {
     #[serde(default)]
     pub research_inbox: bool,
     /// Count a ready task (not proposed, held by no one, in no running
-    /// attempt group) whose last update and newest attempt group's end are
-    /// both at least this many minutes ago as demand (`ready_aged`): the
-    /// project opts in with `ready_aged = true` in client.toml's
-    /// `[leads.projects]`. 1 to 43200; absent, no such reason.
+    /// attempt group, not labelled `needs-owner`) whose last update and
+    /// newest attempt group's end are both at least this many minutes ago
+    /// as demand (`ready_aged`): the project opts in with
+    /// `ready_aged = true` in client.toml's `[leads.projects]`. 1 to 43200;
+    /// absent, no such reason.
     #[serde(default)]
     pub ready_aged_minutes: Option<u32>,
     /// SystemsLab experiments the caller has seen finish, for

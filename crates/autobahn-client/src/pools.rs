@@ -43,7 +43,7 @@ impl Pool {
     pub fn of_standing(name: &str, standing: &Standing) -> Pool {
         let label = format!("subscription {name}");
         match standing {
-            Standing::Unlimited => Pool {
+            Standing::Ungated | Standing::Unlimited { .. } => Pool {
                 label,
                 usable: true,
                 why_not: None,

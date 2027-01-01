@@ -1138,3 +1138,214 @@ mod http {
         assert_eq!(body["lease"]["scope"], "memory");
     }
 }
+
+/// `token-list --holders` (AB-4965): a lead session holds each token that
+/// renewed its lease within the last 30 minutes, renewed by `claim_lead`,
+/// `renew_lead` or the client's `record_lead_usage`; a token that stopped
+/// renewing it drops out, and so does every token once the lease ends.
+#[tokio::test]
+async fn a_lead_session_holds_the_tokens_that_renew_its_lease() {
+    let w = world().await;
+    let (_, lead) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "old")
+        .await
+        .unwrap();
+    let (_, client) = w
+        .svc
+        .create_token("alice", Some("autobahn-client"), "old-client")
+        .await
+        .unwrap();
+    let lead = w.svc.authenticate(&lead).await.unwrap();
+    let client = w.svc.authenticate(&client).await.unwrap();
+    let held = |w: &World| {
+        let svc = w.svc.clone();
+        async move {
+            let mut v: Vec<(String, String)> = svc
+                .token_holders(None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .flat_map(|r| {
+                    r.holders
+                        .into_iter()
+                        .map(move |h| (r.token.label.clone(), format!("{} {}", h.kind, h.session)))
+                })
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    // A reservation is the launching client's, not the session's.
+    register(&w.svc, &client, "client-3").await;
+    w.svc
+        .claim_lead(
+            &client,
+            "WEB",
+            &NewLeadClaim {
+                session: "s1".into(),
+                client: Some("client-3".into()),
+                reserve: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(held(&w).await, vec![]);
+    w.svc.claim_lead(&lead, "WEB", &claim("s1")).await.unwrap();
+    assert_eq!(held(&w).await, vec![("old".into(), "lead s1".into())]);
+    let usage = NewLeadUsage {
+        agent_id: None,
+        session_id: "s1".into(),
+        windows: vec![],
+    };
+    w.clock.advance(10 * MIN);
+    let r = w
+        .svc
+        .record_lead_usage(&client, "WEB", &usage)
+        .await
+        .unwrap();
+    assert!(r.lease_renewed);
+    assert_eq!(
+        held(&w).await,
+        vec![
+            ("old".into(), "lead s1".into()),
+            ("old-client".into(), "lead s1".into())
+        ]
+    );
+    // The session's own token renews no more: past 30 minutes it drops out.
+    for _ in 0..3 {
+        w.clock.advance(10 * MIN);
+        w.svc
+            .record_lead_usage(&client, "WEB", &usage)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        held(&w).await,
+        vec![("old-client".into(), "lead s1".into())]
+    );
+    w.svc.renew_lead(&lead, "WEB", None, "s1").await.unwrap();
+    assert_eq!(held(&w).await.len(), 2);
+    // Lease expired: nothing holds either token.
+    w.clock.advance(31 * MIN);
+    assert_eq!(held(&w).await, vec![]);
+}
+
+/// A job holds the token that renews its task lease, for as long as it
+/// renews it with `log_progress` or `write_handoff`. A note by an actor that
+/// does not hold the lease, as a lead adds one, does not make its token a
+/// holder (the review of AB-4965).
+#[tokio::test]
+async fn a_job_holds_only_the_token_that_renews_its_lease() {
+    use autobahn_server::model::{AgentInfo, NewHandoff};
+    let w = world().await;
+    let token = async |agent: &str, label: &str| {
+        let (_, t) = w
+            .svc
+            .create_token("alice", Some(agent), label)
+            .await
+            .unwrap();
+        w.svc.authenticate(&t).await.unwrap()
+    };
+    let lead = token("claude-code", "lead").await;
+    let worker = token("claude-worker", "worker").await;
+    let job = "6b37d893-3330907-33-1f0ee30b";
+    let agent = AgentInfo {
+        agent: "claude-code".into(),
+        model: None,
+        session_id: Some(job.into()),
+        machine: None,
+    };
+    let task = w
+        .svc
+        .create_task(
+            &lead,
+            NewTask {
+                project: "WEB".into(),
+                title: "t".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let held = async || {
+        let mut v: Vec<(String, i64)> = w
+            .svc
+            .token_holders(None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|r| {
+                r.holders
+                    .into_iter()
+                    .map(move |h| (format!("{} {}", r.token.label, h.kind), h.renewed_at))
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let by_worker = |w: &World| vec![("worker job".to_string(), w.clock.now())];
+
+    w.svc
+        .claim_task(&worker, &task, None, Some(&agent))
+        .await
+        .unwrap();
+    w.svc
+        .log_progress(&lead, &task, "a note, no lease")
+        .await
+        .unwrap();
+    assert_eq!(held().await, by_worker(&w));
+    // Past the 30 minutes of the claim, by progress alone.
+    for _ in 0..4 {
+        w.clock.advance(10 * MIN);
+        w.svc.log_progress(&worker, &task, "on").await.unwrap();
+        w.svc.log_progress(&lead, &task, "a note").await.unwrap();
+    }
+    assert_eq!(held().await, by_worker(&w));
+    w.clock.advance(10 * MIN);
+    w.svc
+        .write_handoff(
+            &worker,
+            &task,
+            &NewHandoff {
+                body: "## Goal\nx".into(),
+                code: None,
+                agent: Some(agent),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(held().await, by_worker(&w));
+}
+
+/// A session that claims its own live lease again renews it, so the token
+/// of that call holds it.
+#[tokio::test]
+async fn a_repeated_claim_lead_records_its_token() {
+    let w = world().await;
+    let mut actors = Vec::new();
+    for label in ["old", "new"] {
+        let (_, t) = w
+            .svc
+            .create_token("alice", Some("claude-code"), label)
+            .await
+            .unwrap();
+        actors.push(w.svc.authenticate(&t).await.unwrap());
+    }
+    for a in &actors {
+        w.svc.claim_lead(a, "WEB", &claim("s1")).await.unwrap();
+    }
+    let mut labels: Vec<String> = w
+        .svc
+        .token_holders(None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.holders.is_empty())
+        .map(|r| r.token.label)
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["new", "old"]);
+}

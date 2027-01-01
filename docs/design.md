@@ -870,7 +870,9 @@ as described here, with these details settled in the code:
   `web/app.rs`, which `ts_rs` generates into `web/src/lib/types/api.ts`,
   rendered by `Overview.svelte`, `Project.svelte` and `Inbox.svelte`.
 
-The web UI stays read-only; accepting and declining are MCP calls.
+The web UI offers no control on a research flag: a lead answers it with the
+`research` skill, over MCP. It accepts and declines other proposed tasks
+since AB-5906 ("Intake gate").
 
 What a caller can no longer do: read open proposed tasks from
 `project_brief`'s `open_tasks` or `by_workstream`, or count them in
@@ -1874,12 +1876,19 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-Task reads carry `in_progress_from` while the task is `in_progress`: the
-state its claim took it from. The client's `dispatch` passes
-`over_failed_job` when `get_task` shows the lease's session id is a job id
-and `list_attempts` shows that job's newest attempt failed, and then gives
-the task back to `in_progress_from` (not `in_progress`) if the new job does
-not succeed; any other lease still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is `in_progress`:
+the state its claim took it from. `get_task` and the REST API return that row,
+as do `search_tasks` and `project_brief` with `detail: "full"`; their default
+brief shape (`TaskBrief`) and the `TaskAck` that `create_task`, `update_task`,
+`accept_task` and `complete_task` return leave it out. `claim_task`,
+`log_progress` and `release_task` return the full row. The client's `dispatch`
+passes `over_failed_job` when `get_task` shows the lease's session id is a job
+id and `list_attempts` shows that job's newest attempt failed, and then keeps
+`in_progress_from` (not `in_progress`) as the state the new job gives the task
+back to. A job whose worker started and did not succeed sends a task dispatched
+from `review` or `blocked` back to that state and any other to `ready`, as the
+break did; only a job that never started returns a task claimed from `backlog`
+to `backlog`. Any other lease still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
@@ -2043,15 +2052,18 @@ Notes on the reasons:
   Demand says only that there is work: the launched lead triages it. The owner
   decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
   may dispatch an aged ready task its triage finds fit although no handoff names
-  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's `references/unattended.md`,
-  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
-  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
-  not one. A task named in "Next dispatches" is reported under both kinds,
-  because the client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
-  written before the release, it would never start a lead. A proposed task (a
-  research flag included) is never one, so flags still wake a lead only through
+  it. The triage has five outcomes, in the order of lead-resume's
+  `references/unattended.md`, "Ready-aged tasks": release a release task, only
+  as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
+  budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
+  when the worker budget is used up. The handoff says what the lead did with
+  each. Without the opt-in a lead still may not start a new line of work. A task
+  labelled `needs-owner` waits on the owner, not a lead, and is not one. A task
+  named in "Next dispatches" is reported under both kinds, because the client
+  filters them against different times after a clean end (see "Lead sessions in
+  tmux"): reported only as `ready_dispatch`, dated from a doc written before the
+  release, it would never start a lead. A proposed task (a research flag
+  included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
@@ -2339,6 +2351,11 @@ answer token: a request without an `Authorization` header resolves the
 cookie to the mapped user's human actor with `Actor::answer_only` set, so
 the HTTP route allowlist, the MCP tool allowlist and `answer_question`'s
 only-a-person rule apply unchanged, and `owner_answered` names the person.
+The one place a session goes further is the web UI's accept and decline,
+`POST /api/tasks/{ref}/accept` and `/decline` (AB-5906, "Intake gate"):
+the session also sets `Actor::web_session`, and those two routes take that
+and nothing else, so an answer token and every other bearer token are
+refused there.
 Every non-GET request that carries the session cookie, `POST /api/logout`
 included, must also send an `Origin` equal to `public_origin`, else it gets
 403 and changes nothing — a second fence behind `SameSite=Strict`, as in
@@ -3605,10 +3622,45 @@ it.
   acknowledgements carry `proposed`. `whoami` shows the caller's `intake`.
 - Changing an actor's intake (`actor-intake`) affects tasks created and
   edits made after it. Tasks already proposed stay proposed until accepted.
+- The web UI accepts and declines too (AB-5906), for a signed-in person
+  whose human actor has `can_accept` and is not held: Accept and Decline
+  on each proposed task of `/inbox` and on the task's own page. They post
+  to `POST /api/tasks/{ref}/accept` (`updated_at`, optional `state` and
+  `priority`) and `POST /api/tasks/{ref}/decline` (`updated_at`, a one-line
+  `reason`). The first calls `Service::accept_task`, as the MCP tool does.
+  The second calls `Service::update_task` with state `canceled` and
+  `TaskPatch::decline`, which adds its checks and one write inside the
+  same transaction: it refuses a task that is not proposed (rather than
+  cancel an accepted one) or one whose `updated_at` differs from the one
+  the page read, as `accept_task` does, and it records the reason (one
+  line of at most 500 characters, with no control characters or line
+  separators) as a `progress` event by the same actor just before the
+  `task_updated` event. Both routes add the web UI's own checks
+  (`WebIntake`; the accept calls `Service::accept_task_checked`, which
+  `accept_task` calls with none). A task in a project the UI hides
+  (`--ui-exclude-project`, with its aliases and merged projects, as the
+  pages hide it) is answered as a missing task, at the point where the
+  service looks the task up, so the refusals before that point stay those
+  of a missing task. A research flag, recognized by the label
+  `research-flag` alone (not by `OPEN_FLAG`, which stops matching a flag
+  once someone edits it), is refused with 409: a lead answers it with the
+  `research` skill, and a web accept or decline would read as a verdict.
+  So is a task already `done` or `canceled`; reopening a declined task
+  stays with `accept_task` over MCP. The pages show no controls in those
+  cases either.
+  So a web decline leaves the events a lead's `log_progress` and
+  `update_task` leave ("Answering a flag"), and the gate, the held and
+  `can_accept` checks and the events are the ones above. The routes take
+  only a web sign-in session: a bearer token of any kind (a person's full
+  token, an agent's, an answer token, a role's or a job's) gets 403 there
+  and uses the MCP tools instead. A conflict (409) answers with the
+  server's message and the task as it is now (`{"error", "task"}`), which
+  the page shows.
 
-The setting is per actor, not per project. The web UI (AB-6) is read-only
-and shows proposed tasks on the Inbox page and the board's Inbox column;
-triage is through MCP.
+The setting is per actor, not per project. The web UI (AB-6) shows proposed
+tasks on the Inbox page and the board's Inbox column; it accepts and
+declines them for a signed-in person (AB-5906, above), and otherwise triage
+is through MCP.
 
 ## Handoffs
 
@@ -10441,7 +10493,8 @@ at the next launch and does not touch a running session.
 
 State, under `<state_dir>/leads/<KEY>/` (`leads::state`): `current` (the
 session's uuid, start, argv, the wind-down's progress), `launches` (two
-days of launch times), `deaths` (consecutive count, next allowed launch),
+days of launch times), `deaths` (consecutive count, consecutive sessions
+stopped at the usage limit, next allowed launch),
 `last_end`, `question` (the keeps-dying owner question), `disabled` (the
 owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
 counter is in memory, so removing a project from the config and adding it
@@ -10605,7 +10658,8 @@ Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is
   saved, the session killed and counted as died (a prompt the preflight
-  did not foresee);
+  did not foresee), or not counted when the screen shows the usage-limit
+  banner ("First-run prompts", below);
 - a session that released its lease and sits idle at its prompt gets
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
@@ -10662,7 +10716,9 @@ which it compares with the end: the doc's listing of such a task again
 launches no lead until `stale_demand_minutes` after that end (AB-4263). Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
-holds it, and backs off 30 minutes, doubling to 4 hours. The server's
+holds it, and backs off 30 minutes, doubling to 4 hours. A session that
+stopped at its subscription's usage limit backs off the same way on a count
+of its own (AB-4996; "First-run prompts", below). The server's
 times are whole seconds, so comparisons with the session's start are made
 at second precision.
 
@@ -10887,6 +10943,33 @@ screen, to answer it once by hand in the lead's login and reset
 (recommended) or disable. A prompt drawn any other way is a death like any
 other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
+Before the dialog, the same screen is searched for Claude Code's
+usage-limit banner (`preflight::usage_limit_banner`, AB-4996,
+`docs/journal/2027-01-01-spent-share-one-subscription.md`): `⎿` and
+"You've hit your weekly limit · resets …" (also the session, usage and
+monthly spend limits), or `⚠` or `∷` and "Usage limit reached ·", at the
+CLI's own indent. With it, the death's reason names the subscription's
+limit, and the death is the subscription's state rather than the lead's:
+
+- `Deaths.limit_count` goes up instead of `count`, so it is no step toward
+  the keeps-dying halt. The backoff is that of `limit_count` (30 minutes, 1,
+  2, then 4 hours) and does not shorten a longer one. A clean end or a
+  death without the banner sets `limit_count` to 0.
+- From the second in a row, the project's `usage-limit` notice names the
+  subscription and the next launch. It goes with the count, is hidden while
+  a lead that claimed its lease runs, and gives way to the keeps-dying
+  notice.
+- The banner can be false: a lead may print the same line. So from the fifth
+  in a row (`LIMIT_DEATHS_UNCOUNTED` is 4, and the four backoffs are 7.5
+  hours, longer than the 5-hour window that the weekly reading does not show)
+  the death is counted as well, if the account reads under 90% of its weekly
+  limit. A broken lead with a false banner is halted after 7 launches in about
+  16 hours; a spent 5-hour window costs at most 4. An account that reads 90%
+  or more, or cannot be read then (a cached reading that stands in for a
+  failed read does not count), never has one counted, and neither does a lead
+  that runs under no subscription: the launches go on at the 4-hour backoff,
+  with the notice.
+
 #### The automatic-work budget (AB-2514)
 
 Owner decision (2026-12-27): automatic work gets a share, default half, of
@@ -10927,7 +11010,22 @@ launches no unattended lead on the subscription until a reading is in,
 while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
 on a client that can never read the usage (a macOS login in the keychain,
 before AB-3693) that left the share unenforced for every unattended
-launch. A budget notice carries the
+launch. A last reading with no `resets_at` serves failed reads for one hour
+only (`UNDATED_TTL`, AB-4996), since nothing says when its window ends.
+
+With `automatic_share = 1` (AB-4996) there is no pace and no burn window,
+and nothing below the account's own limit to enforce. Automatic work pauses
+when the reading is at 100% or more (`Over::Limit`), until the reset. An
+account that may go on past 100% on paid extra usage is paused too:
+automatic work does not start spending extra money by itself. When the
+usage cannot be read, the leads loop launches as before, and the notice,
+the budget line and a dispatch's warning give the reason and say that
+nothing is checked. A vendor with no usage reader is never paused. The
+budget reads the weekly limit only, so a spent 5-hour window is not seen
+before a launch; the usage-limit banner handling under "First-run prompts"
+bounds what that costs.
+
+A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -10935,7 +11033,7 @@ Configuration (`SubscriptionConfig`; unknown keys refused):
 
 ```toml
 [subscriptions.anthropic]
-automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 only when the account is spent
 pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
@@ -11023,11 +11121,13 @@ At or past the allowance (used percent at or above it × 100):
 
 The warning and the notice name which limit applies, each state its own
 notice kind: `budget-<name>-paced` (ahead of pace, the share not spent),
-`budget-<name>-spent` (the share spent), `budget-<name>-burn-spent` (the
+`budget-<name>-spent` (the share spent or, with a share of 1, the
+account's own weekly limit used up), `budget-<name>-burn-spent` (the
 burn window open and its allowance spent too). `budget-<name>-burn` is
 raised while the burn window is open and automatic work is under it, a
 pause lifted rather than imposed, and `budget-<name>-unknown` while the
-usage is unreadable or stale. Entering a state clears the others; within a
+usage is unreadable or stale (with a share of 1 its text says that
+automatic work is not paused). Entering a state clears the others; within a
 state the message moves with the percentage and the notice keeps its
 `since_ms`, so each transition notifies once.
 
@@ -14820,9 +14920,9 @@ tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
 `task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
 or the `task_updated` event of a state change, whichever comes first; a
-lease still held ends at its `lease_expires_at`. A task released to ready has no interval
-after the release, and a task reopened and claimed again has one interval per
-lease. A window that overlaps two tasks' intervals, or none, stays
+lease still held ends at its `lease_expires_at`. A task released to ready has
+no interval after the release, and a task reopened and claimed again has one
+interval per lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 
@@ -18075,9 +18175,9 @@ The app:
 | `/pipeline` | The fleet pipeline (`docs/pipeline.md` section 4, AB-4046): one table row per project the UI shows (as on `/`: `--ui-exclude-project` hides a project, its aliases and the projects merged into it), active projects first, then by key, with the stage counts of `/p/{KEY}`'s pipeline as columns (needs-you, blocked, inbox, backlog, research, ready, development, measuring, review, merge; "Needs you" also counts the tasks with an open owner question in another stage, closed ones included) and the tasks done in the period (`?days=`, default 30); each non-zero count links to `/p/{KEY}?stage={stage}`. Under each project, the tasks of needs-you, measuring, review, merge and development, a stage with no task left out, up to 20 one-line rows each (ref, title, `stage_detail`, the question's inbox link) by priority then last change, with "+N more" to `?stage=`; and the count of `needs-owner` tasks with no question. The tasks come from one query across the shown projects that leaves out `body` and `acceptance` and has no row limit (`Service::pipeline_tasks`); the done counts from one grouped query. Served by the Svelte app (`web/src/pages/Pipeline.svelte`) with `FleetPipelineData`; `/pipeline.json` is the same data. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Per answering mode (`docs/web-ui-redesign.md` section 4.3 item 6). Without web sign-in: `This browser has an answer token.` or `No answer token is set.`, then the form that keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it, then a closed `<details>` "How to issue a token" with the `autobahn-admin token-create <you> --answer` line. Sends nothing else. With web sign-in configured (AB-3948) the form is hidden and a stored token is deleted: signed in, `Signed in as NAME.` with a sign-out button and `No answer token is needed.`; signed out, `Not signed in.` and a link to `GET /api/oidc/login`. Every mode ends with a link back to the inbox. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | The owner's queue (`docs/web-ui-redesign.md` section 4.3). First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. Above the first card (or above "Waiting on you" when there is no question) one state line per answering mode: signed in, `Signed in as NAME · Sign out`; sign-in configured and signed out, `Answering is off: not signed in. Sign in.` (linking `/api/oidc/login`); no sign-in and no token stored, `Answering is off: no answer token in this browser. Set one.` (linking `/inbox/token`); no sign-in with a token, no line. With neither a question nor an action, only the signed-in line shows, so its `Sign out` is always there. In the two "off" modes the cards' forms and the action rows' buttons are disabled; a signed-in owner's are enabled whatever the browser stores. The page reads the stored token again when another tab changes the local storage and when the browser restores the page from its back/forward cache. With web sign-in configured the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then, only when there are open no-capable-client alerts or push notifications that failed in the last week, "Problems": the alerts, one line each, and the failures as Project · Task · Failed (age) · Error, with the kind, what it was about and the attempts in the row's title. Then "Proposed tasks", the proposed tasks that are not research flags, newest first, across projects, as Task · Title · Project · By · Age · `view` (the body's first 300 characters in the row's title), under one line `Accept or decline with accept_task / update_task.`; then a "Research flags" table, one row per project with its open flags (linking `/p/{KEY}?proposed=true`; the title says how many of the tasks listed there they are) and the age of the oldest. An empty section reads `None.`. The lead rows moved to `/leads`; `inbox.json` keeps its `leads` field. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | The owner's queue (`docs/web-ui-redesign.md` section 4.3). First a "Questions" section: one card per open owner question of kind `decision`, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. Above the first card (or above "Waiting on you" when there is no question) one state line per answering mode: signed in, `Signed in as NAME · Sign out`; sign-in configured and signed out, `Answering is off: not signed in. Sign in.` (linking `/api/oidc/login`); no sign-in and no token stored, `Answering is off: no answer token in this browser. Set one.` (linking `/inbox/token`); no sign-in with a token, no line. With neither a question nor an action, only the signed-in line shows, so its `Sign out` is always there. In the two "off" modes the cards' forms and the action rows' buttons are disabled; a signed-in owner's are enabled whatever the browser stores. The page reads the stored token again when another tab changes the local storage and when the browser restores the page from its back/forward cache. With web sign-in configured the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Waiting on you": the open questions of kind `action` (AB-3986), one row each — the one-line action, the task linked with its title, who asked and when, the context (the steps) folded under "How", the answers (`done` "Done", `wont` "Not doing this" unless the asker gave others) as buttons with an optional note, posting through the same answer path and sign-in handling as the cards; never "answer by editing the task". An open question renders once: a decision as a card, an action as a row. Then, when any exist, a one-line count of open tasks labelled `needs-owner` with no open question ("needs conversion", counting a task whose questions are all answered, applied or withdrawn): lead hygiene debt the next lead converts with `ask_owner` or by removing the label, not something the owner reads. Then, only when there are open no-capable-client alerts or push notifications that failed in the last week, "Problems": the alerts, one line each, and the failures as Project · Task · Failed (age) · Error, with the kind, what it was about and the attempts in the row's title. Then "Proposed tasks", the proposed tasks that are not research flags, newest first, across projects, as Task · Title · Project · By · Age · `view` (the body's first 300 characters in the row's title), under one line `Accept or decline with accept_task / update_task.` — except for a signed-in person whose actor has `can_accept` and is not held (`auth.can_accept` in the data), who gets instead, in a last cell per row, a closed "Accept or decline" box (AB-5906): a target state (`backlog`, the default, or `ready`), a priority (unchanged, or P0 to P3) and Accept; a one-line reason and Decline. Both post the task's `updated_at` as the page read it (`items[].updated_at`) to `POST /api/tasks/{ref}/accept` or `/decline` with the session cookie; on success the box says what the task is now; when the task changed since, it shows the server's refusal and the task as it is now (title, state, updated, the body's start), and the next Accept or Decline sends the new `updated_at`; when it is no longer proposed the buttons go; a 401 says the session ended, as on the cards. Nobody else sees the controls: not an answer token's browser, not a signed-out one, not a person whose actor cannot accept (`web/src/lib/IntakeControls.svelte`); then a "Research flags" table, one row per project with its open flags (linking `/p/{KEY}?proposed=true`; the title says how many of the tasks listed there they are) and the age of the oldest. An empty section reads `None.`. The lead rows moved to `/leads`; `inbox.json` keeps its `leads` field. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/leads` | Are the leads healthy (`docs/web-ui-redesign.md` section 4.4). The lead rows (AB-2543) grouped under "Needs a lead", "Held", "Expired", "Off" and "Quiet", in that order, one table each with Project · State (badge) · Holder (the session and client id in the title; with no lease, how the last session ended and when) · Expires (age; a passed expiry reads "expired 10 min ago") · Demand (`lead_demand` reasons counted by kind, "2 reviews, 1 answered question") · Oldest (age). One row per active project, and per inactive project with a lease or demand: the unscoped lead lease, or a lease past its expiry not yet swept, shown as expired and not held. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses; then the rest; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then "Clients": one row per registered client that lists a project the UI shows in its lead projects, by display, as Client (id, owner, version and facts in the title) · Leads (the projects, linked) · Tags · Seen (age) · State (`alive` when seen within 5 minutes, else `stale`; `missing TAG for KEY` per project whose `lead.requires` it does not meet; the rule, and the 30-day deletion, in the title). Served by the Svelte app (`web/src/pages/Leads.svelte`). |
-| `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage as one line (rounds, cost and coverage) with links to the attempts table and the project's spend and its per-kind table in a closed `<details>`, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
+| `/t/{KEY-N}` | For a proposed task that is not done or canceled, shown to a signed-in person whose actor has `can_accept` and is not held: an "Accept or decline" section above the body with the inbox's controls (AB-5906), mounted by `web/src/task-intake.ts`, the one script an askama page links (`TASK_INTAKE_JS_PATH`, found by `build.rs` as the theme is); everyone else gets the page without the section or the script. Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage as one line (rounds, cost and coverage) with links to the attempts table and the project's spend and its per-kind table in a closed `<details>`, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to `/p/{KEY}?ws={slug}`, the pipeline filtered to it. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N&project=KEY` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead; a cell shows the dollars, with the coverage as its title), per day by kind (chart), the three heatmaps (last 365 days), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). Every note on how the figures are counted (`COST_NOTE`, `NOT_COVERED`, unattributed lead, task spend, partial coverage, the heatmaps, the scorecard's note) is in one `<details>` under the H1, closed by default. `?project=KEY` narrows the figures, the heatmaps and the scorecard to one visible project (a key matched as the project page matches it: any case, trimmed, a former key resolving to the current one); the page names the filter with a link that clears it, and the period and JSON links keep it. A key that names no visible project, a hidden one included, gives a note (`no project with key "KEY"`) and lists no project; the links drop it. An empty `?project=` is no filter. The filter is a select that navigates in script, since the CSP's `form-action 'none'` blocks a plain GET submit. Served by `web/src/pages/Usage.svelte`. |
@@ -18129,20 +18229,23 @@ Access:
   that exists only in memory, so it sees every customer. The activity page
   passes an explicit window to `catch_up`, so the viewer never reads or
   writes a catch-up mark. Web sign-in (AB-3948; "Web sign-in sessions"
-  above) authenticates only the inbox's answers; it does not scope reads.
+  above) authenticates only the inbox's answers and the accept and decline
+  of a proposed task (AB-5906); it does not scope reads.
 - Only GET (and HEAD) is routed; other methods get 405. A path that is
   neither a UI route nor `/healthz` or `/metrics` answers 401 without a
   valid token and 404 with one, so an unauthenticated caller cannot tell
   real `/api` routes from missing ones. Accepting or
-  declining a proposed task stays in MCP (`accept_task`, `update_task`).
+  declining a proposed task is a JSON API write (below), not a UI route.
   The exception is web sign-in, when configured: the UI router then also
   routes `GET /api/oidc/login`, `GET /api/oidc/callback` and
   `POST /api/logout`, which touch only the session store; unconfigured,
   those paths answer 401 like any unknown path.
-- The one write a page makes is the inbox's answer to an owner question,
+- The writes a page makes are the inbox's answer to an owner question,
   which a script posts to the JSON API (`POST /api/questions/{id}/answer`)
   with an answer token as a bearer header, or, signed in, with the session
-  cookie; either way it goes through the bearer layer,
+  cookie; and, signed in only, Accept and Decline of a proposed task on the
+  inbox and the task page (`POST /api/tasks/{ref}/accept` and `/decline`,
+  AB-5906, "Intake gate"). Each goes through the bearer layer,
   not the UI router, and is recorded as the person. A bearer header cannot
   be sent by a page on another site; the session cookie is
   `SameSite=Strict`, so a cross-site page cannot send it either, and a

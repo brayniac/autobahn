@@ -7,6 +7,34 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a spent subscription with `automatic_share = 1` no
+  longer churns lead launches (AB-4996). The budget reads the usage at a
+  share of 1 too, and pauses automatic work once the account's weekly
+  limit is used up (100%), until the reset, also for an account with paid
+  extra usage; the notice and the budget line name the account and its
+  reset, and a dispatch warns. Under 100% or for a vendor with no usage
+  reader, a share of 1 is not paused, as before. With the usage unreadable
+  it is not paused either, and the notice, the budget line and a dispatch's
+  warning now say why it could not be read. At every share, a cached
+  reading that names no reset serves failed reads for one hour, not for
+  good. A lead killed at the claim deadline whose pane shows Claude Code's
+  own usage-limit line records a death that names the subscription's limit
+  instead of the missing MCP tools. Such a death does not count toward the
+  keeps-dying halt but backs off on a count of its own, and from the second
+  in a row a `usage-limit` notice names the subscription. From the fifth in
+  a row it counts after all if the account reads under 90% of its weekly
+  limit, so a lead that only prints the line still reaches the halt.
+  `autobahn-client leads` prints why and until when a launch is backed off,
+  while it is.
+- skills (au 0.4.37), docs: wording left from the AB-3995 and AB-3694
+  reviews (AB-4160). `lead-suspend`'s "Ready-aged" template and
+  docs/design.md name every outcome of a ready-aged task's triage that
+  `lead-resume/references/unattended.md` names, in its order: released,
+  dispatched, asked, moved to `backlog`, or left `ready` over the worker
+  budget; the 0.1.37 entry named only three. Only the full task row carries
+  `in_progress_from` (`TaskBrief` and `TaskAck` do not), and a task a dead
+  job claimed from `backlog` goes to `ready` after the break and after a
+  failed worker; only a job that never started returns it to `backlog`.
 - autobahn-server: the two values the stage of a task at a past time needs
   are recorded (AB-4043; `docs/pipeline.md` section 3.2). Every
   `task_released` event has `blocked_on`, the value the release left:
@@ -19,8 +47,8 @@ package when that version is new.
   the creation time of the slot job's attempt, else the group's
   `updated_at` or the slot's `claimed_at`, whichever is later. `get_task`
   and `catch_up` return the new key in the event's data; no tool returns
-  `ended_at`. To go back, stop the service, then run on the database as root with sqlite3
-  and install the previous version:
+  `ended_at`. To go back, stop the service, then run on the database as
+  root with sqlite3 and install the previous version:
 
   ```sql
   BEGIN;
@@ -28,6 +56,55 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 39;
   COMMIT;
   ```
+- autobahn-server: Accept and Decline of a proposed task from the web UI
+  (AB-5906), on each proposed task of `/inbox` and on the task's own page,
+  for a signed-in person whose actor has `can_accept` and is not held.
+  Accept takes a target state (`backlog` or `ready`) and an optional
+  priority; Decline takes a one-line reason, recorded as a `progress` note
+  just before the decline, as a lead's `log_progress` and `update_task`
+  record it. Both send the `updated_at` the page read; a task that changed
+  since is refused with a 409 that carries the task as it is now, which the
+  page shows. New routes `POST /api/tasks/{ref}/accept` and `/decline`
+  take only a web sign-in session; every bearer token (a person's, an
+  agent's, an answer token, a role's or a job's) gets 403 there. They call
+  `Service::accept_task` and `Service::update_task`, the MCP tools' own
+  functions; `update_task` gains `TaskPatch::decline`, which refuses a task
+  that is not proposed or changed since it was read. The reason is at most
+  500 characters, with no control characters or line separators. A task in
+  a project the UI hides is answered as a missing one; a research flag (the
+  `research-flag` label) and a task already done or canceled are refused,
+  and their pages show no controls. `inbox.json` gains `auth.can_accept`,
+  `items[].updated_at` and `items[].research_flag`. The task page links its
+  first script, `web/src/task-intake.ts`.
+- autobahn-client: tests only (AB-5680). `tests/dispatch.rs` waits for a
+  job through one helper, `wait_job`, with one limit of 600 s instead of
+  30 to 300 s per test; it returns as soon as the job ends. A sandboxed
+  job's end took over 60 s at a load of about 100, almost all of it in
+  starting each sandboxed git command with a ruleset of one rule per
+  `/tmp` entry (`docs/journal/2027-01-01-sandboxed-job-wait.md`).
+- autobahn-server: `autobahn-admin token-revoke --when-idle[=<duration>]`
+  and `token-list --holders`, to finish a token rotation (AB-4965;
+  docs/agents.md "Tokens", "Rotating a token"). `--when-idle` (with `--id`,
+  `--label` or the token) revokes only a token whose last use, or creation
+  if never used, is at least the duration old (default 30 minutes, at least
+  5), in one write transaction; otherwise it revokes nothing, prints when
+  the token was last used and what holds it, and exits with status 3.
+  `--holders` lists each active token with how long it has been idle and
+  the lead sessions and jobs whose lease it took or extended in the last 30
+  minutes and that still hold it, or `none`. Neither prints a token.
+  Migration 0038 adds `token_leases`, written in each transaction that sets
+  or extends a lead lease or a task lease. To go back, stop the service,
+  then run on the database as root with sqlite3 and install the previous
+  version:
+
+  ```sql
+  BEGIN;
+  DROP TABLE token_leases;
+  DELETE FROM _sqlx_migrations WHERE version = 38;
+  COMMIT;
+  ```
+
+## 0.1.39 - 2027-01-01
 
 - Skills (au 0.4.36): a worker on a task that comes from research is
   pointed at `search_papers` and `get_paper` (AB-5972), now that the server

@@ -88,6 +88,87 @@ pub struct TaskPatch {
     pub blocked_on: Option<String>,
     /// Override a lease held by another actor.
     pub force: bool,
+    /// Set by [`TaskPatch::decline`]: a decline from the web UI's inbox or
+    /// task page (AB-5906). `update_task` refuses it unless the task is
+    /// proposed and unchanged since it was read, and records the reason as
+    /// a `progress` note in the same transaction, just before the
+    /// `task_updated` event, as a `log_progress` before the decline does.
+    pub decline: Option<Decline>,
+}
+
+/// The checks and the reason of a decline made with [`TaskPatch::decline`].
+#[derive(Debug, Clone)]
+pub struct Decline {
+    /// The task's `updated_at` as the decliner read it (RFC 3339).
+    pub updated_at: String,
+    /// One line on why; recorded as a progress note.
+    pub reason: String,
+    /// The web UI's own checks ([`WebIntake`]).
+    pub web: WebIntake,
+}
+
+/// The most characters a decline's reason from the web UI may have; the
+/// form's field has the same `maxlength`.
+pub const DECLINE_REASON_MAX: usize = 500;
+
+/// The web UI's own checks on an accept or a decline (AB-5906), on top of
+/// the tool's. A task in a project the UI hides is answered exactly as a
+/// missing one, at the point where the task is looked up, so the order of
+/// the other checks stays that of a missing task. A research flag (the
+/// label [`super::RESEARCH_FLAG_LABEL`]) is refused: a lead answers it with
+/// the `research` skill. So is a task already done or canceled; reopening a
+/// declined task stays with `accept_task` over MCP.
+#[derive(Debug, Clone, Default)]
+pub struct WebIntake {
+    /// The keys and aliases of the projects the UI hides, upper-case.
+    pub hidden: HashSet<String>,
+}
+
+impl WebIntake {
+    /// The same error as [`find_task`]'s for a task that does not exist,
+    /// if `t` is in a hidden project.
+    fn check_visible(&self, t: &Task, reference: &str) -> Result<()> {
+        if self.hidden.contains(&t.project.to_ascii_uppercase()) {
+            return Err(Error::NotFound(format!("task {reference:?}")));
+        }
+        Ok(())
+    }
+
+    /// Refuse a research flag and a task that is done or canceled.
+    fn check_open(&self, t: &Task) -> Result<()> {
+        if t.labels.iter().any(|l| l == super::RESEARCH_FLAG_LABEL) {
+            return Err(Error::Conflict(format!(
+                "{} is a research flag; a lead answers it with the research skill",
+                t.reference
+            )));
+        }
+        if matches!(t.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is already {}; nothing to accept or decline here",
+                t.reference, t.state
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl TaskPatch {
+    /// Decline a proposed task: state `canceled`, refused if the task is not
+    /// proposed or changed since `updated_at`, with `reason` recorded as a
+    /// progress note, and with the web UI's checks `web`. Every other check
+    /// of `update_task` applies as for any decline (can_accept, a held
+    /// actor, a lease).
+    pub fn decline(updated_at: &str, reason: &str, web: WebIntake) -> Self {
+        TaskPatch {
+            state: Some(TaskState::Canceled),
+            decline: Some(Decline {
+                updated_at: updated_at.to_string(),
+                reason: reason.to_string(),
+                web,
+            }),
+            ..TaskPatch::default()
+        }
+    }
 }
 
 /// The optional arguments of a claim.
@@ -324,6 +405,33 @@ async fn select_propose_candidates(
     .bind(label)
     .fetch_all(conn)
     .await?)
+}
+
+/// The `updated_at` a caller read, in milliseconds.
+fn read_updated_at(updated_at: &str) -> Result<i64> {
+    Ok(chrono::DateTime::parse_from_rfc3339(updated_at)
+        .map_err(|e| {
+            Error::Invalid(format!(
+                "updated_at must be the task's updated_at as you read it (RFC 3339): {e}"
+            ))
+        })?
+        .timestamp_millis())
+}
+
+/// Refuse an accept or a decline of a task that changed since the caller
+/// read it at `read`. The comparison is at the second precision updated_at
+/// is shown with; see the comment on the stamp in `update_task`.
+fn check_read(before: &Task, read: i64, verb: &str) -> Result<()> {
+    if before.updated_at.div_euclid(1000) == read.div_euclid(1000) {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "{} changed since you read it (updated_at is {}, you read {}); \
+         read it again and {verb} what it says now",
+        before.reference,
+        ts::fmt(before.updated_at),
+        ts::fmt(read)
+    )))
 }
 
 fn check_priority(p: Option<i64>) -> Result<()> {
@@ -614,6 +722,39 @@ impl Service {
             return Err(Error::Invalid("title cannot be empty".into()));
         }
         let labels = patch.labels.as_deref().map(normalize_labels).transpose()?;
+        let decline = match &patch.decline {
+            None => None,
+            Some(d) => {
+                if patch.state != Some(TaskState::Canceled) {
+                    return Err(Error::Invalid("a decline sets state canceled".into()));
+                }
+                let reason = d.reason.trim();
+                if reason.is_empty() {
+                    return Err(Error::Invalid("say in one line why it is declined".into()));
+                }
+                if reason.contains(['\n', '\r']) {
+                    return Err(Error::Invalid(
+                        "the reason for a decline is one line".into(),
+                    ));
+                }
+                if reason.chars().count() > DECLINE_REASON_MAX {
+                    return Err(Error::Invalid(format!(
+                        "the reason for a decline is at most {DECLINE_REASON_MAX} characters"
+                    )));
+                }
+                if reason
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                {
+                    return Err(Error::Invalid(
+                        "the reason for a decline has no control characters or line \
+                         separators"
+                            .into(),
+                    ));
+                }
+                Some((read_updated_at(&d.updated_at)?, reason.to_string()))
+            }
+        };
         let blocked_on = match patch.blocked_on.as_deref().map(str::trim) {
             None => None,
             Some("") => Some(None),
@@ -624,7 +765,11 @@ impl Service {
                 )));
             }
         };
-        let id = self.resolve_task(actor, reference).await?.id;
+        let found = self.resolve_task(actor, reference).await?;
+        if let Some(d) = &patch.decline {
+            d.web.check_visible(&found, reference)?;
+        }
+        let id = found.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
         // `external` takes a task out of the attention feed, so a held actor
@@ -685,6 +830,16 @@ impl Service {
                 "{}; a held actor cannot override a lease with force",
                 overridden.as_deref().unwrap_or_default()
             )));
+        }
+        if let (Some((read, _)), Some(d)) = (&decline, &patch.decline) {
+            d.web.check_open(&before)?;
+            if !before.proposed {
+                return Err(Error::Conflict(format!(
+                    "{} is not proposed; nothing to decline",
+                    before.reference
+                )));
+            }
+            check_read(&before, *read, "decline")?;
         }
         if let Some(s) = patch.state
             && before.proposed
@@ -868,6 +1023,19 @@ impl Service {
             changed.insert("declined".into(), json!(true));
         }
         qb.push(" WHERE id = ").push_bind(id.clone());
+        // The reason goes in first, as the note a lead writes with
+        // log_progress before declining: the research tool reads the newest
+        // progress note at or before the decline.
+        if let Some((_, reason)) = &decline {
+            self.record(
+                &mut tx,
+                Some(actor),
+                scope(&before),
+                "progress",
+                json!({ "note": reason }),
+            )
+            .await?;
+        }
         qb.build().execute(&mut *tx).await?;
         if let Some(l) = &labels {
             set_labels(&mut tx, &id, l).await?;
@@ -920,13 +1088,23 @@ impl Service {
         state: Option<TaskState>,
         priority: Option<i64>,
     ) -> Result<Task> {
-        let read = chrono::DateTime::parse_from_rfc3339(updated_at)
-            .map_err(|e| {
-                Error::Invalid(format!(
-                    "updated_at must be the task's updated_at as you read it (RFC 3339): {e}"
-                ))
-            })?
-            .timestamp_millis();
+        self.accept_task_checked(actor, reference, updated_at, state, priority, None)
+            .await
+    }
+
+    /// [`Service::accept_task`] with the web UI's own checks, `web`
+    /// ([`WebIntake`]), when it is `Some` (AB-5906). Everything else,
+    /// including the event, is the tool's.
+    pub async fn accept_task_checked(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        updated_at: &str,
+        state: Option<TaskState>,
+        priority: Option<i64>,
+        web: Option<&WebIntake>,
+    ) -> Result<Task> {
+        let read = read_updated_at(updated_at)?;
         check_priority(priority)?;
         let state = state.unwrap_or(TaskState::Backlog);
         if !matches!(state, TaskState::Backlog | TaskState::Ready) {
@@ -945,24 +1123,23 @@ impl Service {
                 actor.display
             )));
         }
-        let id = self.resolve_task(actor, reference).await?.id;
+        let found = self.resolve_task(actor, reference).await?;
+        if let Some(w) = web {
+            w.check_visible(&found, reference)?;
+        }
+        let id = found.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if let Some(w) = web {
+            w.check_open(&before)?;
+        }
         if !before.proposed {
             return Err(Error::Conflict(format!(
                 "{} is not proposed; nothing to accept",
                 before.reference
             )));
         }
-        if before.updated_at.div_euclid(1000) != read.div_euclid(1000) {
-            return Err(Error::Conflict(format!(
-                "{} changed since you read it (updated_at is {}, you read {}); \
-                 read it again with get_task and accept what it says now",
-                before.reference,
-                ts::fmt(before.updated_at),
-                ts::fmt(read)
-            )));
-        }
+        check_read(&before, read, "accept")?;
         sqlx::query(
             "UPDATE tasks SET proposed = 0, state = ?, priority = COALESCE(?, priority), \
              updated_at = MAX(updated_at, ?) WHERE id = ?",
@@ -1230,6 +1407,7 @@ impl Service {
             return Err(Error::Conflict(reason));
         }
         extend_job_tokens(&mut tx, &id).await?;
+        super::token_holders::note_task_lease(&mut tx, actor, &id, now).await?;
         if let (Some(SlotClaim::First), Some(gc), Some(job)) = (&slot_claim, group, session) {
             fill_slot(&mut tx, &gc.group, gc.slot, job, now).await?;
         }
@@ -1302,6 +1480,7 @@ impl Service {
             .execute(&mut *tx)
             .await?;
         extend_job_tokens(&mut tx, &id).await?;
+        super::token_holders::note_task_lease(&mut tx, actor, &id, now).await?;
         let task = fetch_task(&mut tx, &id).await?;
         self.record(
             &mut tx,

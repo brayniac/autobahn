@@ -416,8 +416,17 @@ enum Cmd {
         #[arg(long)]
         user: Option<String>,
         /// Include revoked and expired tokens.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "holders")]
         all: bool,
+        /// For each active token, how long it has been idle and the lead
+        /// sessions and jobs whose lease it renewed in the last 30 minutes.
+        /// A token used but held by no lease is shown with holder `none`:
+        /// an attended session, a subagent or a script.
+        #[arg(long)]
+        holders: bool,
+        /// With --holders, only the token with this id.
+        #[arg(long, requires = "holders")]
+        id: Option<String>,
     },
     /// Revoke a bearer token, given the token itself, its id or its label.
     #[command(group(clap::ArgGroup::new("which").required(true).args(["token", "id", "label"])))]
@@ -429,6 +438,19 @@ enum Cmd {
         /// The token's label; refused if more than one unrevoked token has it.
         #[arg(long)]
         label: Option<String>,
+        /// Revoke only if the token has not been used for this long (e.g.
+        /// 30m, 2h, 1h30m; at least 5m). Otherwise revoke nothing, print
+        /// when it was last used and what holds it, and exit with status 3.
+        /// Bare --when-idle is --when-idle=30m.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = DEFAULT_WHEN_IDLE,
+            value_parser = parse_duration_ms,
+        )]
+        when_idle: Option<i64>,
     },
     /// Create a customer.
     CustomerAdd {
@@ -1057,13 +1079,84 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{} is {}", actor.display, actor.intake);
         }
-        Cmd::TokenList { user, all } => {
-            print!(
-                "{}",
-                format_tokens(&svc.list_tokens(user.as_deref(), all).await?)
-            );
+        Cmd::TokenList {
+            user,
+            all,
+            holders,
+            id,
+        } => {
+            if holders {
+                let now = svc.clock().now();
+                let report = svc.token_holders(user.as_deref(), id.as_deref()).await?;
+                print!("{}", format_holders(&report, now));
+            } else {
+                print!(
+                    "{}",
+                    format_tokens(&svc.list_tokens(user.as_deref(), all).await?)
+                );
+            }
         }
-        Cmd::TokenRevoke { token, id, label } => {
+        Cmd::TokenRevoke {
+            token,
+            id,
+            label,
+            when_idle: Some(idle_ms),
+        } => {
+            use autobahn_server::model::ts;
+            use autobahn_server::service::token_holders::{IdleRevoke, TokenRef};
+            let which = match (&token, &id, &label) {
+                (Some(t), _, _) => TokenRef::Value(t),
+                (_, Some(i), _) => TokenRef::Id(i),
+                (_, _, Some(l)) => TokenRef::Label(l),
+                _ => unreachable!("clap requires one of the three"),
+            };
+            match svc.revoke_token_when_idle(which, idle_ms).await? {
+                IdleRevoke::Revoked(t) => {
+                    let used = t
+                        .last_used_at
+                        .map_or("never used".into(), |u| format!("last used {}", ts::fmt(u)));
+                    println!(
+                        "revoked {} ({}/{}, {}): {used}, idle for more than {}",
+                        t.id,
+                        t.handle,
+                        t.actor,
+                        label_text(&t.label),
+                        fmt_duration(idle_ms)
+                    );
+                }
+                IdleRevoke::InUse { token, last_active } => {
+                    let now = svc.clock().now();
+                    let used = match token.last_used_at {
+                        Some(_) => "last used",
+                        None => "never used; created",
+                    };
+                    println!(
+                        "not revoked {} ({}/{}, {}): {used} {} ({} ago), less than {} ago",
+                        token.id,
+                        token.handle,
+                        token.actor,
+                        label_text(&token.label),
+                        ts::fmt(last_active),
+                        fmt_duration(now - last_active),
+                        fmt_duration(idle_ms)
+                    );
+                    // A token that has expired, or that someone else just
+                    // revoked, is not in the report: it is still not
+                    // revoked by this call, so the status stays 3.
+                    match svc.token_holders(None, Some(&token.id)).await {
+                        Ok(report) => print!("{}", format_holders(&report, now)),
+                        Err(autobahn_server::error::Error::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    use std::io::Write;
+                    std::io::stdout().flush()?;
+                    std::process::exit(EXIT_IN_USE);
+                }
+            }
+        }
+        Cmd::TokenRevoke {
+            token, id, label, ..
+        } => {
             if let Some(token) = token {
                 svc.revoke_token(&token).await?;
                 println!("revoked");
@@ -1806,6 +1899,110 @@ fn parse_role(s: &str) -> Result<Role, String> {
 /// The role as token-create's summary starts with it, or nothing.
 fn role_word(role: Option<Role>) -> String {
     role.map_or(String::new(), |r| format!("role {}, ", r.as_str()))
+}
+
+/// `token-revoke --when-idle`'s threshold when given with no value: the lead
+/// lease's length, and three times the longest gap between an automatic
+/// lead's server calls, bounded from the code (docs/agents.md "Tokens").
+const DEFAULT_WHEN_IDLE: &str = "30m";
+
+/// `token-revoke --when-idle`'s exit status when the token is still in use.
+/// 0 is revoked; 1 is any error, as for every command.
+const EXIT_IN_USE: i32 = 3;
+
+/// A duration such as `30m`, `2h`, `1h30m`, `90s` or `1d`, in milliseconds.
+fn parse_duration_ms(s: &str) -> Result<i64, String> {
+    let bad = || format!("not a duration: {s:?} (e.g. 30m, 2h, 1h30m)");
+    let mut total: i64 = 0;
+    let mut num = String::new();
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let unit: i64 = match c {
+            's' => 1_000,
+            'm' => 60_000,
+            'h' => 3_600_000,
+            'd' => 86_400_000,
+            _ => return Err(bad()),
+        };
+        let n: i64 = num.parse().map_err(|_| bad())?;
+        total = n
+            .checked_mul(unit)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(bad)?;
+        num.clear();
+    }
+    if !num.is_empty() || total == 0 {
+        return Err(bad());
+    }
+    Ok(total)
+}
+
+/// A duration as `1h05m`, `12m` or `40s`: whole units, rounded down.
+fn fmt_duration(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
+    if d > 0 {
+        format!("{d}d{h:02}h")
+    } else if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn label_text(label: &str) -> &str {
+    if label.is_empty() { "-" } else { label }
+}
+
+/// `token-list --holders`' output: a header, then for each active token one
+/// tab-separated line per lease that holds it, or one line with holder
+/// `none`. `idle` is the time since the token was last used (or created, if
+/// never used). Never prints a token.
+fn format_holders(
+    report: &[autobahn_server::service::token_holders::TokenHolders],
+    now: i64,
+) -> String {
+    use autobahn_server::model::ts;
+    let mut out = String::from(
+        "id\tuser\tagent\tlabel\tlast_used\tidle\tholder\tsession\trenewed\tlease_expires\n",
+    );
+    for r in report {
+        let t = &r.token;
+        let head = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            t.id,
+            t.handle,
+            t.actor,
+            label_text(&t.label),
+            t.last_used_at.map(ts::fmt).unwrap_or_else(|| "-".into()),
+            fmt_duration(now - t.last_used_at.unwrap_or(t.created_at)),
+        );
+        if r.holders.is_empty() {
+            out.push_str(&format!("{head}\tnone\t-\t-\t-\n"));
+        }
+        for h in &r.holders {
+            let what = match &h.task {
+                Some(task) => format!("{} {task}", h.kind),
+                None => format!("{} {}", h.kind, h.project),
+            };
+            out.push_str(&format!(
+                "{head}\t{what}\t{}\t{}\t{}\n",
+                if h.session.is_empty() {
+                    "-"
+                } else {
+                    &h.session
+                },
+                ts::fmt(h.renewed_at),
+                ts::fmt(h.lease_expires_at),
+            ));
+        }
+    }
+    out
 }
 
 /// token-list's output: a header and one tab-separated line per token.

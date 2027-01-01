@@ -14,6 +14,16 @@ pub const MAX_DEATHS: u32 = 3;
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// The longest backoff.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(4 * 3600);
+/// Deaths in a row at the usage-limit banner that are never counted toward
+/// [`MAX_DEATHS`] (AB-4996). The backoffs after them add up to 7.5 hours,
+/// longer than the subscription's 5-hour window, which the weekly reading
+/// does not show. So the next one has outlasted that window, and it is
+/// counted when the account reads under [`LIMIT_READS_UNSPENT`].
+pub const LIMIT_DEATHS_UNCOUNTED: u32 = 4;
+/// The used percentage of the weekly limit under which the account is
+/// plainly not spent (AB-4996): well under 100, since the reading is up to
+/// 5 minutes old and may be rounded.
+pub const LIMIT_READS_UNSPENT: f64 = 90.0;
 /// Consecutive passes with demand before a launch.
 pub const DEBOUNCE_PASSES: u32 = 2;
 
@@ -274,8 +284,8 @@ pub fn decide(i: &Input) -> Verdict {
         && i.now_ms < next
     {
         return wait(format!(
-            "backing off after {} death(s) until {}",
-            i.deaths.count,
+            "backing off after {} until {}",
+            i.deaths.backed_off_for(),
             super::rfc3339(next)
         ));
     }
@@ -863,8 +873,26 @@ mod tests {
         c.waits("backing off after 2");
         c.deaths.next_ms = Some(NOW);
         assert_eq!(c.run(), Verdict::Launch);
+        // AB-4996: a session stopped at its usage limit backs off too, with
+        // no death counted, and the wait says so.
+        c.deaths = Deaths {
+            limit_count: 1,
+            next_ms: Some(NOW + MIN),
+            ..Default::default()
+        };
+        c.waits("backing off after 1 session(s) in a row stopped at the usage limit until");
+        c.deaths = Deaths::default();
         c.deaths.count = 3;
         c.waits("3 deaths in a row");
+    }
+
+    /// AB-4996: the backoffs after the uncounted limit deaths outlast a
+    /// 5-hour window, and one fewer would not.
+    #[test]
+    fn the_uncounted_limit_deaths_outlast_a_five_hour_window() {
+        let waited = |n: u32| (1..=n).map(|c| backoff(c).as_secs() / 60).sum::<u64>();
+        assert_eq!(waited(LIMIT_DEATHS_UNCOUNTED), 450);
+        assert!(waited(LIMIT_DEATHS_UNCOUNTED - 1) < 300);
     }
 
     #[test]

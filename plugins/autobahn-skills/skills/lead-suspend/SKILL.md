@@ -134,8 +134,8 @@ From the moment the person asks to suspend, or the session decides to:
    has uncommitted work, `checkpoint` with `release` for that task, with a
    handoff that says what the work is; that is the one `checkpoint` this
    skill allows. Otherwise leave the lease; it expires 30 minutes after
-   the last progress and the task returns to the state it was claimed
-   from.
+   the last progress, and a task in progress returns to `review` if it was
+   claimed from there, otherwise to `ready`.
 7. For each job or task, write what to check in review: the claims in the
    worker's handoff you doubt, the acceptance criteria that are hard to
    verify, a file another job also touches.
@@ -246,7 +246,8 @@ task is still gated or undecided.
 ## Ready-aged
 Unattended, in a project with `ready_aged = true` (lead-resume's
 `references/unattended.md`, "Ready-aged tasks"): each `ready_aged` task,
-with what this session did (dispatched, asked, moved to `backlog`) and why.
+with what this session did (released, dispatched, asked, moved to
+`backlog`, left `ready` over the worker budget) and why.
 | Task | Done | Why |
 
 ## Next dispatches, in order

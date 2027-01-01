@@ -58,7 +58,7 @@ struct ActorRow {
     role: Option<String>,
 }
 
-type TokenRow = (
+pub(super) type TokenRow = (
     String,
     String,
     String,
@@ -132,6 +132,7 @@ fn actor_from_row(r: ActorRow) -> Result<Actor> {
         job: None,
         token_id: None,
         answer_only: false,
+        web_session: false,
     })
 }
 

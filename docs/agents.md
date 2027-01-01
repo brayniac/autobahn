@@ -790,9 +790,11 @@ On the server host:
 ```sh
 sudo autobahn-admin token-create <handle> --agent <agent> --label <label>   # prints the token once
 sudo autobahn-admin token-list [--user <handle>] [--all]
+sudo autobahn-admin token-list --holders [--user <handle>] [--id <id>]
 sudo autobahn-admin token-revoke --label <label>
 sudo autobahn-admin token-revoke --id <id>
 sudo autobahn-admin token-revoke <token>
+sudo autobahn-admin token-revoke --id <id> --when-idle[=<duration>]
 ```
 
 `token-list` prints a header line, then one tab-separated line per active
@@ -807,3 +809,112 @@ can be up to a minute behind.
 one unrevoked token has the label, listing their ids. Revoke those by
 `--id`. The script revokes a profile's previous token when it replaces it,
 passing the token itself.
+
+`token-list --holders` prints, for each active token, a header line and then
+one tab-separated line per lead session or job that holds it: the token's id,
+user, agent, label and last use, how long it has been idle (since its last
+use, or its creation if never used), the holder (`lead KEY`, `lead KEY/scope`
+for a topic lead, `job KEY-N` for a task lease whose session is a dispatched
+job's id, `task KEY-N` for another task lease), the session or job id, when
+this token last renewed that lease and when the lease expires. A token
+renewed a lease when a call made with it took or extended it: `claim_lead`,
+`renew_lead` and `record_lead_usage` for a lead lease, `claim_task`,
+`log_progress` and `write_handoff` for a task lease. A lease counts only
+while it is held and only if this token renewed it in the last 30 minutes,
+so a session resumed in a new process with a new token drops off the old
+one. A token held by no lease has one line with holder `none`. An attended
+session that claims no lead lease, a subagent and a
+script all show as `none`: with a recent `last_used` it is still in use by
+something the server cannot name; the server sees a session only through its
+lease. `--id` limits the report to one token.
+
+`token-revoke --when-idle=<duration>` (with `--id`, `--label` or the token)
+revokes the token only if it has not been used for that long: its last use,
+or its creation if it was never used, is at least that old. Otherwise it
+revokes nothing, prints when the token was last used and the `--holders`
+lines for it, and exits with status 3. It exits 0 when it revoked and 1 on
+any other error (no such active token, an ambiguous label, a threshold under
+5 minutes). The check and the revocation are one write transaction. Because
+`last used` can be a minute behind, a use in the minute before the command
+may not count; the 5-minute floor keeps that inside the threshold.
+An expired token is not in the `--holders` report, so for one the lines are
+left out; the status is the same.
+`--when-idle` with no value is `--when-idle=30m`. Durations are like `45m`,
+`2h` or `1h30m`; write the value with `=`.
+
+Why 30 minutes, bounded from the code, not measured: an automatic lead's
+autobahn-client calls the server every 10 minutes (`LEAD_USAGE_INTERVAL`,
+`crates/autobahn-client/src/lead_usage.rs`), also while the lead waits on a
+background agent. That starts at the session's first `record_lead_usage`
+call, which the `lead-resume` skill makes first; a session that never makes
+it has no such timer.
+`wait_job` on a job calls only the client, not the server. A dispatched job's
+supervisor renews its task lease every 10 minutes (`RENEW_EVERY`,
+`crates/autobahn-client/src/dispatch.rs`), with the same token its worker has
+unless the job has a role.
+So a running lead's or job's token is used at least every 10 minutes plus the
+time one call takes, and `last used` is at most a minute behind that: about
+11 minutes. 30 minutes is well over that and is the lead lease's length, so a
+lead that made no call for that long has lost its lease as well. Three cases
+to know:
+
+- A lead quiet for more than 2 hours (`LEAD_QUIET_LIMIT`) no longer renews
+  its lease, so `--holders` stops naming it, but its client still calls the
+  server (`lead_usage_mark`) every 10 minutes while the session is open. Its
+  token shows holder `none` with a small idle time, and is not revoked until
+  the session ends.
+- If a profile's `autobahn` server has a different token from its
+  `autobahn-client` server, the first is used only by the lead's own calls,
+  which stop while its turn waits on a background agent, for an hour or
+  more. For such a token, wait for `--holders` to show no lead, or use a
+  threshold above 2 hours 30 minutes.
+- A role's token only mints the tokens of its jobs, which then use their
+  own. It shows `none` while they run, so 30 minutes can revoke it under a
+  running job. The job goes on, but its supervisor cannot mint another token
+  if its own is refused. Wait until `job_status` shows no unfinished job of
+  the role.
+
+To measure the gap on a server, sample the leases' renewals, which are a
+subset of the calls, so the gaps between them bound the gaps between calls:
+
+```sh
+while sleep 60; do
+  sudo sqlite3 -readonly /var/lib/autobahn/autobahn.db \
+    "SELECT strftime('%s','now'), token_id, session_id, last_at \
+     FROM token_leases WHERE kind = 'lead'"
+done
+```
+
+Each change of `last_at` for a token and session is a renewal with that
+token; the longest interval between two changes is the gap.
+
+### Rotating a token
+
+1. Mint the new token with `token-create`, with a label of its own.
+2. Put it everywhere the old one is: for a lead token the service's env file
+   and each Claude Code profile's `autobahn` and `autobahn-client` servers,
+   edited by hand; for a worker token the `token_env` variable of the worker
+   in client.toml. Do not use `scripts/connect-agent` for a profile here: it
+   mints a token of its own and revokes the profile's previous token at once,
+   under every session still on it. Restart the client service. Sessions and jobs started from now use the new token; those
+   started before hold the old one in their environment until they end.
+3. See what still holds the old token:
+   `token-list --holders --id <old id>`. Leads and jobs are named; `none`
+   with a small idle time is an attended session or another caller the
+   server cannot name. Restart an attended session, or accept that it will
+   get 401 once the token is revoked.
+4. Revoke it once idle: `token-revoke --id <old id> --when-idle`. Status 3
+   means it is still in use; run it again later, for example:
+
+   ```sh
+   until sudo autobahn-admin token-revoke --id <old id> --when-idle; do
+     [ $? -eq 3 ] || break
+     sleep 600
+   done
+   ```
+
+   A plain `token-revoke --id <old id>` revokes at once, and every session
+   and job still on the token fails its next call.
+
+A job token (a role job's, from `mint_job_token`) is not rotated this way: it
+ends with its job.
