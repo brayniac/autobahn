@@ -49,7 +49,7 @@ scan runs, the response ladder, and the threshold and silence settings.
   and have summaries (`event_summary.rs`).
 - `docs/design.md` MCP tools table row; CHANGELOG.
 
-Tests, in `crates/autobahn-server/tests/stuck.rs` (28). Each detector has
+Tests, in `crates/autobahn-server/tests/stuck.rs` (45). Each detector has
 a test with the stuck shape, checked one minute before and at its
 threshold:
 
@@ -69,6 +69,12 @@ the detector's query each, so that removing the condition fails a test:
   recently; it asserts that WEB has no demand, so no other demand hides a
   check)
 - `attempt_untouched_waits_for_the_lead_and_counts_from_its_end`
+- `attempt_untouched_reads_either_order_of_release_and_record`,
+  `attempt_untouched_is_quiet_while_the_same_token_holds_a_second_job`,
+  `only_the_job_s_own_release_ends_its_own_events`,
+  `an_attempt_with_no_event_is_placed_by_its_time`
+- `group_idle_waits_for_a_running_lead`,
+  `group_idle_finds_a_claimed_slot_whose_task_is_unheld_12_hours`
 - `attempt_untouched_is_quiet_once_reviewed_or_touched` (send-back by
   another actor, by the job's own token after its release and by another
   actor after a lapsed lease; blocked, canceled, done, a review row alone)
@@ -81,6 +87,16 @@ the detector's query each, so that removing the condition fails a test:
 Pushes, failures, silences and the report:
 
 - `ready_undemanded_two_lead_cycles_push_once`
+- `each_detector_pushes_once_across_three_lead_sessions`,
+  `attempt_untouched_is_pushed_once_across_lead_sessions`,
+  `attempt_untouched_waits_for_leads_three_thresholds_at_most`,
+  `demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it_restarts`,
+  `a_lease_expired_but_not_swept_counts_as_the_lead_s_end`
+- `a_failed_mark_does_not_push_again`, `a_cleared_finding_is_not_pushed`,
+  `a_push_that_was_never_queued_does_not_make_a_refiling_quiet`,
+  `claiming_and_releasing_a_ready_task_restarts_its_count`,
+  `the_same_since_under_another_detector_is_pushed`,
+  `a_project_s_first_successful_scan_files_quietly`
 - `the_first_scan_files_quietly_in_one_event`
 - `the_same_shape_seen_again_is_not_pushed_again`
 - `a_merged_project_s_finding_is_not_pushed_again`
@@ -230,8 +246,39 @@ Verification is recorded under Verification below.
 
 Round 5 (the review of round 4's head, e364e82b, reproduced repeats and
 false pushes through the real `Service`). Each reproduced item has a test
-in `crates/autobahn-server/tests/stuck.rs`; the test names and the
-mutation results are in the section "Round 5 tests" below.
+in `crates/autobahn-server/tests/stuck.rs`, and
+`each_detector_pushes_once_across_three_lead_sessions` builds each
+detector's shape, runs three lead sessions (start, lapse, wait past the
+threshold) with a scan every 5 minutes of test time, and counts one push.
+`cargo test --locked -p autobahn-server --test stuck`: 45 passed.
+
+A script undid each fix alone in `stuck.rs` and ran that command; every
+mutation failed a test (the tests named are the ones that failed):
+
+| Undone | Failing test |
+| --- | --- |
+| `attempt_untouched` since from the last lead's end | `attempt_untouched_is_pushed_once_across_lead_sessions`, `attempt_untouched_waits_for_leads_three_thresholds_at_most`, `each_detector_pushes_once_across_three_lead_sessions` |
+| `demand_unserved` since from the last lead's end, matched only with no lead | `demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it_restarts`, `each_detector_pushes_once_across_three_lead_sessions` |
+| no clear-and-refile on a later since | `demand_unserved_is_pushed_once_across_lead_sessions_and_refiled_when_it_restarts` |
+| an unswept expiry not counted as the lead's end | `a_lease_expired_but_not_swept_counts_as_the_lead_s_end` |
+| the job's release read only after the record | `attempt_untouched_is_quiet_once_reviewed_or_touched` |
+| the mark in a second transaction | `a_failed_mark_does_not_push_again` |
+| "first" over the whole server | `a_project_s_first_successful_scan_files_quietly` |
+| the first scan files only what may be filed | `a_project_s_first_successful_scan_files_quietly` |
+| `group_idle` ignores the lead | `group_idle_waits_for_a_running_lead` |
+| no dead claimed slot | `group_idle_finds_a_claimed_slot_whose_task_is_unheld_12_hours` |
+| no 3-threshold cap | `attempt_untouched_waits_for_leads_three_thresholds_at_most` |
+| `again` counts an unpushed row | `a_push_that_was_never_queued_does_not_make_a_refiling_quiet` |
+| N1, no unheld check in `attempt_untouched` | `attempt_untouched_is_quiet_while_the_same_token_holds_a_second_job` |
+| N12, `again` ignores since | `claiming_and_releasing_a_ready_task_restarts_its_count` |
+| N13, `again` ignores the detector | `the_same_since_under_another_detector_is_pushed` |
+| N16, the push reads cleared findings | `a_cleared_finding_is_not_pushed` |
+| N23, the silences not filtered by customer | `the_report_shows_the_last_scan_to_those_who_see_the_project` |
+| N26, a release by any actor ends the job's events | `only_the_job_s_own_release_ends_its_own_events` |
+| N28, no time fallback for an attempt with no event | `an_attempt_with_no_event_is_placed_by_its_time` |
+
+The silences and the lead lease read again inside the write transaction
+have no test: the race needs a writer between two statements of the scan.
 
 Round 3 (the review of round 2 found 21 of 37 mutations surviving). There
 is no `cargo mutants` on the worker's machine, so a script applied 40
