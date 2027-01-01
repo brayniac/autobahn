@@ -131,8 +131,9 @@ Task shape:
 The feedback design assumes one profile per project, so that a lead's answer
 labels exactly one profile ("Profiles and autobahn projects"). Two profiles
 posting to one project breaks that: the pair key is (paper, profile), so a
-paper both profiles flag gets two tasks, and a question about "the project"
-asks the lead about every problem in it, which weakens the profile's label.
+paper both profiles flag would get two tasks, and a question about "the
+project" asks the lead about every problem in it, which weakens the
+profile's label.
 So when the run's plan maps more than one profile to the project, the task
 names the profile, in the title and in the question
 (`PostPlan::names_profile` in `src/post.rs`). The title keeps its
@@ -141,9 +142,27 @@ long title is the part cut to fit and `find` still recognises a lost task by
 the prefix. A project one profile posts to omits the profile from its title and
 question.
 
+A paper two profiles of one project both flag gets one task (AB-5484,
+`docs/journal/2026-12-31-researcher-cross-profile-link.md`). Before
+creating a pair's task, `match post` looks for another profile's `flag` row
+of the paper whose task is in the project, by the ref's key or by that
+profile's project in the plan, leaving out a task `match feedback` recorded
+`missing`. If none takes the link, it searches for the task of each other
+profile's row of the paper with a NULL `task_ref`, as for a lost task
+(below), and records one found for that pair. If none is found, the pair is
+on its first attempt, and such a row was tried less than 30 minutes ago, the
+pair creates nothing and is retried 30 minutes later: that `create_task` may
+still commit. The task found gets a progress note naming the second
+profile; one autobahn reports `not found` is passed over. The second pair's
+row becomes kind `link:<profile>` with `task_ref` NULL (`posted.link`), and
+a stronger verdict raises the task as for a weak flag turned strong. A
+declined, canceled or done task keeps the paper. The task's question names
+the first profile, so its answer is recorded for that pair only.
+
 A new table `posted (paper_id, profile, task_ref, kind, verdict, prompt,
-posted_at)` records each task, with `kind` either `flag` or `sample`, and
-the verdict and prompt hash the task was posted under. `match post` inserts
+posted_at)` records each task, with `kind` `flag`, `sample` or
+`link:<profile>` (the pair shares `<profile>`'s task, above), and the
+verdict and prompt hash the task was posted under. `match post` inserts
 the row with `task_ref` NULL before calling `create_task` and fills it in
 afterwards. On a row whose `task_ref` is NULL (a run that stopped between
 the two, or a `create_task` whose response was lost), it searches the
@@ -214,7 +233,8 @@ add the label before completing the task.
 
 ## Reading answers back
 
-For each `posted` row with no `feedback` row carrying its `task_ref`,
+For each `posted` row with a `task_ref` and no `feedback` row carrying it
+(a linked row has none, so a shared task is read once),
 `match feedback` reads the task with `/mcp` `get_task` (state, labels,
 completion summary, history) and, once the task is done or canceled, writes a
 row to a new table. It does not search by label, so a lead who replaces the task's labels

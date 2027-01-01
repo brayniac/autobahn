@@ -85,7 +85,8 @@ describe("Questions on the inbox", () => {
     expect(rec).toHaveLength(1);
     expect(rec[0].closest("label")!.textContent).toContain("LRU");
     expect(card.querySelector("details")!.textContent).toContain("profile");
-    expect(screen.getByRole("link", { name: "token page" })).toBeTruthy();
+    // No intro paragraph above the cards.
+    expect(container.textContent).not.toContain("newest first");
   });
 
   it("has no other box when the question does not allow it", () => {
@@ -111,7 +112,8 @@ describe("Questions on the inbox", () => {
         auth: null,
       },
     });
-    expect(screen.getByText("No open owner questions.")).toBeTruthy();
+    expect(screen.getAllByText("None.").length).toBeGreaterThan(0);
+    expect(document.querySelector("#signin-state")).toBeNull();
   });
 
   it("posts the answer with the stored token as a bearer header", async () => {
@@ -567,7 +569,7 @@ describe("Web sign-in (AB-3948)", () => {
     // A token set after the page loaded is deleted on sign-out too.
     store.setItem(TOKEN_KEY, "late-token");
     // The token-page hint is gone; the card is still there.
-    expect(screen.queryByRole("link", { name: "token page" })).toBeNull();
+    expect(document.querySelector('a[href="/inbox/token"]')).toBeNull();
     expect(container.querySelector("article#WEB-3-q1")).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
@@ -583,7 +585,7 @@ describe("Web sign-in (AB-3948)", () => {
   it("the inbox links to sign-in when signed out", () => {
     const { container } = render(Inbox, {
       data: {
-        questions: [],
+        questions: [Q],
         waiting: [],
         needs_conversion: 0,
         items: [],
@@ -596,7 +598,7 @@ describe("Web sign-in (AB-3948)", () => {
     });
     const link = container.querySelector("#signin-state a")!;
     expect(link.getAttribute("href")).toBe("/api/oidc/login");
-    expect(link.textContent).toBe("Sign in");
+    expect(link.textContent).toBe("Sign in.");
   });
 
   it("the token page shows the signed-in state instead of the form", async () => {
@@ -630,5 +632,278 @@ describe("Web sign-in (AB-3948)", () => {
       'a[href="/api/oidc/login"]',
     )!;
     expect(link.textContent).toBe("Sign in");
+  });
+});
+
+// The four answering modes of docs/web-ui-redesign.md section 4.3's table:
+// the state line above the first card (or above "Waiting on you" when
+// there is no question), its link, and whether the question forms and the
+// action buttons are enabled.
+describe("Answering modes on the inbox (section 4.3)", () => {
+  const ACTION: InboxWaiting = {
+    id: "WEB-7#q2",
+    anchor: "WEB-7-q2",
+    reference: "WEB-7",
+    project: "WEB",
+    title: "Rotate the deploy key",
+    action: "Rotate the production key.",
+    context_html: null,
+    options: [
+      { id: "done", label: "Done", detail_html: null, recommended: true },
+      {
+        id: "wont",
+        label: "Not doing this",
+        detail_html: null,
+        recommended: false,
+      },
+    ],
+    recommendation: "done",
+    allow_other: true,
+    asked_by: "alice/claude-code",
+    asked: "2026-12-26 10:00",
+    asked_age: "1 hour ago",
+    client_applied: false,
+  };
+  const data = (
+    auth: InboxData["auth"],
+    questions: InboxQuestion[] = [Q],
+  ): InboxData => ({
+    questions,
+    waiting: [ACTION],
+    needs_conversion: 0,
+    items: [],
+    flags: [],
+    notifications: [],
+    leads: [],
+    alerts: [],
+    auth,
+  });
+  const text = (e: Element | null) =>
+    e!.textContent!.replace(/\s+/g, " ").trim();
+
+  /** Whether every question fieldset and action fieldset is enabled. */
+  function forms(container: HTMLElement): { card: boolean; action: boolean } {
+    const card = container.querySelector<HTMLFieldSetElement>(
+      "article.question fieldset",
+    )!;
+    const action = container.querySelector<HTMLFieldSetElement>(
+      "ul.waiting fieldset",
+    )!;
+    return { card: !card.disabled, action: !action.disabled };
+  }
+
+  it("signed in: names the person with Sign out, forms enabled", () => {
+    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }] as Record<
+      string,
+      string
+    >[]) {
+      const { container, unmount } = render(Inbox, {
+        data: data({ actor: "dana" }),
+        store: memStore(init),
+      });
+      const line = container.querySelector("#signin-state")!;
+      expect(text(line)).toBe("Signed in as dana · Sign out");
+      expect(line.querySelector("a")).toBeNull();
+      expect(line.querySelector("button")!.textContent).toBe("Sign out");
+      // Whatever the local storage held.
+      expect(forms(container), JSON.stringify(init)).toEqual({
+        card: true,
+        action: true,
+      });
+      unmount();
+    }
+  });
+
+  it("signed out: answering is off, links sign-in, forms disabled", () => {
+    for (const init of [{}, { [TOKEN_KEY]: "stale-token" }] as Record<
+      string,
+      string
+    >[]) {
+      const { container, unmount } = render(Inbox, {
+        data: data({ actor: null }),
+        store: memStore(init),
+      });
+      const line = container.querySelector("#signin-state")!;
+      expect(text(line)).toBe("Answering is off: not signed in. Sign in.");
+      expect(line.querySelector("a")!.getAttribute("href")).toBe(
+        "/api/oidc/login",
+      );
+      expect(forms(container)).toEqual({ card: false, action: false });
+      unmount();
+    }
+  });
+
+  it("token mode with a token: no line, forms enabled", () => {
+    const { container } = render(Inbox, {
+      data: data(null),
+      store: memStore({ [TOKEN_KEY]: "answer-token" }),
+    });
+    expect(container.querySelector("#signin-state")).toBeNull();
+    expect(container.textContent).not.toContain("Answering is off");
+    expect(forms(container)).toEqual({ card: true, action: true });
+  });
+
+  it("token mode without a token: answering is off, links the token page", () => {
+    const { container } = render(Inbox, {
+      data: data(null),
+      store: memStore(),
+    });
+    const line = container.querySelector("#signin-state")!;
+    expect(text(line)).toBe(
+      "Answering is off: no answer token in this browser. Set one.",
+    );
+    expect(line.querySelector("a")!.getAttribute("href")).toBe("/inbox/token");
+    expect(forms(container)).toEqual({ card: false, action: false });
+  });
+
+  it("with nothing to answer: only the signed-in line, with Sign out", () => {
+    const empty = (auth: InboxData["auth"]): InboxData => ({
+      ...data(auth, []),
+      waiting: [],
+    });
+    const signedIn = render(Inbox, {
+      data: empty({ actor: "dana" }),
+      store: memStore(),
+    });
+    const lines = signedIn.container.querySelectorAll("#signin-state");
+    expect(lines).toHaveLength(1);
+    expect(text(lines[0])).toBe("Signed in as dana · Sign out");
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+    signedIn.unmount();
+
+    for (const auth of [{ actor: null }, null]) {
+      const { container, unmount } = render(Inbox, {
+        data: empty(auth),
+        store: memStore(),
+      });
+      expect(
+        container.querySelector("#signin-state"),
+        JSON.stringify(auth),
+      ).toBeNull();
+      unmount();
+    }
+  });
+
+  // `storage`: another tab set or forgot the token. `pageshow`: the browser
+  // restored this page from its back/forward cache.
+  for (const event of ["storage", "pageshow"]) {
+    it(`token mode: reads the token again on ${event}`, async () => {
+      const store = memStore();
+      const { container } = render(Inbox, { data: data(null), store });
+      expect(forms(container)).toEqual({ card: false, action: false });
+
+      store.setItem(TOKEN_KEY, "answer-token");
+      await fireEvent(window, new Event(event));
+      expect(container.querySelector("#signin-state")).toBeNull();
+      expect(forms(container)).toEqual({ card: true, action: true });
+
+      store.removeItem(TOKEN_KEY);
+      await fireEvent(window, new Event(event));
+      expect(text(container.querySelector("#signin-state"))).toContain(
+        "no answer token in this browser",
+      );
+      expect(forms(container)).toEqual({ card: false, action: false });
+    });
+  }
+
+  it("puts the line above the first card, or above Waiting on you", () => {
+    const withQ = render(Inbox, {
+      data: data({ actor: null }),
+      store: memStore(),
+    });
+    const line = withQ.container.querySelector("#signin-state")!;
+    const card = withQ.container.querySelector("article.question")!;
+    expect(
+      line.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    withQ.unmount();
+
+    const noQ = render(Inbox, {
+      data: data({ actor: null }, []),
+      store: memStore(),
+    });
+    const line2 = noQ.container.querySelector("#signin-state")!;
+    const waiting = screen.getByText("Waiting on you");
+    expect(
+      line2.compareDocumentPosition(waiting) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+});
+
+describe("The token page per mode (section 4.3 item 6)", () => {
+  it("signed in: the person, Sign out, one line, no form", () => {
+    const { container } = render(InboxToken, {
+      data: { auth: { actor: "dana" } },
+      store: memStore(),
+    });
+    expect(container.querySelector("#signin-state")!.textContent).toContain(
+      "Signed in as dana.",
+    );
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+    expect(screen.getByText("No answer token is needed.")).toBeTruthy();
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.querySelector("details")).toBeNull();
+    expect(
+      screen
+        .getByRole("link", { name: "Back to the inbox" })
+        .getAttribute("href"),
+    ).toBe("/inbox");
+  });
+
+  it("signed out: Not signed in and a Sign in link, no form", () => {
+    const { container } = render(InboxToken, {
+      data: { auth: { actor: null } },
+      store: memStore(),
+    });
+    expect(container.querySelector("#signin-state")!.textContent).toContain(
+      "Not signed in.",
+    );
+    expect(
+      screen.getByRole("link", { name: "Sign in" }).getAttribute("href"),
+    ).toBe("/api/oidc/login");
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.querySelector("details")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Back to the inbox" }),
+    ).toBeTruthy();
+  });
+
+  it("token mode: the state line, the form, then the closed how-to", () => {
+    for (const [init, state] of [
+      [{}, "No answer token is set."],
+      [{ [TOKEN_KEY]: "t" }, "This browser has an answer token."],
+    ] as const) {
+      const { container, unmount } = render(InboxToken, {
+        data: { auth: null },
+        store: memStore(init),
+      });
+      const line = container.querySelector("#token-state")!;
+      expect(line.textContent!.trim()).toBe(state);
+      const input = container.querySelector("input")!;
+      const details = container.querySelector("details")!;
+      expect(details.open).toBe(false);
+      expect(details.querySelector("summary")!.textContent).toBe(
+        "How to issue a token",
+      );
+      expect(details.textContent).toContain(
+        "autobahn-admin token-create <you> --answer",
+      );
+      // The how-to is the only place the method prose appears.
+      const main = container.querySelector("main")!;
+      const outside = main.textContent!.replace(details.textContent!, "");
+      expect(outside).not.toContain("token-create");
+      // Order: state line, form, how-to.
+      expect(
+        line.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        input.compareDocumentPosition(details) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("link", { name: "Back to the inbox" }),
+      ).toBeTruthy();
+      unmount();
+    }
   });
 });
