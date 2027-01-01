@@ -2895,10 +2895,13 @@ started before it still running:
 
 1. On the server: `sudo autobahn-admin token-create <handle> --agent
    claude-code --label <machine>`. The new token is printed once.
-2. On the machine: `autobahn-client service install --token-stdin` with
-   the new token on stdin, in the profile's environment as for the first
-   install; it rewrites `<state_dir>/service/env`. This is the only place
-   the token is written.
+2. On the machine: replace the `AUTOBAHN_TOKEN=` line of
+   `<state_dir>/service/env` (mode 0600) with the new value, read from
+   stdin so it is in no shell history. This is the only place the token
+   is written. `service install --token-stdin` does it too, but rewrites
+   the whole file from the shell's environment, which must then hold
+   every worker's and role's token; AB-5986 adds `autobahn-client service
+   set-token NAME`, which replaces one line from stdin.
 3. The service sees its env file change and exits 75; launchd or systemd
    starts it again 10 s later with the new token ("Upgrade"). tmux and the
    job supervisors are outside what its stop kills (`KillMode=process`,
@@ -2911,8 +2914,7 @@ started before it still running:
    `--with-children`. Any child still on the old token survives and is
    moved at its next renewal.
 6. The worker's or role's token: the same steps with its `--agent` (and
-   `--role`), and its `token_env` in step 2 (`service install` writes
-   every worker's and role's `token_env`). Jobs of a role worker hold job
+   `--role`), and its `token_env` line in step 2. Jobs of a role worker hold job
    tokens, which survive step 5, and a supervisor that re-mints asks the
    socket, which has the new role token. A job of a worker with no role
    (pi, Antigravity until section 6's task) holds the worker's long-lived
