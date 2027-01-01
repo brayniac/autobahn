@@ -674,12 +674,12 @@ pub struct DocHit {
     /// the cap.
     pub section_truncated: bool,
     /// For `handoff` and `review` hits: the verdict (`accept` or `reject`)
-    /// of the newest review of the attempt the text belongs to. A handoff
-    /// tied to no attempt, such as a lead's send-back handoff, belongs to the
-    /// attempt of the task's handoff before it. Omitted when that attempt
-    /// has no review, when the handoff belongs to no attempt, and for the
-    /// other sources. Unlike `task_state`, it says whether the work was
-    /// accepted (AB-5332).
+    /// of the attempt the text belongs to, from its newest review recorded by
+    /// a trusted actor that can accept. Omitted when that attempt has no such
+    /// review, when the handoff is not an attempt's own (a lead's later
+    /// handoff, whose text the verdict is not about), and for the other
+    /// sources. Unlike `task_state`, it says whether the attempt was accepted
+    /// (AB-5332).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
     /// For `memory` hits only.

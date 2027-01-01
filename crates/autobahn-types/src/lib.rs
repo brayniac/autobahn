@@ -157,22 +157,46 @@ pub struct Handoff {
     pub drops_role: bool,
     /// RFC 3339.
     pub created_at: String,
-    /// The newest review of the attempt this handoff belongs to (AB-5332).
-    /// Set only on the task's current handoff as `claim_task` and `get_task`
-    /// return it, and only when that attempt has a review. None from a
+    /// The newest trusted review of the attempt this handoff belongs to
+    /// (AB-5332). Set only on the task's current handoff as `claim_task` and
+    /// `get_task` return it, and only when that attempt has one. None from a
     /// server before AB-5332, which the dispatch prompt treats as no review.
     /// Boxed, so a handoff without one stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Box<HandoffReview>>,
 }
 
-/// The newest review of the attempt a handoff belongs to (AB-5332).
+/// At most this many findings, and this many unsupported claims, are in a
+/// [`HandoffReview`] and in the dispatch prompt (AB-5332).
+pub const REVIEW_MAX_ITEMS: usize = 20;
+/// A finding, claim or evidence text there is cut at this many characters.
+pub const REVIEW_MAX_ITEM_CHARS: usize = 2000;
+/// Follows a text that [`cut_review_text`] cut.
+pub const REVIEW_CUT_MARK: &str = " [cut; list_attempts has the rest]";
+
+/// `text` trimmed and, if longer than [`REVIEW_MAX_ITEM_CHARS`] characters,
+/// cut there with [`REVIEW_CUT_MARK`] after it. Cutting a cut text again
+/// changes nothing, so the client can apply it to what a server already cut.
+pub fn cut_review_text(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(REVIEW_MAX_ITEM_CHARS) {
+        Some((end, _)) => format!("{}{REVIEW_CUT_MARK}", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The newest trusted review of the attempt a handoff belongs to (AB-5332):
+/// one recorded by a trusted actor that can accept.
 ///
 /// A handoff belongs to the attempt tied to it (the attempt's own handoff,
-/// the handoff of its job, or the handoff `select_attempt` wrote for it). A
-/// handoff tied to no attempt, such as a lead's send-back handoff, belongs
-/// to the attempt of the task's previous current handoff, and so on back;
-/// then `own` is false.
+/// the handoff of its job, or the handoff `select_attempt` wrote for it).
+/// One tied to no attempt, such as a lead's send-back handoff, and one of a
+/// failed or parked attempt with no trusted review belong to the attempt of
+/// the task's handoff before it, and so on back; then `own` is false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandoffReview {
     /// The attempt's id.
@@ -191,12 +215,20 @@ pub struct HandoffReview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_model: Option<String>,
     pub verdict: Verdict,
-    /// The review's findings, as recorded.
+    /// The review's findings, at most 20, each cut at 2,000 characters.
     #[serde(default)]
     pub findings: Vec<String>,
-    /// The handoff claims the review checked, as recorded.
+    /// How many more findings the review has.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub findings_omitted: usize,
+    /// The handoff claims the review found unsupported, at most 20, each
+    /// claim and its evidence cut at 2,000 characters. Supported claims are
+    /// left out and not counted.
     #[serde(default)]
     pub claims: Vec<ClaimCheck>,
+    /// How many more unsupported claims the review has.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claims_omitted: usize,
     /// RFC 3339.
     pub created_at: String,
 }
@@ -727,6 +759,17 @@ pub fn redact_repo_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AB-5332: a text is cut by characters, not bytes, and cutting a cut
+    /// text again changes nothing.
+    #[test]
+    fn a_review_text_is_cut_once_by_characters() {
+        let full = "é".repeat(REVIEW_MAX_ITEM_CHARS);
+        assert_eq!(cut_review_text(&format!(" {full}\n")), full);
+        let cut = cut_review_text(&format!("{full}x"));
+        assert_eq!(cut, format!("{full}{REVIEW_CUT_MARK}"));
+        assert_eq!(cut_review_text(&cut), cut);
+    }
 
     #[test]
     fn branch_names() {

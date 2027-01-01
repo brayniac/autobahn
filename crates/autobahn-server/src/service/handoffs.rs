@@ -458,8 +458,8 @@ impl Service {
     }
 
     /// The newest handoff for a task id that is not a group handoff: the
-    /// task's current handoff, with the newest review of the attempt it
-    /// belongs to (AB-5332). Visibility is the caller's job.
+    /// task's current handoff, with the newest trusted review of the attempt
+    /// it belongs to (AB-5332). Visibility is the caller's job.
     pub(crate) async fn latest_handoff(&self, task_id: &str) -> Result<Option<Handoff>> {
         let mut conn = self.pool.acquire().await?;
         let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
@@ -470,9 +470,7 @@ impl Service {
         let Some(mut h) = row.map(Handoff::from) else {
             return Ok(None);
         };
-        h.review = super::training::handoff_review(&mut conn, task_id, &h.id)
-            .await?
-            .map(Box::new);
+        h.review = super::training::handoff_review(&mut conn, task_id, &h.id).await?;
         Ok(Some(h))
     }
 }

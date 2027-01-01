@@ -1320,9 +1320,7 @@ impl Service {
             // The verdict of the attempt the text belongs to (AB-5332).
             let verdict = match (source, r.task_id.as_deref()) {
                 (KnowledgeSource::Handoff, Some(task_id)) => {
-                    super::training::handoff_review(conn, task_id, &r.source_id)
-                        .await?
-                        .map(|rv| rv.verdict)
+                    super::training::own_handoff_verdict(conn, task_id, &r.source_id).await?
                 }
                 (KnowledgeSource::Review, _) => {
                     super::training::review_attempt_verdict(conn, &r.source_id).await?
