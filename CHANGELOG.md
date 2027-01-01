@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.38 - 2027-01-01
+
 - autobahn-server: a fleet-wide pipeline page, `/pipeline`, and
   `/pipeline.json` (AB-4046; `docs/pipeline.md` section 4). One row per
   project the UI shows, with its open tasks counted by stage as `/p/KEY`
