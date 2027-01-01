@@ -4788,7 +4788,11 @@ async fn a_failed_credentials_withdrawal_keeps_the_task_open() {
     w.clock.advance(MIN);
     lp.round(&c).await;
     assert!(w.server.called("withdraw_question AB-99#q1"));
-    assert!(!w.server.called("close_owner_task"), "{:?}", w.server.calls());
+    assert!(
+        !w.server.called("close_owner_task"),
+        "{:?}",
+        w.server.calls()
+    );
     assert!(state::credentials_task(w.tmp.path()).is_some());
     w.clock.advance(MIN);
     lp.round(&c).await;
