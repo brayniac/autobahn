@@ -165,7 +165,8 @@ article.question textarea {
 table.accounts tr.stale {
   opacity: 0.7;
 }
-/* The bar and "12.5% / 28.6%" stay on one line. */
-table.accounts td.usage {
+/* The bar and "12.5% / 28.6%" stay on one line, as do the short cells. */
+table.accounts td.usage,
+table.accounts td.short {
   white-space: nowrap;
 }

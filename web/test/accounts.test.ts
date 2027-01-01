@@ -207,7 +207,7 @@ describe("Accounts", () => {
     expect(text(bad.querySelector("h2")!)).toBe("mac-studio budget unreadable");
     const cut = container.querySelector('section[data-client="c3"]')!;
     expect(text(cut.querySelector(".left-out")!)).toBe(
-      "left out: 2 subscriptions, 1 routes",
+      "left out: 2 subscriptions, 1 route",
     );
   });
 

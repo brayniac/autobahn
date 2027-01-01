@@ -36,10 +36,11 @@
 
   function leftOut(c: AccountsClient): string {
     const parts: string[] = [];
+    const n = (k: number, one: string) => `${k} ${one}${k === 1 ? "" : "s"}`;
     if (c.left_out_subscriptions > 0) {
-      parts.push(`${c.left_out_subscriptions} subscriptions`);
+      parts.push(n(c.left_out_subscriptions, "subscription"));
     }
-    if (c.left_out_routes > 0) parts.push(`${c.left_out_routes} routes`);
+    if (c.left_out_routes > 0) parts.push(n(c.left_out_routes, "route"));
     return parts.length > 0 ? `left out: ${parts.join(", ")}` : "";
   }
 
@@ -130,15 +131,17 @@
                     {/if}
                     {pct(r.used_percent)} / {pct(r.allowed_percent)}
                   </td>
-                  <td>{r.share_percent}%</td>
-                  <td>{r.pacing}{r.phase !== null ? ` · ${r.phase}` : ""}</td>
-                  <td>{burn(r)}</td>
-                  <td>
+                  <td class="short">{r.share_percent}%</td>
+                  <td class="short">
+                    {r.pacing}{r.phase !== null ? ` · ${r.phase}` : ""}
+                  </td>
+                  <td class="short">{burn(r)}</td>
+                  <td class="short">
                     {#if r.resets_at !== null && r.resets_in !== null}
                       <Age at={r.resets_at} age={r.resets_in} />
                     {/if}
                   </td>
-                  <td>
+                  <td class="short">
                     {#if r.read_at !== null && r.read_age !== null}
                       <Age at={r.read_at} age={r.read_age} />
                     {/if}
