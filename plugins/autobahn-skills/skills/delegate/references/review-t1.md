@@ -17,7 +17,7 @@ claim about a command's result (a test passes, a count, a timing) is checked
 by running the command. Record each as supported or not, with the file and
 line or the command and its output.
 
-## 2. Mutation-check every changed or added test
+## 2. Mutation-check every changed or added test and trace its values
 
 For each test function the diff adds or changes, one run each:
 
@@ -36,7 +36,18 @@ phases: if the test waits on a clock or a poll, run the mutation at more than
 one delay or load before calling it failed. A changed fixture counts as a
 changed test: mutate what the fixture feeds.
 
-A doc-only diff has no tests to mutate; say so.
+Then check where each test's expected values come from, tests that expect
+an error first. A test that asserts a fault as expected passes on the head
+and fails when the behaviour is broken, so the mutation run does not catch
+it. Trace each asserted value to the task body, the acceptance criteria, a
+project doc or a derivation by hand that does not start from the code. A
+value that only the code under test supports is a finding: blocking when it
+contradicts the task text, else a question to the worker. For a test that
+existed at the base and the diff edits or deletes, check against the task
+body that the test was wrong and not the code; the handoff should say why it
+changed.
+
+A doc-only diff has no tests to mutate or trace; say so.
 
 ## 3. Check that the branch merges and the gates pass
 
