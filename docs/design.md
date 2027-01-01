@@ -10564,6 +10564,16 @@ Watching a running session, every round:
   of a session never idle counts from the nudge; a `list_docs` that keeps
   failing ends the session at that deadline, the reason saying the check
   failed;
+- a converted session whose lease expired without a release (`last_end`
+  is an expiry of this session and nobody holds the lease, so its own
+  `release_lead` was refused) and that sits idle at its prompt with a
+  `handoffs/lead-*` doc version written at or after the expiry gets
+  `/exit` typed into it on that poll, and is followed like a released one
+  from there (AB-4334). It is not exited on a doc while it holds its lease
+  (a lead waiting on a background subagent sits at its prompt too), after
+  another session took the lease over (that session writes lead docs
+  too), or on a doc from before the expiry. If it claims its lease again
+  after the `/exit`, it is watched as a lead again;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -10576,17 +10586,19 @@ An ended session (pane dead, session gone, or killed) has its scrollback
 saved to `<state_dir>/leads/<KEY>/<start>-<uuid>.log` (the last 16 MiB;
 removed by the job-directory sweep after `[gc] job_dir_retention_days`) and
 is classified from `lead_demand`: **clean** when its exit status was 0 (or
-it was killed), `last_release` names the session at or after its start
-with a handoff path — or, when the release named none, a
-`handoffs/lead-*` doc version was written during the session (AB-3818; a
-repeated `release_lead` keeps the stored release, so the doc is the
-ground truth for a lead that suspended only when nudged) — `last_end` is
-that release, and `lead_usage_mark` has
-a mark for the session; else **died**. Without the server's answer the
+it was killed), `lead_usage_mark` has a mark for it, and either it
+released its lease with a suspend doc (`last_end` is its release, and
+`last_release` names the session at or after its start with a handoff
+path, or, when the release named none, a `handoffs/lead-*` doc version
+was written during the session: AB-3818; a repeated `release_lead` keeps
+the stored release, so the doc is the ground truth for a lead that
+suspended only when nudged) or it wrote its doc after its lease expired
+(AB-4334); else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later
-(`min_gap_minutes` counts from the session's last act); the end records
+when the doc was found by `list_docs` and written later, or for a session
+with no release of its own (`min_gap_minutes` counts from the session's
+last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
 except for a `ready_dispatch` for a task the session was launched for,
 which it compares with the end: the doc's listing of such a task again
