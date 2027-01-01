@@ -78,7 +78,7 @@ directory is.
 - Every wait of 30 to 300 s in the file (153 calls: the three gc tests and
   every other sandboxed test that waited 60 s, and the unsandboxed ones)
   calls `wait_job`, so the file has one limit instead of six.
-- In three tests the old wait was part of the check: the leftover process
+- In four tests the old wait was part of the check: the leftover process
   that the job's end must kill slept for 30 or 300 s, so after a longer wait
   it would have ended by itself. It now sleeps for 900 s, longer than
   `JOB_WAIT` (`a_normal_exit_kills_the_workers_background_children`,
