@@ -86,7 +86,11 @@ The owner decided on 2027-01-01, in an attended session, to issue a token.
   them `the_researcher_token_is_sent_and_a_refusal_is_named`, which checks
   that the token is sent and that no token value is in a tool result or
   error.
-- The full runs are in the handoff.
+- `cargo test --locked -p researcher` (21 test binaries) and
+  `cargo test --locked -p autobahn-server` (45) passed with no failure;
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` is clean.
+  The new `api::Config` field is also set in the autobahn-client and
+  researcher test servers that build one.
 
 ## Left to do
 
