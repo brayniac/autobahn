@@ -287,8 +287,10 @@ Migration 0039 fills `ended_at` for slots already `ended`, `canceled` or
 `updated_at` and the slot's `claimed_at`. An open group's `updated_at` is
 when it was created or last reopened, so for its slots without an attempt
 this is an approximation: too early for a slot that ended after that time,
-too late for one that ended before the group was reopened. New writes set
-it when a slot first leaves `planned` or `claimed` for one of those states.
+too late for one that ended before the group was reopened. In a finished
+group `updated_at` is when the group finished, so the value is too late for
+a slot without an attempt that ended before the last one. New writes set it
+when a slot first leaves `planned` or `claimed` for one of those states.
 A slot exists from its `group_created` or `group_jobs_added` event.
 
 Older history uses these defaults: no labels before migration 0011;
