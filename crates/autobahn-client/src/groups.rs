@@ -743,7 +743,22 @@ impl Dispatcher {
             ])
             .await
         };
-        let default_base = full(&chosen.rev).await?;
+        // A handoff commit that is not in the checkout does not resolve. A
+        // group that would start from it is refused first, with the reason;
+        // one with its own `base` does not need it, so it is just not that
+        // base (AB-4705).
+        if args.base.is_none()
+            && let Some(r) = &chosen.unpushed_refusal
+        {
+            bail!("{r}");
+        }
+        let default_base = match full(&chosen.rev).await {
+            Ok(c) => c,
+            Err(_) if args.base.is_some() && chosen.unpushed_refusal.is_some() => {
+                chosen.rev.clone()
+            }
+            Err(e) => return Err(e),
+        };
         let base = match &args.base {
             None => default_base.clone(),
             Some(b) => {

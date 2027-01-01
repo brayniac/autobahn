@@ -4253,14 +4253,17 @@ so the remote is chosen by URL where dispatch has one (AB-192):
   branch of the remote with the refspec
   `+refs/heads/*:refs/remotes/<remote>/*` (not the repository's, which can
   write to local branches or fetch one branch only), without pruning, and
-  lists the live branches with `git ls-remote --heads`. Only a
-  remote-tracking ref at a live branch's commit is proof that the commit was
-  pushed. A ref of a branch the remote no longer has, or an entry in the
-  reflog of the handoff branch's remote-tracking ref, is not: `origin` may
-  have pointed at another repository when it was fetched. A handoff branch
-  deleted on the remote is not an error. A fetch that fails is an error
-  with git's message; when a stale ref is in the way of a new branch
-  (`t` and `t/sub`), it says to run `git remote prune <remote>`.
+  lists the live branches with `git ls-remote --heads`. Only the
+  remote-tracking ref of a live branch is proof that the commit was pushed.
+  It is matched by name, as the fetch has just set it, so a branch that
+  moves between the fetch and the list still counts. A ref of a branch the
+  remote no longer has, or an entry in the reflog of the handoff branch's
+  remote-tracking ref, is not: `origin` may have pointed at another repository
+  when it was fetched. A handoff branch deleted on the remote is not an error. A
+  fetch that fails is an error with git's message; when a stale ref is in the
+  way of a new branch (`t` and `t/sub`), it says to run
+  `git remote prune <remote>`. One that fails because another process moved
+  a ref meanwhile is run once more first.
   A commit not in the checkout, or one whose history shares no commit with
   any live branch (the remote has some, and the checkout is not shallow,
   where that history can be cut off), is refused, naming the handoff, the
@@ -4278,10 +4281,10 @@ so the remote is chosen by URL where dispatch has one (AB-192):
   checked, but it pushes nothing, so the result is ignored. A sandboxed job
   is checked as any other, before its sandbox exists. An attempt group is
   checked when it is made, unless its `base` is another commit than the
-  handoff's; its warning is kept in the group file (`unpushed`) and shown
-  by `job_status` of the group and on each of its jobs. A group's `base`
-  is checked by `Repo::fetch_containing`, which still takes a stale ref as
-  proof.
+  handoff's, which then need not be in the checkout; its warning is kept in the
+  group file (`unpushed`) and shown by `job_status` of the group and on each of
+  its jobs. A group's `base` is checked by `Repo::fetch_containing`, which still
+  takes a stale ref as proof.
 - A task with no handoff, whose project records a repository URL (the
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and

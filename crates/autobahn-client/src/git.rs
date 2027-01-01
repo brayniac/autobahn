@@ -1263,7 +1263,8 @@ impl Repo {
     /// first (one deleted on the remote is no error), then every branch,
     /// into `refs/remotes/<remote>/*` whatever the repository's refspecs
     /// say (`--refmap=` keeps git from also applying them), and
-    /// `git ls-remote --heads` tells which of those refs are live.
+    /// `git ls-remote --heads` tells which of those refs are of a branch
+    /// the remote has now.
     /// A remote-tracking ref of a branch deleted since (kept, as the fetch
     /// does not prune) or the reflog of the handoff branch's
     /// remote-tracking ref is not proof: either can come from another
@@ -1286,27 +1287,14 @@ impl Repo {
                 return Ok(HandoffCommit::Yes);
             }
         }
-        let all = format!("+refs/heads/*:refs/remotes/{remote}/*");
-        if let Err(e) = self
-            .git(&[
-                "fetch",
-                "--quiet",
-                "--no-prune",
-                "--refmap=",
-                "--",
-                remote,
-                &all,
-            ])
-            .await
-        {
-            let hint = if format!("{e:#}").contains("cannot lock ref") {
-                format!(
+        if let Err(e) = self.fetch_every_branch(remote).await {
+            let hint = match ref_conflict(&format!("{e:#}")) {
+                Some(RefConflict::InTheWay) => format!(
                     ". A remote-tracking ref of a branch deleted on {remote} is in the way of \
                      a new one; run `git remote prune {remote}` in {} and dispatch again",
                     self.root.display()
-                )
-            } else {
-                String::new()
+                ),
+                Some(RefConflict::Moved) | None => String::new(),
             };
             return Err(e.context(format!(
                 "fetching the branches of {remote}, to check that the handoff's commit \
@@ -1317,15 +1305,21 @@ impl Repo {
             .git(&["ls-remote", "--heads", "--", remote])
             .await
             .with_context(|| format!("listing the branches of {remote}"))?;
-        let live: std::collections::HashMap<String, &str> = listed
+        let live: std::collections::HashSet<String> = listed
             .lines()
             .filter_map(|l| {
-                let (sha, name) = l.split_once('\t')?;
+                let (_, name) = l.split_once('\t')?;
                 let b = name.strip_prefix("refs/heads/")?;
-                Some((format!("refs/remotes/{remote}/{b}"), sha))
+                Some(format!("refs/remotes/{remote}/{b}"))
             })
             .collect();
-        // The remote-tracking refs that are at a live branch's commit.
+        // The remote-tracking refs of live branches, by name only: the
+        // forced fetch has just set each of them to what the remote had.
+        // Comparing commits too would drop a branch that moved since the
+        // fetch, and could then refuse a commit that is on it. What
+        // remains is a stale ref whose branch is made again on the remote
+        // between the fetch and the list: it counts as live at its old
+        // commit, for this one dispatch.
         let local = self
             .git(&[
                 "for-each-ref",
@@ -1336,7 +1330,7 @@ impl Repo {
         let live_shas: Vec<&str> = local
             .lines()
             .filter_map(|l| l.split_once(' '))
-            .filter(|(r, sha)| live.get(*r) == Some(sha))
+            .filter(|(r, _)| live.contains(*r))
             .map(|(_, sha)| sha)
             .collect();
         if self
@@ -1373,7 +1367,31 @@ impl Repo {
         Ok(HandoffCommit::Unknown { new, seen })
     }
 
-    /// A remote-tracking ref of `remote` that has `commit` but is at no
+    /// Fetch every branch of `remote` into `refs/remotes/<remote>/*`,
+    /// without pruning. Another fetch in this repository can move a ref
+    /// while this one runs, and git then refuses to update it. This one is
+    /// then run once more, and only once: it reads the ref anew.
+    async fn fetch_every_branch(&self, remote: &str) -> Result<()> {
+        let all = format!("+refs/heads/*:refs/remotes/{remote}/*");
+        let args = [
+            "fetch",
+            "--quiet",
+            "--no-prune",
+            "--refmap=",
+            "--",
+            remote,
+            &all,
+        ];
+        if let Err(e) = self.git(&args).await {
+            if ref_conflict(&format!("{e:#}")) != Some(RefConflict::Moved) {
+                return Err(e);
+            }
+            self.git(&args).await?;
+        }
+        Ok(())
+    }
+
+    /// A remote-tracking ref of `remote` that has `commit` but is of no
     /// live branch, or else the reflog of `branch`'s remote-tracking ref
     /// when an entry has it: where this repository saw `commit` on the
     /// remote before (AB-4705).
@@ -1382,7 +1400,7 @@ impl Repo {
         remote: &str,
         branch: Option<&str>,
         commit: &str,
-        live: &std::collections::HashMap<String, &str>,
+        live: &std::collections::HashSet<String>,
     ) -> Result<Option<String>> {
         let head = format!("refs/remotes/{remote}/HEAD");
         let stale = self
@@ -1394,7 +1412,7 @@ impl Repo {
                 &format!("refs/remotes/{remote}/"),
             ])
             .await?;
-        if let Some(r) = stale.lines().find(|r| *r != head && !live.contains_key(*r)) {
+        if let Some(r) = stale.lines().find(|r| *r != head && !live.contains(*r)) {
             return Ok(Some(format!(
                 "it is on {r}, whose branch {remote} no longer has"
             )));
@@ -1430,6 +1448,31 @@ impl Repo {
         ])
         .await
         .is_ok_and(|out| !out.is_empty())
+    }
+}
+
+/// Why `git fetch` could not lock a ref, as its message says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefConflict {
+    /// A ref of another name is in the way (`t` of `t/sub`): `cannot
+    /// create`. Pruning helps when that ref's branch is deleted.
+    InTheWay,
+    /// Another process moved the ref since this fetch read it: `is at X
+    /// but expected Y`. Another fetch helps.
+    Moved,
+}
+
+/// The [`RefConflict`] in a failed fetch's message. With both, the ref in
+/// the way decides, as another fetch would fail on it again.
+fn ref_conflict(message: &str) -> Option<RefConflict> {
+    if !message.contains("cannot lock ref") {
+        None
+    } else if message.contains("cannot create") {
+        Some(RefConflict::InTheWay)
+    } else if message.contains("but expected") {
+        Some(RefConflict::Moved)
+    } else {
+        None
     }
 }
 
@@ -1998,6 +2041,35 @@ pub async fn detach_job_head(
 
 #[cfg(test)]
 mod tests {
+    /// Only a ref in the way gets the advice to prune, and only a ref that
+    /// another process moved gets a second fetch (AB-4705). The messages
+    /// are git 2.47's.
+    #[test]
+    fn a_failed_fetch_says_which_ref_conflict_it_met() {
+        use super::{RefConflict, ref_conflict};
+        let in_the_way = "error: cannot lock ref 'refs/remotes/origin/t/sub': \
+                          'refs/remotes/origin/t' exists; cannot create \
+                          'refs/remotes/origin/t/sub'";
+        let moved = "error: cannot lock ref 'refs/remotes/origin/main': is at \
+                     1111111111111111111111111111111111111111 but expected \
+                     2222222222222222222222222222222222222222";
+        let locked = "error: cannot lock ref 'refs/remotes/origin/main': Unable to create \
+                      '/r/.git/refs/remotes/origin/main.lock': File exists.";
+        let cases = [
+            (in_the_way.to_string(), Some(RefConflict::InTheWay)),
+            (moved.to_string(), Some(RefConflict::Moved)),
+            (
+                format!("{moved}\n{in_the_way}"),
+                Some(RefConflict::InTheWay),
+            ),
+            (locked.to_string(), None),
+            ("fatal: cannot create a pipe".to_string(), None),
+        ];
+        for (message, want) in cases {
+            assert_eq!(ref_conflict(&message), want, "{message}");
+        }
+    }
+
     /// A `git config` write waits out another process's `config.lock`
     /// (AB-186); one that keeps failing for another reason is not retried.
     #[tokio::test]

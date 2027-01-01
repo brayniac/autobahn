@@ -34,10 +34,11 @@ people to record a corrected handoff by hand.
 - The legitimate cases and what this checkout can see of each:
   - Branch deleted on the remote after a squash merge, from another
     checkout: the remote-tracking ref stays here (a fetch without prune
-    keeps it), so it shows the commit was pushed.
+    keeps it). It shows that this checkout once fetched the commit from
+    `origin`, not that the project's repository had it (see below).
   - The same, deleted from this checkout (as `complete` does with
     `git push --delete`): git deletes the remote-tracking ref and its
-    reflog with it, so nothing here shows the commit was pushed.
+    reflog with it, so nothing here shows where the commit was.
   - Force-pushed branch fetched here before: the reflog of the
     remote-tracking ref keeps the old commit. Not fetched here before:
     nothing shows it.
@@ -69,10 +70,21 @@ people to record a corrected handoff by hand.
   if that branch has it. Else it fetches every branch with the refspec
   `+refs/heads/*:refs/remotes/<remote>/*`, `--no-prune`, whatever the
   repository's config says, and lists the live branches with
-  `git ls-remote --heads`. Only a remote-tracking ref at a live branch's
-  commit counts as proof. A failed fetch is an error with git's message;
-  `cannot lock ref` gets the fix `git remote prune <remote>`, rather than
-  pruning the user's refs without asking.
+  `git ls-remote --heads`. Only a remote-tracking ref of a live branch
+  counts as proof. A failed fetch is an error with git's message; a ref in
+  the way of a new branch (`cannot lock ref` with `cannot create`) gets
+  the fix `git remote prune <remote>`, rather than pruning the user's refs
+  without asking.
+- Live refs are matched by name, not also by commit (round 3). The forced
+  fetch has just set each live ref, and comparing commits dropped a branch
+  that moved between the fetch and the list, which could refuse a commit
+  that is on it. What remains: a stale ref whose branch is made again on
+  the remote in that moment counts as live at its old commit. Reopen if:
+  that case is seen.
+- A fetch that fails because another process moved a ref (`is at X but
+  expected Y`) is run once more, then reported with git's message (round
+  3). Once, because a second failure means fetches that keep overlapping,
+  and the caller can dispatch again.
 - A stale remote-tracking ref or a reflog entry is not proof (review of PR
   #364). It is used only to name, in the warning, where the checkout saw
   the commit, and only once the commit shares history with a live branch;
@@ -101,7 +113,10 @@ people to record a corrected handoff by hand.
   warning (`Base::unpushed`) instead of deciding. `prepare` ignores both for
   a `no_push` job. `dispatch_group` (`groups.rs`) uses them only when the
   group's base is the handoff's commit: a group with `base` another commit
-  and `handoff: "none"` pushes none of the handoff's history.
+  and `handoff: "none"` pushes none of the handoff's history. With no
+  `base`, it refuses before it resolves the handoff's commit, which may not
+  be in the checkout; with one, a commit that is not there is just not the
+  base (round 3).
 - The group's warning is kept in `GroupFile::unpushed` (optional, so older
   files load), and `group_view` and `group_base` show it, so it is not only
   in the first dispatch's result.
@@ -133,6 +148,24 @@ The review of PR #364 (round 1, at fb97bb61) rejected it for:
 - A shallow clone could be refused as `Unrelated`.
 - The whole-remote fetch depended on the repository's refspecs.
 
+The review of round 2 (at d1302f4a) asked for these fixes, made in round 3:
+
+- A group whose handoff commit is not in the checkout got git's `rev-parse`
+  error, also with its own `base` and `handoff: "none"`, because
+  `dispatch_group` resolved the commit before it looked at the refusal.
+- A branch that moved between the fetch and `git ls-remote` was not
+  counted as live, so a commit on `main` was refused when the remote's
+  other branch shared no history with it.
+- The row in the journal's index said that remote-tracking refs and
+  their reflog count as pushed.
+- The advice to prune was given for every `cannot lock ref`, also when
+  another fetch had moved the ref (`is at X but expected Y`). In the
+  reviewer's three rounds of six concurrent fetches over 200 branches, 17
+  of 18 failed that way.
+- Dropping the `no_push` guard of the warning survived the tests.
+- Findings said that a kept remote-tracking ref shows that the commit was
+  pushed.
+
 ## What shipped
 
 Round 1: commit 73c7b55 on `task/ab-4705` (`Repo::pushed_to` and
@@ -143,6 +176,10 @@ Round 2: e09b5d8d and a83c556c: `pushed_to` and `seen_on` in
 `crates/autobahn-client/src/git.rs`, `Base::unpushed_refusal` in
 `dispatch.rs`, the group's `base` check and `GroupFile::unpushed` in
 `groups.rs`, and the rule in `docs/design.md`.
+
+Round 3: the group's refusal in `groups.rs`, and `pushed_to`,
+`fetch_every_branch` and `ref_conflict` in `git.rs`, with the unit test
+`a_failed_fetch_says_which_ref_conflict_it_met`.
 
 Tests in `crates/autobahn-client/tests/dispatch.rs`:
 
@@ -177,6 +214,14 @@ Tests in `crates/autobahn-client/tests/dispatch.rs`:
 - `a_handoff_on_a_force_pushed_branch_dispatches`: the warning naming the
   reflog, whose entry is a descendant of the handoff's commit.
 - `a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit`.
+- `a_no_push_job_gets_no_warning_for_an_unpushed_handoff_commit`: a local
+  commit on top of main.
+- `a_handoff_commit_on_a_branch_that_moves_during_the_check_dispatches`: an
+  upload-pack wrapper moves `main` before each request, and the remote has
+  an orphan second branch; no warning.
+- `a_failed_fetch_of_a_ref_moved_by_another_fetch_runs_once_more`: an
+  upload-pack wrapper that fails with git's message; one failure
+  dispatches, two are an error with no advice to prune.
 - `a_sandboxed_job_gets_the_handoff_commit_check`.
 
 In `crates/autobahn-client/tests/supervisor/groups.rs`:
@@ -188,6 +233,9 @@ In `crates/autobahn-client/tests/supervisor/groups.rs`:
 - `groups::a_group_with_its_own_base_is_not_checked_against_the_handoff`:
   an unrelated and a local-only handoff commit, each with `base` main's
   head and `handoff: "none"`; the group is made with no warning.
+- `groups::a_group_whose_handoff_commit_is_missing`: refused with the
+  handoff, the commit and the repository; with `base` main's head, told to
+  pass `handoff: "none"`, and made with no warning once it does.
 
 Mutations in round 2, each made alone by a script that patched the source,
 ran the tests above and restored it; the test named fails under each
@@ -219,6 +267,24 @@ failed under several for load, as it does unmutated at times):
 - `group_view` not showing the stored warning, and `group_base` not
   adding it to a job: `groups::a_group_from_an_unpushed_handoff_commit`.
 
+Mutations in round 3, each fix undone alone behind an environment switch in
+one build, which passed the same tests with no fix undone:
+
+- The group's refusal before the commit is resolved, and the missing commit
+  accepted with a `base`, each:
+  `groups::a_group_whose_handoff_commit_is_missing`, on git's `rev-parse`
+  error.
+- Live refs matched by commit as well:
+  `a_handoff_commit_on_a_branch_that_moves_during_the_check_dispatches`, on
+  "shares no history".
+- The advice to prune for every `cannot lock ref`:
+  `a_failed_fetch_says_which_ref_conflict_it_met` and
+  `a_failed_fetch_of_a_ref_moved_by_another_fetch_runs_once_more`.
+- No second fetch:
+  `a_failed_fetch_of_a_ref_moved_by_another_fetch_runs_once_more`.
+- The `no_push` guard of the warning dropped:
+  `a_no_push_job_gets_no_warning_for_an_unpushed_handoff_commit`.
+
 Round 1's mutations, at 73c7b55, as recorded then:
 
 - The check undone (every result accepted): the refusal, warning, squash,
@@ -245,6 +311,16 @@ rerun every failure, so the lead took these figures from its logs:
   `dispatch` ones were rerun alone: four passed, and
   `a_claude_worker_alive_after_its_result_is_stopped_and_succeeds` failed
   again, on a time limit. The other 17 were not rerun here.
+
+Round 3, on the same machine under the same load, the affected tests only;
+the full suite is left to rack-ci:
+
+- `cargo test --locked -p autobahn-client --test dispatch -- handoff_commit
+  handoff_on_a no_push_job stale_ref_from failed_fetch_of`: 20 passed.
+- `--test supervisor -- groups::a_group`: 6 passed. `--lib --
+  git::tests::a_failed_fetch`: 1 passed.
+- `cargo fmt --all -- --check` and `cargo clippy --locked -p
+  autobahn-client --all-targets -- -D warnings`: clean.
 
 ## Left to do
 

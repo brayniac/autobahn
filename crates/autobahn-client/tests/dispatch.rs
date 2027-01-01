@@ -10618,6 +10618,36 @@ async fn a_no_push_job_is_not_refused_for_an_unpushed_handoff_commit() {
     assert_eq!(remote_refs(&s), before, "a ref was pushed");
 }
 
+/// A `no_push` job from a commit only in this checkout, whose history
+/// meets the repository's, gets no warning either: the warning is about
+/// what the job would push (AB-4705).
+#[tokio::test]
+async fn a_no_push_job_gets_no_warning_for_an_unpushed_handoff_commit() {
+    let s = setup().await;
+    git(&s.repo, &["checkout", "--quiet", "-b", "side"]);
+    let local = commit_file(&s.repo, "local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    record_handoff(&s, s.remote.to_str().unwrap(), &local).await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, local);
+    assert!(naming(&job, &local).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+}
+
 /// A sandboxed job is checked as any other, before its sandbox exists: a
 /// handoff on a branch deleted after a squash merge dispatches with the
 /// warning, and one whose commit shares no history with the repository is
@@ -10874,6 +10904,104 @@ async fn a_failed_fetch_of_the_handoffs_repository_is_an_error() {
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert_eq!(job.base_commit, sub);
+}
+
+/// Make `origin` of this checkout run `body`, a shell script given the
+/// remote as `$1`, in place of `git-upload-pack` for each fetch and
+/// `git ls-remote`.
+fn upload_pack(s: &Setup, name: &str, body: &str) {
+    let p = script(s, name, body);
+    git(
+        &s.repo,
+        &["config", "remote.origin.uploadpack", p.to_str().unwrap()],
+    );
+}
+
+/// A branch that moves between the fetch and the list of live branches
+/// still counts: a handoff commit on `main` dispatches with no warning
+/// although `main` has moved on, and although the remote's other branch
+/// shares no history with it (AB-4705).
+#[tokio::test]
+async fn a_handoff_commit_on_a_branch_that_moves_during_the_check_dispatches() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "pages"]);
+    commit_file(&s.repo, "page.txt");
+    git(&s.repo, &["push", "--quiet", "origin", "pages"]);
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    record_handoff(&s, remote, &head).await;
+    // Every request finds `main` one commit further on.
+    let moves = s.tmp.path().join("moves");
+    upload_pack(
+        &s,
+        "moving.sh",
+        &format!(
+            r#"c=$(git --git-dir="$1" -c user.name=t -c user.email=t@example.com \
+    commit-tree -p main -m moved 'main^{{tree}}') || exit 1
+git --git-dir="$1" update-ref refs/heads/main "$c" || exit 1
+echo "$c" >> '{}'
+exec git-upload-pack "$@""#,
+            moves.display()
+        ),
+    );
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, head);
+    assert!(naming(&job, &head).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
+    // The fetch and the list each saw another `main`.
+    let moved = std::fs::read_to_string(&moves).unwrap();
+    assert!(moved.lines().count() >= 2, "{moved}");
+}
+
+/// A fetch that fails because another one moved a ref is run once more,
+/// and the job starts; when that fails too, the error has git's message
+/// and no advice to prune, as no ref is in the way (AB-4705).
+#[tokio::test]
+async fn a_failed_fetch_of_a_ref_moved_by_another_fetch_runs_once_more() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let remote = s.remote.to_str().unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    record_handoff(&s, remote, &head).await;
+    // git's message for the race, for as many requests as `left` has
+    // lines; after that, the remote.
+    let left = s.tmp.path().join("left");
+    upload_pack(
+        &s,
+        "racing.sh",
+        &format!(
+            r#"if [ -s '{0}' ]; then
+    sed -i.bak 1d '{0}'
+    echo "error: cannot lock ref 'refs/remotes/origin/main': is at 1 but expected 2" >&2
+    exit 1
+fi
+exec git-upload-pack "$@""#,
+            left.display()
+        ),
+    );
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+
+    std::fs::write(&left, "x\nx\nx\n").unwrap();
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    for want in ["fetching the branches of origin", "but expected"] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert!(!msg.contains("prune origin"), "{msg}");
+    let rest = std::fs::read_to_string(&left).unwrap();
+    assert_eq!(rest, "x\n", "the fetch runs twice");
+
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.job(&job.id).await.unwrap();
+    assert_eq!(job.base_commit, head);
+    assert!(naming(&job, &head).is_empty(), "{:?}", job.warnings);
+    d.cancel(&job.id).await.unwrap();
 }
 
 /// In a shallow clone the history that would meet the remote's branches

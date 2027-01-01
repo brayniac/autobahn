@@ -84,7 +84,8 @@ package when that version is new.
   fork), one in a shallow clone, or one on a remote with no branches starts
   with a warning. The fetch uses its own refspec, so a repository's custom
   or single-branch refspec no longer matters, and a handoff whose branch
-  was deleted on the remote no longer fails at the fetch. An attempt group
+  was deleted on the remote no longer fails at the fetch. A fetch that
+  fails because another one moved a ref is run once more. An attempt group
   gets the same check when it is made, unless its `base` is another commit,
   and keeps the warning for `job_status` and its jobs; a `no_push` job's
   result is ignored.

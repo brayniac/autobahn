@@ -3245,6 +3245,72 @@ async fn a_group_with_its_own_base_is_not_checked_against_the_handoff() {
     }
 }
 
+/// A latest handoff whose commit is not in this checkout at all (AB-4705):
+/// a group that would start from it is refused with the handoff, the
+/// commit and the repository, not git's message; one with `base` another
+/// commit is told to pass `handoff: "none"`, and with that it is made with
+/// no warning.
+#[tokio::test]
+async fn a_group_whose_handoff_commit_is_missing() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    let gone = "0123456789abcdef0123456789abcdef01234567";
+    let handoff = record_handoff(&s, &project, gone).await;
+    let from_handoff = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+    let from_base = GroupArgs {
+        base: Some(main.clone()),
+        ..from_handoff.clone()
+    };
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, from_handoff)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [
+        handoff.as_str(),
+        gone,
+        project.as_str(),
+        "push it to a branch of",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert!(!msg.contains("rev-parse"), "{msg}");
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, from_base.clone())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [main.as_str(), gone, "pass handoff: \"none\""] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_eq!(group_files(&s), Vec::<String>::new());
+    assert_eq!(local_job_count(&s), 0);
+
+    let a = GroupArgs {
+        handoff: HandoffChoice::None,
+        ..from_base
+    };
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.base.commit, main);
+    let named: Vec<&String> = v
+        .warnings
+        .iter()
+        .filter(|w| w.contains(gone) || w.contains(&handoff))
+        .collect();
+    assert_eq!(named, Vec::<&String>::new());
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    d.cancel_group(&lead, &v.group).await.unwrap();
+}
+
 /// A group job looks up the project's repositories only for the warning, so
 /// a failed lookup leaves the check out with a note and the job starts; a
 /// group made with `repo_url` makes no lookup (AB-188).
