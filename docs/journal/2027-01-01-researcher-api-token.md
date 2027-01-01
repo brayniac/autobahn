@@ -9,7 +9,7 @@ prs: []
 
 # A bearer token on the researcher API
 
-Shipped in researcher 0.9.11 and autobahn-server: `researcher serve` can
+Shipped in researcher 0.9.12 and autobahn-server: `researcher serve` can
 require a bearer token on its JSON API, and autobahn-server sends one. It
 answers the question that
 [the paper search and text entry](2026-12-31-researcher-paper-search-and-text.md)
@@ -56,16 +56,20 @@ The owner decided on 2027-01-01, in an attended session, to issue a token.
 - **The token is checked before the method and the route.** A `POST` or an
   unknown `/api/v1` path without the token gets `401`, not `405` or `404`,
   so a caller without it learns nothing about the routes.
-- **The comparison is constant-time over equal lengths**, by hand, rather
-  than a new dependency.
+- **The comparison is constant-time**, by hand, rather than a new
+  dependency. It walks every byte the caller sent whatever the token's
+  length, so its time does not reveal that length either (a review note on
+  the first attempt).
 - **`Bearer` is matched in any case**, as RFC 7235 says auth schemes are.
 - **The server reads its file as it reads the OIDC client secret**: mode
   0600, one value, the value never in an error. `--researcher-token-file`
   without `--researcher-url` is refused at start, since it would be unused.
 - **The slot is beside `--researcher-url`** as a file path, as the AB-5856
   entry recorded, not a `serve --config` block.
-- **No version bump for researcher**: 0.9.11 is unreleased (the v0.1.37 tag
-  has 0.9.10), so this ships in it.
+- **researcher goes to 0.9.12**: 0.9.11 was unreleased when this work
+  began, but the Version 0.1.38 release (6e0d77d1) published it first. The
+  tag builds researcher's package only for a version not yet published
+  (`.rack-ci.toml`), so without the bump the token check would never ship.
 
 ## Ruled out
 

@@ -17931,7 +17931,7 @@ corpus mid-task while the corpus stays on the researcher's host. The
 researcher is the one `serve --researcher-url` names for the `/research`
 pages. The tools use the MCP token like every other tool (and are refused to
 role and answer tokens by the same gate). A researcher started with `serve
---token-file` (researcher 0.9.11) answers `401 unauthorized` on every
+--token-file` (researcher 0.9.12) answers `401 unauthorized` on every
 `/api/v1` route but health without its bearer token; the server sends the
 token in `--researcher-token-file` (env `AUTOBAHN_RESEARCHER_TOKEN_FILE`,
 mode 0600, beside `--researcher-url`) with every request, for the tools and

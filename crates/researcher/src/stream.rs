@@ -783,8 +783,13 @@ fn bearer_matches(request: &tiny_http::Request, token: &str) -> bool {
     else {
         return false;
     };
+    // Walk every byte the caller sent, whatever the token's length, so the
+    // time taken does not tell the caller how long the token is.
     let (a, b) = (given.as_bytes(), token.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let diff = a.iter().enumerate().fold(0u8, |acc, (i, x)| {
+        acc | (x ^ b.get(i).copied().unwrap_or(!x))
+    });
+    diff == 0 && a.len() == b.len()
 }
 
 /// Apply one page in one transaction: each paper replaces the stored row
