@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server, skills (au 0.4.35): a `ready_dispatch` in `lead_demand`
+  dates from the latest of the lead handoff doc, the task's last update and
+  the end of its newest attempt group, as `ready_aged` does since AB-4157
+  (AB-4462). Abandoning a group before any slot was claimed does not update
+  the task, so a task named in Next dispatches that such a group left
+  `ready` kept a `since` from before the lead's clean end, and the client
+  filtered it out. `lead-resume/references/unattended.md` says a task a lead
+  left `ready` is demand again once it is updated or an attempt group of it
+  ends.
 - autobahn-server: `/activity` reads as a feed (AB-4430;
   `docs/web-ui-redesign.md` sections 4.6 and 4.2 item 7). Each event shows
   its age and its one-line summary, with the JSON in a closed `<details>`;

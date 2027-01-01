@@ -356,7 +356,8 @@ Then do one of these with each:
 
 The suspend handoff lists each `ready_aged` task under "Ready-aged" with
 what this session did with it and why. A task a lead was started for and
-left `ready` is not demand again until it is updated.
+left `ready` is not demand again until it is updated or an attempt group
+of it ends.
 
 ## When to stop
 
