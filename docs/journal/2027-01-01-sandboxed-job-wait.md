@@ -117,8 +117,8 @@ failed 2 tests, both on timers rather than job waits; commit c15a59f2:
 - `cargo test --locked -p autobahn-client --test dispatch gc_` at a load
   of 71 to 80: 7 passed in 177.3 s, the five sandboxed jobs in parallel,
   each past 60 s.
-- `cargo test --locked -p autobahn-client --test dispatch`: see the
-  handoff of AB-5680 for the full run's result.
+- `cargo test --locked -p autobahn-client --test dispatch` at a load of
+  about 80 to 90, after c15a59f2: 232 passed, 0 failed, in 544.1 s.
 
 ## Left to do
 
