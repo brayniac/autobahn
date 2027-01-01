@@ -47,15 +47,15 @@ ships with.
 
 - A proposed task cannot be claimed, dispatched or completed until a trusted
   actor with `can_accept` accepts it: `claim_task` and `complete_task` refuse
-  it (`crates/autobahn-server/src/service/tasks.rs:1027` and `:1347`), and
+  it (`crates/autobahn-server/src/service/tasks.rs:1095` and `:1516`), and
   `dispatch` claims through `claim_task`
-  (`crates/autobahn-client/src/dispatch.rs:1344`). So a flag cannot be
+  (`crates/autobahn-client/src/dispatch.rs:1634`). So a flag cannot be
   dispatched while it is open, and accepting it is the "relevant" answer.
   The worker therefore reads in a separate task, the reading task.
 - The researcher reads an answer once: `run_feedback` reads only flags with
-  no recorded answer (`crates/researcher/src/post.rs:2236`). After that it
+  no recorded answer (`crates/researcher/src/post.rs:2240`). After that it
   reads a flag again only when it carries the label `verdict-revised`
-  (`read_revisions`, `post.rs:2366`); see "Revising an answer". Once it
+  (`read_revisions`, `post.rs:2376`); see "Revising an answer". Once it
   does, every later change is read, and the newest accept, decline or
   revision is the answer. On a flag without `verdict-revised`, a second
   accept or decline, or any other label edit, is not read. Do not answer a
@@ -66,15 +66,15 @@ ships with.
 - Whether the tasks a worker files arrive proposed depends on its actor's
   intake, not on `can_accept`. A held actor's `create_task` puts the task in
   `backlog` with `proposed` set, whatever state it asked for
-  (`tasks.rs:509`). New actors are trusted (`docs/design.md`, "Data model"); an
+  (`tasks.rs:526`). New actors are trusted (`docs/design.md`, "Data model"); an
   actor with the role `worker` is held
   (`crates/autobahn-server/src/service/roles.rs:117` and `:126`), so a job
   dispatched with `role: "worker"` files proposed tasks. Read `proposed` on
   each task the worker filed (see "Review").
-- `accept_task` refuses a task that is not proposed (`tasks.rs:871`), and
+- `accept_task` refuses a task that is not proposed (`tasks.rs:936`), and
   needs the task's `updated_at` as you read it. `update_task` on a proposed
-  task accepts no state but `canceled` (`tasks.rs:626`); that is a decline
-  and needs `can_accept` (`tasks.rs:602`). `log_progress` does not change
+  task accepts no state but `canceled` (`tasks.rs:674`); that is a decline
+  and needs `can_accept` (`tasks.rs:651`). `log_progress` does not change
   `updated_at`, so a note before an accept does not make the read stale.
 
 ## How a flag is answered
@@ -122,7 +122,7 @@ An accepted flag is a task in `backlog`. Complete it after answering, with
 `complete_task` and a summary naming the doc and the reading task, so it does
 not sit in the backlog. Completing it after the accept does not change the
 answer the researcher reads: `answer` looks for the accept before it reads
-the state (`post.rs:2000`).
+the state (`post.rs:2004`).
 
 The one sentence names the project's problem and how the paper bears on it,
 or why it does not ("acts at the cluster scheduler, which PROJ does not
@@ -134,7 +134,7 @@ A recorded answer can be changed: when a full reading or a later review
 shows the answer was wrong, when the owner disagrees with it, or when two
 leads answered the same flag differently. Revise it in two calls, as a
 trusted actor (a lead or the owner; the held researcher's label edit of a
-closed flag is refused, `crates/autobahn-server/src/service/tasks.rs:702`):
+closed flag is refused, `crates/autobahn-server/src/service/tasks.rs:700`):
 
 1. `log_progress` with one sentence: the new verdict's reason, naming the
    doc or review that changed it.
@@ -150,14 +150,14 @@ revise it again, the same two calls with the labels swapped; the label
 `verdict-revised` stays.
 
 Do not revise by accepting a declined flag or canceling an accepted one.
-`accept_task` on a declined flag reopens it into the backlog and a cancel is
-not a decline. Neither is read once the answer is recorded, unless the flag
-already carries `verdict-revised`: then the newest accept, decline or
-revision is the answer, so a later accept or decline replaces the revision. A flag that
-stands for two profiles (its second profile has a `link:` row and a progress
-note naming it) has one recorded answer, the first profile's, and a revision
-changes that answer only. A flag the researcher recorded as `missing`, and
-an answer given in the researcher's web form, are not revised.
+`accept_task` on a declined flag reopens it into the backlog and a cancel is not
+a decline. Neither is read once the answer is recorded, unless the flag already
+carries `verdict-revised`: then the newest accept, decline or revision is the
+answer, so a later accept or decline replaces the revision. A flag that stands
+for two profiles (its second profile has a `link:` row and a progress note
+naming it) has one recorded answer, the first profile's, and a revision changes
+that answer only. A flag the researcher recorded as `missing`, and an answer
+given in the researcher's web form, are not revised.
 
 ## 1. Triage (lead)
 
@@ -170,7 +170,7 @@ Do this when the lead is out of other work (`lead-resume`, step 5).
    history:
    - It has a `task_accepted` event, or a `task_updated` event with
      `declined: true`: it is already answered, and the researcher reads that
-     answer whatever the labels (`post.rs:2000`). Do not label it, unless
+     answer whatever the labels (`post.rs:2004`). Do not label it, unless
      you are revising it ("Revising an answer"). If a
      worker attempt is on it, review that per `delegate` first. Then complete
      it with `complete_task` and a one-sentence summary.

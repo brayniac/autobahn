@@ -2426,7 +2426,6 @@ fn read_revisions(
             }
             continue;
         }
-        *unreachable = 0;
         let ours: Vec<&str> = recorded
             .keys()
             .filter(|t| project_of(t) == project)
@@ -2536,14 +2535,11 @@ impl RevisedHit {
             .and_then(Value::as_str)
             .unwrap_or(project_of(&task_ref))
             .to_string();
-        let verdicts = t
-            .get("labels")
-            .and_then(Value::as_array)
-            .map_or(0, |l| {
-                l.iter()
-                    .filter(|l| matches!(l.as_str(), Some("relevant" | "not-relevant")))
-                    .count()
-            });
+        let verdicts = t.get("labels").and_then(Value::as_array).map_or(0, |l| {
+            l.iter()
+                .filter(|l| matches!(l.as_str(), Some("relevant" | "not-relevant")))
+                .count()
+        });
         Some(RevisedHit {
             updated_at: time(t.get("updated_at").and_then(Value::as_str).map(Into::into)),
             task_ref,
@@ -2599,7 +2595,12 @@ fn current_refs<'a>(
                 current.insert(now, t);
             }
             Err(e) => {
-                if read_failed(r, unreachable, &format!("reading {t} for its current ref"), &e) {
+                if read_failed(
+                    r,
+                    unreachable,
+                    &format!("reading {t} for its current ref"),
+                    &e,
+                ) {
                     return Ok(None);
                 }
                 // The first ref tells nothing: read each one.

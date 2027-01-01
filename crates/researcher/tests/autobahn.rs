@@ -495,7 +495,9 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
                 .map(|mut v| {
                     // A brief, as autobahn returns without detail full.
                     if args["detail"] != "full" {
-                        v.as_object_mut().unwrap().retain(|k, _| BRIEF_FIELDS.contains(&k.as_str()));
+                        v.as_object_mut()
+                            .unwrap()
+                            .retain(|k, _| BRIEF_FIELDS.contains(&k.as_str()));
                     }
                     v
                 })
@@ -504,9 +506,15 @@ fn handle(s: &mut State, tool: &str, args: Value) -> (&'static str, Value) {
             // `next_cursor` is "" after the last one.
             let from: usize = args["cursor"].as_str().unwrap_or("").parse().unwrap_or(0);
             let size = s.page_size.unwrap_or(usize::MAX);
-            let size = args["limit"].as_u64().map_or(size, |l| size.min(l as usize));
+            let size = args["limit"]
+                .as_u64()
+                .map_or(size, |l| size.min(l as usize));
             let to = items.len().min(from.saturating_add(size));
-            let next = if to < items.len() { to.to_string() } else { String::new() };
+            let next = if to < items.len() {
+                to.to_string()
+            } else {
+                String::new()
+            };
             let items = items[from.min(to)..to].to_vec();
             (
                 "search_tasks.sse",

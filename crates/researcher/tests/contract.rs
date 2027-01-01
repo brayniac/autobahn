@@ -21,10 +21,10 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A server with the projects NET and OPS, which `lead/claude-code` and
 /// `lead/finder` (the research tool's actor) can see, and the project
@@ -733,6 +733,10 @@ fn a_revision_replaces_a_recorded_answer() {
 /// Flag NET's papers `ids`, post them, and decline each flag with the
 /// label as the skill says. Returns their refs.
 fn declined_flags(server: &Server, finder: &Finder, ids: &[&str]) -> Vec<String> {
+    server
+        .rt
+        .block_on(server.svc.set_actor_intake("lead", Some("finder"), "held"))
+        .unwrap();
     for id in ids {
         finder.flag(id, "weak");
     }
@@ -779,7 +783,12 @@ fn a_revision_in_a_renamed_project_is_read() {
         .block_on(server.svc.rename_project("NET", "PAGE", false))
         .unwrap();
     revise_relevant(&server, &refs[1]);
-    assert!(server.task(&refs[1])["ref"].as_str().unwrap().starts_with("PAGE-"));
+    assert!(
+        server.task(&refs[1])["ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("PAGE-")
+    );
     let (url, reads) = counting_forwarder(&server);
     let f = finder.feedback_at(&server, &url);
     assert_eq!((f.revised, f.failed), (1, 0));
@@ -809,7 +818,10 @@ fn a_revision_in_a_merged_project_is_read() {
         .block_on(server.svc.merge_project("NET", "OPS", &Default::default()))
         .unwrap();
     let now = server.task(&refs[1])["ref"].as_str().unwrap().to_string();
-    assert!(now.starts_with("OPS-") && now != refs[1].replace("NET", "OPS"), "{now}");
+    assert!(
+        now.starts_with("OPS-") && now != refs[1].replace("NET", "OPS"),
+        "{now}"
+    );
     let f = finder.feedback(&server);
     assert_eq!((f.revised, f.failed), (0, 0));
     revise_relevant(&server, &refs[1]);
