@@ -510,9 +510,9 @@ every client that reads the file before adding it.
 (mechanical), T1 (light: claims, a mutation check of each changed test and
 a trace of its expected values, merge and gates) or T2 (full), from the
 attempt's diff, the repository's `.autobahn/review-tiers.toml` and the
-task's earlier rejects (docs/design.md, "Review tiers"). Every review stays full until you turn
-the tiers on in client.toml; clients 0.1.25 and older refuse a client.toml
-that has this table.
+task's earlier rejects (docs/design.md, "Review tiers"). Every review stays
+full until you turn the tiers on in client.toml; clients 0.1.25 and older
+refuse a client.toml that has this table.
 
 ```toml
 [review]
