@@ -892,8 +892,8 @@ impl Dispatcher {
                 crate::shared_state::MAX_JOB_BRANCH_LEN
             );
         }
-        // Kept in the group file, so that `group_view` and each of its
-        // jobs show it, not only this result.
+        // Kept in the group file, so that `group_view` (and so this result)
+        // and each of its jobs show it.
         let unpushed = chosen.unpushed.as_ref().filter(|_| from_handoff).map(|u| {
             format!(
                 "{u}. If so, abandon the group with cancel_job {id}, then {}, and make a new \
@@ -901,7 +901,6 @@ impl Dispatcher {
                 crate::dispatch::handoff_fix(&task)
             )
         });
-        warnings.extend(unpushed.clone());
         if let Some(f) = &chosen.foreign {
             // The server refuses the claim while the group is open, so the
             // correction comes after it is abandoned (AB-188).
