@@ -2545,10 +2545,9 @@ the role cannot be used ("Resuming a parked role job", AB-2258).
 
 ## Session tokens (AB-4964)
 
-Design, not built. The owner accepts it before any of its tasks ("Tasks",
-below) is dispatched; they are filed in `backlog` with the label
-`needs-owner` until then. AB-5981 may run first if the owner chooses that
-in question 1.
+Design, not built and not yet accepted. The owner chose to run AB-5981
+first and to decide on the rest with its result (AB-4964#q2, 2027-01-01).
+None of the other tasks ("Tasks", below) is dispatched before then.
 
 ### The problem
 
@@ -2623,10 +2622,12 @@ above was. A session token printed while its session runs is valid for the
 rest of that session; it can be revoked alone, without touching the
 long-lived token or any other session.
 
-The socket's `worker-token` request (section 4) returns a worker's
-long-lived token to a session's `autobahn-client` process, for a worker
-with no role (pi and Antigravity until AB-5987, and Claude Code until
-step 4b). The client passes it to the job's supervisor on stdin and holds
+The socket's `role-token` request (section 4) returns a role's long-lived
+token, which can only mint and revoke job tokens, to a job's supervisor or
+to a session's client that recovers a job. Its `worker-token` request
+returns a worker's long-lived token to a session's `autobahn-client`
+process, for a worker with no role (pi and Antigravity until AB-5987, and
+Claude Code until step 4b). The client passes it to the job's supervisor on stdin and holds
 it in no environment and no file, so a print of the session's environment
 or configuration does not show it; a session that sets out to can still
 have it. Question 5 asks whether the socket answers this at all.
@@ -3136,10 +3137,11 @@ started before it still running:
    has no session tokens, and job tokens keep the role token that minted
    them as parent, so `--children` lists those of running jobs. Jobs of a
    role worker hold job tokens, which survive step 5, and a supervisor that
-   re-mints asks the socket, which has the new role token. A job of a worker with no role
-   (pi and Antigravity until AB-5987) holds the worker's long-lived token
-   itself; for such a worker, do step 5 once `job_status` shows none of its
-   jobs queued or unfinished, so that no job is ended.
+   re-mints asks the socket, which has the new role token. A job of a
+   worker with no role (pi and Antigravity until AB-5987) holds the
+   worker's long-lived token itself; for such a worker, do step 5 once
+   `job_status` shows none of its jobs queued or unfinished, so that no job
+   is ended.
 
 No step ends a running lead session or job: the restart in step 3 leaves
 tmux and the supervisors running, and the revoke in step 5 touches one row
@@ -3240,10 +3242,9 @@ it keeps, moving running leads onto session tokens during the migration
 
 ### Tasks
 
-Filed in `backlog`, labelled `needs-owner`, in the `access` workstream;
-none is dispatched before the owner accepts this design, except that
-AB-5981 may run first if the owner chooses that in question 1. Each names
-its test command. The order: AB-5981 and AB-5982 first; then AB-5983
+Filed in the `access` workstream. AB-5981 runs first, as the owner chose;
+the others stay in `backlog` until the owner accepts this design. Each
+names its test command. The order: AB-5981 and AB-5982 first; then AB-5983
 (after AB-5989); then AB-5985; then AB-5984 and AB-5986. AB-5984 and
 AB-5986 take the worker's and roles' tokens out of the lead's environment
 and `.claude.json`, and until AB-5985 every use of them reads them only
@@ -3271,11 +3272,13 @@ there (section 4a). AB-5987 can run at any time after acceptance.
 
 ### Questions for the owner
 
-The lead asks them with `ask_owner` once the design has passed review.
+The lead asked the first with `ask_owner` once the design had passed
+review; the others wait until the owner accepts it.
 
-1. The design. Options: accept it; run AB-5981 now and decide on the rest
-   when its result is in (recommended: the attended half depends on it);
-   reject it, and build signal-and-restart instead.
+1. The design. Answered on 2027-01-01: run AB-5981 now. Options: accept
+   it; run AB-5981 now and decide on the rest when its result is in
+   (recommended: the attended half depends on it); reject it, and build
+   signal-and-restart instead.
 2. The expiry. Options: 2 hours with renewal every 10 minutes
    (recommended: it covers a restart and a short outage, and bounds a
    token printed by a session that ended while the service was down); 8
@@ -14735,7 +14738,7 @@ worker's attempt should be (AB-149). It diffs `base` (the job's
 | Tier | Review | When |
 | --- | --- | --- |
 | T0, mechanical | Waived only with the owner's agreement; without it, reviewed at T1. | Every changed file is a lockfile, a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`) whose only changed lines are `version` lines, or `CHANGELOG.md`, and at least one is a lockfile or manifest. |
-| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
+| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test and a trace of its expected values, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
 | T2, full | Every `cs:review` mandate. | Anything else, and always when an always-full rule matches. |
 
 The always-full rules give T2 whatever the diff's size and are checked

@@ -18,7 +18,8 @@ after the AB-3967 rotation (AB-3967, progress notes of 2026-12-30 and
 2026-12-31).
 
 Outcome open: the design is in `docs/design.md`, "Session tokens
-(AB-4964)", and waits for the owner's acceptance.
+(AB-4964)". It passed review, and the owner chose to run AB-5981 first and
+to decide on the rest with its result (AB-4964#q2, 2027-01-01).
 
 ## What the design says
 
@@ -102,11 +103,9 @@ in every session.
 
 ## Left to do
 
-- A check of the second review's corrections, then the owner's answers to
-  the design's five questions, asked by the lead with `ask_owner`.
-- Tasks AB-5981 (probe `headersHelper`), AB-5982 (server), AB-5983
-  (socket), AB-5984 (automatic leads), AB-5985 (dispatch), AB-5986
-  (`connect-agent`, docs) and AB-5987 (other agents), filed in `backlog`
-  with `needs-owner`. AB-5981 may run before the design is accepted, if the
-  owner chooses that (question 1, recommended). Order: AB-5981 and AB-5982,
-  then AB-5983 (after AB-5989), then AB-5985, then AB-5984 and AB-5986.
+- AB-5981, then the owner's decision on the design, and after that the
+  design's questions 2 to 5, asked by the lead with `ask_owner`.
+- Tasks AB-5982 (server), AB-5983 (socket), AB-5984 (automatic leads),
+  AB-5985 (dispatch), AB-5986 (`connect-agent`, docs) and AB-5987 (other
+  agents) wait in `backlog` for that decision. Order: AB-5982, then AB-5983
+  (after AB-5989), then AB-5985, then AB-5984 and AB-5986.
