@@ -1874,12 +1874,19 @@ the verification fails (the named job does not hold the lease, its newest
 attempt did not fail, or there is none) nothing is broken and the usual
 refusal stands, so a holder that is alive and mid-upload keeps its lease.
 
-Task reads carry `in_progress_from` while the task is `in_progress`: the
-state its claim took it from. The client's `dispatch` passes
-`over_failed_job` when `get_task` shows the lease's session id is a job id
-and `list_attempts` shows that job's newest attempt failed, and then gives
-the task back to `in_progress_from` (not `in_progress`) if the new job does
-not succeed; any other lease still refuses the dispatch with "is leased by".
+The full task row carries `in_progress_from` while the task is `in_progress`:
+the state its claim took it from. `get_task` and the REST API return that row,
+as do `search_tasks` and `project_brief` with `detail: "full"`; their default
+brief shape (`TaskBrief`) and the `TaskAck` that `create_task`, `update_task`,
+`accept_task` and `complete_task` return leave it out. `claim_task`,
+`log_progress` and `release_task` return the full row. The client's `dispatch`
+passes `over_failed_job` when `get_task` shows the lease's session id is a job
+id and `list_attempts` shows that job's newest attempt failed, and then keeps
+`in_progress_from` (not `in_progress`) as the state the new job gives the task
+back to. A job whose worker started and did not succeed sends a task dispatched
+from `review` or `blocked` back to that state and any other to `ready`, as the
+break did; only a job that never started returns a task claimed from `backlog`
+to `backlog`. Any other lease still refuses the dispatch with "is leased by".
 A group's resume pass does not wait on such a lease either: the next slot's
 dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
 the backstop for a supervisor that died without recording anything. A job
@@ -2043,15 +2050,18 @@ Notes on the reasons:
   Demand says only that there is work: the launched lead triages it. The owner
   decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
   may dispatch an aged ready task its triage finds fit although no handoff names
-  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's `references/unattended.md`,
-  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
-  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
-  not one. A task named in "Next dispatches" is reported under both kinds,
-  because the client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
-  written before the release, it would never start a lead. A proposed task (a
-  research flag included) is never one, so flags still wake a lead only through
+  it. The triage has five outcomes, in the order of lead-resume's
+  `references/unattended.md`, "Ready-aged tasks": release a release task, only
+  as its "Releasing" allows (AB-5490); dispatch a fit task within the worker
+  budget; ask the owner; move the task to `backlog`; or leave a fit task `ready`
+  when the worker budget is used up. The handoff says what the lead did with
+  each. Without the opt-in a lead still may not start a new line of work. A task
+  labelled `needs-owner` waits on the owner, not a lead, and is not one. A task
+  named in "Next dispatches" is reported under both kinds, because the client
+  filters them against different times after a clean end (see "Lead sessions in
+  tmux"): reported only as `ready_dispatch`, dated from a doc written before the
+  release, it would never start a lead. A proposed task (a research flag
+  included) is never one, so flags still wake a lead only through
   `research_inbox`; a task under a live lease (a dispatched job) or in a running
   group is covered by that job. `since` is the moment the task crossed the
   threshold, so the client's `start_after_minutes` counts from there. A lead's
@@ -14868,9 +14878,9 @@ tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
 `task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
 or the `task_updated` event of a state change, whichever comes first; a
-lease still held ends at its `lease_expires_at`. A task released to ready has no interval
-after the release, and a task reopened and claimed again has one interval per
-lease. A window that overlaps two tasks' intervals, or none, stays
+lease still held ends at its `lease_expires_at`. A task released to ready has
+no interval after the release, and a task reopened and claimed again has one
+interval per lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 

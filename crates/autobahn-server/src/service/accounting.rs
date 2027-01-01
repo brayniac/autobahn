@@ -13,8 +13,8 @@
 //! `task_completed`, `lease_expired` or `lease_broken` event, or the
 //! `task_updated` event of a state change, whichever comes first; a lease
 //! still held ends at its `lease_expires_at`. A task released, reopened and
-//! claimed again has one interval per lease. Attributing every overlapping task would count a
-//! window once per task.
+//! claimed again has one interval per lease. Attributing every overlapping
+//! task would count a window once per task.
 
 use std::collections::{BTreeMap, HashMap};
 
