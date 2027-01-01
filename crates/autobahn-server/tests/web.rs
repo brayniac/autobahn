@@ -883,6 +883,17 @@ async fn task_page_meta_line_reads_ages_and_lease_expiry() {
     svc.create_project(&alice, "acme", "AGE", "Ages", "", None)
         .await
         .unwrap();
+    svc.create_workstream(
+        &alice,
+        autobahn_server::service::NewWorkstream {
+            project: "AGE".into(),
+            slug: "obs".into(),
+            name: "Observability".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
     task(
         &svc,
@@ -891,6 +902,7 @@ async fn task_page_meta_line_reads_ages_and_lease_expiry() {
             project: "AGE".into(),
             title: "aged".into(),
             state: Some(TaskState::Ready),
+            workstream: Some("obs".into()),
             ..Default::default()
         },
     )
@@ -923,12 +935,19 @@ async fn task_page_meta_line_reads_ages_and_lease_expiry() {
         "created by alice <time datetime=\"{BADGE_START_UTC}\" \
          title=\"{BADGE_START_UTC}\">3 d ago</time>"
     );
+    let claimed_at = "2023-11-17T22:13:20Z";
     let lease_at = "2023-11-17T22:43:20Z";
 
     let body = page(&w, "/t/AGE-1").await;
     let line = meta(&body);
     assert!(line.contains(&created), "{line}");
-    assert!(line.contains("· updated <time datetime=\""), "{line}");
+    let updated = format!(
+        "· updated <time datetime=\"{claimed_at}\" \
+         title=\"{claimed_at}\">just now</time>"
+    );
+    assert!(line.contains(&updated), "{updated} missing: {line}");
+    assert!(line.contains("· ws obs\n"), "{line}");
+    assert!(line.contains("· assignee alice/pi\n"), "{line}");
     let live =
         format!(", expires <time datetime=\"{lease_at}\" title=\"{lease_at}\">in 30 min</time>");
     assert!(line.contains("· lease "), "{line}");
@@ -956,11 +975,11 @@ async fn task_page_meta_line_reads_ages_and_lease_expiry() {
         "{usage}"
     );
     let details = usage.find("<details class=\"method\">").expect("details");
-    assert!(usage.find("<table>").unwrap() > details, "{usage}");
-    assert!(
-        usage.find("Turns / model calls:").unwrap() > details,
-        "{usage}"
-    );
+    let end = usage.find("</details>").expect("end of details");
+    let table = usage.find("<table>").unwrap();
+    let note = usage.find("Turns / model calls:").unwrap();
+    assert!(details < table && table < end, "{usage}");
+    assert!(details < note && note < end, "{usage}");
 }
 
 /// `/activity.json` items and the project page's events carry `summary`.
@@ -4264,6 +4283,11 @@ async fn task_page_shows_usage_per_attempt() {
     let w = usage_world().await;
     let body = page(&w, "/t/WEB-1").await;
     assert!(body.contains("<section id=\"attempts\">"), "{body}");
+    // The summary counts every record of the task, not only its attempts'.
+    assert!(
+        body.contains("<p>2 rounds · $1.75 (2 of 4 records costed) · "),
+        "{body}"
+    );
     assert!(
         body.contains("<a href=\"#attempts\">per attempt</a>"),
         "{body}"
@@ -4278,6 +4302,12 @@ async fn task_page_shows_usage_per_attempt() {
     // The project's spend: one link, to /usage filtered to the project.
     assert!(
         body.contains("<a href=\"/usage?project=WEB\">project spend</a>"),
+        "{body}"
+    );
+    // A task a held actor proposed names it as held in the meta line.
+    let body = page(&w, "/t/WEB-2").await;
+    assert!(
+        body.contains("created by alice/finder <span class=\"tag held\">held</span> <time "),
         "{body}"
     );
 }
@@ -4504,8 +4534,7 @@ async fn every_table_sits_in_a_scroll_box() {
             );
         }
     }
-    // The task page's attempts, usage and history tables (AB-4427 made its
-    // metadata and rounds tables into lines).
+    // The task page's attempts, usage and history tables.
     assert!(tables >= 3, "only {tables} tables found");
 }
 

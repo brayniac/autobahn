@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-31
-updated: 2026-12-31
+updated: 2027-01-01
 task: AB-4427
 branch: task/ab-4427
 prs: []
@@ -37,12 +37,13 @@ helpers and tested only the helpers; this task tests them on the page.
   task created three days before it is claimed for 30 minutes reads
   "created by alice ... 3 d ago" and "expires ... in 30 min"; two hours on,
   before any sweep, "expired ... 1 h ago"; the instant is the `datetime`
-  and `title` each time. It also pins the summary line and that the table
-  and note sit after the `<details class="method">`. Updated:
+  and `title` each time. It also pins the "updated" age, the workstream and
+  the assignee, the summary line, and that the table and note are inside
+  the `<details class="method">`. Updated:
   `task_page_renders_markdown_and_escapes_raw_html` (no "Rounds"),
-  `task_page_shows_usage_per_attempt` (the new link texts) and
-  `every_table_sits_in_a_scroll_box` (floor 5 -> 3 tables, as the task page
-  lost two).
+  `task_page_shows_usage_per_attempt` (the new link texts, a summary with
+  costs, and the held tag) and `every_table_sits_in_a_scroll_box` (floor
+  5 -> 3 tables, as the task page lost two).
 
 ## Decisions
 

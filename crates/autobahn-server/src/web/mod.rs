@@ -2433,6 +2433,7 @@ fn usage_summary(
     let accepted = if accepted { ", accepted" } else { "" };
     let cost = match t.cost_usd {
         None if t.records == 0 => "no usage recorded".to_string(),
+        None if t.records == 1 => "cost unknown (1 record)".to_string(),
         None => format!("cost unknown ({} records)", t.records),
         Some(c) if t.with_cost < t.records => {
             format!("${c:.2} ({} of {} records costed)", t.with_cost, t.records)
@@ -2910,6 +2911,14 @@ mod stamp_tests {
         assert_eq!(
             usage_summary(1, false, &unknown),
             "1 round · cost unknown (3 records)"
+        );
+        let one = UsageTotals {
+            records: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            usage_summary(1, false, &one),
+            "1 round · cost unknown (1 record)"
         );
     }
 
