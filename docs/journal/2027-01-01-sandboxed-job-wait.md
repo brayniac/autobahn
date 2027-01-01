@@ -35,6 +35,9 @@ on main at 4f1f2944, 81.8 s from the test's start:
 | `finishing` (finish commit, handoff, checks) | 52.6 s | 29 git runs, 47.1 s |
 | `uploading` to `done` | 14.3 s | 9 runs, 13.1 s |
 
+The rows add up to 82.9 s, 1.1 s more than the total. The worker's row is
+timed by the worker itself and probably overlaps the one before it.
+
 Two earlier runs of the probe alone, at loads of 88 and 69, took
 72.4 s and 67.1 s from dispatch to `done`, `finishing` 51.3 s and 48.8 s
 of it. So the time is the job's end, not the sandbox's setup, and almost
@@ -75,6 +78,12 @@ directory is.
 - Every wait of 30 to 300 s in the file (153 calls: the three gc tests and
   every other sandboxed test that waited 60 s, and the unsandboxed ones)
   calls `wait_job`, so the file has one limit instead of six.
+- In three tests the old wait was part of the check: the leftover process
+  that the job's end must kill slept for 30 or 300 s, so after a longer wait
+  it would have ended by itself. It now sleeps for 900 s, longer than
+  `JOB_WAIT` (`a_normal_exit_kills_the_workers_background_children`,
+  `a_tool_call_that_ignores_sigterm_is_killed_after_the_grace`, and the macOS
+  tests on `NESTED_BACKGROUND_FILTER`). The review of PR #383 found it.
 - Kept as they were: the four waits inside a thread under an outer
   `recv_timeout(60 s)` (the FIFO handoff, a FIFO in `.git/info`, an
   unreadable `info/exclude` and a 1 TB handoff). What they assert is
@@ -122,10 +131,10 @@ failed 2 tests, both on timers rather than job waits; commit c15a59f2:
 
 ## Left to do
 
-- The read walk makes one Landlock rule per entry of `/tmp` when a denied
-  path is in `/tmp`, about 1 s per sandboxed command with 17,800 entries.
-  Granting `/tmp` with the denied paths moved out of it, or the canary
-  directory elsewhere, would remove it; not filed from this task.
+- AB-6245: the read walk makes one Landlock rule per entry of `/tmp` when a
+  denied path is in `/tmp`, about 1 s per sandboxed command with 17,800 entries.
+  Granting `/tmp` with the denied paths moved out of it, or the canary directory
+  elsewhere, would remove it.
 - `tests/supervisor.rs` and `tests/sandbox_run.rs` have their own job
   waits and timers that failed in full runs at a load of 100 to 190 (task
   notes); not changed here.

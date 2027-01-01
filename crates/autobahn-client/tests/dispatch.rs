@@ -180,7 +180,9 @@ fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
 /// How long [`wait_job`] waits for a job to end. [`Dispatcher::wait`]
 /// returns as soon as the job is done, so a test that passes does not wait
 /// this long. A job that never ends is returned still running after it,
-/// and the test's assertion on its state fails.
+/// and the test's assertion on its state fails. A test that checks that a
+/// process was killed gives it a life longer than this, so that it cannot
+/// end by itself first.
 ///
 /// One limit for every test, set for a loaded machine (AB-5680): a
 /// sandboxed job on Linux runs about 40 commands under `sandbox-run`, and
@@ -1347,7 +1349,7 @@ async fn a_normal_exit_kills_the_workers_background_children() {
     let bg = script(
         &s,
         "bg.sh",
-        "sleep 30 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/trajectory/child.pid\"\nexit 0",
+        "sleep 900 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/trajectory/child.pid\"\nexit 0",
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&bg))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -6438,7 +6440,7 @@ async fn a_tool_call_that_ignores_sigterm_is_killed_after_the_grace() {
     let w = script(
         &s,
         "deaf-tool.sh",
-        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 300' "$AUTOBAHN_JOB_DIR/trajectory" &
+        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 900' "$AUTOBAHN_JOB_DIR/trajectory" &
 wait $!"#,
     );
     let d = deadline_dispatcher(&s, &w, |h| {
@@ -7995,7 +7997,7 @@ job="$AUTOBAHN_JOB_DIR"
 ln -s /bin/sleep "$job/holdout"
 cat > "$job/filter.sh" <<EOS
 #!/bin/sh
-"$job/holdout" 300 </dev/null >/dev/null 2>&1 &
+"$job/holdout" 900 </dev/null >/dev/null 2>&1 &
 cat
 EOS
 chmod +x "$job/filter.sh"
