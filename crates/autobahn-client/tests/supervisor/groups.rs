@@ -3128,6 +3128,189 @@ async fn a_group_from_a_handoff_of_another_repository() {
     assert_eq!(foreign(&j.warnings), Vec::<&String>::new());
 }
 
+/// An attempt group gets the handoff commit check when it is made
+/// (AB-4705): a commit whose history shares nothing with the handoff's
+/// repository is refused with no group made, and a commit on no branch of
+/// it whose history meets them makes the group with a warning whose fix
+/// starts with abandoning it.
+#[tokio::test]
+async fn a_group_from_an_unpushed_handoff_commit() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let commit = |name: &str| {
+        std::fs::write(s.repo.join(name), "x\n").unwrap();
+        git(&s.repo, &["add", name]);
+        git(&s.repo, &["commit", "--quiet", "-m", name]);
+        git(&s.repo, &["rev-parse", "HEAD"])
+    };
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit("other.txt");
+    git(&s.repo, &["checkout", "--quiet", "-B", "side", "main"]);
+    let local = commit("local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    let a = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+
+    let handoff = record_handoff(&s, &project, &foreign).await;
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, a.clone())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [
+        handoff.as_str(),
+        foreign.as_str(),
+        project.as_str(),
+        "shares no history",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_eq!(group_files(&s), Vec::<String>::new());
+    assert_eq!(local_job_count(&s), 0);
+
+    let handoff = record_handoff(&s, &project, &local).await;
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.base.commit, local);
+    let made: Vec<&String> = v.warnings.iter().filter(|w| w.contains(&local)).collect();
+    assert_eq!(made.len(), 1, "{:?}", v.warnings);
+    assert!(made[0].contains(&handoff) && made[0].contains(&project));
+    assert_reads_whole(
+        made[0],
+        &[&format!(
+            "If so, abandon the group with cancel_job {}, then record a corrected one",
+            v.group
+        )],
+    );
+    assert!(made[0].ends_with(", and make a new group"), "{}", made[0]);
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    // The group file keeps the warning: a client that reads it again shows
+    // it with the group, and on each of its jobs.
+    let again = two(quick(&s)).build(&s);
+    let view = again.group_view(&lead, &v.group, vec![]).await.unwrap();
+    assert!(view.warnings.contains(made[0]), "{:?}", view.warnings);
+    let job = again.job(&v.jobs[0].id).await.unwrap();
+    assert!(job.warnings.contains(made[0]), "{:?}", job.warnings);
+    d.cancel_group(&lead, &v.group).await.unwrap();
+}
+
+/// A group made with `base` another commit and `handoff: "none"` does not
+/// start from the handoff's commit, so it gets no handoff commit check:
+/// a latest handoff whose commit shares no history with the repository,
+/// or is only in this checkout, makes the group with no warning
+/// (AB-4705).
+#[tokio::test]
+async fn a_group_with_its_own_base_is_not_checked_against_the_handoff() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    let commit = |name: &str| {
+        std::fs::write(s.repo.join(name), "x\n").unwrap();
+        git(&s.repo, &["add", name]);
+        git(&s.repo, &["commit", "--quiet", "-m", name]);
+        git(&s.repo, &["rev-parse", "HEAD"])
+    };
+    git(&s.repo, &["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let foreign = commit("other.txt");
+    git(&s.repo, &["checkout", "--quiet", "-B", "side", "main"]);
+    let local = commit("local.txt");
+    git(&s.repo, &["checkout", "--quiet", "main"]);
+    for c in [&foreign, &local] {
+        let handoff = record_handoff(&s, &project, c).await;
+        let a = GroupArgs {
+            workers: vec!["pi-local".into(), "second".into()],
+            base: Some(main.clone()),
+            handoff: HandoffChoice::None,
+            ..Default::default()
+        };
+        let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+        assert_eq!(v.base.commit, main);
+        let named: Vec<&String> = v
+            .warnings
+            .iter()
+            .filter(|w| w.contains(c.as_str()) || w.contains(&handoff))
+            .collect();
+        assert_eq!(named, Vec::<&String>::new());
+        let f = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+        assert_eq!(f.unpushed, None);
+        wait_done(&d, &v.jobs[0].id, 60).await;
+        d.cancel_group(&lead, &v.group).await.unwrap();
+    }
+}
+
+/// A latest handoff whose commit is not in this checkout at all (AB-4705):
+/// a group that would start from it is refused with the handoff, the
+/// commit and the repository, not git's message; one with `base` another
+/// commit is told to pass `handoff: "none"`, and with that it is made with
+/// no warning.
+#[tokio::test]
+async fn a_group_whose_handoff_commit_is_missing() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let project = s.remote.display().to_string();
+    set_project_repo(&s, &project).await;
+    let main = git(&s.repo, &["rev-parse", "main"]);
+    let gone = "0123456789abcdef0123456789abcdef01234567";
+    let handoff = record_handoff(&s, &project, gone).await;
+    let from_handoff = GroupArgs {
+        workers: vec!["pi-local".into(), "second".into()],
+        ..Default::default()
+    };
+    let from_base = GroupArgs {
+        base: Some(main.clone()),
+        ..from_handoff.clone()
+    };
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, from_handoff)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [
+        handoff.as_str(),
+        gone,
+        project.as_str(),
+        "push it to a branch of",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert!(!msg.contains("rev-parse"), "{msg}");
+
+    let e = d
+        .dispatch_group(&lead, "WEB-1", &s.repo, from_base.clone())
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    for want in [main.as_str(), gone, "pass handoff: \"none\""] {
+        assert!(msg.contains(want), "{want:?} not in {msg}");
+    }
+    assert_eq!(group_files(&s), Vec::<String>::new());
+    assert_eq!(local_job_count(&s), 0);
+
+    let a = GroupArgs {
+        handoff: HandoffChoice::None,
+        ..from_base
+    };
+    let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();
+    assert_eq!(v.base.commit, main);
+    let named: Vec<&String> = v
+        .warnings
+        .iter()
+        .filter(|w| w.contains(gone) || w.contains(&handoff))
+        .collect();
+    assert_eq!(named, Vec::<&String>::new());
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    d.cancel_group(&lead, &v.group).await.unwrap();
+}
+
 /// A group job looks up the project's repositories only for the warning, so
 /// a failed lookup leaves the check out with a note and the job starts; a
 /// group made with `repo_url` makes no lookup (AB-188).
