@@ -754,6 +754,12 @@ mod tests {
 
         /// Launch `cmd` in `session`; the unit asked for.
         fn launch(&self, session: &str, cmd: &str) -> String {
+            self.launch_with(session, cmd, &[])
+        }
+
+        /// [`Server::launch`] with the scope's extra `--property=`
+        /// arguments, which the wrapper puts after its own.
+        fn launch_with(&self, session: &str, cmd: &str, props: &[&str]) -> String {
             let unit = scope_unit("TEST", &format!("{session}-{}", unique()));
             self.t
                 .launch(&Launch {
@@ -763,7 +769,7 @@ mod tests {
                     unset: vec![],
                     argv: vec!["sh".into(), "-c".into(), cmd.into()],
                     unit: unit.clone(),
-                    props: vec![],
+                    props: props.iter().map(|p| p.to_string()).collect(),
                 })
                 .unwrap();
             unit
@@ -1079,27 +1085,44 @@ mod tests {
         );
     }
 
-    /// The acceptance run (AB-3891): a lead launched through the real tmux
-    /// and systemd-run, in a scope capped at 200 MB, outlives the OOM kill
-    /// of a child that asks for 400 MB, and the kill is found in the scope's
-    /// journal. The child raises its own `oom_score_adj`, so it and not the
-    /// lead's shell is the kernel's victim. Skipped where tmux, a user
-    /// systemd or python3 is missing, unless `AUTOBAHN_TEST_SYSTEMD=1`.
-    #[test]
-    fn a_lead_scope_outlives_an_oom_kill_of_a_child() {
-        if !cfg!(target_os = "linux") {
-            return;
-        }
-        if !have("tmux", &["-V"]) || !have("python3", &["-c", "pass"]) {
-            return skip("no tmux or python3");
-        }
-        // The cap is the test's, added in front of the client's own options.
-        let s = Server::new(Some(
-            "exec systemd-run -p MemoryMax=200M -p MemorySwapMax=0 \"$@\"",
-        ));
-        if let Err(why) = probe_scope(&s.t.systemd_run) {
-            return skip(&why);
-        }
+    /// How one run of the OOM scenario ([`oom_run`]) ended.
+    #[derive(Debug)]
+    enum OomRun {
+        /// The shell outlived the child's kill and exited 7, and the
+        /// journal has the kill.
+        Passed,
+        /// The kernel killed the shell as well, in a second kill: the pane
+        /// ended with SIGKILL, and the journal has at least two kills in
+        /// the scope and no stop of it for one. Not the scope's policy.
+        SecondKill(String),
+        /// The check failed; why.
+        Failed(String),
+        /// The scope's `memory.max` is not 200 MB.
+        NoCap,
+    }
+
+    /// The OOM lines of `unit`'s user journal since `since_ms`: how many
+    /// kills systemd logged, and whether it failed the unit for one.
+    fn oom_lines(unit: &str, since_ms: i64) -> (usize, bool) {
+        let out = Command::new("journalctl")
+            .args(["--user", "--no-pager", "-q", "-o", "cat", "-u", unit])
+            .arg(format!("--since=@{}", since_ms.div_euclid(1000)))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        (
+            text.matches("killed by the OOM killer").count(),
+            oom_in_journal(&text) == Some(Oom::Stopped),
+        )
+    }
+
+    /// One run of the acceptance scenario (AB-3891): in a scope capped at
+    /// 200 MB, a shell starts a child that asks for 400 MB, then exits 7.
+    /// `props` go after the client's own scope options.
+    fn oom_run(s: &Server, session: &str, props: &[&str]) -> OomRun {
         // The hog runs only in the capped scope: this machine runs other
         // work and is short of memory.
         let hog = "grep -q autobahn-lead-TEST /proc/self/cgroup || { echo not in the capped \
@@ -1113,40 +1136,137 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        let unit = s.launch("oom", hog);
-        let pane = s.wait_dead("oom");
-        let screen = s.t.scrollback("oom").unwrap_or_default();
-        if pane
-            == (Pane::Dead {
-                status: Some(10),
-                signal: None,
-            })
-        {
-            return skip("scope memory.max is not 209715200");
+        let unit = s.launch_with(session, hog, props);
+        let pane = s.wait_dead(session);
+        let screen = s.t.scrollback(session).unwrap_or_default();
+        let dead = |status, signal| Pane::Dead { status, signal };
+        if pane == dead(Some(10), None) {
+            return OomRun::NoCap;
         }
-        assert_eq!(
-            pane,
-            Pane::Dead {
-                status: Some(7),
-                signal: None
-            },
-            "{screen}"
-        );
-        assert!(screen.contains("child 137"), "{screen}");
-        // The journal may lag the kill by a moment.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut seen = None;
+        // The journal may lag the kill by a moment: read it until it has
+        // a stop, or the kills this outcome needs, for at most 5 s.
+        let want = if pane == dead(None, Some(9)) { 2 } else { 1 };
+        let mut lines = (0, false);
         for _ in 0..50 {
-            seen = rt.block_on(s.t.oom(std::slice::from_ref(&unit), since));
-            if seen.is_some() {
+            lines = oom_lines(&unit, since);
+            if lines.1 || lines.0 >= want {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(seen, Some(Oom::Killed), "the journal of {unit}");
+        // systemd logs a stop of the unit after the kill: wait for it a
+        // little longer where the shell did not exit 7, so that a stop is
+        // not taken for a second kill.
+        if !lines.1 && pane != dead(Some(7), None) {
+            std::thread::sleep(Duration::from_secs(2));
+            let again = oom_lines(&unit, since);
+            lines = (lines.0.max(again.0), again.1);
+        }
+        let (kills, stopped) = lines;
+        let journal = format!("the journal of {unit}: {kills} kills, stopped {stopped}");
+        // The client's own reader says the same of that journal.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let seen = rt.block_on(s.t.oom(std::slice::from_ref(&unit), since));
+        let want = match (stopped, kills) {
+            (true, _) => Some(Oom::Stopped),
+            (false, 0) => None,
+            _ => Some(Oom::Killed),
+        };
+        if seen != want {
+            return OomRun::Failed(format!("Tmux::oom read {seen:?}; {journal}\n{screen}"));
+        }
+        if stopped {
+            return OomRun::Failed(format!("systemd stopped the scope; {journal}\n{screen}"));
+        }
+        if pane == dead(None, Some(9)) && kills >= 2 {
+            return OomRun::SecondKill(format!("{journal}\n{screen}"));
+        }
+        if pane != dead(Some(7), None) {
+            return OomRun::Failed(format!("{pane:?}; {journal}\n{screen}"));
+        }
+        if !screen.contains("child 137") {
+            return OomRun::Failed(format!("no child 137; {journal}\n{screen}"));
+        }
+        if kills == 0 {
+            return OomRun::Failed(format!("no kill in {journal}\n{screen}"));
+        }
+        OomRun::Passed
+    }
+
+    /// The server of the OOM tests, with a `systemd-run` that caps the
+    /// scope at 200 MB; why they skip where tmux, python3 or a user systemd
+    /// that starts a scope is missing.
+    fn oom_server() -> std::result::Result<Server, String> {
+        if !have("tmux", &["-V"]) || !have("python3", &["-c", "pass"]) {
+            return Err("no tmux or python3".into());
+        }
+        // The cap is the test's, added in front of the client's own options.
+        let s = Server::new(Some(
+            "exec systemd-run -p MemoryMax=200M -p MemorySwapMax=0 \"$@\"",
+        ));
+        probe_scope(&s.t.systemd_run)?;
+        Ok(s)
+    }
+
+    /// How many times [`a_lead_scope_outlives_an_oom_kill_of_a_child`] runs
+    /// the scenario when each run ends in a second kill.
+    const OOM_TRIES: usize = 3;
+
+    /// The acceptance run (AB-3891): a lead launched through the real tmux
+    /// and systemd-run, in a scope capped at 200 MB, outlives the OOM kill
+    /// of a child that asks for 400 MB, and the kill is found in the scope's
+    /// journal. The child raises its own `oom_score_adj`, so it and not the
+    /// lead's shell is the kernel's first victim. Under load the kernel can
+    /// look again before the child's memory is freed and kill the shell
+    /// too (AB-5504): a run that the journal shows as such a second kill,
+    /// with no stop of the scope, is tried again, at most [`OOM_TRIES`]
+    /// times in all. Skipped where tmux, a user systemd or python3 is
+    /// missing, unless `AUTOBAHN_TEST_SYSTEMD=1`.
+    #[test]
+    fn a_lead_scope_outlives_an_oom_kill_of_a_child() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let s = match oom_server() {
+            Ok(s) => s,
+            Err(why) => return skip(&why),
+        };
+        for i in 1..=OOM_TRIES {
+            match oom_run(&s, &format!("oom-{i}"), &[]) {
+                OomRun::Passed => return,
+                OomRun::NoCap => return skip("scope memory.max is not 209715200"),
+                OomRun::Failed(why) => panic!("{why}"),
+                OomRun::SecondKill(why) if i == OOM_TRIES => {
+                    panic!("a second kill in each of {OOM_TRIES} runs; the last: {why}")
+                }
+                OomRun::SecondKill(why) => {
+                    eprintln!("run {i} ended in a second kill, trying again: {why}");
+                }
+            }
+        }
+    }
+
+    /// AB-5504: the check of [`a_lead_scope_outlives_an_oom_kill_of_a_child`]
+    /// fails a scope whose OOM policy stops it, and does not take that for
+    /// a second kill to try again. The test's property comes after the
+    /// client's `OOMPolicy=continue`, so it is the one systemd keeps.
+    #[test]
+    fn the_oom_check_fails_a_scope_with_oom_policy_stop() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let s = match oom_server() {
+            Ok(s) => s,
+            Err(why) => return skip(&why),
+        };
+        match oom_run(&s, "oom-stop", &["--property=OOMPolicy=stop"]) {
+            OomRun::Failed(why) => assert!(why.contains("stopped the scope"), "{why}"),
+            OomRun::NoCap => skip("scope memory.max is not 209715200"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

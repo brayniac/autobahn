@@ -588,10 +588,20 @@ fn exit_status_and_signals_pass_through() {
         let _ = tx.send(line);
     });
     let line = rx.recv_timeout(limit);
-    if line.as_deref().map(str::trim) != Ok("trap-set") {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("no trap-set line from the program within {limit:?}: {line:?}");
+    match line.as_deref().map(str::trim) {
+        Ok("trap-set") => {}
+        // The output ended before the line: the program, or sandbox-run,
+        // has ended or is ending, so wait for it rather than kill it, and
+        // name how it ended (AB-5504).
+        Ok("") => {
+            let st = wait_within(&mut child, limit);
+            panic!("the program's output ended before its trap-set line: {st}");
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no trap-set line from the program within {limit:?}: {line:?}");
+        }
     }
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let st = wait_within(&mut child, limit);
