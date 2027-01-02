@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: Claude Code's weekly-limit interactive dialog is now handled
+  gracefully even when the `⎿` banner line has scrolled off (AB-6546, seen on
+  AB-6332 and FERALLM-2475). `usage_limit_banner` recognizes the numbered menu
+  ("Stop and wait for limit to reset" together with "Switch to usage credits"),
+  checks for it on every poll before the claim deadline instead of waiting for
+  the full convert timeout, and parses dated reset times (such as
+  `Jan 7, 8am (UTC)` or `Jan 7 at 12am`) to sleep until reset when the account
+  is not known to be unspent. Time-only resets and unspent accounts keep the
+  AB-4996 backoff schedule.
 - autobahn-server, autobahn-client: an Accounts page, `/accounts` (and
   `/accounts.json`), linked from `/leads`, shows each client's
   subscriptions with their thresholds and quota standing (AB-5349): a state
@@ -178,6 +187,15 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 38;
   COMMIT;
   ```
+- autobahn-client: gc's check of a sandboxed job's own clone (AB-5491). A
+  `.DS_Store` under `refs/heads` or `refs/tags`, which the macOS Finder can
+  leave, no longer keeps the clone past every retention; git skips it too.
+  A ref file with a name git refuses (`a..b`, a part that starts with a dot)
+  now keeps the clone, as git skips it and would not count its commit. The
+  clone is made with `git init --ref-format=files`, so a user's
+  `init.defaultRefFormat=reftable` no longer keeps every clone past its
+  retention; a git before 2.45, which has no such option, gets a plain
+  `init`.
 
 ## 0.1.39 - 2027-01-01
 

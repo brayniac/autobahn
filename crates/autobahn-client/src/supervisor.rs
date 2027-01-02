@@ -3061,7 +3061,16 @@ async fn add_job_clone(
         .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .await?;
     let objects = Path::new(common.trim()).join("objects");
-    repo.git(&["init", "--quiet", "--template=", wt]).await?;
+    // The files ref format, whatever the user's `init.defaultRefFormat`:
+    // gc reads the clone's loose refs and keeps a reftable clone, which it
+    // cannot read, past every retention (AB-5491). A git before 2.45 has
+    // no `--ref-format` and no reftable either, so it runs without; its
+    // error message is translated, so any failure gets the retry, which
+    // fails again unless the option was the cause.
+    let init = ["init", "--quiet", "--template=", "--ref-format=files", wt];
+    if repo.git(&init).await.is_err() {
+        repo.git(&["init", "--quiet", "--template=", wt]).await?;
+    }
     let job = Repo::open_job_tree(Path::new(wt)).await?;
     let git_dir = Path::new(wt).join(".git");
     std::fs::create_dir_all(git_dir.join("objects/info"))?;
@@ -7261,6 +7270,83 @@ async fn recovery_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job's own clone has the files ref format when the user's git asks
+    /// for reftable, so gc can read its loose refs and does not keep it for
+    /// ever (AB-5491). The clone is made by [`job_clone_probe`], run in a
+    /// child of this test binary with `GIT_DEFAULT_REF_FORMAT=reftable`,
+    /// which git takes over `init.defaultRefFormat` in a config (the test
+    /// hygiene scrub drops `GIT_CONFIG_GLOBAL` in the child).
+    #[test]
+    fn a_job_clone_has_files_refs_whatever_the_default() {
+        let d = tempfile::tempdir().unwrap();
+        let format = |dir: &Path| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "--show-ref-format"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let plain = d.path().join("plain");
+        let ok = std::process::Command::new("git")
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
+            .args(["init", "-q"])
+            .arg(&plain)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        if format(&plain) != "reftable" {
+            eprintln!("skipped: this git has no reftable format (git 2.45)");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor::tests::job_clone_probe"])
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
+            .env("AB_JOB_CLONE_PROBE", d.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let wt = d.path().join("wt");
+        assert!(wt.join(".git").is_dir(), "the probe made no clone: {out:?}");
+        assert_eq!(format(&wt), "files");
+        crate::git::job_tree_git_dir(&wt, None, true).unwrap();
+        assert!(wt.join(".git/refs/heads/job").is_file());
+    }
+
+    /// Make a job clone at `$AB_JOB_CLONE_PROBE/wt` of a new repository
+    /// there, for [`a_job_clone_has_files_refs_whatever_the_default`].
+    /// Without the variable it does nothing.
+    #[tokio::test]
+    async fn job_clone_probe() {
+        let Some(d) = std::env::var_os("AB_JOB_CLONE_PROBE") else {
+            return;
+        };
+        let d = Path::new(&d);
+        let shared = d.join("shared");
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["init", "-q"])
+            .arg(&shared)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&shared)
+            .args(["commit", "-q", "--allow-empty", "-m", "one"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let repo = Repo::open(&shared).await.unwrap();
+        let wt = d.join("wt");
+        add_job_clone(&repo, "job", "", "", wt.to_str().unwrap(), "HEAD")
+            .await
+            .unwrap();
+    }
 
     /// A side branch of a side branch is named from the task branch, so the
     /// names do not nest; a branch whose suffix is not a job id is kept.

@@ -2087,6 +2087,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     signal: None,
                     oom: None,
                     limit: false,
+                    limit_reset_ms: None,
                 });
                 let _ = pd.set_current(Some(&cur));
                 if let Some(oom) = self.oom(key, &cur).await {
@@ -2111,6 +2112,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     signal,
                     oom: None,
                     limit: false,
+                    limit_reset_ms: None,
                 });
                 let _ = pd.set_current(Some(&cur));
                 if let Some(oom) = self.oom(key, &cur).await {
@@ -2136,49 +2138,52 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             if holds || released {
                 cur.converted = true;
                 let _ = pd.set_current(Some(&cur));
-            } else if now - cur.started_ms >= self.timing.convert_ms {
-                let mins = self.timing.convert_ms / self.timing.minute_ms.max(1);
-                // A dialog the preflight did not settle (AB-3709) would stop
-                // every relaunch the same way, so it is not retried.
+            } else {
                 let screen = self.mux.screen(&name).unwrap_or_default();
                 let cli = preflight::Cli::of(&cur.argv);
-                // AB-4996: a spent subscription's banner is checked first.
-                // Such a session stopped before it could claim its lease;
-                // the banner, not a missing tool or an unknown dialog, is
-                // the cause, and the subscription's state is not the
-                // lead's, so `finish` does not count its death at once.
-                let banner = preflight::usage_limit_banner(&cli, &screen);
-                let prompt = banner.is_none() && preflight::stopped_at_prompt(&cli, &screen);
-                let why = if let Some(banner) = &banner {
-                    format!(
-                        "{} usage limit was hit: the session's pane shows {banner:?}, and it did \
-                         not claim the lead lease within {mins} minutes of its launch",
+                // AB-4996, AB-6546: check the usage-limit banner and menu on
+                // every poll so a spent subscription is killed promptly
+                // instead of holding a tmux slot for the full convert
+                // timeout.
+                if let Some(banner) = preflight::usage_limit_banner(&cli, &screen) {
+                    let reset_ms = preflight::usage_limit_reset_ms(&banner, now);
+                    let why = format!(
+                        "{} usage limit was hit: the session's pane shows {banner:?}, and it \
+                         could not claim the lead lease",
                         limit_owner(cur.subscription.as_deref())
-                    )
-                } else if prompt {
-                    format!(
-                        "the session stopped at an interactive prompt the launch preflight does \
-                         not know and did not claim the lead lease within {mins} minutes of its \
-                         launch"
-                    )
-                } else {
-                    // AB-4113: the usual cause is a lead started without
-                    // its MCP tools, which the preflight now checks.
-                    format!(
-                        "the session did not claim the lead lease within {mins} minutes of its \
-                         launch; a likely cause is a lead started without the autobahn MCP \
-                         tools (`autobahn-client leads check` checks its login for them)"
-                    )
-                };
-                let at = if banner.is_some() {
-                    KilledAt::Limit
-                } else if prompt {
-                    KilledAt::Prompt
-                } else {
-                    KilledAt::Other
-                };
-                self.kill_and_end_at(key, cur, &why, at, demand, did).await;
-                return;
+                    );
+                    self.kill_and_end_at(key, cur, &why, KilledAt::Limit(reset_ms), demand, did)
+                        .await;
+                    return;
+                }
+                if now - cur.started_ms >= self.timing.convert_ms {
+                    let mins = self.timing.convert_ms / self.timing.minute_ms.max(1);
+                    // A dialog the preflight did not settle (AB-3709) would
+                    // stop every relaunch the same way, so it is not retried.
+                    let prompt = preflight::stopped_at_prompt(&cli, &screen);
+                    let why = if prompt {
+                        format!(
+                            "the session stopped at an interactive prompt the launch preflight \
+                             does not know and did not claim the lead lease within {mins} minutes \
+                             of its launch"
+                        )
+                    } else {
+                        // AB-4113: the usual cause is a lead started without
+                        // its MCP tools, which the preflight now checks.
+                        format!(
+                            "the session did not claim the lead lease within {mins} minutes of \
+                             its launch; a likely cause is a lead started without the autobahn \
+                             MCP tools (`autobahn-client leads check` checks its login for them)"
+                        )
+                    };
+                    let at = if prompt {
+                        KilledAt::Prompt
+                    } else {
+                        KilledAt::Other
+                    };
+                    self.kill_and_end_at(key, cur, &why, at, demand, did).await;
+                    return;
+                }
             }
         }
 
@@ -2497,6 +2502,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let _ = self.mux.kill(&name);
         self.screens.remove(key);
         did.push(format!("{key}: killed the session: {why}"));
+        let (limit, limit_reset_ms) = match at {
+            KilledAt::Limit(reset_ms) => (true, reset_ms),
+            KilledAt::Prompt | KilledAt::Other => (false, None),
+        };
         cur.ended = Some(Ended {
             at_ms: self.clock.now_ms(),
             status: None,
@@ -2505,7 +2514,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             prompt: at == KilledAt::Prompt,
             signal: None,
             oom: None,
-            limit: at == KilledAt::Limit,
+            limit,
+            limit_reset_ms,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -2554,6 +2564,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             signal: None,
             oom: None,
             limit: false,
+            limit_reset_ms: None,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
@@ -2668,10 +2679,28 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 // window, it is counted if the account reads as unspent.
                 deaths.limit_count = deaths.limit_count.saturating_add(1);
                 let wait = backoff(deaths.limit_count);
-                let next = ended.at_ms + scaled(wait, self.timing.minute_ms);
+                let backoff_next = ended.at_ms + scaled(wait, self.timing.minute_ms);
+                let unspent = if deaths.limit_count > LIMIT_DEATHS_UNCOUNTED
+                    || ended.limit_reset_ms.is_some()
+                {
+                    self.unspent(&cur, ended.at_ms).await
+                } else {
+                    None
+                };
+                // AB-6546: when a dated reset was parsed and the account is
+                // not known to be unspent, sleep until the reset instead of
+                // retrying every 4 hours.
+                let next = ended
+                    .limit_reset_ms
+                    .filter(|&r| {
+                        unspent.is_none()
+                            && r > ended.at_ms
+                            && r - ended.at_ms <= preflight::MAX_LIMIT_RESET_MS
+                    })
+                    .map_or(backoff_next, |r| backoff_next.max(r));
                 deaths.next_ms = Some(deaths.next_ms.map_or(next, |n| n.max(next)));
                 if deaths.limit_count > LIMIT_DEATHS_UNCOUNTED
-                    && let Some(used) = self.unspent(&cur, ended.at_ms).await
+                    && let Some(used) = unspent
                 {
                     deaths.count += 1;
                     deaths.at_prompt = false;
@@ -2891,8 +2920,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 enum KilledAt {
     /// An interactive prompt the launch preflight does not know (AB-3709).
     Prompt,
-    /// The subscription's usage-limit banner (AB-4996).
-    Limit,
+    /// The subscription's usage-limit banner or menu (AB-4996, AB-6546),
+    /// with its parsed dated reset timestamp if present.
+    Limit(Option<i64>),
     /// Neither.
     Other,
 }
