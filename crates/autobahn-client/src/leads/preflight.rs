@@ -1164,6 +1164,176 @@ pub fn usage_limit_banner(cli: &Cli, screen: &str) -> Option<String> {
         .rev()
         .find_map(|l| after(l, &['⎿']).filter(|t| limit_sentence(t, status.is_some())))
         .or(status)
+        .or_else(|| usage_limit_menu(tail))
+}
+
+/// The interactive menu Claude Code draws when a session hits its usage
+/// limit, for when the `⎿ You've hit your ... limit` line has scrolled off
+/// the 20-line tail (AB-6546, seen on FERALLM-2475). Requires both the
+/// "Stop and wait for limit to reset" and "Switch to usage credits" choices
+/// in the tail so a lone quoted phrase never matches. Returns the "Wait
+/// here, then continue automatically at ..." line when present so the
+/// notice and reset-time parser see the timestamp.
+fn usage_limit_menu(tail: &[&str]) -> Option<String> {
+    fn strip_choice(line: &str) -> Option<&str> {
+        let t = line.trim_start();
+        let t = t
+            .strip_prefix('❯')
+            .or_else(|| t.strip_prefix('>'))
+            .unwrap_or(t)
+            .trim_start();
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && t.as_bytes().get(digits) == Some(&b'.') {
+            Some(t[digits + 1..].trim())
+        } else {
+            None
+        }
+    }
+    let mut stop = None;
+    let mut wait_until = None;
+    let mut credits = false;
+    for line in tail {
+        let Some(choice) = strip_choice(line) else {
+            continue;
+        };
+        if choice.starts_with("Stop and wait for limit to reset") {
+            stop = Some(choice);
+        } else if choice.starts_with("Wait here, then continue automatically at ") {
+            wait_until = Some(choice);
+        } else if choice.starts_with("Switch to usage credits") {
+            credits = true;
+        }
+    }
+    if stop.is_some() && credits {
+        wait_until.or(stop).map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// Maximum distance in the future accepted for a parsed usage-limit reset
+/// time (8 days covers weekly limits while guarding against bad strings).
+pub(crate) const MAX_LIMIT_RESET_MS: i64 = 8 * 24 * 60 * 60 * 1000;
+
+/// Parse a dated reset timestamp from a Claude Code usage-limit banner or
+/// menu line (AB-6546), such as:
+/// - `You've hit your weekly limit · resets Jan 7, 8am (UTC)`
+/// - `You've hit your weekly limit · resets Jan 7, 2027, 8:30pm (UTC)`
+/// - `Wait here, then continue automatically at Jan 7 at 12am`
+///
+/// Only dated timestamps (month and day) are returned: time-only resets
+/// (e.g. `resets 8am (UTC)`) stay on the regular `limit_count` backoff.
+/// Returns `None` when no dated reset is found or when it is not within
+/// `(now_ms, now_ms + MAX_LIMIT_RESET_MS]`.
+pub fn usage_limit_reset_ms(text: &str, now_ms: i64) -> Option<i64> {
+    use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+
+    let lower = text.to_ascii_lowercase();
+    let tail = lower
+        .split_once("resets ")
+        .map(|(_, r)| r)
+        .or_else(|| {
+            lower
+                .split_once("continue automatically at ")
+                .map(|(_, r)| r)
+        })?
+        .trim();
+
+    let is_utc = tail.contains("(utc)");
+    let cleaned = tail
+        .replace("(utc)", " ")
+        .replace(',', " ")
+        .replace(" at ", " ");
+    let mut parts = cleaned.split_whitespace();
+    let month = parse_month(parts.next()?)?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let third = parts.next()?;
+    let (year_opt, time_tok) = if let Ok(y) = third.parse::<i32>()
+        && (2020..=2100).contains(&y)
+    {
+        (Some(y), parts.next()?)
+    } else {
+        (None, third)
+    };
+    let (hour, minute) = parse_ampm_time(time_tok)?;
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+
+    let to_ms = |year: i32| -> Option<i64> {
+        let date = NaiveDate::from_ymd_opt(year, month, day)?;
+        let naive = date.and_time(time);
+        if is_utc {
+            Some(Utc.from_utc_datetime(&naive).timestamp_millis())
+        } else {
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.timestamp_millis())
+        }
+    };
+
+    let base_year = if is_utc {
+        Utc.timestamp_millis_opt(now_ms).single()?.year()
+    } else {
+        Local.timestamp_millis_opt(now_ms).single()?.year()
+    };
+
+    let ms = if let Some(y) = year_opt {
+        to_ms(y)?
+    } else {
+        let cand = to_ms(base_year)?;
+        if cand < now_ms - 60 * 60 * 1000 {
+            to_ms(base_year + 1)?
+        } else {
+            cand
+        }
+    };
+    (ms > now_ms && ms - now_ms <= MAX_LIMIT_RESET_MS).then_some(ms)
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    match s {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_ampm_time(s: &str) -> Option<(u32, u32)> {
+    let (digits, is_pm) = if let Some(d) = s.strip_suffix("am") {
+        (d, false)
+    } else {
+        (s.strip_suffix("pm")?, true)
+    };
+    let (h_str, m_str) = match digits.split_once(':') {
+        Some((h, m)) => (h, Some(m)),
+        None => (digits, None),
+    };
+    let mut h: u32 = h_str.parse().ok()?;
+    let m: u32 = match m_str {
+        Some(ms) if ms.len() == 2 => ms.parse().ok()?,
+        Some(_) => return None,
+        None => 0,
+    };
+    if !(1..=12).contains(&h) || m >= 60 {
+        return None;
+    }
+    if h == 12 {
+        h = 0;
+    }
+    if is_pm {
+        h += 12;
+    }
+    Some((h, m))
 }
 
 /// Whether `text` is Claude Code's "You've hit your … limit" line.

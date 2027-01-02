@@ -142,6 +142,11 @@ pub struct Ended {
     /// halt, up to a bound (see [`Deaths::limit_count`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limit: bool,
+    /// Dated reset timestamp parsed from a usage-limit banner or menu
+    /// (AB-6546), used to back off until reset instead of retrying every
+    /// four hours when the account is not known to be unspent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reset_ms: Option<i64>,
 }
 
 /// The loop's last word that the day's last launch is kept for new demand
