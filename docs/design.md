@@ -5052,7 +5052,15 @@ except one the shared repository holds under the same name for the same object
 is kept, since older stash entries are only in its reflog. git skips a branch,
 tag or stash ref it cannot read and still succeeds, so gc reads those files
 first (`Repo::check_loose_refs`) and keeps the clone when one is damaged or a
-directory of them cannot be opened. Not counted: a commit that only a reflog
+directory of them cannot be opened. git also skips a ref file whose name it
+refuses (`a..b`, or a part that starts with a dot), and the check keeps a
+clone with one, except for the two names git skips that git or macOS leave
+there: a `.lock` and a `.DS_Store` (AB-5491). Both checks, the local one and
+the one that asks the remote, read the refs. A clone in the reftable format
+cannot be read this way and is kept, so the supervisor makes the clone with
+`git init --ref-format=files` whatever `init.defaultRefFormat` says; a git
+before 2.45 has neither that option nor reftable, and gets a plain `init`.
+Not counted: a commit that only a reflog
 reaches (a detached `HEAD` the worker left), as for a linked worktree, whose
 `HEAD` reflog goes with `git worktree remove`; and what only another kind of
 ref (`refs/notes`, `refs/bisect`) or an annotated tag's own message holds.
@@ -10970,13 +10978,24 @@ usage-limit banner (`preflight::usage_limit_banner`, AB-4996,
 `docs/journal/2027-01-01-spent-share-one-subscription.md`): `⎿` and
 "You've hit your weekly limit · resets …" (also the session, usage and
 monthly spend limits), or `⚠` or `∷` and "Usage limit reached ·", at the
-CLI's own indent. With it, the death's reason names the subscription's
-limit, and the death is the subscription's state rather than the lead's:
+CLI's own indent. If those lines have scrolled past the 20-line tail, it
+falls back to the interactive limit menu (AB-6546,
+`docs/journal/2027-01-02-weekly-limit-dialog.md`): numbered choices for
+"Stop and wait for limit to reset" and "Switch to usage credits" in the
+same tail, preferring the "Wait here, then continue automatically at …"
+line when present. The check runs on every poll while waiting to claim the
+lease, so a stopped session is killed promptly instead of holding a tmux
+slot until the convert timeout. With it, the death's reason names the
+subscription's limit, and the death is the subscription's state rather
+than the lead's:
 
 - `Deaths.limit_count` goes up instead of `count`, so it is no step toward
   the keeps-dying halt. The backoff is that of `limit_count` (30 minutes, 1,
-  2, then 4 hours) and does not shorten a longer one. A clean end or a
-  death without the banner sets `limit_count` to 0.
+  2, then 4 hours) and does not shorten a longer one. When the banner or
+  menu names a dated reset (`preflight::usage_limit_reset_ms`, up to 8 days
+  out) and the account is not known to be unspent, the backoff waits until
+  that reset instead of retrying every 4 hours. A clean end or a death
+  without the banner sets `limit_count` to 0.
 - From the second in a row, the project's `usage-limit` notice names the
   subscription and the next launch. It goes with the count, is hidden while
   a lead that claimed its lease runs, and gives way to the keeps-dying
