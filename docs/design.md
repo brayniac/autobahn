@@ -10970,13 +10970,24 @@ usage-limit banner (`preflight::usage_limit_banner`, AB-4996,
 `docs/journal/2027-01-01-spent-share-one-subscription.md`): `⎿` and
 "You've hit your weekly limit · resets …" (also the session, usage and
 monthly spend limits), or `⚠` or `∷` and "Usage limit reached ·", at the
-CLI's own indent. With it, the death's reason names the subscription's
-limit, and the death is the subscription's state rather than the lead's:
+CLI's own indent. If those lines have scrolled past the 20-line tail, it
+falls back to the interactive limit menu (AB-6546,
+`docs/journal/2027-01-02-weekly-limit-dialog.md`): numbered choices for
+"Stop and wait for limit to reset" and "Switch to usage credits" in the
+same tail, preferring the "Wait here, then continue automatically at …"
+line when present. The check runs on every poll while waiting to claim the
+lease, so a stopped session is killed promptly instead of holding a tmux
+slot until the convert timeout. With it, the death's reason names the
+subscription's limit, and the death is the subscription's state rather
+than the lead's:
 
 - `Deaths.limit_count` goes up instead of `count`, so it is no step toward
   the keeps-dying halt. The backoff is that of `limit_count` (30 minutes, 1,
-  2, then 4 hours) and does not shorten a longer one. A clean end or a
-  death without the banner sets `limit_count` to 0.
+  2, then 4 hours) and does not shorten a longer one. When the banner or
+  menu names a dated reset (`preflight::usage_limit_reset_ms`, up to 8 days
+  out) and the account is not known to be unspent, the backoff waits until
+  that reset instead of retrying every 4 hours. A clean end or a death
+  without the banner sets `limit_count` to 0.
 - From the second in a row, the project's `usage-limit` notice names the
   subscription and the next launch. It goes with the count, is hidden while
   a lead that claimed its lease runs, and gives way to the keeps-dying

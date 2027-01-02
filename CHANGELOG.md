@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: Claude Code's weekly-limit interactive dialog is now handled
+  gracefully even when the `⎿` banner line has scrolled off (AB-6546, seen on
+  AB-6332 and FERALLM-2475). `usage_limit_banner` recognizes the numbered menu
+  ("Stop and wait for limit to reset" together with "Switch to usage credits"),
+  checks for it on every poll before the claim deadline instead of waiting for
+  the full convert timeout, and parses dated reset times (such as
+  `Jan 7, 8am (UTC)` or `Jan 7 at 12am`) to sleep until reset when the account
+  is not known to be unspent. Time-only resets and unspent accounts keep the
+  AB-4996 backoff schedule.
+
 - autobahn-client: a queued job whose token the server refuses (401) says
   so (AB-4852). Its lease check on leaving the queue adds one warning,
   "the server refused the token for the queue's lease check (HTTP 401)",

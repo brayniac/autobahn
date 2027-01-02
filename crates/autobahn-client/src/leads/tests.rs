@@ -2375,6 +2375,183 @@ fn the_usage_limit_banner_is_read_from_the_clis_own_lines() {
     );
 }
 
+/// AB-6546: the exact AB-6332 screen (with `\u{00a0}` after `⎿`), the
+/// FERALLM-2475 menu-only screen (where the `⎿` line scrolled off), and
+/// reset-time parsing.
+#[test]
+fn the_usage_limit_menu_and_reset_time_are_parsed() {
+    use super::preflight::{Cli, usage_limit_banner, usage_limit_reset_ms};
+    use chrono::{TimeZone, Utc};
+
+    let ab_6332 = "\
+  \u{23bf} \u{00a0}You've hit your weekly limit \u{b7} resets Jan 7, 8am (UTC)\n\
+\n\
+\u{2594}\u{2594}\u{2594}\u{2594}\n\
+  What do you want to do?\n\
+\n\
+  \u{276f} 1. Stop and wait for limit to reset\n\
+    2. Wait here, then continue automatically at Jan 7, 8am\n\
+    3. Switch to usage credits\n\
+\n\
+  enter to confirm \u{b7} esc to cancel\n";
+    assert_eq!(
+        usage_limit_banner(&Cli::Claude, ab_6332).as_deref(),
+        Some("You've hit your weekly limit \u{b7} resets Jan 7, 8am (UTC)")
+    );
+
+    let ferallm_2475 = "\
+\u{2594}\u{2594}\u{2594}\u{2594}\n\
+  What do you want to do?\n\
+\n\
+  \u{276f} 1. Stop and wait for limit to reset\n\
+    2. Wait here, then continue automatically at Jan 7 at 12am\n\
+    3. Switch to usage credits\n\
+\n\
+  enter to confirm \u{b7} esc to cancel\n";
+    assert_eq!(
+        usage_limit_banner(&Cli::Claude, ferallm_2475).as_deref(),
+        Some("Wait here, then continue automatically at Jan 7 at 12am")
+    );
+
+    // Without the "Wait here" line, falls back to "Stop and wait".
+    let stop_and_credits = "\
+  What do you want to do?\n\
+  \u{276f} 1. Stop and wait for limit to reset\n\
+    2. Switch to usage credits\n";
+    assert_eq!(
+        usage_limit_banner(&Cli::Claude, stop_and_credits).as_deref(),
+        Some("Stop and wait for limit to reset")
+    );
+
+    // A single quoted choice does not match.
+    for other in [
+        "  \u{276f} 1. Stop and wait for limit to reset\n",
+        "    3. Switch to usage credits\n",
+        "  Stop and wait for limit to reset\n  Switch to usage credits\n",
+    ] {
+        assert_eq!(usage_limit_banner(&Cli::Claude, other), None, "{other}");
+    }
+    assert_eq!(
+        usage_limit_banner(&Cli::Other("codex".into()), ferallm_2475),
+        None
+    );
+
+    let now = Utc
+        .with_ymd_and_hms(2027, 1, 2, 17, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let want_jan7_8am = Utc
+        .with_ymd_and_hms(2027, 1, 7, 8, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        usage_limit_reset_ms(
+            "You've hit your weekly limit \u{b7} resets Jan 7, 8am (UTC)",
+            now
+        ),
+        Some(want_jan7_8am)
+    );
+    assert_eq!(
+        usage_limit_reset_ms(
+            "You've hit your weekly limit \u{b7} resets Jan 7, 2027, 8:30pm (UTC)",
+            now
+        ),
+        Some(
+            Utc.with_ymd_and_hms(2027, 1, 7, 20, 30, 0)
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    // Time-only resets stay on normal limit_count backoff.
+    assert_eq!(
+        usage_limit_reset_ms("You've hit your weekly limit \u{b7} resets 8am (UTC)", now),
+        None
+    );
+    // Too far in the future (> 8 days) is ignored.
+    assert_eq!(
+        usage_limit_reset_ms(
+            "You've hit your weekly limit \u{b7} resets Feb 1, 8am (UTC)",
+            now
+        ),
+        None
+    );
+    // Year rollover from late December to early January.
+    let dec30 = Utc
+        .with_ymd_and_hms(2026, 12, 30, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        usage_limit_reset_ms(
+            "You've hit your weekly limit \u{b7} resets Jan 3, 8am (UTC)",
+            dec30
+        ),
+        Some(
+            Utc.with_ymd_and_hms(2027, 1, 3, 8, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        )
+    );
+    // Local-time menu format parses to Some future timestamp.
+    assert!(
+        usage_limit_reset_ms(
+            "Wait here, then continue automatically at Jan 7 at 12am",
+            now
+        )
+        .is_some()
+    );
+}
+
+/// AB-6546: the menu-only usage-limit dialog is killed immediately on the
+/// poll before the convert timeout, does not set `at_prompt`, and sleeps
+/// until the parsed dated reset when the account is spent.
+#[tokio::test]
+async fn a_usage_limit_menu_is_killed_early_and_backs_off_to_reset() {
+    use chrono::TimeZone;
+
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 99.5, None);
+    let c = whole_share();
+    launched(&w, &mut lp, &c).await;
+
+    let now = w.clock.now();
+    let reset_dt = chrono::Utc
+        .timestamp_millis_opt(now + 3 * 24 * 60 * MIN)
+        .unwrap();
+    let label = reset_dt.format("%b %-d, %-I:%M%P (UTC)").to_string();
+    let screen = format!(
+        "  \u{23bf} \u{00a0}You've hit your weekly limit \u{b7} resets {label}\n\
+         \n\
+         \u{2594}\u{2594}\n\
+           What do you want to do?\n\
+         \n\
+           \u{276f} 1. Stop and wait for limit to reset\n\
+             2. Wait here, then continue automatically at {label}\n\
+             3. Switch to usage credits\n\
+         \n\
+           enter to confirm \u{b7} esc to cancel\n"
+    );
+    w.mux.with("AB", |p| p.screen = screen);
+    // Advance only 1 minute — well before convert_ms.
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter().any(|s| s.contains("usage limit was hit")),
+        "{did:?}"
+    );
+    let d = w.pd("AB").deaths();
+    assert_eq!(
+        (d.count, d.limit_count, d.at_prompt),
+        (0, 1, false),
+        "{d:?}"
+    );
+    let want_reset =
+        super::preflight::usage_limit_reset_ms(&format!("resets {label}"), now).unwrap();
+    assert_eq!(d.next_ms, Some(want_reset), "{d:?}");
+}
+
 #[tokio::test]
 async fn an_idle_lead_is_wound_down_and_a_released_one_is_exited() {
     let w = World::new();
