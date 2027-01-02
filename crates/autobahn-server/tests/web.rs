@@ -321,11 +321,12 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 11] = [
     "/",
     "/inbox",
     "/inbox/token",
     "/leads",
+    "/accounts",
     "/pipeline",
     "/activity",
     "/p/WEB",
@@ -6504,6 +6505,7 @@ async fn leads_page_groups_projects_by_state_and_lists_clients() {
         tags: tags.iter().map(|t| t.to_string()).collect(),
         facts: serde_json::json!({"cores": 24}).as_object().cloned(),
         lead_projects: projects.iter().map(|p| p.to_string()).collect(),
+        budget: None,
     };
     w.svc
         .register_client(
@@ -6613,10 +6615,184 @@ async fn inbox_items_carry_the_age_of_the_proposed_task() {
     assert_eq!(data["items"][0]["created_age"], "2 h ago");
 }
 
+// ---- /accounts (AB-5349) --------------------------------------------------
+
+#[tokio::test]
+async fn accounts_page_lists_budgets_by_client_and_marks_stale_data() {
+    use autobahn_server::service::clients::NewClientRegistration;
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let t0 = w.svc.clock().now();
+    let t = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let sub = |name: &str, state: &str, read: i64| {
+        serde_json::json!({
+            "name": name, "vendor": "claude", "automatic_share": 0.5,
+            "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
+            "state": state, "phase": "paced", "used_percent": 40.0,
+            "allowed_percent": 28.6, "resets_at": t(t0 + 3 * 24 * 60 * LEAD_MIN),
+            "read_at": t(read), "workers": ["claude"], "leads": true,
+            "lead_projects": ["WEB", "SECRET"],
+        })
+    };
+    let with = |mut v: serde_json::Value, k: &str, x: serde_json::Value| {
+        v[k] = x;
+        v
+    };
+    let reg = |display: &str, subs: serde_json::Value| NewClientRegistration {
+        display: display.into(),
+        version: "0.1.40".into(),
+        lead_projects: vec!["WEB".into()],
+        budget: Some(
+            serde_json::from_value(serde_json::json!({"at": t(t0), "subscriptions": subs}))
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    // c2 is registered first and goes stale; c1's second reading is 20
+    // minutes old.
+    w.svc
+        .register_client(
+            &alice,
+            "c2",
+            &reg("linux-box", serde_json::json!([sub("spare", "under", t0)])),
+        )
+        .await
+        .unwrap();
+    // A client with no budget is not listed.
+    w.svc
+        .register_client(
+            &alice,
+            "c3",
+            &NewClientRegistration {
+                display: "no-budget".into(),
+                version: "0.1.30".into(),
+                lead_projects: vec!["WEB".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    w.svc.clock().advance(20 * LEAD_MIN);
+    let now = t0 + 20 * LEAD_MIN;
+    w.svc
+        .register_client(
+            &alice,
+            "c1",
+            &reg(
+                "mac-studio",
+                serde_json::Value::Array(vec![
+                    sub("team-max", "over_paced", now),
+                    sub("old-reading", "under", t0),
+                    // The window reset 5 minutes ago, after a reading 10
+                    // minutes old.
+                    with(
+                        sub("reset-since", "under", now - 10 * LEAD_MIN),
+                        "resets_at",
+                        t(now - 5 * LEAD_MIN).into(),
+                    ),
+                    with(
+                        sub("zero-share", "over_spent", now),
+                        "automatic_share",
+                        0.0.into(),
+                    ),
+                    with(sub("expired-old", "under", t0), "unread", "expired".into()),
+                ]),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let body = page(&w, "/accounts").await;
+    assert_no_hidden("/accounts", &body);
+    let data = page_data("/accounts", &body);
+    let (status, json) = get_with(&w.base, "/accounts.json", Some("autobahn.internal")).await;
+    assert_eq!(status, 200, "{json}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json, data, "/accounts.json is the page's data");
+    assert_eq!(data["sign_in_needed"], false);
+
+    let clients = data["clients"].as_array().unwrap();
+    let names: Vec<&str> = clients
+        .iter()
+        .map(|c| c["display"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["linux-box", "mac-studio"], "{data}");
+    let linux = &clients[0];
+    assert_eq!(linux["alive"], false);
+    let spare = &linux["subscriptions"][0];
+    assert_eq!(spare["badge"], "running");
+    assert_eq!(spare["stale"], true);
+    assert_eq!(spare["stale_reason"], "client not seen in 5+ min");
+
+    let mac = &clients[1];
+    assert_eq!(mac["alive"], true);
+    let team = &mac["subscriptions"][0];
+    assert_eq!(team["name"], "team-max");
+    assert_eq!(team["badge"], "paused");
+    assert_eq!(team["reason"], "ahead of pace");
+    assert_eq!(team["stale"], false, "{team}");
+    assert_eq!(team["share_percent"], 50.0);
+    assert_eq!(team["burn_share_percent"], 100.0);
+    assert_eq!(team["used_percent"], 40.0);
+    assert_eq!(team["allowed_percent"], 28.6);
+    assert_eq!(team["resets_in"], "in 2 d");
+    assert_eq!(team["read_age"], "just now");
+    // The hidden project stays out of the routing.
+    assert_eq!(team["lead_projects"], serde_json::json!(["WEB"]));
+    assert_eq!(team["workers"], serde_json::json!(["claude"]));
+    let old = &mac["subscriptions"][1];
+    assert_eq!(old["stale"], true);
+    assert_eq!(old["stale_reason"], "reading older than 15 min");
+    assert_eq!(old["read_age"], "20 min ago");
+    let reset = &mac["subscriptions"][2];
+    assert_eq!(reset["stale"], true);
+    assert_eq!(reset["stale_reason"], "the window reset since the reading");
+    let zero = &mac["subscriptions"][3];
+    assert_eq!(
+        (&zero["badge"], &zero["reason"]),
+        (&"paused".into(), &"share is 0".into())
+    );
+    let expired = &mac["subscriptions"][4];
+    assert_eq!(
+        expired["stale_reason"],
+        "reading older than 15 min: login expired"
+    );
+    assert_eq!(mac["budget_unreadable"], false);
+    assert_eq!(mac["left_out_routes"], 0);
+
+    // A stored summary this server cannot read lists the client, flagged;
+    // a summary that left entries out says how many.
+    sqlx::query("UPDATE clients SET budget = '[1]' WHERE id = 'c2'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let mut r = reg(
+        "mac-studio",
+        serde_json::json!([sub("team-max", "under", now)]),
+    );
+    r.budget.as_mut().unwrap().left_out = Some(autobahn_types::budget::LeftOut {
+        subscriptions: 2,
+        routes: 3,
+    });
+    w.svc.register_client(&alice, "c1", &r).await.unwrap();
+    let data = page_data("/accounts", &page(&w, "/accounts").await);
+    let linux = &data["clients"][0];
+    assert_eq!(linux["display"], "linux-box");
+    assert_eq!(linux["budget_unreadable"], true);
+    assert_eq!(linux["subscriptions"], serde_json::json!([]));
+    let mac = &data["clients"][1];
+    assert_eq!(mac["left_out_subscriptions"], 2);
+    assert_eq!(mac["left_out_routes"], 3);
+}
+
 #[tokio::test]
 async fn leads_json_is_refused_for_a_disallowed_host() {
     let w = lead_world().await;
-    for path in ["/leads", "/leads.json"] {
+    for path in ["/leads", "/leads.json", "/accounts", "/accounts.json"] {
         let (status, body) = get_with(&w.base, path, Some("evil.example")).await;
         assert_eq!(status, 403, "{path}: {body}");
     }
@@ -6652,6 +6828,7 @@ async fn project_page_lists_clients_with_facts_and_inbox_lists_alerts() {
         tags: tags.iter().map(|t| t.to_string()).collect(),
         facts: facts.as_object().cloned(),
         lead_projects: vec!["WEB".into()],
+        budget: None,
     };
     w.svc
         .register_client(

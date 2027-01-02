@@ -540,6 +540,121 @@ href: string,
  */
 missing: Array<string>, };
 
+export type AccountsData = { 
+/**
+ * By display.
+ */
+clients: Array<AccountsClient>, 
+/**
+ * A client is stale once unseen for this many minutes.
+ */
+alive_minutes: number, 
+/**
+ * A reading is stale once this many minutes old.
+ */
+reading_stale_minutes: number, 
+/**
+ * Web sign-in is configured and nobody is signed in: no budget shows.
+ */
+sign_in_needed: boolean, };
+
+export type AccountsClient = { id: string, 
+/**
+ * The machine's name.
+ */
+display: string, 
+/**
+ * The actor that registered it, `user/agent`.
+ */
+owner: string, 
+/**
+ * Seen within `alive_minutes`.
+ */
+alive: boolean, 
+/**
+ * When it was last seen, formatted by `ts::fmt` (UTC).
+ */
+last_seen: string, 
+/**
+ * `rel_age` of `last_seen`.
+ */
+last_seen_age: string, 
+/**
+ * One per subscription, by name.
+ */
+subscriptions: Array<AccountRow>, 
+/**
+ * A summary is stored that this server cannot read: no rows.
+ */
+budget_unreadable: boolean, 
+/**
+ * Subscriptions the client left out of its summary (past the limit,
+ * or a name too long), and worker or project names left out of the
+ * rows' routes.
+ */
+left_out_subscriptions: number, left_out_routes: number, };
+
+export type AccountRow = { 
+/**
+ * The client.toml `[subscriptions.<name>]` key.
+ */
+name: string, vendor: string, 
+/**
+ * "running", "paused", "unlimited" or "unknown".
+ */
+badge: string, 
+/**
+ * Why, in a few words: "ahead of pace", "share spent", "share is 0",
+ * "usage unread: login expired".
+ */
+reason: string, 
+/**
+ * The reading or the client is stale; `stale_reason` says which, and
+ * why the last read failed when it did: "reading older than 15 min:
+ * login expired".
+ */
+stale: boolean, stale_reason: string | null, 
+/**
+ * The budget's state as the client sent it, e.g. "over_paced".
+ */
+state: string, 
+/**
+ * `automatic_share` as a percentage.
+ */
+share_percent: number, 
+/**
+ * "linear" or "none".
+ */
+pacing: string, burn_window_hours: number, 
+/**
+ * `burn_share` as a percentage.
+ */
+burn_share_percent: number, 
+/**
+ * "flat", "paced" or "burn", when a reading is in.
+ */
+phase: string | null, used_percent: number | null, allowed_percent: number | null, 
+/**
+ * When the weekly window resets (RFC 3339), and `rel_age` of it.
+ */
+resets_at: string | null, resets_in: string | null, 
+/**
+ * When the reading was taken (RFC 3339), and `rel_age` of it.
+ */
+read_at: string | null, read_age: string | null, 
+/**
+ * The workers whose jobs bill it.
+ */
+workers: Array<string>, 
+/**
+ * Whether lead launches may run under it.
+ */
+leads: boolean, 
+/**
+ * The lead projects it may serve that the UI shows.
+ */
+lead_projects: Array<string>, };
+
 export type ActivityData = { 
 /**
  * The window, after `?hours=` is defaulted and clamped.

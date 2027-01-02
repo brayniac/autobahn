@@ -116,6 +116,12 @@ const DATA: LeadsData = {
 };
 
 describe("Leads", () => {
+  it("links the Accounts page from the clients", () => {
+    const { container } = render(Leads, { data: DATA });
+    const link = container.querySelector("section.clients a[href='/accounts']");
+    expect(link).not.toBeNull();
+  });
+
   it("groups the projects by state under headings, in order", () => {
     const { container } = render(Leads, { data: DATA });
     const groups = [...container.querySelectorAll("section.lead-group")];

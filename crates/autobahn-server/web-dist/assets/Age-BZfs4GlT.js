@@ -1,0 +1,1 @@
+import{C as e,E as t,H as n,I as r,s as i,w as a}from"./disclose-version-BRQqteUj.js";var o=t(`<time> </time>`);function s(t,s){var c=o(),l=n(c,!0);r(()=>{i(c,`datetime`,s.at),i(c,`title`,s.at),e(l,s.age)}),a(t,c)}export{s as t};

@@ -1298,3 +1298,108 @@ async fn no_tool_returns_a_memory_to_a_worker_that_hides_them() {
     assert_eq!(item["memories"][0], waiting["id"]);
     assert!(item.get("task").is_none(), "{items}");
 }
+
+/// AB-5349: `register_client` takes `budget`, and ignores a field it does
+/// not know, on the MCP tool and the REST route alike. That is what lets a
+/// newer client register with a server older than its fields: this server
+/// is older than `a_later_field`, as one before AB-5349 is older than
+/// `budget`.
+#[tokio::test]
+async fn register_client_takes_a_budget_and_ignores_unknown_fields() {
+    let (svc, base) = serve().await;
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_user("bob", "Bob", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("acme", "bob").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Web", "", None)
+        .await
+        .unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("autobahn-client"), "")
+        .await
+        .unwrap();
+    let (_, bob_tok) = svc
+        .create_token("bob", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let budget = json!({
+        "at": "2026-12-25T00:00:00Z",
+        "subscriptions": [{
+            "name": "team-max", "vendor": "claude", "automatic_share": 0.5,
+            "pacing": "linear", "burn_window_hours": 12.0, "burn_share": 1.0,
+            "state": "under", "phase": "paced", "used_percent": 10.0,
+            "allowed_percent": 28.6, "workers": [], "leads": true,
+            "lead_projects": ["WEB"], "a_later_field": {"x": 1},
+        }],
+        "a_later_field": true,
+    });
+    let c = connect(&base, &tok).await;
+    let r = call(
+        &c,
+        "register_client",
+        json!({
+            "client": "c1", "display": "mac-studio", "version": "0.1.40",
+            "lead_projects": ["WEB"], "budget": budget, "a_later_field": [1, 2],
+        }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let out = r.structured_content.unwrap();
+    assert_eq!(out["budget"]["subscriptions"][0]["name"], "team-max");
+    assert!(
+        out["budget"]["subscriptions"][0]
+            .get("a_later_field")
+            .is_none()
+    );
+
+    // An older client's registration, with no budget, still registers.
+    let r = call(
+        &c,
+        "register_client",
+        json!({"client": "c2", "display": "linux-box", "version": "0.1.30",
+               "lead_projects": ["WEB"]}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    assert!(r.structured_content.unwrap().get("budget").is_none());
+
+    // list_clients: the owner reads the budget, bob (who shares WEB) not.
+    // A list comes back as text content, not structured content.
+    let body = |r: &CallToolResult| -> Value {
+        let content = serde_json::to_value(&r.content).unwrap();
+        serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap()
+    };
+    let r = call(&c, "list_clients", json!({"project": "WEB"})).await;
+    let list = body(&r);
+    let c1 = |v: &Value| {
+        v["items"]
+            .as_array()
+            .or(v.as_array())
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "c1")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(c1(&list)["budget"]["subscriptions"][0]["state"], "under");
+    let bob = connect(&base, &bob_tok).await;
+    let r = call(&bob, "list_clients", json!({"project": "WEB"})).await;
+    let seen = c1(&body(&r));
+    assert!(seen.get("budget").is_none(), "{seen}");
+
+    // The REST route, the same.
+    let resp = reqwest::Client::new()
+        .put(format!("{base}/api/clients/c3"))
+        .bearer_auth(&tok)
+        .json(
+            &json!({"display": "box", "version": "0.1.40", "budget": budget,
+                      "another_later_field": "x"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["budget"]["subscriptions"][0]["name"], "team-max");
+}

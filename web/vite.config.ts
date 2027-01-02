@@ -54,6 +54,7 @@ export default defineConfig({
         inbox: "inbox.html",
         "inbox-token": "inbox-token.html",
         leads: "leads.html",
+        accounts: "accounts.html",
         pipeline: "pipeline.html",
         activity: "activity.html",
         about: "about.html",

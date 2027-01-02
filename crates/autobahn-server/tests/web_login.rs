@@ -33,7 +33,8 @@ struct World {
 /// `state_file`, a session state file path; seeds alice (a person in acme,
 /// project WEB, one open owner question asked by her lead agent) plus the
 /// allowlist entries owner@example.test -> alice and ghost@example.test ->
-/// ghost (a handle that names no user).
+/// ghost (a handle that names no user), member@example.test -> bob and
+/// admin@example.test -> root, who exist only where a test makes them.
 async fn world(state_file: bool) -> World {
     world_excluding(state_file, &[]).await
 }
@@ -78,6 +79,14 @@ actor = "alice"
 [[web.users]]
 email = "ghost@example.test"
 actor = "ghost"
+
+[[web.users]]
+email = "member@example.test"
+actor = "bob"
+
+[[web.users]]
+email = "admin@example.test"
+actor = "root"
 "#,
             idp.issuer,
             fake_idp::CLIENT_ID,
@@ -1622,4 +1631,92 @@ async fn a_declined_task_is_refused_and_its_page_has_no_controls() {
         .unwrap();
     assert!(!t.proposed);
     assert_eq!(t.state, "backlog");
+}
+
+/// AB-5349: with web sign-in, `/accounts` shows a client's budget only to
+/// its owner and to an admin. bob shares WEB with alice and sees only his
+/// own client; signed out, nothing shows.
+#[tokio::test]
+async fn accounts_shows_a_budget_only_to_its_owner_and_an_admin() {
+    use autobahn_server::service::clients::NewClientRegistration;
+    let w = world(false).await;
+    let bob = w.svc.create_user("bob", "Bob", false).await.unwrap();
+    w.svc.create_user("root", "Root", true).await.unwrap();
+    w.svc.add_member("acme", "bob").await.unwrap();
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    let budget = |name: &str| -> autobahn_types::budget::BudgetReport {
+        serde_json::from_value(json!({
+            "at": "2026-12-25T00:00:00Z",
+            "subscriptions": [{
+                "name": name, "vendor": "claude", "automatic_share": 0.5,
+                "pacing": "linear", "burn_window_hours": 12.0,
+                "burn_share": 1.0, "state": "under", "phase": "paced",
+                "used_percent": 10.0, "allowed_percent": 28.6,
+            }],
+        }))
+        .unwrap()
+    };
+    for (actor, id, display, sub) in [
+        (&alice, "c1", "alice-box", "alice-max"),
+        (&bob, "c2", "bob-box", "bob-pro"),
+    ] {
+        w.svc
+            .register_client(
+                actor,
+                id,
+                &NewClientRegistration {
+                    display: display.into(),
+                    version: "0.1.40".into(),
+                    lead_projects: vec!["WEB".into()],
+                    budget: Some(budget(sub)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let shown = |v: &Value| -> Vec<(String, String)> {
+        v["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["display"].as_str().unwrap().to_string(),
+                    c["subscriptions"][0]["name"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+    let owner = w.session("owner@example.test").await;
+    let (status, v) = w.get("/accounts.json", Some(&owner)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(shown(&v), [pair("alice-box", "alice-max")]);
+    assert_eq!(v["sign_in_needed"], false);
+
+    let member = w.session("member@example.test").await;
+    let (_, v) = w.get("/accounts.json", Some(&member)).await;
+    assert_eq!(shown(&v), [pair("bob-box", "bob-pro")]);
+    assert!(!v.to_string().contains("alice-max"), "{v}");
+    // The page itself carries the same data.
+    let (_, page) = w.get("/accounts", Some(&member)).await;
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("bob-pro") && !page.contains("alice-max"),
+        "{page}"
+    );
+
+    let admin = w.session("admin@example.test").await;
+    let (_, v) = w.get("/accounts.json", Some(&admin)).await;
+    assert_eq!(
+        shown(&v),
+        [pair("alice-box", "alice-max"), pair("bob-box", "bob-pro")]
+    );
+
+    let (status, v) = w.get("/accounts.json", None).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["sign_in_needed"], true);
+    assert_eq!(v["clients"], json!([]));
 }
