@@ -10043,13 +10043,35 @@ exit 3
     git(&wt, &["branch", "-D", "extra"]);
     git(&wt, &["update-ref", "-d", "refs/stash"]);
     // Refs that git skips and still exits 0: a truncated branch and stash,
-    // and a directory it cannot open.
+    // and a directory it cannot open. Each of gc's two checks of the clone
+    // refuses a truncated branch on its own (AB-5491): the local one
+    // (`unpushed_work`) and the one that asks the remote
+    // (`confirm_on_remote`), which `check_work` runs only when the local
+    // one passes.
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.path().join("supervisors").join(&job.id))
+            .unwrap();
     let refs = wt.join(".git/refs");
     for name in ["heads/extra", "stash"] {
         std::fs::write(refs.join(name), &extra[..20]).unwrap();
+        let work = autobahn_client::gc::unpushed_work(&wt, Some(&spec)).await;
+        assert!(
+            matches!(&work, autobahn_client::gc::Work::Unknown(e) if e.contains("cannot be read")),
+            "refs/{name}: {work:?}"
+        );
+        let work = autobahn_client::gc::confirm_on_remote(&spec, Some(&wt)).await;
+        assert!(
+            matches!(&work, Err(autobahn_client::gc::Work::Unknown(e)) if e.contains("cannot be read")),
+            "refs/{name}: {work:?}"
+        );
         kept(&format!("a truncated refs/{name}")).await;
         std::fs::remove_file(refs.join(name)).unwrap();
     }
+    // What the macOS Finder leaves is skipped by git, and by both checks.
+    std::fs::write(refs.join("heads/.DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    let work = autobahn_client::gc::check_work(&wt, Some(&spec), false).await;
+    assert_eq!(work, autobahn_client::gc::Work::None);
+    std::fs::remove_file(refs.join("heads/.DS_Store")).unwrap();
     git(&wt, &["branch", "sub/extra", &extra]);
     let mode = |m| {
         use std::os::unix::fs::PermissionsExt;
@@ -10057,9 +10079,6 @@ exit 3
         std::fs::set_permissions(refs.join("heads/sub"), p).unwrap();
     };
     mode(0o000);
-    let spec =
-        autobahn_client::jobfiles::read_spec(&state.path().join("supervisors").join(&job.id))
-            .unwrap();
     let work = autobahn_client::gc::check_work(&wt, Some(&spec), false).await;
     kept("an unreadable directory of branches").await;
     mode(0o755);

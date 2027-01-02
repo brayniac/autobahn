@@ -151,6 +151,15 @@ package when that version is new.
   DELETE FROM _sqlx_migrations WHERE version = 38;
   COMMIT;
   ```
+- autobahn-client: gc's check of a sandboxed job's own clone (AB-5491). A
+  `.DS_Store` under `refs/heads` or `refs/tags`, which the macOS Finder can
+  leave, no longer keeps the clone past every retention; git skips it too.
+  A ref file with a name git refuses (`a..b`, a part that starts with a dot)
+  now keeps the clone, as git skips it and would not count its commit. The
+  clone is made with `git init --ref-format=files`, so a user's
+  `init.defaultRefFormat=reftable` no longer keeps every clone past its
+  retention; a git before 2.45, which has no such option, gets a plain
+  `init`.
 
 ## 0.1.39 - 2027-01-01
 

@@ -5052,7 +5052,15 @@ except one the shared repository holds under the same name for the same object
 is kept, since older stash entries are only in its reflog. git skips a branch,
 tag or stash ref it cannot read and still succeeds, so gc reads those files
 first (`Repo::check_loose_refs`) and keeps the clone when one is damaged or a
-directory of them cannot be opened. Not counted: a commit that only a reflog
+directory of them cannot be opened. git also skips a ref file whose name it
+refuses (`a..b`, or a part that starts with a dot), and the check keeps a
+clone with one, except for the two names git skips that git or macOS leave
+there: a `.lock` and a `.DS_Store` (AB-5491). Both checks, the local one and
+the one that asks the remote, read the refs. A clone in the reftable format
+cannot be read this way and is kept, so the supervisor makes the clone with
+`git init --ref-format=files` whatever `init.defaultRefFormat` says; a git
+before 2.45 has neither that option nor reftable, and gets a plain `init`.
+Not counted: a commit that only a reflog
 reaches (a detached `HEAD` the worker left), as for a linked worktree, whose
 `HEAD` reflog goes with `git worktree remove`; and what only another kind of
 ref (`refs/notes`, `refs/bisect`) or an annotated tag's own message holds.
